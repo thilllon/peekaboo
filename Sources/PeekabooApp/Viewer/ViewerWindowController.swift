@@ -193,6 +193,34 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Makes the list's thumbnails, off the main thread (tests pass their own).
     nonisolated private let thumbnailMaker: ThumbnailLoader.Maker
 
+    // Resume (#100)
+    /// Where each folder was left: the photo on screen is remembered once it has been on screen a moment, when the
+    /// window closes, before another folder opens and at quit, and opening the folder starts at it (`[view] resume`).
+    /// nil: nothing is remembered (a headless viewer that is given none: tests; the self-test and scripted runs).
+    private let resumeStore: ResumeStore?
+    /// The folder browsed in the store (`ResumePositions.key(_:volume:)`), from its listing: nil before it is listed,
+    /// for a set of several folders, and without a store.
+    private var resumeKey: String?
+    /// Tells the volume of the folder listed (internal for tests).
+    var volumeIdentifier = VolumeIdentifier.system
+    /// The photo remembered last for the folder browsed, as it was then (nil: none yet).
+    private var rememberedFile: ImageFile?
+    /// The browse leaves the folder's position as it is until the user moves to another photo: the open put the folder
+    /// on a photo she did not browse to. A file opened from Finder, Open Recent or a drop (to send it, say) is not where
+    /// a cull stopped; and when the photo the folder was left on is not there as it was (the next shoot imported into
+    /// the folder, another card on a volume without an identity, the photo edited), the position stays for the folder
+    /// that was there.
+    private var holdsPosition = false
+    /// The toast that says where the folder resumed, for the first frame of its photo (`show`).
+    private var resumeToast: (file: ImageFile, index: Int, count: Int)?
+    /// A pause is awaited (`afterPause`): the photo on screen is remembered then, and `pausedWork` runs.
+    private var pauseScheduled = false
+    private var pausedWork: [() -> Void] = []
+    /// A pause: `pauseDelay` after the photo on screen changed (or work was queued), at a moment `quietTime` after the
+    /// last navigation, so that nothing of it lands in a skim or between two quick steps (internal for tests).
+    var pauseDelay: TimeInterval = 2
+    var quietTime: TimeInterval = 0.5
+
     // Full screen and chrome
     private var instantFullscreen: (frame: NSRect, style: NSWindow.StyleMask)?
     private var lastPointerMove: UInt64 = 0
@@ -224,13 +252,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var pendingTitle: String?
 
     /// `uiState`: where window state is kept across launches; by default the app's defaults, in memory when headless.
-    /// `thumbnailMaker`: how the image list makes its thumbnails, and `decoder` the pipeline's decoder (tests pass their
-    /// own).
+    /// `resumeStore`: where each folder's position is kept (nil: nowhere). `thumbnailMaker`: how the image list makes its
+    /// thumbnails, and `decoder` the pipeline's decoder (tests pass their own).
     init(configStore: ConfigStore, presentation: Presentation = .interactive, uiState: ViewerUIState? = nil,
-         thumbnailMaker: ThumbnailLoader.Maker = ThumbnailLoader.standard, decoder: ImageDecoder = ImageIODecoder()) {
+         resumeStore: ResumeStore? = nil, thumbnailMaker: ThumbnailLoader.Maker = ThumbnailLoader.standard,
+         decoder: ImageDecoder = ImageIODecoder()) {
         self.configStore = configStore
         self.presentation = presentation
         self.uiState = uiState ?? (presentation == .headless ? .inMemory() : .standard)
+        self.resumeStore = resumeStore
         self.thumbnailMaker = thumbnailMaker
         imageListOpen = self.uiState.isImageListOpen()
         NSWindow.allowsAutomaticWindowTabbing = false
@@ -289,6 +319,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     required init?(coder: NSCoder) { fatalError("unused") }
 
     deinit {
+        if pauseScheduled { ProcessInfo.processInfo.enableSuddenTermination() }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         memoryPressure?.cancel()
@@ -369,12 +400,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// folder and file among them (`openSet`).
     func open(_ urls: [URL]) {
         guard let first = urls.first else { return }
+        rememberPosition()  // the photo browsed to, before this open takes its place (of the folder being left)
         wakeFromClosed()
         if urls.count == 1, let index = indexInBrowsingSet(first) {
             openWithinBrowsingSet(index)
             return
         }
         if urls.count == 1, openUnlistedFileOfSet(first) { return }
+        rememberedFile = nil
+        resumeKey = nil
+        holdsPosition = false
+        resumeToast = nil
         let opened = Trace.now()
         openGeneration += 1
         let generation = openGeneration
@@ -389,7 +425,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // alone (no file-system access on the main thread). A file of a type the folder listing skips (an SVG, a
         // document) is opened as itself too: it shows its error, not another image of its folder.
         let singleFile = urls.count == 1 && !first.hasDirectoryPath
+        // The folder's position is looked up where it is listed, with its volume: a folder opened again starts at the
+        // photo it was left on (`[view] resume`). A file opens as itself, and leaves the position as it is until the
+        // user moves on from it.
+        let resume = resumeStore.map {
+            ResumeQuery(positions: $0.lookup, resumes: !singleFile && config.resume, volume: volumeIdentifier)
+        }
         if singleFile {
+            holdsPosition = true
             browseSource = .folder(first.deletingLastPathComponent())
             beginNavigation()
             replaceFiles([Self.placeholder(for: first)], index: 0)
@@ -412,13 +455,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else if synchronous {
             // Launched with a folder: list it in this turn (getattrlistbulk, ≈ 0.2 ms per 100 files) instead of
             // in a main-queue turn that AppKit's launch delays by ~70 ms.
-            applyListing(Self.list(urls, folder: folder), urls: urls, singleFile: false, opened: opened)
+            applyListing(Self.list(urls, folder: folder, resume: resume), urls: urls, singleFile: false, opened: opened)
             presentFirstFrameNow()
             return
         }
         updateHUD()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let listing = Self.list(urls, folder: folder)
+            let listing = Self.list(urls, folder: folder, resume: resume)
             DispatchQueue.main.async {
                 guard let self, generation == self.openGeneration else { return }
                 self.applyListing(listing, urls: urls, singleFile: singleFile, opened: opened)
@@ -426,22 +469,69 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// What `open` lists: the browsing set or the error, and when access to the folder was refused, the text that says
-    /// so and how to allow it.
-    private typealias Listing = (result: Result<(files: [ImageFile], index: Int), Error>, refusal: String?)
+    /// What `open` lists: the browsing set or the error; when access to the folder was refused, the text that says so
+    /// and how to allow it; the folder's key in the store (`resumeKey`); and where its position was found.
+    private typealias Listing = (result: Result<(files: [ImageFile], index: Int), Error>, refusal: String?,
+                                 resumeKey: String?, resume: ResumeMatch)
+
+    /// The photo the folder was left on, in its listing: none (or none asked for), there (the set starts at it), or
+    /// not there as it was.
+    private enum ResumeMatch { case none, resumed, notThere }
+
+    /// What the listing needs to find the folder's position (#100): the store's positions, whether the set starts at the
+    /// photo the folder was left on (a folder opened with `[view] resume`), and how to tell the folder's volume.
+    private struct ResumeQuery: Sendable {
+        let positions: ResumeStore.Lookup
+        let resumes: Bool
+        let volume: VolumeIdentifier
+    }
+
+    /// The identity of a folder's volume, for its key in the store: `ResumePositions.volumeIdentity(of:)`, asked on the
+    /// thread that lists the folder (tests give their own).
+    struct VolumeIdentifier: Sendable {
+        let identity: @Sendable (URL) -> String?
+
+        static let system = VolumeIdentifier { ResumePositions.volumeIdentity(of: $0) }
+    }
 
     /// `FolderScanner.browse(urls)`, and the refusal text when it failed for lack of access to `folder`: built here,
     /// with the listing (off the main thread but at launch) and only on failure, because naming a volume's switch
-    /// asks the volume for its type.
-    private static func list(_ urls: [URL], folder: URL?) -> Listing {
+    /// asks the volume for its type. With `resume`, the folder's key (its volume is asked here too, after the listing),
+    /// and the set starts at the photo the folder was left on if it is still there as it was (one pass over the
+    /// listing).
+    private static func list(_ urls: [URL], folder: URL?, resume: ResumeQuery? = nil) -> Listing {
         let result = Result { try FolderScanner.browse(urls) }
-        guard case .failure(let error) = result, let folder else { return (result, nil) }
-        return (result, accessDeniedToast(error, folder: folder))
+        switch result {
+        case .failure(let error):
+            return (result, folder.flatMap { accessDeniedToast(error, folder: $0) }, nil, .none)
+        case .success(let browsed):
+            guard let resume, let folder else { return (result, nil, nil, .none) }
+            let started = Trace.now()
+            let key = ResumePositions.key(folder, volume: resume.volume.identity(folder))
+            // The time is taken before `Trace.log` formats its own timestamp, which would count in a µs-sized step.
+            guard resume.resumes, let position = resume.positions.position(for: key) else {
+                if resume.resumes, Trace.enabled {
+                    let ms = Trace.ms(since: started)
+                    Trace.log(String(format: "resume: no position in %.3f ms", ms))
+                }
+                return (result, nil, key, .none)
+            }
+            let index = position.index(in: browsed.files)
+            if Trace.enabled {
+                let ms = Trace.ms(since: started)
+                Trace.log(String(format: "resume: %@ %@ in %.3f ms", position.name,
+                                 index.map { "at \($0 + 1)/\(browsed.files.count)" } ?? "is not there as it was", ms))
+            }
+            guard let index else { return (result, nil, key, .notThere) }
+            guard index > 0 else { return (result, nil, key, .none) }
+            return (.success((browsed.files, index)), nil, key, .resumed)
+        }
     }
 
     private func applyListing(_ listing: Listing, urls: [URL], singleFile: Bool, opened: UInt64) {
         listingPending = false
         refusedListing = listing.refusal
+        resumeKey = listing.resumeKey
         guard case .success(let browsed) = listing.result, !browsed.files.isEmpty else {
             if case .failure(let error) = listing.result, listing.refusal != nil {
                 Trace.log("folder not readable: \(currentFolder?.lastPathComponent ?? "?") (\(error))")
@@ -472,6 +562,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let previous = pipeline.currentFile
         replaceFiles(files, index: index)
+        switch listing.resume {
+        case .resumed: announceResume(at: index, of: files.count)
+        case .notThere: holdsPosition = true  // its position stays for that folder, until the user browses this one
+        case .none: break
+        }
         if let file = pipeline.currentFile, let version = Self.knownVersion(file) {
             // The opened file was shown (or failed) before its version was known; the pipeline keeps its tiers as
             // that version, and so does the view.
@@ -550,9 +645,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Finder (or a drop) opened another file of the folder being browsed: navigate to it and keep the listing and
     /// the cache, instead of starting over (which would free the cache on the main thread and decode it all again).
+    /// As a file opened on its own, it leaves the folder's position as it is (`open` remembered the photo browsed to
+    /// before) until the user moves on from it.
     private func openWithinBrowsingSet(_ index: Int) {
         showWindow(nil)
         makeKeyAndOrderFront()
+        let before = pipeline.currentFile
         // In the picks-only view the file is looked up among the view's few files; a photo the view leaves out ends it,
         // on that photo.
         let position = picksOnly ? pipeline.files.firstIndex(of: browsingSet[index]) : index
@@ -564,6 +662,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             renderFrame()
             updateHUD()
         }
+        if pipeline.currentFile != before { holdsPosition = true }
         // Pick up what the folder watcher cannot see (in-place edits while the window was closed).
         rescanFolder()
         Trace.log("opened \(pipeline.currentFile?.name ?? "?") within the browsed folder")
@@ -830,6 +929,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         prepareNeighbours()
         startAnimationIfNeeded(file)
         updateHUD()
+        if resumeToast != nil { resumeToastShown(file) }
         if Trace.enabled {
             Trace.log(String(format: "show main thread: setImage %.3f  render %.3f  hud %.3f ms",
                              Double(t1 &- t0) / 1e6, Double(t2 &- t1) / 1e6, Double(Trace.now() &- t2) / 1e6))
@@ -870,6 +970,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         guard target != pipeline.index || shownFile == nil else { return }
         beginNavigation()
+        if target != pipeline.index { holdsPosition = false }  // browsing: the folder is left on the photo gone to
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
         let leaving = picksOnly ? pipeline.currentFile : nil
         pipeline.navigate(to: target, isRepeat: isRepeat)
@@ -951,6 +1052,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if hud.mode == .full { content.details = detailRows(file, info, onScreen) }
         hud.setContent(content)
         setTitle("\(name) — \(position)")
+        // Another photo on screen is remembered at the next pause: while one is awaited, this is one branch.
+        if resumeStore != nil, !pauseScheduled, !holdsPosition, !Self.sameStamp(file, rememberedFile), config.resume {
+            schedulePause()
+        }
     }
 
     /// The title is hidden (Window menu and Mission Control only) and costs ~0.5 ms to set, so it
@@ -2027,6 +2132,94 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return !currentIsSharp && failureReason(for: file) == nil && pipeline.awaitsSharpTier(file)
     }
 
+    // MARK: Resume (#100)
+
+    /// Remember the photo on screen for the folder browsed: at a pause, when the window closes, before another folder
+    /// opens and at quit (the app delegate). A folder left on its first photo needs no position, so its own is
+    /// forgotten. Nothing for a set of several folders, while the folder lists or may not be listed, for a file its
+    /// listing leaves out, while the browse leaves the position as it is (`holdsPosition`: a file opened, a folder whose
+    /// photo is not there as it was, until the user moves on), while the window is closed (its close remembered the
+    /// photo; only a rescan changes it after, which nobody saw), or with `[view] resume` off; nothing is written when
+    /// the photo is the one remembered.
+    func rememberPosition() {
+        guard let resumeStore, let resumeKey, !holdsPosition, !isClosed, case .folder = browseSource, !listingPending,
+              refusedListing == nil, let file = pipeline.currentFile, file != unlistedFile,
+              !Self.sameStamp(file, rememberedFile), config.resume else { return }
+        rememberedFile = file
+        resumeStore.remember(browsingSet.first == file ? nil : file, key: resumeKey)
+    }
+
+    /// `a` is `b` as it was: the same file with the same size, modification time and file ID.
+    private static func sameStamp(_ a: ImageFile, _ b: ImageFile?) -> Bool {
+        guard let b else { return false }
+        return a.byteSize == b.byteSize && a.modified == b.modified && a.fileID == b.fileID && a.url == b.url
+    }
+
+    /// Run `work` on the main thread at the next pause (`pauseDelay` from now, `quietTime` after the last navigation),
+    /// with the photo on screen remembered then: the app notes its recent items there, after an open's first frame and
+    /// never in a skim.
+    func afterPause(_ work: @escaping () -> Void) {
+        pausedWork.append(work)
+        schedulePause()
+    }
+
+    /// Await a pause. Until it comes, macOS may not end the app without asking it to quit, which remembers the photo on
+    /// screen (`applicationWillTerminate`).
+    private func schedulePause() {
+        guard !pauseScheduled else { return }
+        pauseScheduled = true
+        ProcessInfo.processInfo.disableSuddenTermination()
+        DispatchQueue.main.asyncAfter(deadline: .now() + pauseDelay) { [weak self] in self?.pauseCheck() }
+    }
+
+    /// The pause, unless the user navigated within `quietTime`: then a little later.
+    private func pauseCheck() {
+        let quietMs = quietTime * 1000
+        let since = pipeline.navigation.msSinceNav(now: Trace.now())
+        if since < quietMs {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (quietMs - since) / 1000 + 0.005) { [weak self] in
+                self?.pauseCheck()
+            }
+            return
+        }
+        pauseScheduled = false
+        rememberPosition()
+        let work = pausedWork
+        pausedWork = []
+        for block in work { block() }
+        ProcessInfo.processInfo.enableSuddenTermination()
+    }
+
+    /// The folder opened at the photo it was left on (photo `index` of `count`): that photo is the one remembered, and a
+    /// toast says where browsing resumed and which key goes to the first image, after that photo's first frame
+    /// (`resumeToastShown`). Nothing of it runs before the frame, also when the app is running and the photo's decode
+    /// lands turns after the listing.
+    private func announceResume(at index: Int, of count: Int) {
+        rememberedFile = pipeline.currentFile
+        guard let file = pipeline.currentFile else { return }
+        resumeToast = (file, index, count)
+        // Already on screen (the folder opened again on it): no new frame of it may come.
+        if isShowing(file), shownTier != nil { resumeToastShown(file) }
+    }
+
+    /// A frame of `file` was drawn: the resume toast follows in the next main-queue turn (at launch after AppKit's
+    /// launch, which `open`'s first frame precedes), if `file` is the photo the folder resumed at. Another photo first
+    /// (the user moved on before it was decoded) drops the toast.
+    private func resumeToastShown(_ file: ImageFile) {
+        guard let toast = resumeToast else { return }
+        resumeToast = nil
+        guard toast.file == file else { return }
+        let generation = openGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self, generation == self.openGeneration else { return }
+            var text = "Resumed at \(toast.index + 1)/\(toast.count)"
+            if let chord = KeyLabels.menuChord(for: .first, in: self.config.keymap) {
+                text += " · \(KeyLabels.label(chord)) goes to the first image"
+            }
+            self.hud.showToast(text, seconds: 3)
+        }
+    }
+
     // MARK: Cursor & chrome auto-hide
 
     func viewerPointerMoved(_: NSView) {
@@ -2083,6 +2276,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     // MARK: NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
+        rememberPosition()
         stopAnimation()
         exitInstantFullscreen(reorder: false)
         motion.releaseAllKeys()
@@ -2377,7 +2571,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setRefusal = refusal
         let shown = setShown ? pipeline.currentFile : nil
         let index = shown.flatMap { listing.set.index(of: $0.url, in: listing.files) } ?? 0
-        applyListing((.success((listing.files, index)), nil), urls: urls, singleFile: false, opened: opened)
+        applyListing((.success((listing.files, index)), nil, nil, .none), urls: urls, singleFile: false, opened: opened)
         if let refusal, !listing.files.isEmpty { hud.showToast(refusal, seconds: Self.accessDeniedToastSeconds) }
         Trace.log(String(format: "set listed: %d items, %d files, main thread %.2f ms", listing.set.items.count,
                          listing.files.count, Trace.ms(since: started)))

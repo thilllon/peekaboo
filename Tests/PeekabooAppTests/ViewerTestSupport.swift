@@ -54,8 +54,9 @@ class ViewerTestCase: XCTestCase {
     }
 
     /// A headless viewer with the default configuration, or `toml` as its config file. Window state (`uiState`) is kept
-    /// in memory, never in the defaults; `thumbnailMaker` makes the image list's thumbnails, `decoder` decodes the images.
-    func makeViewer(toml: String? = nil, uiState: ViewerUIState = .inMemory(),
+    /// in memory, never in the defaults, and so are the folders' positions (`resumeStore`, none by default);
+    /// `thumbnailMaker` makes the image list's thumbnails, `decoder` decodes the images.
+    func makeViewer(toml: String? = nil, uiState: ViewerUIState = .inMemory(), resumeStore: ResumeStore? = nil,
                     thumbnailMaker: ThumbnailLoader.Maker = ThumbnailLoader.standard,
                     decoder: ImageDecoder = ImageIODecoder()) throws -> ViewerWindowController {
         let configURL = root.appendingPathComponent("config.toml")
@@ -63,7 +64,7 @@ class ViewerTestCase: XCTestCase {
         let store = ConfigStore(url: configURL)
         store.load()
         let viewer = ViewerWindowController(configStore: store, presentation: .headless, uiState: uiState,
-                                            thumbnailMaker: thumbnailMaker, decoder: decoder)
+                                            resumeStore: resumeStore, thumbnailMaker: thumbnailMaker, decoder: decoder)
         self.viewer = viewer
         objc_setAssociatedObject(viewer, &Self.storeKey, store, .OBJC_ASSOCIATION_RETAIN)
         return viewer
@@ -214,6 +215,31 @@ class ViewerTestCase: XCTestCase {
             mirror = current.superclassMirror
         }
         return nil
+    }
+}
+
+/// Stands for the app's defaults value of the folders' positions (#100): every store made on it reads and writes it,
+/// so a new store is the next launch. Never the defaults.
+final class ResumeMemory: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Data?
+    private var written: [Data] = []
+
+    /// Every value written, in order.
+    var writes: [Data] { lock.withLock { written } }
+
+    /// The position of `folder` (on the volume of identity `volume`) in the value written last.
+    func position(of folder: URL, volume: String? = nil) -> ResumePosition? {
+        ResumePositions(data: lock.withLock { value }).position(for: ResumePositions.key(folder, volume: volume))
+    }
+
+    func store() -> ResumeStore {
+        ResumeStore(read: { [self] in lock.withLock { value } }, write: { [self] data in
+            lock.withLock {
+                value = data
+                written.append(data)
+            }
+        })
     }
 }
 

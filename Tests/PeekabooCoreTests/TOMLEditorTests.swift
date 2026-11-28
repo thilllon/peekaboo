@@ -88,6 +88,7 @@ final class TOMLEditorTests: XCTestCase {
             ("view", "keep_zoom", .bool(true), { $0.keepZoom }),
             ("view", "zoom_step", .float(1.5), { $0.zoomStep == 1.5 }),
             ("view", "refine_delay_ms", .integer(250), { $0.refineDelayMs == 250 }),
+            ("view", "resume", .bool(false), { !$0.resume }),
             ("fullscreen", "mode", .string("native"), { $0.fullscreen == .native }),
             ("fullscreen", "avoid_notch", .bool(false), { !$0.avoidNotch }),
             ("hud", "mode", .string("off"), { $0.hud == .off }),

@@ -41,6 +41,10 @@ public enum ConfigFile {
         Setting("view", "refine_delay_ms", "pause after a zoom gesture before the high-quality re-render") {
             .integer($0.refineDelayMs)
         },
+        // Generation 3 (#100): full files written before get it appended once.
+        Setting("view", "resume", "a folder opens at the photo last shown in it (a file opens as itself)", generation: 3) {
+            .bool($0.resume)
+        },
         Setting("fullscreen", "mode", "instant (borderless, no Space animation) | native (macOS Space)") {
             .string($0.fullscreen.rawValue)
         },
@@ -76,8 +80,9 @@ public enum ConfigFile {
 
     /// The generation a file written now records: the newest of the settings' and default bindings'. A literal, so that
     /// reading a file of this generation (at launch) never builds the tables; `ConfigFileTests` checks it. Raise it
-    /// with the generation of a new setting or default binding. 2: the image list's `t` (`view.image_list`, #93).
-    public static let generation = 2
+    /// with the generation of a new setting or default binding. 2: the image list's `t` (`view.image_list`, #93). 3:
+    /// `view.resume` (#100).
+    public static let generation = 3
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

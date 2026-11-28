@@ -15,8 +15,9 @@ enum MainMenu {
     /// The app-menu item that offers an available update.
     static let updateItem = NSUserInterfaceItemIdentifier("update")
 
-    /// `target` must implement `performMenuAction(_:)`, `showAbout(_:)`, `checkForUpdates(_:)` and `performUpdate(_:)`.
-    static func make(keymap: Keymap, target: AnyObject) -> NSMenu {
+    /// `target` must implement `performMenuAction(_:)`, `showAbout(_:)`, `checkForUpdates(_:)` and `performUpdate(_:)`;
+    /// `openRecent` makes File › Open Recent (none without it).
+    static func make(keymap: Keymap, target: AnyObject, openRecent: OpenRecentMenu? = nil) -> NSMenu {
         let selector = #selector(AppDelegate.performMenuAction(_:))
         func item(_ action: Action, _ title: String? = nil) -> NSMenuItem {
             let item = NSMenuItem(title: title ?? KeyLabels.title(action), action: selector, keyEquivalent: "")
@@ -64,8 +65,14 @@ enum MainMenu {
         appItem.submenu = appMenu
         main.addItem(appItem)
 
-        main.addItem(submenu("File", [
-            item(.open), item(.openWithChooser), .separator(),
+        var recent: [NSMenuItem] = []
+        if let openRecent {
+            let holder = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: "")
+            holder.submenu = openRecent.makeMenu()
+            recent.append(holder)
+        }
+        main.addItem(submenu("File", [item(.open)] + recent + [
+            item(.openWithChooser), .separator(),
             item(.trash), item(.reveal), .separator(),
             item(.copyPicks("ask")), .separator(),
             item(.close),

@@ -121,6 +121,9 @@ final class ViewerPane: SettingsForm, SettingsPane {
         row("Info overlay:", popup([("Off", "off"), ("Minimal", "minimal"), ("Full (EXIF details)", "full")],
                                    "hud", "mode", default: "minimal"))
         note("i cycles it while viewing.")
+        section("Folders")
+        row("", checkbox("Open a folder at the photo last shown in it", "view", "resume", default: true))
+        note("A file opens as itself; ⌘↑ goes to the first image. File › Open Recent lists what you opened lately.")
         section("Full screen")
         row("Mode:", popup([("Instant (no Space animation)", "instant"), ("Native (its own Space)", "native")],
                            "fullscreen", "mode", default: "instant"))

@@ -55,6 +55,7 @@ value it lists is the one in effect.
 |---|---|
 | 1 | the first full file: every setting and default key |
 | 2 | `"view.image_list" = "t"`, the [image list](#navigation-and-view)'s key |
+| 3 | `[view] resume = true` ([resume](#resume)) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -152,6 +153,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[view]` `keep_zoom` | `false` | keep zoom and pan when moving to another image (toggle with `shift+z`) |
 | `[view]` `zoom_step` | `1.25` | factor of one `zoom.in` / `zoom.out` step, 1.01–8 |
 | `[view]` `refine_delay_ms` | `90` | pause after a zoom gesture before the high-quality re-render, 0–2000 |
+| `[view]` `resume` | `true` | a folder opens at the photo last shown in it, a file as itself (see [resume](#resume)); `false`: at its first image, and nothing is remembered |
 | `[fullscreen]` `mode` | `"instant"` | `"instant"` (borderless, no Space animation) or `"native"` (macOS full-screen Space) |
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |
@@ -161,7 +163,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`2` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`3` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[debug]` `trace` | `false` | timestamped trace lines on stderr (decode paths and times, scheduling, frames). `PEEKABOO_TRACE=1` turns it on regardless, from the first line of the launch |
@@ -173,6 +175,30 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 `[slots]` named `1`…`9` are what `opt+1`…`opt+9` (move) and `opt+shift+1`…`opt+shift+9` (copy) use;
 a binding may name them whether they are set or not (unset, using one says so). `[apps] editor` is
 what `e` opens.
+
+### Resume
+
+For a cull over several sittings: a folder opened again starts at the photo you last looked at in it
+(`[view] resume`, on by default; Settings › Viewer › Folders). Once that photo is on screen, a toast says where
+(`Resumed at 2341/5000`), and ⌘↑ (`nav.first`) goes to the first image. Opening a file shows that file, as ever, and
+leaves its folder's position alone (from Finder to send it to someone, say); browsing on from it is browsing its
+folder, so the folder opens later at the photo you left it on. Several folders opened together start at their first
+image and remember nothing.
+
+The photo on screen is remembered about two seconds after you move to it, at a moment half a second after your last
+key (so never during a run of steps), and when the window closes, when you open something else and when you quit.
+Peekaboo resumes only at that very photo: the file of its name with its size and date, or the same file renamed. A
+photo that is gone or was edited since, a folder renamed or moved, and another folder at the same path (the next
+shoot imported into the same folder) open at the first image; the position stays for the folder that was there until
+you browse this one. A folder in /Volumes is told apart by its volume too, so two cards a camera names alike
+(`/Volumes/EOS_DIGITAL`), mounted in turn, keep their own positions. Up to 100 folders are kept, the one left last
+first, in Peekaboo's defaults (`PeekabooResumePositions`), not in this file:
+`defaults delete com.thilllon.Peekaboo PeekabooResumePositions` forgets them all. With `resume = false` every folder
+opens at its first image and nothing is remembered; positions kept before stay for when it is on again.
+
+File › Open Recent lists the folders and files you opened lately (of several opened together, their folders), as
+do the Dock menu and Apple menu › Recent Items. macOS keeps the list; System Settings › Desktop & Dock › Recent
+documents, apps, and servers sets how long it is (of many folders opened together, the last ones it keeps).
 
 ### Updates
 
