@@ -449,6 +449,20 @@ final class SettingsWindowTests: ViewerTestCase {
         pane.cancelRecording()
     }
 
+    /// Viewer › Folders: `[view] resume` (#100), on by default; turned off it is written in place in the full file.
+    func testTheResumeCheckboxWritesItsSetting() throws {
+        let controller = try makeController(toml: ConfigFile.defaultText)
+        controller.select(.viewer)
+        let resume = try checkbox("Open a folder at the photo last shown in it", in: controller.pane(.viewer).view)
+        XCTAssertEqual(resume.state, .on)
+        resume.performClick(nil)
+        XCTAssertTrue(spin(3) { !self.store.config.resume }, "the click was written and applied")
+        let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix("resume = ") }
+        XCTAssertEqual(lines.count, 1, fileText())
+        let line = try XCTUnwrap(lines.first)
+        XCTAssertTrue(line.hasPrefix("resume = false ") && line.contains("# a folder opens at the photo last shown in it"), line)
+    }
+
     /// The window handles text editing shortcuts itself (the app menu has no Edit › Paste), and ⌘W closes it rather
     /// than the viewer.
     func testCommandWClosesTheSettingsWindow() throws {

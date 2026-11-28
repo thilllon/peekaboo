@@ -258,6 +258,35 @@ viewers score 21–26 dB and alias 10–25× more.
   lists are freed on a utility queue (their last release is 0.65 ms per 5,000 files on the main thread). Copying
   every pick reads the tags again, then copies on a utility queue through the same never-overwrite placement as
   `file.copy`.
+- Resume (#100, `[view] resume`): a folder opened again starts at the photo it was left on; a file opens as itself, and
+  several folders opened together start at their first image and remember nothing. A position is the photo as it was
+  (name, file ID, size, modification time), by the folder's path, in one value of the app's defaults
+  (`PeekabooResumePositions`: a compact encoding of at most 100 folders, the one left last first, 8.6 KB). As
+  property-list objects, 100 folders would add ~40 µs to the launch's first read of the defaults, before the first
+  frame; one `Data` value adds 0.2 µs. A folder opened at launch is looked up in that value as it is (folders compared
+  as bytes, nothing else decoded: 2.9 µs with the read), and the photo is found in the listing by one pass over its
+  stamps, on the thread that lists the folder (the launch's turn, where listing 5,000 files takes 7.7 ms): 0.7 µs for
+  the 2,341st of 5,000, 2.1 µs when it is not there, 4.4 µs when every file has one size and date (clones). The set
+  then starts there, so the first decode is that photo's. Only that very photo counts: its name with its size and
+  date, or its file ID with them (renamed). A photo gone or edited, a folder renamed or moved, and another folder at
+  the path (the next shoot imported into the same folder, another card at the same mount point) open at the first
+  image. The key is the path resolved as text: `standardizedFileURL` asks the file system about a path in /private
+  (50 µs). Remembering costs navigation nothing: `updateHUD` asks for a pause when the photo on screen is not the one
+  remembered (one branch while a pause is awaited); the pause comes 2 s later at a moment 0.5 s after the last
+  navigation, so never in a skim or between quick steps. Then the main thread updates the positions (4.8 µs; 15.7 µs
+  the first time, which decodes the value: 4.0 µs for 100) and a utility queue encodes them (5.3 µs) and writes the
+  value. The photo on screen is remembered also when the window closes, before another folder opens and at quit
+  (written before the app exits); while a change waits, sudden termination is off (0.04 µs), so a logout asks the app
+  to quit. Headless, launched with 5,000 photos left on the 2,341st (20 fresh processes per arm; launches are bimodal,
+  ~70 and ~94 ms), the first frame came as on main: 70.3 / 93.6 ms against 68.4 / 92.6 ms (69.7–71.8 / 92.6–95.2 ms
+  across the four arms, no store and an empty one included). Navigation's main thread is unchanged too: 0.8–2.0 ms
+  a step 400 ms apart, 0.52–0.69 ms in a 30 Hz skim, nothing written in either.
+- Recent items (#100): an open is noted with `NSDocumentController.noteNewRecentDocumentURL`, macOS's list for the app
+  (File › Open Recent, the Dock menu, Apple menu › Recent Items; Info.plist's document types include folders): a URL
+  opened alone, else the folders among several. A note costs 0.04–0.15 ms of main thread (creating the controller
+  0.03 ms) and runs at the viewer's next pause, after the open's first frame. Reading the list costs 1.4–12 ms, so only
+  File › Open Recent reads it, when it opens (its items are made then: the name, with its folder's when two share one,
+  the icon, then Clear Menu), and its delegate says it has no key equivalents, so AppKit never fills it to search one.
 - Image list (`view.image_list`, `t`): a view-based `NSTableView` at the right edge (240 pt), built the first time it
   opens (first open on 5,000 images 11–21 ms, half of it committing the new layer tree). When it was open at the last
   quit (`PeekabooImageListOpen` in the app's defaults, one flag read when the viewer is built), the viewer view keeps

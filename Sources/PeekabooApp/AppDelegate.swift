@@ -31,6 +31,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var diskImageUpdate: DiskImageUpdate? {
         didSet { if let diskImageUpdate { connect(diskImageUpdate) } }
     }
+    /// Where each folder was left (#100): the app's defaults, for the app the user runs. None headless (tests set one),
+    /// in the self-test or in scripted runs, which start each folder at its first photo and remember nothing.
+    lazy var resumeStore: ResumeStore? = presentation == .interactive && getenv("PEEKABOO_ACTIONS") == nil
+        && !CommandLine.arguments.contains("--selftest") ? .standard : nil
+    /// The folders and files opened lately (File › Open Recent, the Dock menu): macOS's list for Peekaboo.app, else one
+    /// in memory (tests set one).
+    lazy var recentItems = RecentItems.forApp(presentation: presentation)
+    /// Opened, not noted in `recentItems` yet: that waits for the viewer's next pause.
+    private var unnotedRecents: [URL] = []
+    /// File › Open Recent (internal for tests).
+    lazy var openRecentMenu = OpenRecentMenu(urls: { [weak self] in self?.recentItems.urls() ?? [] },
+                                             open: { [weak self] url in self?.openRecent(url) },
+                                             clear: { [weak self] in self?.recentItems.clear() })
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         let arguments = Array(CommandLine.arguments.dropFirst())
@@ -48,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         UserDefaults.standard.register(defaults: ["NSFullScreenMenuItemEverywhere": false])
         configStore.load()
         // Build the window now so its creation overlaps the wait for the open-documents event.
-        let viewer = ViewerWindowController(configStore: configStore, presentation: presentation)
+        let viewer = makeViewer()
         self.viewer = viewer
         // Until launch finishes, `open` presents the first frame in its own turn (AppKit's launch keeps the main
         // queue waiting ~70 ms) — and the app must be active for that frame to be in front.
@@ -79,6 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if !paths.isEmpty { open(paths) }
         // After the first frame: the menu is not needed to draw it.
         rebuildMenu(configStore.config.keymap)
+    }
+
+    private func makeViewer() -> ViewerWindowController {
+        ViewerWindowController(configStore: configStore, presentation: presentation, resumeStore: resumeStore)
     }
 
     /// `Peekaboo <path>…` from a terminal: the arguments that name existing files.
@@ -207,9 +224,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    /// A ready update installs behind the quitting app (`[updates] auto_install`), or the copy staged from a disk image
-    /// (`DiskImageUpdate` decides between the two; nothing more after its hand-over).
+    /// The photo on screen is remembered for its folder and written, the opens of the last moments are noted as recent
+    /// items, and a ready update installs behind the quitting app (`[updates] auto_install`), or the copy staged from a
+    /// disk image (`DiskImageUpdate` decides between the two; nothing more after its hand-over).
     func applicationWillTerminate(_ notification: Notification) {
+        viewer?.rememberPosition()
+        resumeStore?.flush()
+        noteRecentItems()
         if let diskImageUpdate { diskImageUpdate.willTerminate() } else { updates?.updater.installOnQuit() }
     }
 
@@ -249,9 +270,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         guard !fresh.isEmpty else { return }
         openedSomething = true
-        if viewer == nil { viewer = ViewerWindowController(configStore: configStore, presentation: presentation) }
+        if viewer == nil { viewer = makeViewer() }
         if viewer?.presentsSynchronously == true { activate() }
         viewer?.open(fresh)
+        noteRecent(fresh)
+    }
+
+    // MARK: Recent items
+
+    /// `urls` were opened: their recent items are noted at the viewer's next pause, after the first frame.
+    private func noteRecent(_ urls: [URL]) {
+        let items = RecentItems.items(of: urls)
+        guard !items.isEmpty else { return }
+        let waiting = !unnotedRecents.isEmpty
+        unnotedRecents += items
+        guard !waiting, let viewer else { return }
+        viewer.afterPause { [weak self] in self?.noteRecentItems() }
+    }
+
+    private func noteRecentItems() {
+        guard !unnotedRecents.isEmpty else { return }
+        let urls = unnotedRecents
+        unnotedRecents = []
+        let started = Trace.now()
+        recentItems.note(urls)
+        Trace.log(String(format: "recent items: %d noted in %.3f ms", urls.count, Trace.ms(since: started)))
+    }
+
+    /// File › Open Recent: open the item as an open from Finder would (a folder as a folder, also when its URL comes
+    /// without the trailing slash that says so).
+    private func openRecent(_ url: URL) {
+        var isDirectory: ObjCBool = false
+        let folder = !url.hasDirectoryPath && FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+        open([folder ? URL(fileURLWithPath: url.path, isDirectory: true) : url], dedupe: false)
     }
 
     /// Bring the app to the front (never headless).
@@ -308,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func rebuildMenu(_ keymap: Keymap) {
         guard keymap != lastKeymap else { return }
         lastKeymap = keymap
-        let menu = MainMenu.make(keymap: keymap, target: self)
+        let menu = MainMenu.make(keymap: keymap, target: self, openRecent: openRecentMenu)
         NSApp.mainMenu = menu
         updates?.refresh(menu.items.first?.submenu)
         if Trace.enabled {

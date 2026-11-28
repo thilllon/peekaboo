@@ -69,6 +69,7 @@ final class ConfigFileTests: XCTestCase {
         changed.keepZoom = true
         changed.zoomStep = 1.5
         changed.refineDelayMs = 250
+        changed.resume = false
         changed.fullscreen = .native
         changed.avoidNotch = false
         changed.hud = .full
@@ -402,7 +403,7 @@ final class ConfigFileTests: XCTestCase {
     /// version before wrote it, has `t` at once, and in the file once the upgrade appends it to `[keys]` (nothing else
     /// changes in effect); a file whose own lines use `t` keeps them, and so does one whose vim layer is on.
     func testAFileOfGenerationOneGetsTheImageListKey() throws {
-        XCTAssertEqual(ConfigFile.generation, 2)
+        XCTAssertGreaterThanOrEqual(ConfigFile.generation, 2)
         let generationOne = ConfigFile.text(.current, generation: 1)
         XCTAssertFalse(generationOne.contains("view.image_list"))
         XCTAssertTrue(generationOne.contains(ConfigFile.commented("generation = 1", "the default keys and settings of later versions this file has")))
@@ -413,9 +414,9 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertEqual(reading.config.keymap.resolve(seq("t"), context: .normal), .actions([.imageList]), "vim \(vim)")
             XCTAssertEqual(reading.added.map(\.keys), [["t"]])
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
-            XCTAssertEqual(upgrade, .appended(from: 1, to: 2))
+            XCTAssertEqual(upgrade, .appended(from: 1, to: ConfigFile.generation))
             XCTAssertTrue(upgraded.contains("\"app.open\" = \"cmd+o\"\n\"view.image_list\" = \"t\"\n"), upgraded)
-            XCTAssertTrue(upgraded.contains(ConfigFile.commented("generation = 2", "the default keys and settings of later versions this file has")))
+            XCTAssertTrue(upgraded.contains(ConfigFile.commented("generation = \(ConfigFile.generation)", "the default keys and settings of later versions this file has")))
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(reading.config.keymap, Keymap.written(vim: vim, autoAdvance: false))
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
@@ -433,7 +434,7 @@ final class ConfigFileTests: XCTestCase {
                 XCTAssertEqual(reading.added.map(\.keys), [], label)
                 XCTAssertNotEqual(reading.config.keymap.resolve(seq("t"), context: .normal), .actions([.imageList]), label)
                 let (kept, upgrade) = try XCTUnwrap(ConfigStore.upgraded(mine), label)
-                XCTAssertEqual(upgrade, .appended(from: 1, to: 2), label)
+                XCTAssertEqual(upgrade, .appended(from: 1, to: ConfigFile.generation), label)
                 XCTAssertFalse(kept.contains("view.image_list"), label)
                 XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config, label)
             }
@@ -449,6 +450,39 @@ final class ConfigFileTests: XCTestCase {
         }
         // A key of the first generation still cannot start a sequence of the file's without being unbound.
         XCTAssertThrowsError(try AppConfig.read(toml: "[keys]\n\"z z\" = \"file.trash\"\n"))
+    }
+
+    /// `[view] resume` (#100), the setting of a generation after the image list's: a full file of the generation before
+    /// it, as the version before wrote it, gets `resume = true` appended to `[view]` once, below `refine_delay_ms` where
+    /// the file of this version has it (nothing changes in effect: it is the default), and a value the file sets
+    /// already is kept. The test reads the generation from the setting, so that renumbering it is a change of the
+    /// setting and of `ConfigFile.generation` alone.
+    func testAFileOfTheGenerationBeforeGetsTheResumeSetting() throws {
+        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "resume"] }).generation
+        XCTAssertGreaterThan(generation, 2)
+        let line = ConfigFile.commented("resume = true", "a folder opens at the photo last shown in it (a file opens as itself)")
+        let refine = ConfigFile.commented("refine_delay_ms = 90", "pause after a zoom gesture before the high-quality re-render")
+        XCTAssertTrue(ConfigFile.defaultText.contains(refine + "\n" + line + "\n"), "in [view], after refine_delay_ms")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("resume"))
+        let reading = try AppConfig.read(toml: before)
+        XCTAssertEqual(reading.generation, generation - 1)
+        XCTAssertTrue(reading.config.resume, "the default, before the file has it")
+        let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
+        XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+        XCTAssertTrue(upgraded.contains(refine + "\n" + line + "\n"), upgraded)
+        XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        // A file of generation 1 gets it with the image list's key.
+        let (fromOne, _) = try XCTUnwrap(ConfigStore.upgraded(ConfigFile.text(.current, generation: 1)))
+        XCTAssertTrue(fromOne.contains(refine + "\n" + line + "\n"))
+        XCTAssertTrue(fromOne.contains("\"view.image_list\" = \"t\"\n"))
+        // A value of the file's own (written by hand before this version, a warning then) is kept.
+        let mine = before.replacingOccurrences(of: refine + "\n", with: refine + "\nresume = false\n")
+        XCTAssertFalse(try AppConfig.read(toml: mine).config.resume)
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
+        XCTAssertFalse(kept.contains(line), kept)
+        XCTAssertFalse(try AppConfig.read(toml: kept).config.resume)
     }
 
     // MARK: Upgrading the files of earlier versions
