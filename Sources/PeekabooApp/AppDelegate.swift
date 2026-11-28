@@ -290,9 +290,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func noteRecentItems() {
         guard !unnotedRecents.isEmpty else { return }
-        let urls = unnotedRecents
-        unnotedRecents = []
         let started = Trace.now()
+        // The list keeps its last `limit` items: noting more (a set of 200 folders) would be main-thread work it drops.
+        let urls = Array(unnotedRecents.suffix(max(recentItems.limit(), 0)))
+        unnotedRecents = []
         recentItems.note(urls)
         Trace.log(String(format: "recent items: %d noted in %.3f ms", urls.count, Trace.ms(since: started)))
     }

@@ -35,16 +35,18 @@ public struct ResumePosition: Sendable, Equatable {
     }
 }
 
-/// Where browsing stopped in each folder: at most `capacity` folders, the one left last first, by the folder's path.
+/// Where browsing stopped in each folder: at most `capacity` folders, the one left last first, by the folder's key (its
+/// path, after its volume's identity in /Volumes: `key(_:volume:)`).
 ///
-/// Kept as one compact `Data` value (`data`): stored as property-list objects, 100 folders would add ~40 µs to the
-/// launch's first read of the app's defaults, which comes before the first frame; one value adds 0.2 µs. A folder opened
-/// at launch is looked up in that value as it is (`position(for:in:)`, no decoding of the rest).
+/// Kept as one compact `Data` value (`data`): the launch's first read of the app's defaults, which comes before the
+/// first frame, decodes their property list, and as a binary property list 100 folders as dictionaries take 51 µs to
+/// decode, one `Data` value 1.0 µs (0.4 µs for none). A folder opened at launch is looked up in that value as it is
+/// (`position(for:in:)`, no decoding of the rest).
 public struct ResumePositions: Sendable, Equatable {
     public static let capacity = 100
 
     public struct Entry: Sendable, Equatable {
-        /// `key(_:)` of the folder.
+        /// `key(_:volume:)` of the folder.
         public let folder: String
         public let position: ResumePosition
     }
@@ -67,27 +69,57 @@ public struct ResumePositions: Sendable, Equatable {
         if valid { self.entries = Array(entries.prefix(Self.capacity)) }
     }
 
-    /// The key of a folder: its path, with `.` and `..` resolved as text. Never `standardizedFileURL`, which asks the
-    /// file system about a path in /private (50 µs). A folder renamed or moved since has another key, so it opens at its
-    /// first photo; so does another folder now at the old path, as none of its files is the photo remembered
-    /// (`ResumePosition.index(in:)`).
-    public static func key(_ folder: URL) -> String {
-        let path = folder.path
-        guard path.contains("/.") else { return path }  // Finder's paths have no `.` or `..` to resolve
-        var parts: [Substring] = []
-        for part in path.split(separator: "/") where part != "." {
-            if part == ".." { _ = parts.popLast() } else { parts.append(part) }
+    /// The key of a folder: `volume` (the identity of the volume it is on, `volumeIdentity(of:)`; nil: none), then its
+    /// path, with `.` and `..` resolved as text and in one Unicode form. Never `standardizedFileURL`, which asks the
+    /// file system about a path in /private (50 µs). One form, because the same folder comes spelled two ways when a
+    /// name is stored composed (copied from Windows or a NAS): `URL(fileURLWithPath:)` decomposes it (`Peekaboo
+    /// <folder>`, `peekaboo`), while a URL from Finder may keep it as stored. The key is decomposed, as
+    /// `URL(fileURLWithPath:)` spells it (0.8 µs); an ASCII path stays as it is. A folder renamed or moved since has
+    /// another key, so it opens at its first photo; so does another folder now at the old path, as none of its files is
+    /// the photo remembered (`ResumePosition.index(in:)`).
+    public static func key(_ folder: URL, volume: String? = nil) -> String {
+        var path = folder.path
+        if path.contains("/.") {  // Finder's paths have no `.` or `..` to resolve
+            var parts: [Substring] = []
+            for part in path.split(separator: "/") where part != "." {
+                if part == ".." { _ = parts.popLast() } else { parts.append(part) }
+            }
+            path = "/" + parts.joined(separator: "/")
         }
-        return "/" + parts.joined(separator: "/")
+        if path.utf8.contains(where: { $0 >= 0x80 }) { path = path.decomposedStringWithCanonicalMapping }
+        guard let volume else { return path }
+        return volume + path  // a path starts with `/`, which no identity holds
     }
 
-    public func position(for folder: String) -> ResumePosition? { entries.first { $0.folder == folder }?.position }
+    /// The identity of the volume `folder` is on, for a folder in /Volumes (a card, a drive, a disk image, a share):
+    /// the volume's UUID, which a card gets when it is formatted. Two cards a camera names alike, mounted in turn at the
+    /// same path, then keep their own positions. nil for the startup disk's folders, which need none, and for a volume
+    /// that has no UUID (some shares). One `getattrlist` (2 µs), answered from what the volume keeps in memory; called
+    /// where the folder is listed, so never on the main thread but in the launch's listing.
+    public static func volumeIdentity(of folder: URL) -> String? {
+        let path = folder.path
+        guard path.hasPrefix("/Volumes/") else { return nil }
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_UUID)
+        // The length of what is returned (UInt32), then the UUID.
+        var buffer = [UInt8](repeating: 0, count: 4 + MemoryLayout<uuid_t>.size)
+        let status = buffer.withUnsafeMutableBytes { getattrlist(path, &request, $0.baseAddress, $0.count, 0) }
+        guard status == 0 else { return nil }
+        let uuid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: uuid_t.self) }
+        guard withUnsafeBytes(of: uuid, { $0.contains { $0 != 0 } }) else { return nil }
+        return UUID(uuid: uuid).uuidString
+    }
+
+    public func position(for folder: String) -> ResumePosition? {
+        entries.first { Self.same($0.folder, folder) }?.position
+    }
 
     /// Remember `position` for `folder`, as the folder left last; nil forgets the folder. Returns whether anything
     /// changed.
     @discardableResult
     public mutating func set(_ position: ResumePosition?, for folder: String) -> Bool {
-        let index = entries.firstIndex { $0.folder == folder }
+        let index = entries.firstIndex { Self.same($0.folder, folder) }
         guard let position else {
             guard let index else { return false }
             entries.remove(at: index)
@@ -98,6 +130,13 @@ public struct ResumePositions: Sendable, Equatable {
         entries.insert(Entry(folder: folder, position: position), at: 0)
         if entries.count > Self.capacity { entries.removeLast(entries.count - Self.capacity) }
         return true
+    }
+
+    /// Keys are compared as bytes, as `position(for:in:)` compares them in the stored value: Swift's `==` would match
+    /// another Unicode form of a name too, so a lookup of the decoded value would find, and forget, an entry that the
+    /// launch's lookup misses.
+    private static func same(_ a: String, _ b: String) -> Bool {
+        a.utf8.count == b.utf8.count && a.utf8.elementsEqual(b.utf8)
     }
 
     // MARK: Encoding

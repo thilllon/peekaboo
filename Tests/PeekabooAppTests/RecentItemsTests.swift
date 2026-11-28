@@ -66,6 +66,25 @@ final class RecentItemsTests: ViewerTestCase {
         XCTAssertEqual(RecentItems.items(of: [urls[0], urls[1]]), [])
     }
 
+    /// A set of many folders opened together notes only as many as the list keeps (macOS's ten by default), the last
+    /// of them, in one pause turn: never a note per folder that the list then drops.
+    func testManyFoldersOpenedTogetherNoteOnlyWhatTheListKeeps() throws {
+        let delegate = makeDelegate()
+        var noted: [[URL]] = []
+        delegate.recentItems = RecentItems(note: { noted.append($0) }, urls: { [] }, clear: {}, limit: { 10 })
+        writeSequence(1)
+        delegate.application(NSApp, open: [folder])
+        let viewer = try viewer(of: delegate)
+        XCTAssertTrue(spin(5) { noted == [[self.folder]] }, "\(noted)")
+        viewer.pauseDelay = 0.2
+        viewer.quietTime = 0.1
+        let folders = (0..<30).map { root.appendingPathComponent(String(format: "shoot-%02d", $0), isDirectory: true) }
+        for shoot in folders { writeSequence(1, in: shoot, width: 120, height: 80) }
+        delegate.application(NSApp, open: folders)
+        XCTAssertTrue(spin(5) { noted.count == 2 }, "\(noted.count) notes")
+        XCTAssertEqual(noted.last, Array(folders.suffix(10)))
+    }
+
     /// Never in a skim: the note waits until the steps stop.
     func testANoteWaitsForTheStepsToStop() throws {
         let delegate = makeDelegate()

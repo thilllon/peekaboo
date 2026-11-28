@@ -16,21 +16,32 @@ final class ResumeFolderTests: ViewerTestCase {
         memory = ResumeMemory()
     }
 
-    /// A viewer of the next launch: a new store on the test's memory, short pauses.
-    private func resumingViewer(toml: String? = nil) throws -> ViewerWindowController {
+    /// A viewer of the next launch: a new store on the test's memory, short pauses; `volume` is the identity its
+    /// folders' volume has (none: as the startup disk's).
+    private func resumingViewer(toml: String? = nil, volume: String? = nil,
+                                decoder: ImageDecoder = ImageIODecoder()) throws -> ViewerWindowController {
         store = memory.store()
-        let viewer = try makeViewer(toml: toml, resumeStore: store)
+        let viewer = try makeViewer(toml: toml, resumeStore: store, decoder: decoder)
         viewer.pauseDelay = 0.2
         viewer.quietTime = 0.1
+        if let volume { viewer.volumeIdentifier = .init { _ in volume } }
         return viewer
     }
 
     /// The next launch: this viewer's window closes (which remembers its photo), and a new viewer opens.
-    private func relaunch(_ viewer: ViewerWindowController, toml: String? = nil) throws -> ViewerWindowController {
+    private func relaunch(_ viewer: ViewerWindowController, toml: String? = nil, volume: String? = nil,
+                          decoder: ImageDecoder = ImageIODecoder()) throws -> ViewerWindowController {
         viewer.window?.close()
         store.flush()
         spin(0.05)
-        return try resumingViewer(toml: toml)
+        return try resumingViewer(toml: toml, volume: volume, decoder: decoder)
+    }
+
+    /// Past the pause of what was opened or shown last (`resumingViewer`'s pause and quiet time, with room for a loaded
+    /// machine), with the writes done.
+    private func pastAPause() {
+        spin(0.8)
+        store.flush()
     }
 
     /// The values written so far, once the writes in flight are done.
@@ -96,8 +107,34 @@ final class ResumeFolderTests: ViewerTestCase {
         next.presentsSynchronously = false
         XCTAssertEqual(next.pipeline.currentFile?.name, "img09.jpg", "in the open's turn")
         XCTAssertFalse(next.isListingPendingForTests)
+        XCTAssertEqual(toastText(next), nil, "nothing of the toast before the first frame")
         XCTAssertTrue(spin(5) { next.displayedFile?.name == "img09.jpg" })
         XCTAssertEqual(frames().first, "img09.jpg")
+        XCTAssertTrue(spin(2) { self.toastText(next)?.hasPrefix("Resumed at 10/12") == true }, toastText(next) ?? "no toast")
+    }
+
+    /// The app runs on and another folder's photo is on screen: the toast waits for the first frame of the photo the
+    /// folder resumes at, however long that photo takes to decode, and never covers the photo before.
+    func testTheToastFollowsTheFirstFrameOfThePhotoResumedAt() throws {
+        var viewer = try resumingViewer()
+        writeSequence(12)
+        let other = root.appendingPathComponent("other", isDirectory: true)
+        writeSequence(2, in: other, prefix: "o")
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        go(viewer, to: "img07.jpg")
+        let decoder = SlowDecoder(slow: "img07.jpg", delay: 0.4)
+        viewer = try relaunch(viewer, decoder: decoder)
+        openAndWait(viewer, [other], file: "o00.jpg")
+        viewer.open([folder])
+        var covered: [String] = []
+        XCTAssertTrue(spin(5) {
+            let shown = viewer.displayedFile?.name
+            if shown != "img07.jpg", self.toastText(viewer)?.hasPrefix("Resumed") == true { covered.append(shown ?? "nothing") }
+            return shown == "img07.jpg"
+        })
+        XCTAssertEqual(Set(covered), [], "the toast came over another photo")
+        XCTAssertTrue(spin(2) { self.toastText(viewer) == "Resumed at 8/12 · ⌘↑ goes to the first image" },
+                      toastText(viewer) ?? "no toast")
     }
 
     func testAFileOpensAsItself() throws {
@@ -112,6 +149,41 @@ final class ResumeFolderTests: ViewerTestCase {
         go(next, to: "img05.jpg")
         let third = try relaunch(next)
         openAndWait(third, [folder], file: "img05.jpg")
+    }
+
+    /// A file opened on its own (from Finder to send it, from Open Recent, a drop) is not where the cull stopped: until
+    /// the user moves on from it, the folder's position stays as it is, at the next launch and with the app running on.
+    /// Its folder's first photo does not forget it either.
+    func testAFileOpenedAloneLeavesItsFolderWhereItWas() throws {
+        var viewer = try resumingViewer()
+        let urls = writeSequence(12)
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        go(viewer, to: "img07.jpg")
+        for url in [urls[3], urls[0]] {
+            viewer = try relaunch(viewer)
+            openAndWait(viewer, [url])
+            pastAPause()
+            viewer.window?.close()
+            store.flush()
+            XCTAssertEqual(memory.position(of: folder)?.name, "img07.jpg", "after a look at \(url.lastPathComponent)")
+        }
+        viewer = try relaunch(viewer)
+        openAndWait(viewer, [folder], file: "img07.jpg")
+        // The app runs on with the folder's set: Finder opens another of its files, in the window or after it closed.
+        for url in [urls[2], urls[0]] {
+            openAndWait(viewer, [url])
+            pastAPause()
+            viewer.window?.close()
+            store.flush()
+            XCTAssertEqual(memory.position(of: folder)?.name, "img07.jpg", "after a look at \(url.lastPathComponent)")
+        }
+        let written = writes.count
+        // Moving on from the file is browsing its folder.
+        openAndWait(viewer, [urls[4]])
+        viewer.perform(.next)
+        viewer.window?.close()
+        XCTAssertEqual(writes.count, written + 1)
+        XCTAssertEqual(memory.position(of: folder)?.name, "img05.jpg")
     }
 
     /// Fail safe: a photo that is gone or was edited, or another folder at the path (the folder renamed, a new one made
@@ -142,6 +214,98 @@ final class ResumeFolderTests: ViewerTestCase {
         }, opensAt: "img00.jpg")
         // The folder renamed has another path: it opens at its first photo too.
         openAndWait(viewer, [moved], file: "img00.jpg")
+    }
+
+    /// Another folder at the path (the next shoot imported into the folder; on a volume without an identity, another
+    /// card) opens at its first photo and leaves the position for the folder that was there: a look at it, a quit or a
+    /// close forget nothing, and that folder back opens where it was left. Browsed, it is the folder at that path.
+    func testAnotherFolderAtThePathLeavesThePositionOfTheOneThatWasThere() throws {
+        var viewer = try resumingViewer()
+        writeSequence(12)
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        go(viewer, to: "img07.jpg")
+        let away = root.appendingPathComponent("away", isDirectory: true)
+        /// The other folder's files (the same names, other photos) at the path, or the first folder's back.
+        func swap() throws {
+            let other = root.appendingPathComponent("swap", isDirectory: true)
+            try FileManager.default.moveItem(at: folder, to: other)
+            if FileManager.default.fileExists(atPath: away.path) {
+                try FileManager.default.moveItem(at: away, to: folder)
+            } else {
+                writeSequence(12)
+            }
+            try FileManager.default.moveItem(at: other, to: away)
+        }
+        viewer = try relaunch(viewer)
+        try swap()
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        pastAPause()
+        viewer = try relaunch(viewer)
+        XCTAssertEqual(memory.position(of: folder)?.name, "img07.jpg", "the look forgot it")
+        try swap()
+        openAndWait(viewer, [folder], file: "img07.jpg")
+        // The other folder browsed takes the path's position.
+        viewer = try relaunch(viewer)
+        try swap()
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        go(viewer, to: "img03.jpg")
+        viewer = try relaunch(viewer)
+        openAndWait(viewer, [folder], file: "img03.jpg")
+    }
+
+    /// Two cards a camera names alike, mounted in turn at the same path: the key holds the volume's identity, so each
+    /// card keeps its own position.
+    func testTwoCardsAtTheSameMountPointKeepTheirOwnPositions() throws {
+        let cards = ["CARD-A", "CARD-B"].map { root.appendingPathComponent($0, isDirectory: true) }
+        for card in cards { writeSequence(12, in: card) }
+        try FileManager.default.removeItem(at: folder)
+        var mounted: Int?
+        /// Card `k` at the mount point, the other one out.
+        func insert(_ k: Int) throws {
+            if let mounted { try FileManager.default.moveItem(at: folder, to: cards[mounted]) }
+            try FileManager.default.moveItem(at: cards[k], to: folder)
+            mounted = k
+        }
+        let names = ["CARD-A", "CARD-B"]
+        var viewer = try resumingViewer(volume: names[0])
+        try insert(0)
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        go(viewer, to: "img07.jpg")
+        viewer = try relaunch(viewer, volume: names[1])
+        try insert(1)
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        go(viewer, to: "img03.jpg")
+        viewer = try relaunch(viewer, volume: names[0])
+        XCTAssertEqual(memory.position(of: folder, volume: names[0])?.name, "img07.jpg")
+        XCTAssertEqual(memory.position(of: folder, volume: names[1])?.name, "img03.jpg")
+        XCTAssertNil(memory.position(of: folder))
+        try insert(0)
+        openAndWait(viewer, [folder], file: "img07.jpg")
+        viewer = try relaunch(viewer, volume: names[1])
+        try insert(1)
+        openAndWait(viewer, [folder], file: "img03.jpg")
+    }
+
+    /// A name stored composed (copied from Windows or a NAS) comes spelled two ways: `URL(fileURLWithPath:)` decomposes
+    /// it (`Peekaboo <folder>`), a URL from Finder may keep it as stored. It is one folder either way, also at the first
+    /// open of a launch (the lookup in the stored value), and its pause keeps the position.
+    func testAFolderSpelledInTheOtherUnicodeFormIsTheSameFolder() throws {
+        let name = "결혼식"
+        let decomposed = URL(fileURLWithPath: root.path + "/" + name, isDirectory: true)
+        let path = root.path + "/" + name.precomposedStringWithCanonicalMapping + "/"
+        let composed = try XCTUnwrap(URL(string: "file://" + path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!))
+        XCTAssertNotEqual(Array(composed.path.utf8), Array(decomposed.path.utf8), "the two forms")
+        writeSequence(12, in: decomposed)
+        var viewer = try resumingViewer()
+        openAndWait(viewer, [decomposed], file: "img00.jpg")
+        go(viewer, to: "img07.jpg")
+        viewer = try relaunch(viewer)
+        openAndWait(viewer, [composed], file: "img07.jpg")
+        pastAPause()
+        XCTAssertEqual(memory.position(of: decomposed)?.name, "img07.jpg")
+        go(viewer, to: "img09.jpg")
+        viewer = try relaunch(viewer)
+        openAndWait(viewer, [decomposed], file: "img09.jpg")
     }
 
     // MARK: Remembering
@@ -268,5 +432,31 @@ final class ResumeFolderTests: ViewerTestCase {
         viewer.window?.close()
         spin(0.05)
         openAndWait(viewer, [folder], file: "img00.jpg")
+    }
+}
+
+/// ImageIO, `delay` slower for the file named `slow` (every tier, on any thread).
+private final class SlowDecoder: ImageDecoder, @unchecked Sendable {
+    private let base = ImageIODecoder()
+    private let slow: String
+    private let delay: TimeInterval
+
+    init(slow: String, delay: TimeInterval) {
+        self.slow = slow
+        self.delay = delay
+    }
+
+    func probe(_ url: URL) throws -> ImageInfo { try base.probe(url) }
+
+    func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane { base.lane(for: url, info: info, tier: tier) }
+
+    func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
+        try decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: nil)
+    }
+
+    func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?) throws
+        -> DecodedImage {
+        if url.lastPathComponent == slow { Thread.sleep(forTimeInterval: delay) }
+        return try base.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: partial)
     }
 }

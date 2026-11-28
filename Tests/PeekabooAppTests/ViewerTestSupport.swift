@@ -228,9 +228,9 @@ final class ResumeMemory: @unchecked Sendable {
     /// Every value written, in order.
     var writes: [Data] { lock.withLock { written } }
 
-    /// The position of `folder` in the value written last.
-    func position(of folder: URL) -> ResumePosition? {
-        ResumePositions(data: lock.withLock { value }).position(for: ResumePositions.key(folder))
+    /// The position of `folder` (on the volume of identity `volume`) in the value written last.
+    func position(of folder: URL, volume: String? = nil) -> ResumePosition? {
+        ResumePositions(data: lock.withLock { value }).position(for: ResumePositions.key(folder, volume: volume))
     }
 
     func store() -> ResumeStore {

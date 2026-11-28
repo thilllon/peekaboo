@@ -7,18 +7,23 @@ import PeekabooCore
 ///
 /// `NSDocumentController` is main-thread only. Creating it costs 0.03 ms and a note 0.04–0.15 ms (it updates the list
 /// later, on its own), so the app delegate notes an open's URLs at the viewer's next pause (`afterPause`), after the
-/// open's first frame and never in a skim. Reading the list costs 1.4–12 ms: only File › Open Recent does, when it opens.
+/// open's first frame and never in a skim, and only as many as the list holds (`limit`): of 200 folders opened together,
+/// the last 10. Reading the list costs 1.4–12 ms: only File › Open Recent does, when it opens.
 struct RecentItems {
     var note: ([URL]) -> Void
     /// The one opened last first.
     var urls: () -> [URL]
     var clear: () -> Void
+    /// How many items the list keeps: the ones noted before the last `limit` of a note are dropped from it at once.
+    var limit: () -> Int = { 10 }
 
-    /// macOS's list for the app.
+    /// macOS's list for the app, as long as System Settings › Desktop & Dock › Recent documents, apps, and servers sets
+    /// (10 by default; none: nothing is noted).
     static let system = RecentItems(
         note: { urls in for url in urls { NSDocumentController.shared.noteNewRecentDocumentURL(url) } },
         urls: { NSDocumentController.shared.recentDocumentURLs },
-        clear: { NSDocumentController.shared.clearRecentDocuments(nil) })
+        clear: { NSDocumentController.shared.clearRecentDocuments(nil) },
+        limit: { NSDocumentController.shared.maximumRecentDocumentCount })
 
     /// A list that lives as long as the value (and its copies), at most `limit` items, as macOS keeps its own.
     static func inMemory(limit: Int = 10) -> RecentItems {
@@ -30,7 +35,7 @@ struct RecentItems {
                 box.urls.insert(url, at: 0)
             }
             box.urls = Array(box.urls.prefix(limit))
-        }, urls: { box.urls }, clear: { box.urls.removeAll() })
+        }, urls: { box.urls }, clear: { box.urls.removeAll() }, limit: { limit })
     }
 
     /// macOS's list for Peekaboo.app as the user runs it (`usesSystemList`), else one in memory.

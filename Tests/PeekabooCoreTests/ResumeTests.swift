@@ -134,4 +134,57 @@ final class ResumeTests: XCTestCase {
         XCTAssertEqual(ResumePositions.key(URL(fileURLWithPath: "/Photos/Wedding/IMG_0001.JPG").deletingLastPathComponent()),
                        "/Photos/Wedding", "a file's folder is the folder")
     }
+
+    /// The same folder spelled in either Unicode form (a name stored composed, as copied from Windows or a NAS, comes
+    /// decomposed from `URL(fileURLWithPath:)` and as stored from Finder) has one key, so the launch's lookup in the
+    /// stored value, the decoded one and forgetting all find it.
+    func testTheKeyHasOneUnicodeForm() throws {
+        let composed = "/Photos/결혼식 Café".precomposedStringWithCanonicalMapping
+        let decomposed = composed.decomposedStringWithCanonicalMapping
+        XCTAssertNotEqual(Array(composed.utf8), Array(decomposed.utf8))
+        let fromFinder = try XCTUnwrap(URL(string: "file://" + composed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)! + "/"))
+        XCTAssertEqual(Array(fromFinder.path.utf8), Array(composed.utf8), "a URL keeps the form it is given")
+        let key = ResumePositions.key(fromFinder)
+        XCTAssertEqual(Array(key.utf8), Array(ResumePositions.key(URL(fileURLWithPath: composed, isDirectory: true)).utf8))
+        XCTAssertEqual(Array(key.utf8), Array(ResumePositions.key(URL(fileURLWithPath: decomposed, isDirectory: true)).utf8))
+        XCTAssertEqual(Array(key.utf8), Array(decomposed.utf8), "decomposed, as `URL(fileURLWithPath:)` spells it")
+        XCTAssertEqual(ResumePositions.key(URL(fileURLWithPath: "/Photos/Wedding", isDirectory: true)), "/Photos/Wedding")
+
+        var positions = ResumePositions()
+        let position = ResumePosition(name: "IMG_2341.JPG", fileID: 1, byteSize: 2, modified: 3)
+        positions.set(position, for: ResumePositions.key(URL(fileURLWithPath: decomposed, isDirectory: true)))
+        let data = positions.data
+        XCTAssertEqual(ResumePositions.position(for: key, in: data), position, "the launch's lookup")
+        XCTAssertEqual(ResumePositions(data: data).position(for: key), position, "the decoded value")
+        // A string that is not a key (not in the one form) is another folder to every lookup alike, and forgets nothing.
+        XCTAssertNil(ResumePositions.position(for: composed, in: data))
+        XCTAssertNil(ResumePositions(data: data).position(for: composed))
+        var copy = positions
+        XCTAssertFalse(copy.set(nil, for: composed))
+        XCTAssertEqual(copy.entries.count, 1)
+        XCTAssertTrue(copy.set(nil, for: key))
+    }
+
+    /// In /Volumes the key holds the volume's identity, so two cards at the same mount point are two folders; the
+    /// startup disk's folders are their paths, and nothing is asked of their volume.
+    func testTheKeyOfAFolderInVolumesHoldsItsVolume() throws {
+        let card = URL(fileURLWithPath: "/Volumes/EOS_DIGITAL/DCIM/100CANON", isDirectory: true)
+        let a = ResumePositions.key(card, volume: "0E239BC6-F960-3107-89CF-1C97F78BB46B")
+        let b = ResumePositions.key(card, volume: "8D0B4E2A-5C1F-3E9A-B7D6-2F4A9C8E1B03")
+        XCTAssertNotEqual(a, b)
+        XCTAssertEqual(a, "0E239BC6-F960-3107-89CF-1C97F78BB46B/Volumes/EOS_DIGITAL/DCIM/100CANON")
+        XCTAssertEqual(ResumePositions.key(card), card.path, "a volume without an identity")
+        XCTAssertNil(ResumePositions.volumeIdentity(of: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)))
+        XCTAssertNil(ResumePositions.volumeIdentity(of: URL(fileURLWithPath: "/Users", isDirectory: true)))
+        XCTAssertNil(ResumePositions.volumeIdentity(of: URL(fileURLWithPath: "/Volumes/no such volume \(UUID())", isDirectory: true)))
+        // The startup disk's entry in /Volumes (a link to /) has one: never a removable volume, which could ask for
+        // access.
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: "/Volumes")) ?? []
+        guard let startup = entries.first(where: { (try? FileManager.default.destinationOfSymbolicLink(atPath: "/Volumes/\($0)")) == "/" })
+        else { throw XCTSkip("no link to the startup disk in /Volumes") }
+        let identity = try XCTUnwrap(ResumePositions.volumeIdentity(of: URL(fileURLWithPath: "/Volumes/\(startup)", isDirectory: true)))
+        XCTAssertNotNil(UUID(uuidString: identity))
+        XCTAssertEqual(ResumePositions.volumeIdentity(of: URL(fileURLWithPath: "/Volumes/\(startup)/System", isDirectory: true)),
+                       identity, "any folder of the volume")
+    }
 }

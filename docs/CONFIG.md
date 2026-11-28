@@ -179,8 +179,9 @@ what `e` opens.
 ### Resume
 
 For a cull over several sittings: a folder opened again starts at the photo you last looked at in it
-(`[view] resume`, on by default; Settings › Viewer › Folders). A toast says where (`Resumed at 2341/5000`), and
-⌘↑ (`nav.first`) goes to the first image. Opening a file shows that file, as ever; browsing from it is browsing its
+(`[view] resume`, on by default; Settings › Viewer › Folders). Once that photo is on screen, a toast says where
+(`Resumed at 2341/5000`), and ⌘↑ (`nav.first`) goes to the first image. Opening a file shows that file, as ever, and
+leaves its folder's position alone (from Finder to send it to someone, say); browsing on from it is browsing its
 folder, so the folder opens later at the photo you left it on. Several folders opened together start at their first
 image and remember nothing.
 
@@ -188,14 +189,16 @@ The photo on screen is remembered about two seconds after you move to it, at a m
 key (so never during a run of steps), and when the window closes, when you open something else and when you quit.
 Peekaboo resumes only at that very photo: the file of its name with its size and date, or the same file renamed. A
 photo that is gone or was edited since, a folder renamed or moved, and another folder at the same path (the next
-shoot imported into the same folder, another camera's card) open at the first image. Up to 100 folders are kept,
-the one left last first, in Peekaboo's defaults (`PeekabooResumePositions`), not in this file:
+shoot imported into the same folder) open at the first image; the position stays for the folder that was there until
+you browse this one. A folder in /Volumes is told apart by its volume too, so two cards a camera names alike
+(`/Volumes/EOS_DIGITAL`), mounted in turn, keep their own positions. Up to 100 folders are kept, the one left last
+first, in Peekaboo's defaults (`PeekabooResumePositions`), not in this file:
 `defaults delete com.thilllon.Peekaboo PeekabooResumePositions` forgets them all. With `resume = false` every folder
 opens at its first image and nothing is remembered; positions kept before stay for when it is on again.
 
 File › Open Recent lists the folders and files you opened lately (of several opened together, their folders), as
 do the Dock menu and Apple menu › Recent Items. macOS keeps the list; System Settings › Desktop & Dock › Recent
-documents, apps, and servers sets how long it is.
+documents, apps, and servers sets how long it is (of many folders opened together, the last ones it keeps).
 
 ### Updates
 
