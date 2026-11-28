@@ -83,6 +83,10 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
    opens your files from there and ejects the Peekaboo disk images. There is always one Peekaboo; only its version
    changes. With an older Peekaboo open, opening the new one asks whether to replace it now (Peekaboo restarts on the
    photo shown) or when you quit.
+
+   Or with Homebrew: `brew install --cask thilllon/tap/peekaboo`. Use the full name: homebrew/core has an unrelated
+   `peekaboo` formula. With Peekaboo already installed from its disk image, add `--adopt`. The cask links the
+   `peekaboo` command too, and the app then updates itself, so `brew upgrade` leaves it alone.
 2. Releases are signed with a Developer ID and notarized by Apple, so Peekaboo opens like any other app, and they update
    themselves.
 3. At first launch macOS asks, once for each, whether Peekaboo may access your Desktop, Documents and Downloads folders:
@@ -126,7 +130,7 @@ Opening one image browses its whole folder; several folders browse one after ano
 
 Every binding is configurable; the full table is in [docs/CONFIG.md](docs/CONFIG.md#default-keymap).
 
-Command line: `peekaboo <image-or-folder> …`, `peekaboo --version` (installed into `~/.local/bin` by `mise run install`).
+Command line: `peekaboo <image-or-folder> …`, `peekaboo --version` (linked by the Homebrew cask, or installed into `~/.local/bin` by `mise run install`).
 
 ## Configuration
 
