@@ -30,6 +30,8 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onSelect: ((Int) -> Void)?
     /// Whether `file` is a pick (the viewer's picks).
     var isPick: (ImageFile) -> Bool = { _ in false }
+    /// The name a row shows for `file`: the viewer's, with its folder's when the set spans several (as in the HUD).
+    var displayName: (ImageFile) -> String = { $0.name }
     /// The browsing set (the pipeline's), read when a row needs it.
     var source: () -> [ImageFile] = { [] }
     /// Where a file is in the browsing set (the pipeline's lookup by name, O(1)); nil when it is not there.
@@ -248,7 +250,7 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let file = files[row]
         let key = ThumbnailLoader.key(file)
         let entry = thumbnails.cached(key)
-        cell.configure(file, key: key, pick: isPick(file), thumbnail: entry)
+        cell.configure(file, name: displayName(file), key: key, pick: isPick(file), thumbnail: entry)
         // Rows the table prepares beyond the visible ones ask once they come on screen.
         if entry == nil, isOnScreen(row) { thumbnails.request(file, key: key) }
         return cell
@@ -390,16 +392,18 @@ final class ImageListCell: NSView {
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {}
 
-    func configure(_ file: ImageFile, key: NSString, pick: Bool, thumbnail entry: ThumbnailLoader.Entry?) {
+    /// Show `file` under `shown` (its name, or its folder's and its own).
+    func configure(_ file: ImageFile, name shown: String, key: NSString, pick: Bool,
+                   thumbnail entry: ThumbnailLoader.Entry?) {
         self.file = file
         self.key = key
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        name.string = file.name
+        name.string = shown
         applyPick(pick)
         applyThumbnail(entry)
         CATransaction.commit()
-        setAccessibilityLabel(file.name)
+        setAccessibilityLabel(shown)
     }
 
     func setThumbnail(_ entry: ThumbnailLoader.Entry?) {

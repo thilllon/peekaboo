@@ -1972,6 +1972,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         panel.position = { [weak self] url in self?.pipeline.index(of: url) }
         panel.onSelect = { [weak self] row in self?.navigate(to: row, isRepeat: false) }
         panel.isPick = { [weak self] file in self?.picks.contains(file) ?? false }
+        panel.displayName = { [weak self] file in self?.displayName(of: file) ?? file.name }
         imageList = panel
         rootView.sidebar = panel
     }

@@ -433,6 +433,29 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(flagged(), ["img02.jpg", "img06.jpg", "img07.jpg"], "P flags the row in the same turn")
     }
 
+    /// Several folders opened together (#91): each row names its folder too, as the HUD and the title do, so the same name
+    /// in two folders makes two rows one can tell apart. One folder's rows show the names alone.
+    func testRowsOfSeveralFoldersNameTheirFolder() throws {
+        let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker)
+        let trip = root.appendingPathComponent("Trip", isDirectory: true)
+        let home = root.appendingPathComponent("Home", isDirectory: true)
+        writeSequence(2, in: trip, width: 320, height: 240)
+        writeSequence(2, in: home, width: 320, height: 240)
+        openAndWait(viewer, [trip, home], file: "img00.jpg")
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        let names = {
+            self.rowsOnScreen(list).compactMap {
+                (list.table.view(atColumn: 0, row: $0, makeIfNecessary: false) as? ImageListCell)?.accessibilityLabel()
+            }
+        }
+        XCTAssertEqual(names(), ["Trip › img00.jpg", "Trip › img01.jpg", "Home › img00.jpg", "Home › img01.jpg"])
+        openAndWait(viewer, [trip], file: "img00.jpg")
+        display(viewer)
+        XCTAssertEqual(names(), ["img00.jpg", "img01.jpg"])
+    }
+
     /// The table prepares rows beyond the visible ones, which come on screen as they are: a pick that changes while such
     /// a row is out of view (here an undo of P on another photo) shows when it scrolls in.
     func testFlagsFollowInRowsPreparedOutOfView() throws {
