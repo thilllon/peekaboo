@@ -27,13 +27,23 @@ extension Updater: UpdateInstalling {}
 /// When the user mounts a disk image under /Volumes with a newer Peekaboo.app at its top (or has it mounted already a few
 /// seconds after launch), a utility queue stages that copy like a downloaded update: next to the updater's downloads,
 /// without its quarantine flag, verified against the running app's Developer ID requirement (`AppInstall.stage`). The
-/// next time the app comes to the front, which is what that double-click does, the update installer replaces this bundle
-/// with the staged copy and relaunches it on the photo shown, with `--eject-disk-images=<installer pid>`: the relaunched
-/// copy ejects the Peekaboo disk images (`DiskImageEjector`). Quitting first installs the copy without a relaunch.
+/// next time the app comes to the front, which is what that double-click does, it asks (`question`): Replace and Restart
+/// has the update installer replace this bundle with the staged copy and relaunch it on the photo shown, with
+/// `--eject-disk-images=<installer pid>`, so the relaunched copy ejects the Peekaboo disk images (`DiskImageEjector`);
+/// Later leaves it for the quit, and only a newer copy is asked about again. Quitting installs the copy without a
+/// relaunch.
 ///
 /// Created a second after launch, next to the updater; the workspace observers are registered on the utility queue.
-/// With nothing staged an activation costs one check.
+/// With nothing staged, or the copy staged left for later, an activation costs one check.
 final class DiskImageUpdate {
+    /// What the user chooses when asked (`question`).
+    enum Choice: Equatable {
+        /// Install now: the app quits, and the update installer relaunches it on the photo shown.
+        case replace
+        /// Not now: the copy installs when the app quits, and only a newer one is asked about.
+        case later
+    }
+
     /// Everything that touches the system (tests replace all of it).
     struct Hooks {
         /// The mounted volumes (`AppInstall.mountedVolumes`); asked on the utility queue.
@@ -44,6 +54,8 @@ final class DiskImageUpdate {
         /// Stage the Peekaboo bundle at `app` (`version`) in the staging folder `root`, on the utility queue; the staged
         /// bundle (`AppInstall.stage`).
         var stage: (_ app: URL, _ version: AppVersion, _ root: URL) throws -> URL
+        /// Ask `question` (main thread) and hand the choice to `answer`, on the main thread (`InstallAlert.show`).
+        var ask: (_ question: InstallAlert<Choice>, _ answer: @escaping (Choice) -> Void) -> Void
         /// Start the update installer (`UpdateInstaller.spawnHelper` with the app's executable).
         var spawn: (UpdateInstaller.Job) throws -> Void
         var terminate: () -> Void
@@ -65,8 +77,9 @@ final class DiskImageUpdate {
                     throw UpdateError.verification("malformed team identifier")
                 }
                 return try AppInstall.stage(app, version: version, in: root, requirement: requirement)
-            }, spawn: { try UpdateInstaller.spawnHelper($0, executable: executable) }, terminate: { NSApp.terminate(nil) },
-                  isActive: { NSApp.isActive }, notifications: { NSWorkspace.shared.notificationCenter })
+            }, ask: { $0.show($1) }, spawn: { try UpdateInstaller.spawnHelper($0, executable: executable) },
+                  terminate: { NSApp.terminate(nil) }, isActive: { NSApp.isActive },
+                  notifications: { NSWorkspace.shared.notificationCenter })
         }
     }
 
@@ -111,15 +124,19 @@ final class DiskImageUpdate {
     /// Mounts whose volumes are still being looked at: the double-click on a copy there may bring the app forward
     /// before the copy counts in `staging`, and that activation waits for the look as well.
     private(set) var looking = 0 { didSet { arm() } }
-    /// A copy is pending, being staged or maybe on a volume just mounted: all an activation looks at. One stored flag,
-    /// because a `Copy?` holds a URL, a type whose size Foundation only knows at run time: testing it for nil goes
-    /// through its metadata (42 ns a call in a release build, against 1 ns for the flag).
+    /// The version the user chose Later for: it installs when the app quits, and no activation asks about it again.
+    private(set) var postponed: AppVersion? { didSet { arm() } }
+    /// A copy is pending (and not left for later), being staged or maybe on a volume just mounted: all an activation
+    /// looks at. One stored flag, because a `Copy?` holds a URL, a type whose size Foundation only knows at run time:
+    /// testing it for nil goes through its metadata (42 ns a call in a release build, against 1 ns for the flag).
     private var armed = false
     /// The workspace observers are registered (they are, on the utility queue, shortly after `start`).
     private(set) var isWatching = false
-    /// The app came to the front while `armed`: the hand-over follows once nothing holds it back (a volume just
+    /// The app came to the front while `armed`: the question follows once nothing holds it back (a volume just
     /// mounted, a copy being staged, a file operation, a menu or a modal panel) and the app is still in front.
     private var handOverWanted = false
+    /// The question is up.
+    private(set) var asking = false
     /// Activations less than `activationDelay` old: the hand-over waits for the last of them.
     private var settling = 0
     /// Versions whose install was tried in this run: one attempt each.
@@ -307,7 +324,7 @@ final class DiskImageUpdate {
 
     // MARK: Main thread
 
-    private func arm() { armed = pending != nil || staging > 0 || looking > 0 }
+    private func arm() { armed = (pending != nil && pending?.version != postponed) || staging > 0 || looking > 0 }
 
     /// The volumes of a mount have been looked at (and a copy found there staged): a hand-over that waited for them
     /// follows.
@@ -338,9 +355,9 @@ final class DiskImageUpdate {
         resume()
     }
 
-    /// The app came to the front (`applicationDidBecomeActive`, `applicationShouldHandleReopen`): hand over to the staged
-    /// copy in `activationDelay`, if the app is still in front then. True once an installer has started and the app quits
-    /// (no window to bring back).
+    /// The app came to the front (`applicationDidBecomeActive`, `applicationShouldHandleReopen`): ask about the staged
+    /// copy in `activationDelay` (a plain click back into the window too), if the app is still in front then. True once
+    /// an installer has started and the app quits (no window to bring back).
     @discardableResult
     func activated() -> Bool {
         guard armed else { return false }
@@ -362,7 +379,7 @@ final class DiskImageUpdate {
         return false
     }
 
-    /// The file operations that ran in the background have ended (`FileActions`): a hand-over they held back follows in
+    /// The file operations that ran in the background have ended (`FileActions`): the question they held back follows in
     /// `settleDelay`.
     func fileOperationsEnded() {
         guard handOverWanted else { return }
@@ -370,8 +387,9 @@ final class DiskImageUpdate {
     }
 
     /// The app quits (`applicationWillTerminate`). After a hand-over its installer is on its way. Otherwise the staged
-    /// copy installs behind the quitting app, without a relaunch (it is the version the user opened), unless the updater
-    /// installs a build as new or newer now; with none staged, the updater installs its ready update as before.
+    /// copy installs behind the quitting app, without a relaunch (it is the version the user opened; left for later or
+    /// not asked about yet), unless the updater installs a build as new or newer now; with none staged, the updater
+    /// installs its ready update as before.
     func willTerminate() {
         guard !terminating else { return }
         terminating = true
@@ -402,9 +420,9 @@ final class DiskImageUpdate {
         handOver()
     }
 
-    /// Hand over to the pending copy unless something holds it back.
+    /// Ask whether the pending copy installs now (`question`), unless something holds it back or it was left for later.
     private func handOver() {
-        guard !handedOver, !terminating else { return }
+        guard !handedOver, !terminating, !asking else { return }
         // A menu or a modal panel (an alert, a folder picker) runs an event loop of its own: once it has ended.
         if let mode = RunLoop.current.currentMode, mode != .default {
             RunLoop.main.perform(inModes: [.default]) { [weak self] in self?.resume() }
@@ -419,11 +437,59 @@ final class DiskImageUpdate {
             return
         }
         handOverWanted = false
-        guard let copy = pending, !attempted.contains(copy.version), updates?.helperStarted != true else { return }
+        if let postponed, pending?.version == postponed { return }  // left for the quit: never asked about again
+        guard let copy = installable() else { return }
+        asking = true
+        Trace.log("disk image: asking whether \(copy.version) installs now")
+        hooks.ask(Self.question(copy.version, replacing: current, onPhoto: shownFile() != nil)) { [weak self] choice in
+            self?.answered(choice, about: copy)
+        }
+    }
+
+    /// What the hand-over asks first: "Peekaboo <new> is on the disk image. Replace <old> with it now?", with Replace and
+    /// Restart or Later. `onPhoto`: a photo is shown, the one the relaunched app opens.
+    static func question(_ new: AppVersion, replacing current: AppVersion, onPhoto: Bool) -> InstallAlert<Choice> {
+        InstallAlert(message: "Peekaboo \(new) is on the disk image. Replace \(current) with it now?",
+                     information: (onPhoto ? "Peekaboo restarts on this photo." : "Peekaboo restarts.")
+                         + " Later installs it when you quit.",
+                     buttons: [.init(title: "Replace and Restart", choice: .replace), .init(title: "Later", choice: .later)],
+                     escape: .later)
+    }
+
+    /// The user's answer about `copy` (main thread). Later leaves it for the quit; Replace and Restart installs it now,
+    /// unless a newer copy was staged meanwhile (this one went with it): that one is asked about then.
+    private func answered(_ choice: Choice, about copy: Copy) {
+        asking = false
+        handOverWanted = false  // an activation while the question was up wants nothing more
+        Trace.log("disk image: the user chose \(choice) for \(copy.version)")
+        guard !handedOver, !terminating else { return }
+        switch choice {
+        case .later:
+            postponed = copy.version
+        case .replace where pending != copy:
+            handOverWanted = true
+            resume()
+        case .replace:
+            guard let copy = installable() else { return }
+            install(copy)
+        }
+    }
+
+    /// The pending copy if it may install: not tried in this run, no installer has started, and still newer (otherwise
+    /// it is dropped).
+    private func installable() -> Copy? {
+        guard let copy = pending, !attempted.contains(copy.version), updates?.helperStarted != true else { return nil }
         guard isStillNewer(copy) else {
             Trace.log("disk image: \(copy.app.path) is gone or no longer newer than \(app.path)")
-            return drop()
+            drop()
+            return nil
         }
+        return copy
+    }
+
+    /// Hand over to `copy`: the update installer replaces this bundle with it (the updater's download instead, when that
+    /// is as new or newer) and relaunches the app on the photo shown, and the app quits.
+    private func install(_ copy: Copy) {
         attempted.insert(copy.version)
         let file = shownFile()
         if let updates, let ready = updates.readyBuild, ready >= copy.version.build {

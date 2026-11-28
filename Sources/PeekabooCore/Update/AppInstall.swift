@@ -4,8 +4,9 @@ import Foundation
 
 /// Always one Peekaboo.app. A copy started from a disk image, or from the read-only path App Translocation runs a
 /// quarantined app from, cannot update itself, and every downloaded version left one more Peekaboo behind. Such a copy
-/// installs itself into Applications (`install`), opens its files in the installed copy and quits; the installed
-/// copy then ejects the Peekaboo disk images this user mounted (`diskImages`).
+/// says what it finds in Applications (`find`) and asks first, then installs itself there (`install`), opens its files
+/// in the installed copy and quits; the installed copy then ejects the Peekaboo disk images this user mounted
+/// (`diskImages`).
 ///
 /// A normal launch pays two C string comparisons on its executable's path (`needsInstalling(executable:)`), a copy kept
 /// on a writable drive under /Volumes one `statfs` more; everything else runs only for a copy that needs installing,
@@ -98,9 +99,69 @@ public enum AppInstall {
         case running(URL, build: Int)
     }
 
+    /// A Peekaboo bundle in an Applications folder (`find`).
+    public struct Installed: Equatable, Sendable {
+        public var app: URL
+        /// `CFBundleVersion`, 0 when it is not a number.
+        public var build: Int
+        /// `CFBundleShortVersionString` as the bundle has it (`20261126-85dff6`, the first release's `0.1.0`); nil when
+        /// it has none.
+        public var version: String?
+
+        public init(app: URL, build: Int, version: String?) {
+            self.app = app
+            self.build = build
+            self.version = version
+        }
+    }
+
+    /// What `install` finds before it copies anything (`find`).
+    public enum Found: Equatable, Sendable {
+        /// No Peekaboo at the target (nor a newer one, or this build, in the other Applications folder): the copy goes
+        /// there.
+        case nothing
+        /// The Peekaboo at the target, an older build or this one: the copy replaces it (this build: that repairs it).
+        case replaced(Installed)
+        /// The Peekaboo there is kept, and the files open in it: a newer build at the target or in the other
+        /// Applications folder, or this build in the other one (installing it would make two).
+        case kept(Installed)
+
+        /// The Peekaboo replaced or kept; nil for `nothing`.
+        public var installed: Installed? {
+            switch self {
+            case .nothing: return nil
+            case .replaced(let installed), .kept(let installed): return installed
+            }
+        }
+    }
+
+    /// What `install` finds for Peekaboo `version` at `target` and at `elsewhere` (the other Applications folder), before
+    /// it copies anything: the Peekaboo it replaces, the one it keeps, or nothing. `install` decides by it, and so does
+    /// the question a copy started from a disk image asks first (`Installation`), so the two always agree. One
+    /// `Info.plist` read per bundle; throws when the bundle at `target` is not Peekaboo (it is never touched).
+    public static func find(_ version: AppVersion, at target: URL, elsewhere: [URL] = []) throws -> Found {
+        var installed: Installed?
+        if FileManager.default.fileExists(atPath: target.path) {
+            guard let copy = Self.installed(at: target) else { throw UpdateError.install("\(describe(target)) is another app") }
+            installed = copy
+        }
+        // A newer Peekaboo is never replaced: the files open in the newest one installed. In the other folder the same
+        // build counts too, unless the target holds it (replacing that one repairs it).
+        var kept: Installed?
+        if let installed, installed.build > version.build { kept = installed }
+        for other in elsewhere {
+            guard let copy = Self.installed(at: other),
+                  copy.build > version.build || (copy.build == version.build && installed?.build != version.build)
+            else { continue }
+            if copy.build > (kept?.build ?? 0) { kept = copy }
+        }
+        if let kept { return .kept(kept) }
+        return installed.map(Found.replaced) ?? .nothing
+    }
+
     /// Install the bundle `app` (Peekaboo `version`) at `target`, unless a newer Peekaboo is installed there or at one
     /// of `elsewhere` (the other Applications folder, where the same build counts too: installing it would make two),
-    /// or the target runs (`isRunning`).
+    /// or the target runs (`isRunning`): what `find` says.
     ///
     /// An older or the same build at the target is replaced: `app` is copied into a new folder on the target's volume,
     /// its quarantine flag is removed (the running copy has passed Gatekeeper; the installed one must not be asked about
@@ -112,22 +173,14 @@ public enum AppInstall {
     public static func install(_ app: URL, version: AppVersion, at target: URL, elsewhere: [URL] = [], requirement: String,
                                isRunning: (URL) -> Bool) throws -> Outcome {
         let fm = FileManager.default
-        var installed: Int?
-        if fm.fileExists(atPath: target.path) {
-            guard let build = peekabooBuild(target) else { throw UpdateError.install("\(describe(target)) is another app") }
-            installed = build
+        switch try find(version, at: target, elsewhere: elsewhere) {
+        case .kept(let kept):
+            return isRunning(kept.app) ? .running(kept.app, build: kept.build) : .kept(kept.app, build: kept.build)
+        case .replaced(let installed) where isRunning(target):
+            return .running(target, build: installed.build)
+        case .replaced, .nothing:
+            break
         }
-        // A newer Peekaboo is never replaced: the files open in the newest one installed. In the other folder the same
-        // build counts too, unless the target holds it (replacing that one repairs it).
-        var kept: (app: URL, build: Int)?
-        if let installed, installed > version.build { kept = (target, installed) }
-        for other in elsewhere {
-            guard let build = peekabooBuild(other),
-                  build > version.build || (build == version.build && installed != version.build) else { continue }
-            if build > (kept?.build ?? 0) { kept = (other, build) }
-        }
-        if let kept { return isRunning(kept.app) ? .running(kept.app, build: kept.build) : .kept(kept.app, build: kept.build) }
-        if let installed, isRunning(target) { return .running(target, build: installed) }
 
         let folder = target.deletingLastPathComponent()
         do {
@@ -227,12 +280,17 @@ public enum AppInstall {
 
     /// Build number (`CFBundleVersion`) of the Peekaboo bundle at `app`, 0 when it is not a number; nil when `app` is
     /// not Peekaboo (another identifier, no readable `Info.plist`).
-    public static func peekabooBuild(_ app: URL) -> Int? {
+    public static func peekabooBuild(_ app: URL) -> Int? { installed(at: app)?.build }
+
+    /// The Peekaboo bundle at `app`, from one read of its `Info.plist`; nil when `app` is not Peekaboo (another
+    /// identifier, no readable `Info.plist`).
+    public static func installed(at app: URL) -> Installed? {
         guard let data = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               plist["CFBundleIdentifier"] as? String == CodeSignature.bundleIdentifier
         else { return nil }
-        return (plist["CFBundleVersion"] as? String).flatMap { Int($0) } ?? 0
+        let version = (plist["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return Installed(app: app, build: (plist["CFBundleVersion"] as? String).flatMap { Int($0) } ?? 0, version: version)
     }
 
     /// A new, empty folder on the volume of `folder`, so that installing from it is a rename.

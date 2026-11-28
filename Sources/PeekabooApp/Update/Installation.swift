@@ -1,14 +1,33 @@
 import AppKit
 import PeekabooCore
 
-/// A launch from a disk image or a translocated path (`AppInstall`): instead of a window, Peekaboo installs itself into
-/// Applications, opens the launch's files in the installed copy and quits. Created in main.swift, before any warm-up
-/// (such a launch needs none); the install runs once launching has finished, on a background queue.
+/// A launch from a disk image or a translocated path (`AppInstall`): instead of a window, Peekaboo says what it finds in
+/// Applications and asks what to do (one alert, `question`), then installs itself there, opens the launch's files in the
+/// installed copy and quits, or quits at once. Created in main.swift, before any warm-up (such a launch needs none); what
+/// is installed is looked at once launching has finished, on a background queue, and so is the install.
 final class Installation {
+    /// What the user may choose (`question`).
+    enum Choice: Equatable {
+        /// Install this copy at the target: nothing is there yet, or an older build, which it replaces.
+        case install
+        /// Replace the installed copy of this build with this one (a damaged copy is repaired that way).
+        case reinstall
+        /// Install nothing and open the files in the installed copy.
+        case open
+        /// Install and open nothing: the disk image stays as it is.
+        case quit
+    }
+
     /// Everything that touches the system (tests replace all of it).
     struct Hooks {
+        /// What is installed at the target and in the other Applications folder (`AppInstall.find`); off the main thread.
+        var find: (_ version: AppVersion, _ target: URL) throws -> AppInstall.Found
+        /// Ask `question` (main thread) and hand the choice to `answer`, on the main thread (`InstallAlert.show`).
+        var ask: (_ question: InstallAlert<Choice>, _ answer: @escaping (Choice) -> Void) -> Void
         /// Install the app at the target (`AppInstall.install`, which looks at the other Applications folder too).
         var install: (_ app: URL, _ version: AppVersion, _ target: URL) throws -> AppInstall.Outcome
+        /// A process runs the bundle at the URL (`AppInstall.processes(runningFrom:)`); off the main thread.
+        var isRunning: (URL) -> Bool
         /// Quit the Peekaboo that runs at `target`, and wait until no process runs it (its update installer included);
         /// false when one still does.
         var quit: (_ target: URL) -> Bool
@@ -18,13 +37,16 @@ final class Installation {
                    _ done: @escaping (Error?) -> Void) -> Void
         var terminate: () -> Void
 
-        static let live = Hooks(install: { app, version, target in
+        static let live = Hooks(find: { version, target in
+            try AppInstall.find(version, at: target, elsewhere: AppInstall.locations().filter { $0 != target })
+        }, ask: { $0.show($1) }, install: { app, version, target in
             guard let requirement = CodeSignature.updateRequirementForRunningApp() else {
                 throw UpdateError.verification("malformed team identifier")
             }
             return try AppInstall.install(app, version: version, at: target, elsewhere: AppInstall.locations().filter { $0 != target },
                                           requirement: requirement, isRunning: { !AppInstall.processes(runningFrom: $0).isEmpty })
-        }, quit: { Installation.quit($0, timeout: 10) }, open: Installation.open, terminate: { NSApp.terminate(nil) })
+        }, isRunning: { !AppInstall.processes(runningFrom: $0).isEmpty }, quit: { Installation.quit($0, timeout: 10) },
+           open: Installation.open, terminate: { NSApp.terminate(nil) })
     }
 
     /// The running bundle (on the disk image, or translocated).
@@ -62,7 +84,7 @@ final class Installation {
         else { return nil }
         let installation = Installation(app: app, version: version, target: target(), hooks: hooks)
         Trace.log("install: \(path) runs from \(path.hasPrefix("/Volumes/") ? "a disk image" : "App Translocation");"
-                  + " installing \(version) at \(installation.target.path)")
+                  + " \(version) installs at \(installation.target.path) if the user agrees")
         return installation
     }
 
@@ -72,49 +94,136 @@ final class Installation {
         forwardLateFiles()
     }
 
-    /// Install, open the files in the installed copy and quit. `stay` gets the reason (main thread) when Peekaboo stays
-    /// here instead: nothing was installed, or the installed copy did not start.
+    /// Look at what is installed (off the main thread) and ask what to do; then install, open the files in the installed
+    /// copy and quit, or quit at once. `stay` gets the reason (main thread) when Peekaboo stays here instead: nothing
+    /// could be installed, or the installed copy did not start.
     func run(stay: @escaping (String) -> Void) {
         let started = Trace.now()
-        let (app, version, target, hooks) = (self.app, self.version, self.target, self.hooks)
+        let (version, target, hooks) = (self.version, self.target, self.hooks)
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try Self.install(app, version, at: target, hooks) }
+            let found = Result { try hooks.find(version, target) }
             let ms = Trace.ms(since: started)
             DispatchQueue.main.async { [self] in
-                switch result {
+                switch found {
                 case .failure(let error):
-                    Trace.log(String(format: "install: failed after %.1f ms: %@", ms, "\(error)"))
-                    stay("Peekaboo could not be installed in \(AppInstall.place(target.deletingLastPathComponent()))\n"
-                         + AppInstall.failureReason(error))
-                case .success(let outcome):
-                    Trace.log(String(format: "install: %@ after %.1f ms", "\(outcome)", ms))
-                    handOver(outcome, stay: stay)
+                    Trace.log(String(format: "install: cannot look at %@ (%.1f ms): %@", target.path, ms, "\(error)"))
+                    stay(Self.failure(installing: target, error))
+                case .success(let found):
+                    Trace.log(String(format: "install: found %@ in %.1f ms; asking", "\(found)", ms))
+                    hooks.ask(Self.question(found, version: version, target: target)) { [self] choice in
+                        answered(choice, found, stay: stay)
+                    }
                 }
             }
         }
     }
 
+    /// The user's choice (main thread). After it, everything runs as it did before Peekaboo asked.
+    private func answered(_ choice: Choice, _ found: AppInstall.Found, stay: @escaping (String) -> Void) {
+        Trace.log("install: the user chose \(choice)")
+        let installed = found.installed
+        switch choice {
+        case .quit:
+            hooks.terminate()
+        case .install:
+            install(at: target, quitting: version.build - 1, stay: stay)
+        case .reinstall:
+            // Where that copy is: the target, or the other Applications folder (installing at the target would make two).
+            install(at: installed?.app ?? target, quitting: version.build, stay: stay)
+        case .open:
+            guard let installed else { return hooks.terminate() }  // never offered without one
+            let isRunning = hooks.isRunning
+            DispatchQueue.global(qos: .userInitiated).async {
+                let running = isRunning(installed.app)
+                DispatchQueue.main.async { [self] in
+                    handOver(running ? .running(installed.app, build: installed.build) : .kept(installed.app, build: installed.build),
+                             installedAt: target, stay: stay)
+                }
+            }
+        }
+    }
+
+    /// Install at `location` off the main thread, then hand over; a copy of build `quitting` or older that runs there is
+    /// quit first.
+    private func install(at location: URL, quitting: Int, stay: @escaping (String) -> Void) {
+        let started = Trace.now()
+        let (app, version, hooks) = (self.app, self.version, self.hooks)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try Self.install(app, version, at: location, quitting: quitting, hooks) }
+            let ms = Trace.ms(since: started)
+            DispatchQueue.main.async { [self] in
+                switch result {
+                case .failure(let error):
+                    Trace.log(String(format: "install: failed after %.1f ms: %@", ms, "\(error)"))
+                    stay(Self.failure(installing: location, error))
+                case .success(let outcome):
+                    Trace.log(String(format: "install: %@ after %.1f ms", "\(outcome)", ms))
+                    handOver(outcome, installedAt: location, stay: stay)
+                }
+            }
+        }
+    }
+
+    /// "Peekaboo could not be installed in Applications", and why on a line of its own.
+    private static func failure(installing location: URL, _ error: Error) -> String {
+        "Peekaboo could not be installed in \(AppInstall.place(location.deletingLastPathComponent()))\n" + AppInstall.failureReason(error)
+    }
+
     /// `hooks.install`. Peekaboo stays open after its last window closes, so an older copy often runs at the target:
-    /// it is quit first (with its update installer, if it starts one), then the install is tried again.
-    private static func install(_ app: URL, _ version: AppVersion, at target: URL, _ hooks: Hooks) throws -> AppInstall.Outcome {
+    /// a copy of build `quitting` or older (an older one to replace, the same one to reinstall) is quit first (with its
+    /// update installer, if it starts one), then the install is tried again.
+    private static func install(_ app: URL, _ version: AppVersion, at target: URL, quitting: Int,
+                                _ hooks: Hooks) throws -> AppInstall.Outcome {
         let outcome = try hooks.install(app, version, target)
-        guard case .running(target, let build) = outcome, build < version.build else { return outcome }
+        guard case .running(target, let build) = outcome, build <= quitting else { return outcome }
         Trace.log("install: build \(build) runs at \(target.path); quitting it")
         let stillRunning = UpdateError.install("The Peekaboo there is still running: quit every Peekaboo, then open this one again")
         guard hooks.quit(target) else { throw stillRunning }
         let again = try hooks.install(app, version, target)
-        if case .running(target, let build) = again, build < version.build { throw stillRunning }
+        if case .running(target, let build) = again, build <= quitting { throw stillRunning }
         return again
+    }
+
+    /// What the copy started from a disk image asks first, by what is installed (`found`, at `target` or in the other
+    /// Applications folder): nothing (Install, Quit), an older build (Replace, Keep Old Version), this build (Open,
+    /// Reinstall) or a newer one (Open It, Quit).
+    static func question(_ found: AppInstall.Found, version: AppVersion, target: URL,
+                         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> InstallAlert<Choice> {
+        func place(_ app: URL) -> String { AppInstall.place(app.deletingLastPathComponent(), home: home) }
+        guard let installed = found.installed else {
+            return InstallAlert(message: "Install Peekaboo \(version) in \(place(target))?",
+                                information: "Peekaboo then opens from there.",
+                                buttons: [.init(title: "Install", choice: .install), .init(title: "Quit", choice: .quit)],
+                                escape: .quit)
+        }
+        let old = installed.version ?? "build \(installed.build)"
+        if installed.build < version.build {
+            return InstallAlert(message: "Peekaboo \(old) is installed in \(place(installed.app)). Replace it with \(version)?",
+                                information: "Keep Old Version installs nothing and opens \(old) instead.",
+                                buttons: [.init(title: "Replace", choice: .install), .init(title: "Keep Old Version", choice: .open)],
+                                escape: .open)
+        }
+        if installed.build == version.build {
+            return InstallAlert(message: "Peekaboo \(installed.version ?? version.name) is already in \(place(installed.app)).",
+                                information: "Reinstall replaces it with this copy.",
+                                buttons: [.init(title: "Open", choice: .open), .init(title: "Reinstall", choice: .reinstall)],
+                                escape: nil)
+        }
+        return InstallAlert(message: "A newer Peekaboo (\(old)) is already in \(place(installed.app)).",
+                            information: "This copy is \(version), an older version: nothing is installed.",
+                            buttons: [.init(title: "Open It", choice: .open), .init(title: "Quit", choice: .quit)],
+                            escape: .quit)
     }
 
     /// Open the files in the installed copy, then quit: a new instance started with `--eject-disk-images=<this pid>`,
     /// so that it ejects the disk images once this copy has quit (`--kept-newer` too when it is newer and nothing was
-    /// installed), or the copy that already runs. Files that arrive meanwhile go after them once it runs.
-    private func handOver(_ outcome: AppInstall.Outcome, stay: @escaping (String) -> Void) {
+    /// installed), or the copy that already runs. Files that arrive meanwhile go after them once it runs. `location`:
+    /// where this copy was installed (the target, or for a reinstall where that copy was).
+    private func handOver(_ outcome: AppInstall.Outcome, installedAt location: URL, stay: @escaping (String) -> Void) {
         let eject = "\(AppInstall.ejectFlag)=\(getpid())"
         let (destination, newInstance, arguments): (URL, Bool, [String])
         switch outcome {
-        case .installed: (destination, newInstance, arguments) = (target, true, [eject])
+        case .installed: (destination, newInstance, arguments) = (location, true, [eject])
         case .kept(let url, let build):
             (destination, newInstance, arguments) = (url, true, build > version.build ? [eject, AppInstall.keptNewerFlag] : [eject])
         case .running(let url, _): (destination, newInstance, arguments) = (url, false, [])
