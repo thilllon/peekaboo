@@ -149,16 +149,19 @@ There is always one Peekaboo.app (`Sources/PeekabooCore/Update/AppInstall.swift`
 `/Volumes`) or an App Translocation path first says what it finds in both Applications folders and asks, in one alert
 with the app's icon that names the versions (`Installation.question`; the state comes from `AppInstall.find`, which
 `install` decides by too, read off the main thread): nothing installed (Install / Quit), an older build (Replace /
-Keep Old Version, which opens the files in it), the same build (Open / Reinstall) or a newer one (Open It / Quit).
-Quit installs and opens nothing and leaves the disk image as it is. After the answer it runs as before: it installs
-itself into `/Applications` (`~/Applications` when it may not replace the Peekaboo there), verified like an update and
-without its quarantine flag, after quitting an older copy that runs there (Reinstall replaces the copy of the same
-build where it is, quitting it too); a newer copy in either Applications folder is kept instead. It opens its files in
-the installed copy with `--eject-disk-images=<pid>` (and `--kept-newer` when it installed nothing) and quits; the
-installed copy quits the older copies that run from the disk images and ejects every read-only disk image this user
-mounted with a Peekaboo.app of this bundle identifier at its top. A disk image another account mounted is never
-ejected, nor installed from (below): `statfs`'s `f_owner` names the user who mounted a volume
-(`AppInstall.Volume.owner`), while `st_uid` cannot tell, as disk images are mounted with `MNT_IGNORE_OWNERSHIP` (#90).
+Quit), the same build (Open / Reinstall, or Open / Quit when this user may not replace that copy) or a newer one (Open
+It / Quit). Quit installs and opens nothing and leaves the disk image as it is. An older build is never opened
+instead, so only this build or a newer one ever gets `--eject-disk-images`: 20261126-6c7b06 and 517cb0 eject the disk
+images of other accounts too (they predate #95), and 517cb0 and later would stage the newer copy from the image still
+mounted and install it after all. After the answer it runs as before: it installs itself into `/Applications`
+(`~/Applications` when it may not replace the Peekaboo there), verified like an update and without its quarantine flag,
+after quitting an older copy that runs there (Reinstall replaces the copy of the same build where it is, quitting it
+too); a newer copy in either Applications folder is kept instead. It opens its files in the installed copy with
+`--eject-disk-images=<pid>` (and `--kept-newer` when it installed nothing) and quits; the installed copy quits the older
+copies that run from the disk images and ejects every read-only disk image this user mounted with a Peekaboo.app of
+this bundle identifier at its top. A disk image another account mounted is never ejected, nor installed from (below):
+`statfs`'s `f_owner` names the user who mounted a volume (`AppInstall.Volume.owner`), while `st_uid` cannot tell, as
+disk images are mounted with `MNT_IGNORE_OWNERSHIP` (#90).
 The disk image holds Peekaboo.app alone (`mise run dmg`, #139): no Applications link, onto which a drag copied the app
 over the installed copy behind Peekaboo's back. Keep that layout (Peekaboo.app at the top of the volume) and those
 arguments stable: every released version relies on them. main.swift decides before any warm-up: a normal launch pays
@@ -175,16 +178,18 @@ app's Developer ID requirement and the macOS it needs, then cleared of its quara
 symbolic link, an ad-hoc signed app and a version whose install failed here before are left). The next activation,
 which is what that double-click causes (one while the mount is still being looked at waits for it; a plain click back
 into the window too), asks first: "Peekaboo <new> is on the disk image. Replace <old> with it now?" (Replace and
-Restart / Later). Replace and Restart has the update installer swap it in and relaunch the app on the photo shown, if
-it still exists, with `--eject-disk-images=<installer pid>` (only after a successful install). Later leaves it for the
-quit, and only a newer copy is asked about again; an activation costs one flag check again until then. Quitting
-installs it without a relaunch, asked about or not. The updater's ready download wins when it is as new or newer, and
-there is never a second installer. No question and no hand-over in tests (headless), the self-test, scripted runs, an
-installing copy, an app that cannot replace itself, while a background file operation runs or a menu or modal panel
-is up. Both alerts go through hooks (`Installation.Hooks.ask`, `DiskImageUpdate.Hooks.ask`, shown by `InstallAlert`):
-tests answer them and never show one. To try it, run a Developer ID build from `/Applications` and open a newer,
-quarantined disk image (a download, or `xattr -w com.apple.quarantine …` on one of `mise run dmg`). Releases up to
-20261126-6c7b06 cannot do this: quit them before opening a newer one.
+Restart / Later; no default button, so a Return typed for the viewer answers nothing, and Escape is Later). Replace and
+Restart has the update installer swap it in and relaunch the app on the photo shown, if it still exists, with
+`--eject-disk-images=<installer pid>` (only after a successful install). Later leaves it for the quit, and only a
+newer copy is asked about again; an activation costs one flag check again until then. Quitting installs it without a
+relaunch, asked about or not. The updater's ready download wins when it is as new or newer and installs on that quit
+anyway (auto-install, or asked for): both answers then install it, and the question names it. There is never a second
+installer. No question and no hand-over in tests (headless), the self-test, scripted runs, an installing copy, an app
+that cannot replace itself, while a background file operation runs or a menu or modal panel is up. Both alerts go
+through hooks (`Installation.Hooks.ask`, `DiskImageUpdate.Hooks.ask`, shown by `InstallAlert`): tests answer them and
+never show one (`InstallAlertTests` builds each alert without running it). To try it, run a Developer ID build from
+`/Applications` and open a newer, quarantined disk image (a download, or `xattr -w com.apple.quarantine …` on one of
+`mise run dmg`). Releases up to 20261126-6c7b06 cannot do this: quit them before opening a newer one.
 
 ## Performance rules
 

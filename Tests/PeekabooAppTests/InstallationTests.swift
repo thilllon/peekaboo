@@ -119,11 +119,11 @@ final class InstallationTests: ViewerTestCase {
     /// A delegate launched from a fake disk image, with the file `first` on the command line. It finds `found` in
     /// Applications (or fails with `findFailure`) and asks (`asked` sees the question), which the test answers with
     /// `answer` as an alert would, once it has closed (nil: later, through `unanswered`). Its installation reports
-    /// `outcomes` one after the other (or throws `failure`); `running` says whether a copy runs the installed bundle,
-    /// `quit` answers the request to quit one, and `opened` sees each hand-over (before it completes).
+    /// `outcomes` one after the other (or throws `failure`); `running` lists the bundles a copy runs, `quit` answers
+    /// the request to quit one, and `opened` sees each hand-over (before it completes).
     private func launchInstalling(_ outcomes: [AppInstall.Outcome] = [], found: AppInstall.Found = .nothing,
                                   findFailure: Error? = nil, answer: Installation.Choice? = .install,
-                                  failure: Error? = nil, running: Bool = false, quit: Bool = true, openError: Error? = nil,
+                                  failure: Error? = nil, running: Set<URL> = [], quit: Bool = true, openError: Error? = nil,
                                   first: URL, record: @escaping (String) -> Void,
                                   asked: @escaping (InstallAlert<Installation.Choice>) -> Void = { _ in },
                                   opened: @escaping (Opened) -> Void) throws -> AppDelegate {
@@ -152,7 +152,7 @@ final class InstallationTests: ViewerTestCase {
         }, isRunning: { app in
             XCTAssertFalse(Thread.isMainThread, "the processes are looked at off the main thread")
             record("running? \(app.path)")
-            return running
+            return running.contains(app)
         }, quit: { target in
             XCTAssertFalse(Thread.isMainThread, "waiting for a copy to quit happens off the main thread")
             record("quit \(target.path)")
@@ -359,25 +359,26 @@ final class InstallationTests: ViewerTestCase {
         func question(_ found: AppInstall.Found, target: URL? = nil) -> InstallAlert<Installation.Choice> {
             Installation.question(found, version: releaseVersion(26), target: target ?? self.target, home: home)
         }
-        func copy(_ app: URL, _ build: Int, _ version: String?? = .none) -> AppInstall.Installed {
-            AppInstall.Installed(app: app, build: build, version: version ?? releaseVersion(build).name)
+        func copy(_ app: URL, _ build: Int, _ version: String?? = .none, replaceable: Bool = true) -> AppInstall.Installed {
+            AppInstall.Installed(app: app, build: build, version: version ?? releaseVersion(build).name, isReplaceable: replaceable)
         }
+        let quit = Button(title: "Quit", choice: .quit)
 
         // Nothing installed.
         let install = InstallAlert(message: "Install Peekaboo 20261126-000026 in Applications?",
                                    information: "Peekaboo then opens from there.",
-                                   buttons: [Button(title: "Install", choice: .install), Button(title: "Quit", choice: .quit)],
-                                   escape: .quit)
+                                   buttons: [Button(title: "Install", choice: .install), quit], escape: .quit)
         XCTAssertEqual(question(.nothing), install)
         XCTAssertEqual(question(.nothing, target: other).message, "Install Peekaboo 20261126-000026 in Applications in your home folder?")
 
-        // An older build: Replace, or keep it (it opens the files instead). Escape keeps it.
+        // An older build: Replace, or Quit, which changes nothing. It is never opened instead, Escape included: the
+        // releases that understand `--eject-disk-images` would eject other accounts' disk images, or install this copy
+        // from the image after all.
         let replace = InstallAlert(message: "Peekaboo 20261125-000025 is installed in Applications. Replace it with 20261126-000026?",
-                                   information: "Keep Old Version installs nothing and opens 20261125-000025 instead.",
-                                   buttons: [Button(title: "Replace", choice: .install),
-                                             Button(title: "Keep Old Version", choice: .open)],
-                                   escape: .open)
+                                   information: "Peekaboo then opens from there. Quit changes nothing.",
+                                   buttons: [Button(title: "Replace", choice: .install), quit], escape: .quit)
         XCTAssertEqual(question(.replaced(copy(target, 25))), replace)
+        XCTAssertEqual(question(.replaced(copy(target, 25, replaceable: false))), replace)
         XCTAssertEqual(question(.replaced(copy(target, 1, "0.1.0"))).message,
                        "Peekaboo 0.1.0 is installed in Applications. Replace it with 20261126-000026?")
         XCTAssertEqual(question(.replaced(copy(target, 3, .some(nil)))).message,
@@ -390,21 +391,29 @@ final class InstallationTests: ViewerTestCase {
                                 escape: nil)
         XCTAssertEqual(question(.replaced(copy(target, 26))), open)
         XCTAssertEqual(question(.kept(copy(other, 26))).message, "Peekaboo 20261126-000026 is already in Applications in your home folder.")
+        XCTAssertEqual(question(.kept(copy(other, 26))).choices, [.open, .reinstall])
+        // One this user may not replace, such as another account's in /Applications while the target is the home folder's
+        // (a reinstall would fail there): Open, or Quit.
+        let openOrQuit = InstallAlert(message: "Peekaboo 20261126-000026 is already in Applications.",
+                                      information: "This copy is the same version: nothing is installed.",
+                                      buttons: [Button(title: "Open", choice: .open), quit], escape: .quit)
+        XCTAssertEqual(question(.kept(copy(target, 26, replaceable: false)), target: other), openOrQuit)
+        XCTAssertEqual(question(.replaced(copy(target, 26, replaceable: false))), openOrQuit)
 
         // A newer build: Open It, or Quit.
         let newer = InstallAlert(message: "A newer Peekaboo (20261127-000027) is already in Applications.",
                                  information: "This copy is 20261126-000026, an older version: nothing is installed.",
-                                 buttons: [Button(title: "Open It", choice: .open), Button(title: "Quit", choice: .quit)],
-                                 escape: .quit)
+                                 buttons: [Button(title: "Open It", choice: .open), quit], escape: .quit)
         XCTAssertEqual(question(.kept(copy(target, 27))), newer)
+        XCTAssertEqual(question(.kept(copy(target, 27, replaceable: false))), newer)
         XCTAssertEqual(question(.kept(copy(other, 28))).message,
                        "A newer Peekaboo (20261128-000028) is already in Applications in your home folder.")
     }
 
     /// Launch with `found` in Applications, answer `answer`, and wait until the copy quits; the calls the hooks saw and
-    /// the hand-overs.
+    /// the hand-overs. `running`: the bundles a copy runs.
     private func answering(_ answer: Installation.Choice, found: AppInstall.Found, outcomes: [AppInstall.Outcome] = [],
-                           running: Bool = false, file: URL,
+                           running: Set<URL> = [], file: URL,
                            line: UInt = #line) throws -> (calls: [String], opened: [Opened], asked: [String]) {
         var calls: [String] = [], opened: [Opened] = [], asked: [String] = []
         let delegate = try launchInstalling(outcomes, found: found, answer: answer, running: running, first: file,
@@ -432,7 +441,7 @@ final class InstallationTests: ViewerTestCase {
         XCTAssertEqual(quit.opened, [])
     }
 
-    func testAnOlderBuildIsReplacedOrKept() throws {
+    func testAnOlderBuildIsReplacedOrLeftAsItIs() throws {
         let a = writeImage(folder.appendingPathComponent("a.jpg"), width: 64, height: 48, gray: 0.3)
         let eject = "--eject-disk-images=\(getpid())"
         let find = "find \(releaseVersion(26)) at \(target.path)"
@@ -442,14 +451,27 @@ final class InstallationTests: ViewerTestCase {
         XCTAssertEqual(replaced.calls, [find, "ask", "install Peekaboo.app \(releaseVersion(26)) at \(target.path)", "open a.jpg", "quit"])
         XCTAssertEqual(replaced.opened, [Opened(urls: [a], app: target, newInstance: true, arguments: [eject])])
 
-        // Keep Old Version: nothing is installed, and the old copy gets the files (and ejects the image), or the one that
-        // runs it gets them as they are.
-        let kept = try answering(.open, found: older, file: a)
-        XCTAssertEqual(kept.calls, [find, "ask", "running? \(target.path)", "open a.jpg", "quit"])
-        XCTAssertEqual(kept.opened, [Opened(urls: [a], app: target, newInstance: true, arguments: [eject])])
-        let running = try answering(.open, found: older, running: true, file: a)
-        XCTAssertEqual(running.calls, [find, "ask", "running? \(target.path)", "open a.jpg", "quit"])
-        XCTAssertEqual(running.opened, [Opened(urls: [a], app: target, newInstance: false, arguments: [])])
+        // Quit: nothing is installed, and the old copy is neither started nor handed the files, running or not. Started
+        // with `--eject-disk-images`, 20261126-6c7b06 and 517cb0 would eject other accounts' disk images too, and 517cb0
+        // and later would stage this copy from the image still mounted and install it.
+        for running in [[], [target]] as [Set<URL>] {
+            let left = try answering(.quit, found: older, running: running, file: a)
+            XCTAssertEqual(left.calls, [find, "ask", "quit"], "running: \(running)")
+            XCTAssertEqual(left.opened, [])
+        }
+
+        // Nor if Open came back all the same, which this question never offers (answered through `unanswered`, which skips
+        // the fake's check of what is offered).
+        var calls: [String] = []
+        var opened: [Opened] = []
+        let delegate = try launchInstalling(found: older, answer: nil, first: a, record: { calls.append($0) },
+                                            opened: { opened.append($0) })
+        launch(delegate)
+        XCTAssertTrue(spin(5) { self.unanswered != nil }, "\(calls)")
+        unanswered?(.open)
+        XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(calls)")
+        XCTAssertEqual(calls, [find, "ask", "quit"])
+        XCTAssertEqual(opened, [])
     }
 
     func testTheSameBuildOpensOrIsReinstalled() throws {
@@ -457,15 +479,29 @@ final class InstallationTests: ViewerTestCase {
         let eject = "--eject-disk-images=\(getpid())"
         let find = "find \(releaseVersion(26)) at \(target.path)"
         let install = "install Peekaboo.app \(releaseVersion(26)) at \(target.path)"
-        let atTarget = AppInstall.Found.replaced(.init(app: target, build: 26, version: releaseVersion(26).name))
-        let inOther = AppInstall.Found.kept(.init(app: other, build: 26, version: releaseVersion(26).name))
+        let atTarget = AppInstall.Found.replaced(.init(app: target, build: 26, version: releaseVersion(26).name, isReplaceable: true))
+        let inOther = AppInstall.Found.kept(.init(app: other, build: 26, version: releaseVersion(26).name, isReplaceable: true))
 
-        // Open: nothing is installed; the copy there gets the files (never told it is newer).
-        let opened = try answering(.open, found: atTarget, file: a)
+        // Open: nothing is installed; the copy there gets the files (never told it is newer), the one asked about: a new
+        // instance of it when it does not run, even while the other folder's copy does...
+        let opened = try answering(.open, found: atTarget, running: [other], file: a)
         XCTAssertEqual(opened.calls, [find, "ask", "running? \(target.path)", "open a.jpg", "quit"])
         XCTAssertEqual(opened.opened, [Opened(urls: [a], app: target, newInstance: true, arguments: [eject])])
-        let openedThere = try answering(.open, found: inOther, running: true, file: a)
-        XCTAssertEqual(openedThere.opened, [Opened(urls: [a], app: other, newInstance: false, arguments: [])])
+        let openedThere = try answering(.open, found: inOther, running: [target], file: a)
+        XCTAssertEqual(openedThere.calls, [find, "ask", "running? \(other.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(openedThere.opened, [Opened(urls: [a], app: other, newInstance: true, arguments: [eject])])
+        // ...and the copy that runs it when it does.
+        let runningThere = try answering(.open, found: inOther, running: [other], file: a)
+        XCTAssertEqual(runningThere.calls, [find, "ask", "running? \(other.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(runningThere.opened, [Opened(urls: [a], app: other, newInstance: false, arguments: [])])
+
+        // A copy this user may not replace is not offered a reinstall: Open, or Quit, which changes nothing.
+        let notMine = AppInstall.Found.kept(.init(app: other, build: 26, version: releaseVersion(26).name))
+        let left = try answering(.quit, found: notMine, file: a)
+        XCTAssertEqual(left.calls, [find, "ask", "quit"])
+        XCTAssertEqual(left.opened, [])
+        let openedNotMine = try answering(.open, found: notMine, file: a)
+        XCTAssertEqual(openedNotMine.opened, [Opened(urls: [a], app: other, newInstance: true, arguments: [eject])])
 
         // Reinstall: at the target, as an older build would be replaced...
         let reinstalled = try answering(.reinstall, found: atTarget, outcomes: [.installed], file: a)
@@ -483,14 +519,20 @@ final class InstallationTests: ViewerTestCase {
     func testANewerBuildOpensOrPeekabooQuits() throws {
         let a = writeImage(folder.appendingPathComponent("a.jpg"), width: 64, height: 48, gray: 0.3)
         let find = "find \(releaseVersion(26)) at \(target.path)"
+        let keptNewer = ["--eject-disk-images=\(getpid())", "--kept-newer"]
         let newer = AppInstall.Found.kept(.init(app: target, build: 27, version: releaseVersion(27).name))
         // Open It: the newer copy gets the files, told that nothing was installed; one that runs gets them as they are.
         let opened = try answering(.open, found: newer, file: a)
         XCTAssertEqual(opened.calls, [find, "ask", "running? \(target.path)", "open a.jpg", "quit"])
-        XCTAssertEqual(opened.opened, [Opened(urls: [a], app: target, newInstance: true,
-                                              arguments: ["--eject-disk-images=\(getpid())", "--kept-newer"])])
-        let running = try answering(.open, found: .kept(.init(app: other, build: 28, version: nil)), running: true, file: a)
+        XCTAssertEqual(opened.opened, [Opened(urls: [a], app: target, newInstance: true, arguments: keptNewer)])
+        // The newest in the other folder: that one is asked about and gets them, whichever copy runs.
+        let inOther = AppInstall.Found.kept(.init(app: other, build: 28, version: nil))
+        let running = try answering(.open, found: inOther, running: [other], file: a)
+        XCTAssertEqual(running.calls, [find, "ask", "running? \(other.path)", "open a.jpg", "quit"])
         XCTAssertEqual(running.opened, [Opened(urls: [a], app: other, newInstance: false, arguments: [])])
+        let started = try answering(.open, found: inOther, running: [target], file: a)
+        XCTAssertEqual(started.calls, [find, "ask", "running? \(other.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(started.opened, [Opened(urls: [a], app: other, newInstance: true, arguments: keptNewer)])
         // Quit.
         let quit = try answering(.quit, found: newer, file: a)
         XCTAssertEqual(quit.calls, [find, "ask", "quit"])

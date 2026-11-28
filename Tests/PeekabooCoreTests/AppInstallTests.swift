@@ -230,8 +230,9 @@ final class AppInstallTests: XCTestCase {
         // anything (`Installation.question`): one answer for every state of the two folders.
         let version = releaseVersion(26)
         func found() throws -> AppInstall.Found { try AppInstall.find(version, at: target, elsewhere: [other]) }
+        // The scratch folders are this user's: every copy found may be replaced.
         func copy(_ app: URL, _ build: Int) -> AppInstall.Installed {
-            AppInstall.Installed(app: app, build: build, version: releaseVersion(build).name)
+            AppInstall.Installed(app: app, build: build, version: releaseVersion(build).name, isReplaceable: true)
         }
         /// The target and the other folder's copy hold these builds (nil: nothing).
         func put(_ atTarget: Int?, _ inOther: Int?) throws {
@@ -264,9 +265,9 @@ final class AppInstallTests: XCTestCase {
         // The version as the bundle has it, for the question: the first release's `0.1.0`, or none at all.
         try put(nil, nil)
         try makeApp(target, version: releaseVersion(1), shortVersion: "0.1.0", sign: false)
-        XCTAssertEqual(try found(), .replaced(AppInstall.Installed(app: target, build: 1, version: "0.1.0")))
+        XCTAssertEqual(try found(), .replaced(AppInstall.Installed(app: target, build: 1, version: "0.1.0", isReplaceable: true)))
         try makeApp(other, version: releaseVersion(27), shortVersion: "", sign: false)
-        XCTAssertEqual(try found(), .kept(AppInstall.Installed(app: other, build: 27, version: nil)))
+        XCTAssertEqual(try found(), .kept(AppInstall.Installed(app: other, build: 27, version: nil, isReplaceable: true)))
         XCTAssertEqual(try found().installed?.app, other)
         XCTAssertNil(AppInstall.Found.nothing.installed)
 
@@ -280,6 +281,39 @@ final class AppInstallTests: XCTestCase {
         try put(nil, nil)
         try makeApp(other, version: releaseVersion(28), identifier: "com.example.Peekaboo", sign: false)
         XCTAssertEqual(try found(), .nothing)
+    }
+
+    func testFindSaysWhetherThisUserMayReplaceTheCopyItFinds() throws {
+        // The copy started from a disk image offers Reinstall only over a copy this user may replace (`Installation`),
+        // by the test `target` applies to /Applications: its folder and the bundle writable. Another account's copy in
+        // /Applications, while the target is the home folder's, is not.
+        let version = releaseVersion(26)
+        try makeApp(other, version: version, sign: false)
+        var asked: [String] = []
+        func found(writable: (URL) -> Bool) throws -> AppInstall.Installed? {
+            try AppInstall.find(version, at: target, elsewhere: [other]) { url in
+                asked.append(url.path)
+                return writable(url)
+            }.installed
+        }
+        XCTAssertEqual(try found { _ in true }?.isReplaceable, true)
+        XCTAssertEqual(asked, [other.deletingLastPathComponent().path, other.path], "its folder, then the bundle")
+        XCTAssertEqual(try found { $0 != self.other }?.isReplaceable, false, "a bundle folder it cannot move")
+        XCTAssertEqual(try found { $0 != self.other.deletingLastPathComponent() }?.isReplaceable, false, "a folder it cannot write")
+        // Nothing found: nothing is looked at.
+        try FileManager.default.removeItem(at: other)
+        asked = []
+        XCTAssertNil(try found { _ in true })
+        XCTAssertEqual(asked, [])
+
+        // The real check (`access`), on the copy at the target, and `installed(at:)`, which does not look.
+        try makeApp(target, version: version, sign: false)
+        XCTAssertEqual(try AppInstall.find(version, at: target).installed?.isReplaceable, true)
+        XCTAssertEqual(AppInstall.installed(at: target)?.isReplaceable, false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: target.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path) }
+        guard access(target.path, W_OK) != 0 else { throw XCTSkip("read-only folders are writable here (root?)") }
+        XCTAssertEqual(try AppInstall.find(version, at: target).installed?.isReplaceable, false)
     }
 
     func testLeavesARunningTargetAlone() throws {

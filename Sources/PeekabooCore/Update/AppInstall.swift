@@ -64,13 +64,16 @@ public enum AppInstall {
     /// `~/Applications/Peekaboo.app`.
     public static func target(applications: URL = URL(fileURLWithPath: "/Applications", isDirectory: true),
                               home: URL = FileManager.default.homeDirectoryForCurrentUser,
-                              isWritable: (URL) -> Bool = { access($0.path, W_OK) == 0 }) -> URL {
+                              isWritable: (URL) -> Bool = AppInstall.isWritable) -> URL {
         let locations = locations(applications: applications, home: home)
         let system = locations[0]
         guard isWritable(applications) else { return locations[1] }
         guard FileManager.default.fileExists(atPath: system.path) else { return system }
         return peekabooBuild(system) != nil && isWritable(system) ? system : locations[1]
     }
+
+    /// This user may write the item at `url` (`access`): moving a bundle out of its folder needs write access to both.
+    public static func isWritable(_ url: URL) -> Bool { access(url.path, W_OK) == 0 }
 
     /// "Applications", "Applications in your home folder" (`~/Applications`), or the folder's name: where `folder`
     /// is, for the user.
@@ -107,11 +110,16 @@ public enum AppInstall {
         /// `CFBundleShortVersionString` as the bundle has it (`20261126-85dff6`, the first release's `0.1.0`); nil when
         /// it has none.
         public var version: String?
+        /// This user may replace it: its folder and the bundle are writable, what `target` asks of /Applications. `find`
+        /// looks; false where nothing did (`installed(at:)`). A copy of another account's in /Applications, or one a
+        /// standard account finds there, is not: a reinstall over it would fail.
+        public var isReplaceable: Bool
 
-        public init(app: URL, build: Int, version: String?) {
+        public init(app: URL, build: Int, version: String?, isReplaceable: Bool = false) {
             self.app = app
             self.build = build
             self.version = version
+            self.isReplaceable = isReplaceable
         }
     }
 
@@ -138,8 +146,15 @@ public enum AppInstall {
     /// What `install` finds for Peekaboo `version` at `target` and at `elsewhere` (the other Applications folder), before
     /// it copies anything: the Peekaboo it replaces, the one it keeps, or nothing. `install` decides by it, and so does
     /// the question a copy started from a disk image asks first (`Installation`), so the two always agree. One
-    /// `Info.plist` read per bundle; throws when the bundle at `target` is not Peekaboo (it is never touched).
-    public static func find(_ version: AppVersion, at target: URL, elsewhere: [URL] = []) throws -> Found {
+    /// `Info.plist` read per bundle, and two `access` calls for the one found (`Installed.isReplaceable`, by
+    /// `isWritable`); throws when the bundle at `target` is not Peekaboo (it is never touched).
+    public static func find(_ version: AppVersion, at target: URL, elsewhere: [URL] = [],
+                            isWritable: (URL) -> Bool = AppInstall.isWritable) throws -> Found {
+        func replaceable(_ copy: Installed) -> Installed {
+            var copy = copy
+            copy.isReplaceable = isWritable(copy.app.deletingLastPathComponent()) && isWritable(copy.app)
+            return copy
+        }
         var installed: Installed?
         if FileManager.default.fileExists(atPath: target.path) {
             guard let copy = Self.installed(at: target) else { throw UpdateError.install("\(describe(target)) is another app") }
@@ -155,8 +170,8 @@ public enum AppInstall {
             else { continue }
             if copy.build > (kept?.build ?? 0) { kept = copy }
         }
-        if let kept { return .kept(kept) }
-        return installed.map(Found.replaced) ?? .nothing
+        if let kept { return .kept(replaceable(kept)) }
+        return installed.map { .replaced(replaceable($0)) } ?? .nothing
     }
 
     /// Install the bundle `app` (Peekaboo `version`) at `target`, unless a newer Peekaboo is installed there or at one

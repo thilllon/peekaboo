@@ -112,7 +112,12 @@ final class DiskImageUpdateTests: ViewerTestCase {
 
     /// The in-app updater, as the disk-image update sees it.
     private final class FakeUpdater: UpdateInstalling {
-        var readyBuild: Int?
+        var readyVersion: AppVersion?
+        /// The build of `readyVersion` (nil: no download is ready).
+        var readyBuild: Int? {
+            get { readyVersion?.build }
+            set { readyVersion = newValue.map { releaseVersion($0) } }
+        }
         var helperStarted = false
         var installsOnQuit = false
         var restartSucceeds = true
@@ -422,11 +427,12 @@ final class DiskImageUpdateTests: ViewerTestCase {
         system.active = true
         delegate.applicationDidBecomeActive(Self.activation)
         XCTAssertTrue(spin(5) { self.system.isAsking })
+        // No default button: the question also comes at a plain click into the window, where Return is full screen.
         XCTAssertEqual(system.questions, [InstallAlert(
             message: "Peekaboo 20261126-000026 is on the disk image. Replace 20261125-000025 with it now?",
             information: "Peekaboo restarts on this photo. Later installs it when you quit.",
             buttons: [.init(title: "Replace and Restart", choice: .replace), .init(title: "Later", choice: .later)],
-            escape: .later)])
+            escape: .later, hasDefault: false)])
         spin(0.1)
         XCTAssertEqual(system.jobs, [])
         XCTAssertEqual(system.terminations, 0)
@@ -647,24 +653,51 @@ final class DiskImageUpdateTests: ViewerTestCase {
     }
 
     func testTheUpdatersDownloadInstallsInsteadWhenItIsAsNewOrNewer() throws {
+        // The disk image holds 26. The updater's download installs instead when it is as new or newer and the updater
+        // installs it on this quit anyway (auto-install, or asked for): then both answers install it, now with Restart to
+        // Update or on the quit, and the question names the version that installs.
         let photo = URL(fileURLWithPath: "/Photos/a.jpg")
-        for (ready, viaUpdater) in [(26, true), (27, true), (25, false)] {
-            let system = System(), updater = FakeUpdater()
-            updater.readyBuild = ready
-            system.active = true
-            let update = try stagedUpdate(system: system, updater: updater)
-            update.shownFile = { photo }
-            update.activated()
-            XCTAssertTrue(spin(5) { system.terminations == 1 }, "\(ready)")
-            XCTAssertEqual(updater.restarts.map(\.file), viaUpdater ? [photo] : [], "\(ready)")
-            XCTAssertEqual(updater.restarts.map(\.eject), viaUpdater ? [true] : [], "the relaunched copy ejects the images")
-            XCTAssertEqual(system.jobs.map(\.version), viaUpdater ? [] : [releaseVersion(26)], "one installer: \(ready)")
-            XCTAssertEqual(system.terminations, 1)
-            try FileManager.default.removeItem(at: root.appendingPathComponent("Volumes"))
+        let onTheImage = "Peekaboo 20261126-000026 is on the disk image. Replace 20261125-000025 with it now?"
+        let cases: [(ready: Int, installsOnQuit: Bool, viaUpdater: Bool, message: String)] = [
+            (26, true, true, onTheImage),
+            (27, true, true, "Peekaboo 20261127-000027 is ready to install (the disk image holds 20261126-000026)."
+                + " Replace 20261125-000025 with it now?"),
+            (25, true, false, onTheImage),
+            // Downloaded before auto-install was turned off: the quit would not install it, so neither answer does.
+            (27, false, false, onTheImage),
+        ]
+        for answer in [DiskImageUpdate.Choice.replace, .later] {
+            for (ready, installsOnQuit, viaUpdater, message) in cases {
+                let label = "\(answer), ready \(ready), installs on quit \(installsOnQuit)"
+                let system = System(), updater = FakeUpdater()
+                (updater.readyBuild, updater.installsOnQuit) = (ready, installsOnQuit)
+                (system.active, system.answer) = (true, answer)
+                let update = try stagedUpdate(system: system, updater: updater)
+                update.shownFile = { photo }
+                update.activated()
+                XCTAssertTrue(spin(5) { answer == .later ? update.postponed != nil : system.terminations == 1 }, label)
+                XCTAssertEqual(system.questions.map(\.message), [message], label)
+                if answer == .later {
+                    XCTAssertEqual(system.terminations, 0, label)
+                    update.willTerminate()
+                }
+                if viaUpdater {
+                    XCTAssertEqual(updater.restarts.map(\.file), answer == .replace ? [photo] : [], label)
+                    XCTAssertEqual(updater.restarts.map(\.eject), answer == .replace ? [true] : [], "the relaunched copy ejects")
+                    XCTAssertEqual(updater.quitInstalls, answer == .later ? 1 : 0, label)
+                    XCTAssertEqual(system.jobs, [], "one installer: \(label)")
+                } else {
+                    XCTAssertEqual(system.jobs.map(\.version), [releaseVersion(26)], label)
+                    XCTAssertEqual(system.jobs.map(\.relaunch), [answer == .replace], label)
+                    XCTAssertTrue(updater.restarts.isEmpty, label)
+                    XCTAssertEqual(updater.quitInstalls, 0, label)
+                }
+                try FileManager.default.removeItem(at: root.appendingPathComponent("Volumes"))
+            }
         }
 
         // The updater's installer cannot start: it says why, and the app keeps running.
-        updater.readyBuild = 27
+        (updater.readyBuild, updater.installsOnQuit) = (27, true)
         updater.restartSucceeds = false
         system.active = true
         let update = try stagedUpdate()

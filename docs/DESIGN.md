@@ -336,14 +336,20 @@ viewers score 21–26 dB and alias 10–25× more.
   `/Volumes` (2.5–6.5 µs, so a copy kept on a writable drive stays where it is). Such a copy skips the GPU, ImageIO and
   HEVC warm-ups and builds no window: it keeps the launch's files (command line, open-documents events) and, once
   launching has finished, asks before it installs anything (#139). A user-initiated queue reads what both Applications
-  folders hold (`AppInstall.find`: one `Info.plist` per bundle, the very decision `install` makes), then the main
-  thread shows one app-modal alert with the app's icon that names the versions (`InstallAlert`, built only then and run
-  from the run loop, outside any Dispatch block, so the main queue keeps draining): nothing installed, “Install Peekaboo
-  <v> in Applications?” (Install / Quit); an older build, “Peekaboo <old> is installed in Applications. Replace it with
-  <new>?” (Replace / Keep Old Version, which installs nothing and opens the files in that one); the same build,
-  “Peekaboo <v> is already in Applications.” (Open / Reinstall, which replaces that copy where it is, quitting it first
-  if it runs); a newer build, “A newer Peekaboo (<newer>) is already in Applications.” (Open It / Quit). Escape is Quit
-  or Keep Old Version, never Reinstall. Quit installs and opens nothing and leaves the disk image as it is; another app
+  folders hold (`AppInstall.find`: one `Info.plist` per bundle, the very decision `install` makes, and two `access`
+  calls for whether this user may replace the copy found), then the main thread shows one app-modal alert with the
+  app's icon that names the versions (`InstallAlert`, built only then and run from the run loop, outside any Dispatch
+  block, so the main queue keeps draining): nothing installed, “Install Peekaboo <v> in Applications?” (Install / Quit);
+  an older build, “Peekaboo <old> is installed in Applications. Replace it with <new>?” (Replace / Quit); the same
+  build, “Peekaboo <v> is already in Applications.” (Open / Reinstall, which replaces that copy where it is, quitting it
+  first if it runs; Open / Quit for a copy this user may not replace, such as another account's in /Applications, where
+  a reinstall would fail); a newer build, “A newer Peekaboo (<newer>) is already in Applications.” (Open It / Quit). The
+  first button is the default, as the user has just opened this copy; Escape is Quit, never Reinstall. Quit installs and
+  opens nothing and leaves the disk image as it is. An older build is never opened instead, as no installed copy keeps
+  this one out: started with `--eject-disk-images`, 20261126-6c7b06 and 517cb0 eject the disk images of other accounts
+  too (they predate #95); 517cb0 and later stage this copy from the image still mounted at their launch and install it
+  (517cb0 at the next activation, without asking); and the updater installs the latest release when Peekaboo quits
+  (`auto_install`, on by default). So only this build or a newer one ever gets `--eject-disk-images`. Another app
   at the target is not asked about (the copy launches here with a toast, as when an install fails). After the answer the
   flow is the one from before the question: a user-initiated queue installs the copy at `/Applications/Peekaboo.app`, or
   at `~/Applications/Peekaboo.app` when `/Applications` is not writable or the bundle there is not one the user may
@@ -376,7 +382,9 @@ viewers score 21–26 dB and alias 10–25× more.
   from (#90). One toast says which version is installed where and names the images left. If the install
   or the start fails, the copy launches as usual, with a toast that gives the reason on its own line. Tests
   (headless), `--selftest` and `PEEKABOO_ACTIONS` never install or eject, and tests answer the question through
-  `Installation.Hooks.ask` (no alert is shown). The disk image `mise run dmg` builds holds Peekaboo.app alone, at the
+  `Installation.Hooks.ask` (no alert is shown); `InstallAlertTests` lays out every alert of both questions without
+  running it and checks its buttons, their key equivalents, the window's default button and the answer each response
+  gives. The disk image `mise run dmg` builds holds Peekaboo.app alone, at the
   top of the volume where every released version looks for it: no Applications link, onto which a drag copied the app
   over the installed one behind Peekaboo's back.
 - A newer Peekaboo opened while one runs (`DiskImageUpdate`): the downloaded copy is quarantined and was never opened,
@@ -408,18 +416,22 @@ viewers score 21–26 dB and alias 10–25× more.
   when a copy is staged within that time), so that a photo opened from Finder with the activation is the one reopened.
   The staged copy and the bundle in its place are read again (76–88 µs, 0.14–0.22 ms the first time), then one alert
   asks, like the installing copy's (#139): “Peekaboo <new> is on the disk image. Replace <old> with it now?”, “Peekaboo
-  restarts on this photo. Later installs it when you quit.” (Replace and Restart / Later; Escape is Later). Later keeps
-  the copy pending for the quit and leaves it out of the stored flag, so an activation costs that one check again, and
-  only a newer copy staged later is asked about; an activation while the question is up asks nothing more, a copy
-  staged meanwhile supersedes the one asked about (Replace and Restart asks about it then), and an answer that comes
-  after the quit started does nothing. Replace and Restart reads both again, then the update installer is started with
+  restarts on this photo. Later installs it when you quit.” (Replace and Restart / Later). No button is the default
+  (the alert's window then has no default button cell): the question also comes at a plain click back into the window,
+  where a Return typed for the viewer (full screen) would answer it unread; Escape is Later. Later keeps the copy
+  pending for the quit and leaves it out of the stored flag, so an activation costs that one check again, and only a
+  newer copy staged later is asked about; an activation while the question is up asks nothing more, a copy staged
+  meanwhile supersedes the one asked about (Replace and Restart asks about it then), and an answer that comes after the
+  quit started does nothing. Replace and Restart reads both again, then the update installer is started with
   `--relaunch`, the photo shown and `--eject-disk-images`, and the app quits; the installer swaps the copy in and
   relaunches the app with `open -a <app> [photo] --args --eject-disk-images=<installer pid>` (the eject option only
   after a successful install; the photo only while it exists, since `open` refuses a missing file without starting the
   app, and a failed `open` is tried once more without it), so the relaunched copy ejects the Peekaboo disk images and
-  says which version is installed where. The updater's ready download installs instead when it is as new or newer
-  (`restartToUpdate`, ejecting too); there is never a second installer, and quitting with a copy staged installs it
-  without a relaunch (asked about or not) unless the updater installs a build as new or newer then. The question waits
+  says which version is installed where. The updater's ready download installs instead when it is as new or newer and
+  the updater installs it on quit anyway (auto-install, or asked for; `restartToUpdate`, ejecting too): both answers
+  then install it, and the question names it (“Peekaboo <ready> is ready to install (the disk image holds <new>).” when
+  it is newer). There is never a second installer, and quitting with a copy staged installs it without a relaunch
+  (asked about or not) unless the updater installs a build as new or newer then. The question waits
   for a mount still being looked at (counted on the main thread as AppKit posts it, so the activation the double-click
   on its copy causes is never lost to a slow scan), a copy being staged, a background file operation (copy, move to
   another volume, slow undo or redo, copying the picks; 2.5 s more so its result can be read) and a menu or modal panel

@@ -163,8 +163,8 @@ final class Updater {
                               ejectDiskImages: ejectingDiskImages)
     }
 
-    /// Build of the update that is ready to install; nil when none is (main thread).
-    var readyBuild: Int? { ready?.manifest.version.build }
+    /// Version of the update that is ready to install; nil when none is (main thread).
+    var readyVersion: AppVersion? { ready?.manifest.version }
 
     /// Quitting installs the ready update: auto-install is on, or the user asked for it (main thread).
     var installsOnQuit: Bool { ready != nil && (settings.autoInstall || requested) }

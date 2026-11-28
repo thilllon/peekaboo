@@ -4,8 +4,8 @@ import PeekabooCore
 /// What a Peekaboo staged from a disk image has to agree on with the in-app updater (`Updater`): never two installers,
 /// and the newest build wins. Main thread; tests fake it.
 protocol UpdateInstalling: AnyObject {
-    /// Build of the downloaded update that is ready to install; nil when none is.
-    var readyBuild: Int? { get }
+    /// Version of the downloaded update that is ready to install; nil when none is.
+    var readyVersion: AppVersion? { get }
     /// The updater's installer runs: it installs behind the quitting app.
     var helperStarted: Bool { get }
     /// Quitting installs the ready update (auto-install is on, or the user asked for it).
@@ -27,11 +27,13 @@ extension Updater: UpdateInstalling {}
 /// When the user mounts a disk image under /Volumes with a newer Peekaboo.app at its top (or has it mounted already a few
 /// seconds after launch), a utility queue stages that copy like a downloaded update: next to the updater's downloads,
 /// without its quarantine flag, verified against the running app's Developer ID requirement (`AppInstall.stage`). The
-/// next time the app comes to the front, which is what that double-click does, it asks (`question`): Replace and Restart
-/// has the update installer replace this bundle with the staged copy and relaunch it on the photo shown, with
+/// next time the app comes to the front, which is what that double-click does (a plain click back into the window too),
+/// it asks (`question`, with no default button: a Return typed for the viewer must not restart the app): Replace and
+/// Restart has the update installer replace this bundle with the staged copy and relaunch it on the photo shown, with
 /// `--eject-disk-images=<installer pid>`, so the relaunched copy ejects the Peekaboo disk images (`DiskImageEjector`);
 /// Later leaves it for the quit, and only a newer copy is asked about again. Quitting installs the copy without a
-/// relaunch.
+/// relaunch. When the updater installs its download on that quit anyway and it is as new or newer, that download is what
+/// installs, now or then, and what the question names.
 ///
 /// Created a second after launch, next to the updater; the workspace observers are registered on the utility queue.
 /// With nothing staged, or the copy staged left for later, an activation costs one check.
@@ -409,8 +411,16 @@ final class DiskImageUpdate {
 
     /// The updater's installer runs already, or the updater installs a build as new as `copy`'s or newer on this quit.
     private func updaterInstallsOnQuit(_ copy: Copy) -> Bool {
-        guard let updates else { return false }
-        return updates.helperStarted || (updates.installsOnQuit && (updates.readyBuild ?? 0) >= copy.version.build)
+        updates?.helperStarted == true || updatersVersion(for: copy) != nil
+    }
+
+    /// The updater's ready download when it installs instead of `copy`: as new or newer, and installed when the app
+    /// quits anyway (auto-install is on, or the user asked for it). Replace and Restart then installs it too, so both
+    /// answers install the version the question names.
+    private func updatersVersion(for copy: Copy) -> AppVersion? {
+        guard let updates, updates.installsOnQuit, let ready = updates.readyVersion, ready.build >= copy.version.build
+        else { return nil }
+        return ready
     }
 
     /// Hand over now if one is wanted, nothing holds it back any more and the app is still in front. Never before the
@@ -440,20 +450,27 @@ final class DiskImageUpdate {
         if let postponed, pending?.version == postponed { return }  // left for the quit: never asked about again
         guard let copy = installable() else { return }
         asking = true
-        Trace.log("disk image: asking whether \(copy.version) installs now")
-        hooks.ask(Self.question(copy.version, replacing: current, onPhoto: shownFile() != nil)) { [weak self] choice in
-            self?.answered(choice, about: copy)
-        }
+        // The version that installs, with either answer: the updater's download when it installs on the quit anyway.
+        let ready = updatersVersion(for: copy)
+        Trace.log("disk image: asking whether \(ready ?? copy.version) installs now")
+        let question = Self.question(copy.version, ready: ready, replacing: current, onPhoto: shownFile() != nil)
+        hooks.ask(question) { [weak self] choice in self?.answered(choice, about: copy) }
     }
 
-    /// What the hand-over asks first: "Peekaboo <new> is on the disk image. Replace <old> with it now?", with Replace and
-    /// Restart or Later. `onPhoto`: a photo is shown, the one the relaunched app opens.
-    static func question(_ new: AppVersion, replacing current: AppVersion, onPhoto: Bool) -> InstallAlert<Choice> {
-        InstallAlert(message: "Peekaboo \(new) is on the disk image. Replace \(current) with it now?",
-                     information: (onPhoto ? "Peekaboo restarts on this photo." : "Peekaboo restarts.")
-                         + " Later installs it when you quit.",
-                     buttons: [.init(title: "Replace and Restart", choice: .replace), .init(title: "Later", choice: .later)],
-                     escape: .later)
+    /// What the hand-over asks first: "Peekaboo <new> is on the disk image. Replace <old> with it now?", or, when the
+    /// updater's download `ready` installs instead and is newer, "Peekaboo <ready> is ready to install (the disk image
+    /// holds <new>). Replace <old> with it now?"; Replace and Restart or Later. `onPhoto`: a photo is shown, the one the
+    /// relaunched app opens. No button is the default: the question also comes at a plain click back into the window,
+    /// where a Return typed for the viewer (full screen) would answer it unread. Escape is Later.
+    static func question(_ new: AppVersion, ready: AppVersion? = nil, replacing current: AppVersion,
+                         onPhoto: Bool) -> InstallAlert<Choice> {
+        var named = "Peekaboo \(new) is on the disk image."
+        if let ready, ready.build > new.build { named = "Peekaboo \(ready) is ready to install (the disk image holds \(new))." }
+        return InstallAlert(message: named + " Replace \(current) with it now?",
+                            information: (onPhoto ? "Peekaboo restarts on this photo." : "Peekaboo restarts.")
+                                + " Later installs it when you quit.",
+                            buttons: [.init(title: "Replace and Restart", choice: .replace), .init(title: "Later", choice: .later)],
+                            escape: .later, hasDefault: false)
     }
 
     /// The user's answer about `copy` (main thread). Later leaves it for the quit; Replace and Restart installs it now,
@@ -488,13 +505,14 @@ final class DiskImageUpdate {
     }
 
     /// Hand over to `copy`: the update installer replaces this bundle with it (the updater's download instead, when that
-    /// is as new or newer) and relaunches the app on the photo shown, and the app quits.
+    /// is as new or newer and would install on this quit anyway: `updatersVersion`) and relaunches the app on the photo
+    /// shown, and the app quits.
     private func install(_ copy: Copy) {
         attempted.insert(copy.version)
         let file = shownFile()
-        if let updates, let ready = updates.readyBuild, ready >= copy.version.build {
-            // The updater's download is as new or newer: it installs that one, with the same installer.
-            Trace.log("disk image: the updater's build \(ready) installs instead of \(copy.version)")
+        if let updates, let ready = updatersVersion(for: copy) {
+            // The updater installs that one on the quit anyway: now, with the same installer.
+            Trace.log("disk image: the updater's \(ready) installs instead of \(copy.version)")
             guard updates.restartToUpdate(reopening: file, ejectingDiskImages: true) else { return drop() }
         } else {
             let job = UpdateInstaller.Job(pid: getpid(), staged: copy.app, target: app, version: copy.version, relaunch: true,
@@ -533,7 +551,7 @@ final class DiskImageUpdate {
     /// Delete a staged copy, unless the updater has made it its ready update (it found the same release staged).
     private func remove(_ copy: Copy) {
         let folder = copy.app.deletingLastPathComponent()
-        guard updates?.readyBuild != copy.version.build, AppVersion(folder.lastPathComponent) == copy.version else { return }
+        guard updates?.readyVersion?.build != copy.version.build, AppVersion(folder.lastPathComponent) == copy.version else { return }
         queue.async { try? FileManager.default.removeItem(at: folder) }
     }
 }

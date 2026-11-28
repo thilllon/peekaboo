@@ -78,7 +78,7 @@ final class UpdaterTests: XCTestCase {
         updater.keepStaged(nil)
         _ = statuses(until: "Up to date") { updater.checkNow(show: false) }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: updates.path), [])
-        XCTAssertNil(updater.readyBuild)
+        XCTAssertNil(updater.readyVersion)
         XCTAssertFalse(updater.installsOnQuit)
         XCTAssertFalse(updater.helperStarted)
     }

@@ -12,9 +12,9 @@ final class Installation {
         case install
         /// Replace the installed copy of this build with this one (a damaged copy is repaired that way).
         case reinstall
-        /// Install nothing and open the files in the installed copy.
+        /// Install nothing and open the files in the installed copy: this build or a newer one, never an older one.
         case open
-        /// Install and open nothing: the disk image stays as it is.
+        /// Install and open nothing: the installed copy and the disk image stay as they are.
         case quit
     }
 
@@ -131,7 +131,9 @@ final class Installation {
             // Where that copy is: the target, or the other Applications folder (installing at the target would make two).
             install(at: installed?.app ?? target, quitting: version.build, stay: stay)
         case .open:
-            guard let installed else { return hooks.terminate() }  // never offered without one
+            // Never offered without one, nor for an older build (`question`): it would eject the disk images of other
+            // accounts too (20261126-6c7b06, 517cb0) or install this copy from the image still mounted (517cb0 and later).
+            guard let installed, installed.build >= version.build else { return hooks.terminate() }
             let isRunning = hooks.isRunning
             DispatchQueue.global(qos: .userInitiated).async {
                 let running = isRunning(installed.app)
@@ -185,40 +187,51 @@ final class Installation {
     }
 
     /// What the copy started from a disk image asks first, by what is installed (`found`, at `target` or in the other
-    /// Applications folder): nothing (Install, Quit), an older build (Replace, Keep Old Version), this build (Open,
-    /// Reinstall) or a newer one (Open It, Quit).
+    /// Applications folder): nothing (Install, Quit), an older build (Replace, Quit), this build (Open, and Reinstall
+    /// when this user may replace that copy, else Quit) or a newer one (Open It, Quit).
+    ///
+    /// An older build is never opened instead, as no installed copy keeps this one out: 20261126-6c7b06 and
+    /// 20261126-517cb0, started with `--eject-disk-images`, eject the disk images other accounts mounted too (they predate
+    /// #95); 517cb0 and every later build stage this copy from the image still mounted at their launch and install it
+    /// (517cb0 at the next activation, without asking); and the updater installs the latest release when Peekaboo quits
+    /// (`auto_install`, on by default). Quit leaves everything as it was.
     static func question(_ found: AppInstall.Found, version: AppVersion, target: URL,
                          home: URL = FileManager.default.homeDirectoryForCurrentUser) -> InstallAlert<Choice> {
         func place(_ app: URL) -> String { AppInstall.place(app.deletingLastPathComponent(), home: home) }
+        let quit = InstallAlert<Choice>.Button(title: "Quit", choice: .quit)
         guard let installed = found.installed else {
             return InstallAlert(message: "Install Peekaboo \(version) in \(place(target))?",
                                 information: "Peekaboo then opens from there.",
-                                buttons: [.init(title: "Install", choice: .install), .init(title: "Quit", choice: .quit)],
-                                escape: .quit)
+                                buttons: [.init(title: "Install", choice: .install), quit], escape: .quit)
         }
         let old = installed.version ?? "build \(installed.build)"
         if installed.build < version.build {
             return InstallAlert(message: "Peekaboo \(old) is installed in \(place(installed.app)). Replace it with \(version)?",
-                                information: "Keep Old Version installs nothing and opens \(old) instead.",
-                                buttons: [.init(title: "Replace", choice: .install), .init(title: "Keep Old Version", choice: .open)],
-                                escape: .open)
+                                information: "Peekaboo then opens from there. Quit changes nothing.",
+                                buttons: [.init(title: "Replace", choice: .install), quit], escape: .quit)
         }
         if installed.build == version.build {
-            return InstallAlert(message: "Peekaboo \(installed.version ?? version.name) is already in \(place(installed.app)).",
-                                information: "Reinstall replaces it with this copy.",
+            let message = "Peekaboo \(installed.version ?? version.name) is already in \(place(installed.app))."
+            // A reinstall over a copy this user may not replace (another account's in /Applications) would fail.
+            guard installed.isReplaceable else {
+                return InstallAlert(message: message, information: "This copy is the same version: nothing is installed.",
+                                    buttons: [.init(title: "Open", choice: .open), quit], escape: .quit)
+            }
+            return InstallAlert(message: message, information: "Reinstall replaces it with this copy.",
                                 buttons: [.init(title: "Open", choice: .open), .init(title: "Reinstall", choice: .reinstall)],
                                 escape: nil)
         }
         return InstallAlert(message: "A newer Peekaboo (\(old)) is already in \(place(installed.app)).",
                             information: "This copy is \(version), an older version: nothing is installed.",
-                            buttons: [.init(title: "Open It", choice: .open), .init(title: "Quit", choice: .quit)],
-                            escape: .quit)
+                            buttons: [.init(title: "Open It", choice: .open), quit], escape: .quit)
     }
 
     /// Open the files in the installed copy, then quit: a new instance started with `--eject-disk-images=<this pid>`,
     /// so that it ejects the disk images once this copy has quit (`--kept-newer` too when it is newer and nothing was
     /// installed), or the copy that already runs. Files that arrive meanwhile go after them once it runs. `location`:
-    /// where this copy was installed (the target, or for a reinstall where that copy was).
+    /// where this copy was installed (the target, or for a reinstall where that copy was). The copy started is always
+    /// this build or a newer one (`answered`): it ejects only this user's disk images (#95), and this copy is no update
+    /// for it.
     private func handOver(_ outcome: AppInstall.Outcome, installedAt location: URL, stay: @escaping (String) -> Void) {
         let eject = "\(AppInstall.ejectFlag)=\(getpid())"
         let (destination, newInstance, arguments): (URL, Bool, [String])
