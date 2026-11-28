@@ -15,10 +15,9 @@ enum QuickLookPreview {
         func get() -> CGImage? { lock.lock(); defer { lock.unlock() }; return image }
     }
 
-    /// Blocking: QuickLook's thumbnail (EXIF orientation applied) drawn into a pooled buffer, or nil on a miss or timeout.
-    static func preview(_ url: URL, longSide: Int, info: ImageInfo?, pool: PixelBufferPool,
-                        timeout: TimeInterval) -> DecodedImage? {
-        let start = Trace.now()
+    /// Blocking: QuickLook's thumbnail of `url` at most `longSide` pixels on its long side (EXIF orientation applied), or
+    /// nil on a miss or timeout.
+    static func image(_ url: URL, longSide: Int, timeout: TimeInterval) -> CGImage? {
         let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: longSide, height: longSide),
                                                    scale: 1, representationTypes: .thumbnail)
         let box = Box()
@@ -32,6 +31,14 @@ enum QuickLookPreview {
             return nil
         }
         guard let image = box.get(), image.width > 0, image.height > 0 else { return nil }
+        return image
+    }
+
+    /// Blocking: QuickLook's thumbnail (EXIF orientation applied) drawn into a pooled buffer, or nil on a miss or timeout.
+    static func preview(_ url: URL, longSide: Int, info: ImageInfo?, pool: PixelBufferPool,
+                        timeout: TimeInterval) -> DecodedImage? {
+        let start = Trace.now()
+        guard let image = image(url, longSide: longSide, timeout: timeout) else { return nil }
         let space = (image.colorSpace?.model == .rgb ? image.colorSpace : nil) ?? CGColorSpace(name: CGColorSpace.sRGB)!
         guard let pixels = pool.make(width: image.width, height: image.height, layout: .bgra8,
                                      alpha: info?.hasAlpha == true ? .premultiplied : .opaque, colorSpace: space),

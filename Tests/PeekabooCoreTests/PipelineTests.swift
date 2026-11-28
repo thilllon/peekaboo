@@ -23,6 +23,8 @@ final class FakeDecoder: ImageDecoder, @unchecked Sendable {
     var latencyMs: [Tier: Double]
     var lanes: [Tier: DecodeLane]
     var failing: Set<String> = []
+    /// The tiers of the `failing` files that fail (all by default).
+    var failingTiers: Set<Tier> = Set(Tier.allCases)
     /// Time a metadata probe takes (a slow volume, a RAW file).
     var probeDelayMs: Double = 0
     /// Pixel size per tier (the pool rounds every buffer up to 1 MB, so each cached tier costs 1 MB).
@@ -40,6 +42,8 @@ final class FakeDecoder: ImageDecoder, @unchecked Sendable {
     var probes: [URL] { lock.lock(); defer { lock.unlock() }; return _probes }
     func maxInFlight(_ lane: DecodeLane) -> Int { lock.lock(); defer { lock.unlock() }; return _maxInFlight[lane] ?? 0 }
     var maxTotalInFlight: Int { lock.lock(); defer { lock.unlock() }; return _maxTotal }
+    /// Decodes running now.
+    var inFlightNow: Int { lock.lock(); defer { lock.unlock() }; return total }
 
     func calls(_ tier: Tier) -> [Call] { calls.filter { $0.tier == tier } }
 
@@ -59,7 +63,7 @@ final class FakeDecoder: ImageDecoder, @unchecked Sendable {
         _maxInFlight[lane] = max(_maxInFlight[lane] ?? 0, inFlight[lane]!)
         _maxTotal = max(_maxTotal, total)
         let latency = latencyMs[tier] ?? 1
-        let fails = failing.contains(url.lastPathComponent)
+        let fails = failing.contains(url.lastPathComponent) && failingTiers.contains(tier)
         lock.unlock()
         usleep(useconds_t(latency * 1000))
         lock.lock()

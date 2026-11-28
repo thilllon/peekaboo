@@ -163,6 +163,8 @@ public struct Keymap: Sendable, Equatable {
                 n(.hud, "i"),
                 n(.hudHide, "tab"),
                 n(.background, "b"),
+                // The image list at the right edge: generation 2 (#93), so a full file of generation 1 gets it once.
+                n(.imageList, "t").since(2),
                 n(.rotateClockwise, "r", "cmd+r", ">"),
                 n(.rotateCounterClockwise, "shift+r", "cmd+l", "<"),
                 n(.flipHorizontal, "|"),

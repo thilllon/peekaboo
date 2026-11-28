@@ -51,6 +51,11 @@ effect: the file must load as the same configuration, or it is not written. A fi
 changed keeps them, also when a later version changes a default: the file lists every value, so the
 value it lists is the one in effect.
 
+| Generation | Adds |
+|---|---|
+| 1 | the first full file: every setting and default key |
+| 2 | `"view.image_list" = "t"`, the [image list](#navigation-and-view)'s key |
+
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
 ends and blank lines at the end aside). Anything of yours keeps the file as it is: an active line, a
@@ -153,7 +158,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`1` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`2` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[debug]` `trace` | `false` | timestamped trace lines on stderr (decode paths and times, scheduling, frames). `PEEKABOO_TRACE=1` turns it on regardless, from the first line of the launch |
@@ -292,7 +297,20 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.play_pause` | play or pause an animation (GIF, APNG, WebP, HEIC / AVIF sequence); after its last loop, play again |
 | `view.frame_next`, `view.frame_prev` | pause the animation and step one frame (wraps around; hold to keep stepping) |
 | `view.picks_only` | browse only the photos flagged Pick, or every photo again (see [picks](#picks)) |
+| `view.image_list` | open or close the image list at the right edge of the window (below) |
 | `view.help` | the key cheat sheet |
+
+The **image list** (`view.image_list`, `t`, View › Show Image List) shows every image being browsed at the right edge
+of the window, with its thumbnail and name (and its folder's, when several folders are open together); picks carry a
+⚑, and in the picks-only view it lists the picks. The image on screen is the selected row and stays in view (after a
+jump past the rows in view, such as Home or End, the list follows once the image is sharp); a click on a row shows
+that image. The list scrolls only when the image on screen changes: files another app adds, removes or renames leave
+the rows you scrolled to where they are. Opening it narrows the image area and the image refits (nothing is
+decoded again). It is built the first time you open it, and whether it is open is remembered across launches, in
+Peekaboo's defaults (`PeekabooImageListOpen`), not in this file. Thumbnails are made in the background, for the rows
+on screen only, from what the viewer already decoded (the image on screen, its neighbours, previews) or the files'
+embedded previews; a file with neither is decoded for its thumbnail (QuickLook's thumbnail cache first) only once the
+viewer has nothing else to decode.
 
 ### Files
 
@@ -353,6 +371,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `app.escape` | `esc` |
 | `view.hud` / `view.hud_hide` | `i` / `tab` |
 | `view.background` | `b` |
+| `view.image_list` | `t` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

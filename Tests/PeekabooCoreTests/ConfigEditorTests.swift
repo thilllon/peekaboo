@@ -206,11 +206,11 @@ final class ConfigEditorTests: XCTestCase {
         let freed = try edit(vim) { try $0.unbind(seq("k"), context: .normal) }
         XCTAssertEqual(try resolve(freed, "k"), .unbound)
         // A key of the vim layer: "none", then the new key in the action's line.
-        let changed = try edit(vim) { try $0.rebind(seq("h"), to: seq("t"), actions: [.previous], context: .normal) }
-        XCTAssertTrue(changed.contains("\"nav.prev\" = [\"left\", \"up\", \"shift+space\", \"backspace\", \"pageup\", \"t\"]\n"), changed)
+        let changed = try edit(vim) { try $0.rebind(seq("h"), to: seq("a"), actions: [.previous], context: .normal) }
+        XCTAssertTrue(changed.contains("\"nav.prev\" = [\"left\", \"up\", \"shift+space\", \"backspace\", \"pageup\", \"a\"]\n"), changed)
         XCTAssertTrue(changed.contains("\n\"h\" = \"none\"\n"), changed)
         XCTAssertEqual(try resolve(changed, "h"), .unbound)
-        XCTAssertEqual(try resolve(changed, "t"), .actions([.previous]))
+        XCTAssertEqual(try resolve(changed, "a"), .actions([.previous]))
         // An older file keeps freeing a key it takes off an action: "none" for the built-in key under it.
         XCTAssertEqual(try edit("[keys]\n\"f\" = \"file.trash\"\n") { try $0.unbind(seq("f"), from: [.trash], context: .normal) },
                        "[keys]\n\"f\" = \"none\"\n")
@@ -258,7 +258,7 @@ final class ConfigEditorTests: XCTestCase {
         let advancing = full("auto_advance = false ", "auto_advance = true  ")
         let advanced = try edit(advancing) { editor in
             try editor.unbind(seq("3"), context: .normal)
-            try editor.bind(seq("t"), to: [.rate(3), .next], context: .normal)
+            try editor.bind(seq("a"), to: [.rate(3), .next], context: .normal)
             try editor.reset([.rate(3), .next], context: .normal)
         }
         XCTAssertEqual(advanced, advancing.replacingOccurrences(of: "\"meta.rate:3\" = \"3\"\n", with: "")

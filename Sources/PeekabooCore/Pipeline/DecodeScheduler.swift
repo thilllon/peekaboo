@@ -76,7 +76,9 @@ struct LaneLimits: Sendable, Equatable {
 /// - prefetch waits while any visible decode is queued or running (foreground gate; QuickLook probes excluded),
 ///   never holds the reserved lane and respects the per-resource caps (hardware engines ≤ 2, general ImageIO ≤ 4,
 ///   CPU fills the rest);
-/// - sweep jobs run on their own utility lanes only while no decode-lane work is queued or gated.
+/// - sweep jobs run on their own utility lanes only while no decode-lane work is queued or gated;
+/// - idle work from outside the pipeline (`submitIdle`) runs on a thread of its own only while no decode-lane work is
+///   queued or running, the plan after the last decode queued none and it is not held (`holdIdle`), one job at a time.
 final class DecodeScheduler: @unchecked Sendable {
     private struct Active {
         var job: DecodeJob
@@ -98,6 +100,20 @@ final class DecodeScheduler: @unchecked Sendable {
     private var runningTotal = 0
     private var sequence: UInt64 = 0
     private var stopped = false
+    /// Idle work waiting to start, oldest first (`submitIdle`).
+    private var idle: [IdleJob] = []
+    private var idleSequence = 0
+    /// The last plan (`submit`) queued no decode-lane work, and no decode-lane job finished since. A finished decode
+    /// clears it until the pipeline has seen its outcome and planned again (the image on screen sharp, it plans the
+    /// neighbours), so idle work never starts in the moment between a decode and the plan that follows it.
+    private var planIsIdle = false
+    /// No idle work starts, whatever the lanes (`holdIdle`: the viewer decodes the image on screen).
+    private var idleHeld = false
+    /// The idle-work thread was started (with the first job: a pipeline whose idle work is never used has none).
+    private var idleThreadStarted = false
+    /// The idle-work thread waits on the condition (it is not running a job, nor between two): only then can a
+    /// broadcast on its behalf start anything.
+    private var idleThreadWaits = false
     private let limits: LaneLimits
     private let decoder: ImageDecoder
     private let pool: PixelBufferPool
@@ -173,6 +189,7 @@ final class DecodeScheduler: @unchecked Sendable {
         queued = next
         visibleKeys = visible
         partialKeys = partial
+        planIsIdle = !next.values.contains { $0.kind != .sweep }
         condition.broadcast()
         condition.unlock()
     }
@@ -195,7 +212,99 @@ final class DecodeScheduler: @unchecked Sendable {
     var debugState: String {
         condition.lock(); defer { condition.unlock() }
         let q = queued.values.map { "\($0.key.url.lastPathComponent):\($0.key.tier.rawValue):\($0.kind):\($0.lane)" }
-        return "queued=\(q) active=\(active.count) running=\(runningTotal) lanes=\(runningByLane) sweepLanes=\(sweepByLane) prefetch=\(runningPrefetch) sweep=\(runningSweep)"
+        return "queued=\(q) active=\(active.count) running=\(runningTotal) lanes=\(runningByLane) sweepLanes=\(sweepByLane) prefetch=\(runningPrefetch) sweep=\(runningSweep) idle=\(idle.count)"
+    }
+
+    // MARK: Idle work
+
+    private struct IdleJob {
+        let id: Int
+        let lane: DecodeLane
+        let work: @Sendable () -> Void
+    }
+
+    /// Run `work` on the idle-work thread (QoS utility) once no decode-lane work is queued or running and the plan after
+    /// the last decode queued none (`planIsIdle`): after the visible image, its neighbours and any full resolution, as the
+    /// image list's thumbnails that decode their file. One job at a time, oldest first. It counts with the sweep on
+    /// `lane`, so it and a sweep job never take the hardware engines together. A job already running when decode-lane
+    /// work arrives finishes. Returns the job's id for `cancelIdle`.
+    ///
+    /// Wakes the threads only when that starts the job (`wakeIdleThreadLocked`).
+    func submitIdle(lane: DecodeLane, _ work: @escaping @Sendable () -> Void) -> Int {
+        condition.lock()
+        idleSequence += 1
+        let id = idleSequence
+        idle.append(IdleJob(id: id, lane: lane, work: work))
+        let startThread = !idleThreadStarted && !stopped
+        idleThreadStarted = true
+        wakeIdleThreadLocked()
+        condition.unlock()
+        if startThread {
+            let thread = Thread { [self] in self.idleLoop() }
+            thread.name = "peekaboo.idle"
+            thread.qualityOfService = .utility
+            thread.stackSize = 1 << 20
+            thread.start()
+        }
+        return id
+    }
+
+    /// Drop idle job `id` unless it has started: true when it will not run.
+    func cancelIdle(_ id: Int) -> Bool {
+        condition.lock(); defer { condition.unlock() }
+        guard let i = idle.firstIndex(where: { $0.id == id }) else { return false }
+        idle.remove(at: i)
+        return true
+    }
+
+    /// Hold idle work (`held`: none starts, one running finishes) or let it go. The jobs stay queued, in their order: a
+    /// hold and its end take the lock once each, whatever the number of jobs.
+    func holdIdle(_ held: Bool) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard idleHeld != held else { return }
+        idleHeld = held
+        if !held { wakeIdleThreadLocked() }
+    }
+
+    /// Wake the idle-work thread if it waits and may start a job now. The condition is the decode and sweep workers'
+    /// too: a broadcast wakes all ten for one thread, which a job running already (it picks the next one itself) or a
+    /// busy pipeline makes useless. Every later change that lets idle work start (a plan, a decode or idle job that
+    /// ends, `holdIdle(false)`) broadcasts anyway.
+    private func wakeIdleThreadLocked() {
+        if idleThreadWaits, pickIdleLocked() != nil { condition.broadcast() }
+    }
+
+    private func idleLoop() {
+        while true {
+            condition.lock()
+            var picked: Int?
+            while !stopped {
+                picked = pickIdleLocked()
+                if picked != nil { break }
+                idleThreadWaits = true
+                condition.wait()
+                idleThreadWaits = false
+            }
+            guard !stopped, let index = picked else { condition.unlock(); return }
+            let job = idle.remove(at: index)
+            sweepByLane[job.lane, default: 0] += 1
+            condition.unlock()
+            autoreleasepool { job.work() }
+            condition.lock()
+            sweepByLane[job.lane, default: 0] -= 1
+            condition.broadcast()  // a sweep job may take the engine it held
+            condition.unlock()
+        }
+    }
+
+    /// The oldest idle job that may start now: none while held, while decode-lane work is queued or running or a
+    /// decode's outcome awaits its plan, and none on the hardware engines while a sweep job is on them.
+    private func pickIdleLocked() -> Int? {
+        guard !idleHeld, planIsIdle, !idle.isEmpty, runningTotal == runningSweep,
+              !queued.values.contains(where: { $0.kind != .sweep }) else { return nil }
+        let enginesBusy = sweepByLane[.hardware, default: 0] > 0
+        return idle.firstIndex { $0.lane != .hardware || !enginesBusy }
     }
 
     // MARK: Workers
@@ -234,7 +343,7 @@ final class DecodeScheduler: @unchecked Sendable {
             chargeLocked(job, -1)
             runningTotal -= 1
             if job.kind == .prefetch { runningPrefetch -= 1 }
-            if job.kind == .sweep { runningSweep -= 1 }
+            if job.kind == .sweep { runningSweep -= 1 } else { planIsIdle = false }  // until the plan that follows it
             condition.broadcast()
             condition.unlock()
             deliver(outcome)
@@ -357,7 +466,8 @@ final class DecodeScheduler: @unchecked Sendable {
         var best: DecodeJob?
         for job in queued.values {
             if job.kind != .sweep { return nil }  // decode-lane work first
-            // At most one sweep job on the hardware engines: they belong to the visible image and its neighbours.
+            // At most one sweep job (or idle job) on the hardware engines: they belong to the visible image and its
+            // neighbours.
             let cap = job.lane == .hardware ? 1 : limits.sweepLanes
             guard sweepByLane[job.lane, default: 0] < cap else { continue }
             if better(job, than: best) { best = job }

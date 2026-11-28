@@ -102,6 +102,10 @@ public final class ImagePipeline {
     public let pool: PixelBufferPool
     public private(set) var config: PipelineConfig
     public private(set) var files: [ImageFile] = []
+    /// Changes whenever `files` does: another set (`setFiles`), or a file restamped with the size and date `stat` saw.
+    /// Comparing it tells a new set from the one shown without holding on to an array: a second reference would make
+    /// every restamp copy the whole set, and free the replaced set where it is let go (the main thread).
+    public private(set) var filesRevision = 0
     public private(set) var index = 0
     public private(set) var stats = PipelineStats()
     /// Navigation model (cursor, direction, velocity, A/B toggle).
@@ -227,6 +231,7 @@ public final class ImagePipeline {
         var oldFiles = self.files
         var oldSlots = self.slots
         self.files = files
+        filesRevision &+= 1
         listedAt = Trace.now()
         rebuildPosition()
         slots = [Slot](repeating: Slot(), count: files.count)
@@ -400,6 +405,25 @@ public final class ImagePipeline {
 
     // MARK: Introspection (tests, bench, HUD)
 
+    /// The smallest tier of `file` (as listed) the cache holds: its preview, else its screen tier (the image on screen and
+    /// its prefetched neighbours have one), else its full resolution. The image list draws its thumbnail from it, without
+    /// reading or decoding the file. Nil while the tiers are of another version of the file (one written in place keeps
+    /// its old tiers until it is quiet).
+    public func smallestTier(for file: ImageFile) -> DecodedImage? {
+        guard let i = slotIndex(of: file) else { return nil }
+        if let decoded = slots[i].stamp, let listed = FileStamp(file), decoded != listed { return nil }
+        return slots[i].preview ?? slots[i].screen ?? slots[i].full
+    }
+
+    /// A sharp tier (screen or full resolution) of `file` is still to come: none is cached, and its screen tier neither
+    /// failed nor waits for the file to stop changing. False once the screen tier failed while a preview decoded (the
+    /// preview then stays on screen), and for a file outside the browsing set.
+    public func awaitsSharpTier(_ file: ImageFile) -> Bool {
+        guard let i = slotIndex(of: file) else { return false }
+        let screen: UInt8 = 1 << Tier.screen.rawValue
+        return !isCached(i, .screen) && (slots[i].failed | slots[i].deferred) & screen == 0
+    }
+
     /// Tiers of `file` currently cached.
     public func cachedTiers(for file: ImageFile) -> [Tier] {
         guard let i = slotIndex(of: file) else { return [] }
@@ -427,6 +451,29 @@ public final class ImagePipeline {
         if let file = currentFile { result.append(file) }
         if let p = navigation.abPartner, files.indices.contains(p) { result.append(files[p]) }
         return result
+    }
+
+    // MARK: Idle work
+
+    /// Run `work` (blocking, on a utility thread of the pipeline's) once no decode is queued or running and the plan after
+    /// the last one has nothing more: after the image on screen, its neighbours and any full resolution. The image list
+    /// decodes a file for its thumbnail this way.
+    /// `lane` is the resource the work occupies: it and a sweep job never take the hardware engines together. One job at
+    /// a time, oldest first; one running when the user moves on finishes. Returns a ticket for `cancelWhenIdle`.
+    @discardableResult
+    public func runWhenIdle(lane: DecodeLane, _ work: @escaping @Sendable () -> Void) -> Int {
+        scheduler.submitIdle(lane: lane, work)
+    }
+
+    /// Drop the work of `ticket` unless it has started: true when it will not run.
+    @discardableResult
+    public func cancelWhenIdle(_ ticket: Int) -> Bool { scheduler.cancelIdle(ticket) }
+
+    /// While true, no idle work (`runWhenIdle`) starts, however idle the pipeline is (one running finishes); the work
+    /// stays queued, in its order. The image list holds it while the viewer decodes the image on screen, which a skim
+    /// leaves gaps in. Setting it takes the scheduler's lock once.
+    public var holdsIdleWork = false {
+        didSet { if holdsIdleWork != oldValue { scheduler.holdIdle(holdsIdleWork) } }
     }
 
     // MARK: Planning
@@ -608,6 +655,7 @@ public final class ImagePipeline {
                 // is newer than this decode.
                 guard outcome.stampedAt >= max(listedAt, slots[i].stampedAt) else { stats.wasted += 1; return }
                 files[i] = files[i].restamped(stamp)
+                filesRevision &+= 1
                 slots[i].stampedAt = outcome.stampedAt
             }
             if let decoded = slots[i].stamp, decoded != stamp { dropDecoded(i) }  // tiers of an older version
@@ -764,6 +812,7 @@ public final class ImagePipeline {
         let tuning = config.tuning
         if FileStamp(files[i]) != observed {
             files[i] = files[i].restamped(observed)
+            filesRevision &+= 1
             slots[i].stampedAt = observedAt
         }
         let writing = observed.written(within: tuning.quietMs / 1000, now: wall)
