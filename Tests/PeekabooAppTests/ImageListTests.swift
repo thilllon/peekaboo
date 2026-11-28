@@ -1,6 +1,8 @@
 import AppKit
 import Carbon.HIToolbox
+import ImageIO
 import Metal
+import UniformTypeIdentifiers
 import XCTest
 @testable import PeekabooApp
 @testable import PeekabooCore
@@ -122,6 +124,26 @@ final class RecordingDecoder: ImageDecoder, @unchecked Sendable {
             if previewDelay > 0 { Thread.sleep(forTimeInterval: previewDelay) }
         }
         return try base.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: partial)
+    }
+}
+
+/// A maker (by default `ThumbnailLoader.standard`) counting its jobs per file, and the cheap ones given a tier.
+final class CountingMaker: @unchecked Sendable {
+    let cheap = Locked<[String: Int]>([:])
+    let givenATier = Locked<[String: Int]>([:])
+    let decodes = Locked<[String: Int]>([:])
+
+    func maker(_ base: ThumbnailLoader.Maker = ThumbnailLoader.standard) -> ThumbnailLoader.Maker {
+        ThumbnailLoader.Maker(
+            cheap: { [self] url, tier, size in
+                cheap.mutate { $0[url.lastPathComponent, default: 0] += 1 }
+                if tier != nil { givenATier.mutate { $0[url.lastPathComponent, default: 0] += 1 } }
+                return base.cheap(url, tier, size)
+            },
+            decode: { [self] url, size in
+                decodes.mutate { $0[url.lastPathComponent, default: 0] += 1 }
+                return base.decode(url, size)
+            })
     }
 }
 
@@ -350,13 +372,27 @@ final class ImageListTests: ViewerTestCase {
             viewer.perform(.next)
             XCTAssertEqual(list.table.selectedRow, step)
         }
+        // Down to the last row in view, then one beyond it: each step is scrolled to in its own turn (one row tiled).
+        let edge = rowsOnScreen(list).upperBound - 1
+        viewer.perform(.jump(edge - viewer.pipeline.index))
+        display(viewer)
+        viewer.perform(.next)
+        display(viewer)
+        XCTAssertTrue(isOnScreen(list, edge + 1), "a step beyond the rows in view was not scrolled to at once")
         for action in [Action.last, .jump(-10), .first, .jump(10), .jump(10), .jump(10)] {
+            let before = rowsOnScreen(list)
             viewer.perform(action)
             display(viewer)
             let row = viewer.pipeline.index
             XCTAssertEqual(list.table.selectedRow, row, action.id)
             XCTAssertEqual(list.table.selectedRowIndexes.count, 1)
-            XCTAssertTrue(isOnScreen(list, row), "\(action.id): row \(row) is not in view (\(rowsOnScreen(list)))")
+            // A row farther than one beyond the rows in view is not scrolled to in the navigation's turn, which would
+            // tile a screenful of rows there: once the image is sharp (or cannot be opened), in a turn of its own.
+            if row < before.lowerBound - 1 || row > before.upperBound {
+                XCTAssertEqual(rowsOnScreen(list), before, "\(action.id): the list scrolled in the navigation's turn")
+            }
+            XCTAssertTrue(spin(5) { self.isOnScreen(list, row) }, "\(action.id): row \(row) is not in view (\(rowsOnScreen(list)))")
+            display(viewer)
             // The highlight is the row view's own layer (AppKit draws no selection): only the selected row shows it.
             var highlighted: [Int] = []
             list.table.enumerateAvailableRowViews { rowView, index in
@@ -470,6 +506,8 @@ final class ImageListTests: ViewerTestCase {
         viewer.perform(.flag("pick"))
         guard spin(2, until: { FileOperations.isPicked(urls[below]) }) else { throw XCTSkip("volume does not store Finder tags") }
         viewer.perform(.first)
+        // The list follows a far jump in a turn of its own.
+        XCTAssertTrue(spin(5) { self.isOnScreen(list, 0) })
         display(viewer)
         XCTAssertFalse(isOnScreen(list, below))
         // As the table does on screen (responsive scrolling): the row below the visible ones is made ahead of time.
@@ -537,7 +575,10 @@ final class ImageListTests: ViewerTestCase {
         viewer.perform(.imageList)
         let list = try XCTUnwrap(panel(viewer))
         display(viewer)
-        XCTAssertFalse(Mirror(reflecting: list).children.contains { $0.value is [ImageFile] }, "the list keeps an array of the set")
+        // By type: an empty array of anything casts to `[ImageFile]`.
+        XCTAssertFalse(Mirror(reflecting: list).children.contains {
+            type(of: $0.value) == [ImageFile].self || type(of: $0.value) == [ImageFile]?.self
+        }, "the list keeps an array of the set")
         XCTAssertTrue(spin(5) { thumbnails.count("img02.jpg") == 1 })
         let before = try XCTUnwrap(list.files.first { $0.name == "img02.jpg" })
         let other = writeImage(root.appendingPathComponent("other.jpg"), width: 640, height: 480, gray: 0.9)
@@ -583,6 +624,41 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(topName(), before, "a file above the rows in view moved them")
         XCTAssertEqual(list.table.selectedRow, 0)
         XCTAssertEqual(viewer.pipeline.index, 0)
+        XCTAssertFalse(isOnScreen(list, 0))
+
+        // The file of the top row in view (under the title bar) leaves the set, deleted or renamed by another app: the
+        // other rows in view stay where they are.
+        func rescan(removing name: String, renamingTo newName: String? = nil) throws {
+            let count = list.files.count
+            let url = folder.appendingPathComponent(name)
+            if let newName {
+                try FileManager.default.moveItem(at: url, to: folder.appendingPathComponent(newName))
+            } else {
+                try FileManager.default.removeItem(at: url)
+            }
+            XCTAssertTrue(spin(30) { list.files.count == count - (newName == nil ? 1 : 0) && !list.files.contains { $0.name == name } },
+                          "\(name) is still listed")
+            display(viewer)
+        }
+        for newName in [nil, "IMG_1999.jpg"] {
+            let top = rowsOnScreen(list).lowerBound
+            let shownNames = rowsOnScreen(list).map { list.files[$0].name }
+            let second = list.files[top + 1].name
+            let place = list.table.rect(ofRow: top + 1).minY - list.scrollView.contentView.bounds.minY
+            try rescan(removing: list.files[top].name, renamingTo: newName)
+            let row = try XCTUnwrap(list.files.firstIndex { $0.name == second })
+            XCTAssertEqual(list.table.rect(ofRow: row).minY - list.scrollView.contentView.bounds.minY, place,
+                           "\(newName == nil ? "a deletion" : "a rename") of the top row's file moved the rows in view "
+                           + "(\(shownNames.prefix(3)) → \(rowsOnScreen(list).prefix(3).map { list.files[$0].name }))")
+            XCTAssertFalse(isOnScreen(list, 0), "the list jumped back to the image on screen")
+        }
+        // Two new sets in one turn, without a layout between them: the first reload left no rows to read.
+        let shownTop = topName()
+        let revision = viewer.pipeline.filesRevision
+        list.update(revision: revision &+ 1000, index: viewer.pipeline.index, viewerBusy: false)
+        list.update(revision: revision &+ 1001, index: viewer.pipeline.index, viewerBusy: false)
+        display(viewer)
+        XCTAssertEqual(topName(), shownTop, "a second reload before a layout jumped back to the image on screen")
         XCTAssertFalse(isOnScreen(list, 0))
 
         // The image on screen in view: it stays in view, the rows with it.
@@ -687,21 +763,22 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertLessThanOrEqual(thumbnails.mostAtOnce, ThumbnailLoader.lanes)
         XCTAssertTrue(cells(list).filter { firstScreen.contains($0.file?.name ?? "") }.allSatisfy { !$0.needsThumbnail })
 
-        // Jump far and back at once: the rows that left before their thumbnails started never get one.
-        viewer.perform(.last)
-        display(viewer)
-        viewer.perform(.first)
-        display(viewer)
-        viewer.perform(.jump(250))
-        display(viewer)
+        // Scroll far and back at once: the rows that left before their thumbnails started never get one.
+        for row in [499, 0, 250] {
+            list.table.scrollRowToVisible(row)
+            display(viewer)
+        }
         XCTAssertTrue(spin(10) { list.thumbnails.pendingCount == 0 })
         XCTAssertGreaterThan(list.thumbnails.cancelled, 0, "no job was dropped")
         let lastScreen = Set(rowsOnScreen(list).map { list.files[$0].name })
         XCTAssertTrue(lastScreen.isSubset(of: Set(thumbnails.made.map(\.name))))
         XCTAssertLessThan(thumbnails.made.count, firstScreen.count * 4, "thumbnails for rows passed over")
-        // Back to the first screen: from the cache (unless memory pressure made NSCache let some go).
+        // Back to the first screen by jumping far and back before the list followed (End, Home): only the first screen's
+        // rows come into view, from the cache (unless memory pressure made NSCache let some go).
         let before = thumbnails.made.count
+        viewer.perform(.last)
         viewer.perform(.first)
+        XCTAssertTrue(spin(5) { self.isOnScreen(list, 0) }, "the list did not follow Home")
         display(viewer)
         spin(0.2)
         if list.thumbnails.evicted == 0 {
@@ -767,7 +844,7 @@ final class ImageListTests: ViewerTestCase {
     /// Each thumbnail comes from the cheapest source, decided when its job starts: a tier the viewer holds (also one that
     /// landed while the job waited), else the file's embedded preview, else a decode of the file, which is handed to the
     /// pipeline to run once it is idle (on the hardware lane for a HEIC). A tier that lands while that decode waits is
-    /// used instead, and a pause (the viewer decodes the image on screen) takes the waiting decodes back.
+    /// used instead, and a pause (the viewer decodes the image on screen) holds the waiting decodes in the pipeline.
     func testThumbnailsComeFromTheCheapestSource() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let pool = PixelBufferPool(device: device)
@@ -817,11 +894,18 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(thumbnails.made.first { $0.name == "d6.heic" }?.fromTier, true)
         XCTAssertEqual(idle.count, 2)
 
-        // The viewer decodes the image on screen again: the decodes that wait come back, and go again after it.
+        // The viewer decodes the image on screen again: the decodes that wait are held where they are, and let go after
+        // it; none is taken back or handed to the pipeline again.
+        var holds: [Bool] = []
+        loader.holdIdle = { holds.append($0) }
+        let handed = tickets
         loader.isPaused = true
-        XCTAssertEqual(idle.count, 0, "a decode still waits for the pipeline while the image on screen decodes")
+        XCTAssertEqual(holds, [true], "the pipeline's idle work was not held")
+        XCTAssertEqual(idle.count, 2, "a waiting decode was taken back")
         loader.isPaused = false
+        XCTAssertEqual(holds, [true, false])
         XCTAssertEqual(idle.count, 2)
+        XCTAssertEqual(tickets, handed, "waiting decodes were handed to the pipeline again")
 
         // The pipeline is idle: the decodes run, one after the other, off the main thread.
         var ran = 0
@@ -882,6 +966,94 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { list.thumbnails.pendingCount == 0 })
     }
 
+    /// A tier no thumbnail can be drawn from (half floats, as OpenEXR and float TIFFs decode to, and the HDR screen tiers
+    /// of `[decode] hdr`) counts as none: a file without an embedded preview gets one cheap job, then a decode handed to
+    /// the pipeline, never cheap job after cheap job. Nor does a job that had a tier and made nothing go back to the cheap
+    /// lanes.
+    func testATierNoThumbnailCanBeDrawnFromCountsAsNone() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let pool = PixelBufferPool(device: device)
+        func tier(_ layout: PixelLayout, hdr: Bool) throws -> DecodedImage {
+            let space = CGColorSpace(name: layout == .rgba16f ? CGColorSpace.extendedLinearDisplayP3 : CGColorSpace.sRGB)!
+            let pixels = try XCTUnwrap(pool.make(width: 64, height: 48, layout: layout,
+                                                 alpha: layout == .rgba16f ? .premultiplied : .opaque, colorSpace: space))
+            return DecodedImage(pixels: pixels, tier: .screen, fullWidth: 640, fullHeight: 480, orientation: .up,
+                                isHDR: hdr, decodeNanos: 0)
+        }
+        let halfFloat = try tier(.rgba16f, hdr: false), hdr = try tier(.rgba16f, hdr: true), sdr = try tier(.bgra8, hdr: false)
+        XCTAssertFalse(Thumbnail.canMake(from: halfFloat))
+        XCTAssertFalse(Thumbnail.canMake(from: hdr))
+        XCTAssertTrue(Thumbnail.canMake(from: sdr))
+        // PNGs have no embedded preview.
+        let files = ["float.png", "hdr.png"].map { name in
+            let url = writeImage(folder.appendingPathComponent(name), width: 64, height: 48, gray: 0.5, type: .png)
+            return ImageFile(url: url, name: name, byteSize: 100, modified: 1, fileID: 0)
+        }
+        let counts = CountingMaker()
+        let loader = ThumbnailLoader(maxPixelSize: ImageListPanel.thumbnailPixels, maker: counts.maker())
+        loader.tier = { $0.name == "float.png" ? halfFloat : hdr }
+        var handed = 0
+        loader.whenIdle = { _, _ in
+            handed += 1
+            return handed
+        }
+        for file in files { loader.request(file, key: ThumbnailLoader.key(file)) }
+        XCTAssertTrue(spin(5) { handed == 2 }, "\(handed) decodes handed to the pipeline, cheap jobs: \(counts.cheap.value)")
+        spin(0.3)
+        XCTAssertEqual(counts.cheap.value, ["float.png": 1, "hdr.png": 1], "cheap jobs ran again")
+        XCTAssertEqual(counts.givenATier.value, [:], "a tier no thumbnail can be drawn from was given to the maker")
+        XCTAssertEqual(handed, 2)
+        XCTAssertEqual(loader.made, 0)
+        XCTAssertEqual(loader.pendingCount, 2, "the decodes no longer wait for the pipeline")
+
+        // A maker that makes nothing from a tier it was given (here never anything): one cheap job, then the pipeline.
+        let tries = Locked(0)
+        let never = ThumbnailLoader.Maker(cheap: { _, _, _ in
+            tries.mutate { $0 += 1 }
+            return .needsDecode
+        }, decode: { _, _ in nil })
+        let stubborn = ThumbnailLoader(maxPixelSize: ImageListPanel.thumbnailPixels, maker: never)
+        stubborn.tier = { _ in sdr }
+        var decodes = 0
+        stubborn.whenIdle = { _, _ in
+            decodes += 1
+            return decodes
+        }
+        stubborn.request(files[0], key: ThumbnailLoader.key(files[0]))
+        XCTAssertTrue(spin(5) { decodes == 1 }, "\(tries.value) cheap jobs, no decode")
+        spin(0.3)
+        XCTAssertEqual(tries.value, 1, "a job that made nothing of its tier went back to the cheap lanes")
+    }
+
+    /// A folder of OpenEXR renders, which decode to half floats: no thumbnail can be drawn from the viewer's tiers of the
+    /// photo on screen and its neighbours, so their rows get theirs as the others do, from a decode once the pipeline
+    /// is idle (QuickLook, else ImageIO: 8-bit SDR), and the list settles.
+    func testHalfFloatImagesGetThumbnailsAndTheListSettles() throws {
+        let exr = try XCTUnwrap(UTType("com.ilm.openexr-image"))
+        guard (CGImageDestinationCopyTypeIdentifiers() as? [String])?.contains(exr.identifier) == true else {
+            throw XCTSkip("ImageIO cannot write OpenEXR here")
+        }
+        let urls = (0..<12).map { i in
+            writeImage(folder.appendingPathComponent(String(format: "render%02d.exr", i)), width: 320, height: 240,
+                       gray: CGFloat(i) / 12 + 0.05, type: exr)
+        }
+        let counts = CountingMaker()
+        let viewer = try makeViewer(thumbnailMaker: counts.maker())
+        openAndWait(viewer, [urls[0]])
+        XCTAssertTrue(spin(10) { viewer.shownTierForTests.map { $0 >= .screen } ?? false })
+        let shown = try XCTUnwrap(viewer.pipeline.smallestTier(for: viewer.pipeline.files[0]))
+        try XCTSkipIf(Thumbnail.canMake(from: shown), "ImageIO decoded the OpenEXR file to \(shown.pixels.layout)")
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        XCTAssertTrue(spin(30) { list.thumbnails.pendingCount == 0 && list.thumbnails.made == urls.count },
+                      "\(list.thumbnails.pendingCount) pending, \(list.thumbnails.made) made; cheap jobs \(counts.cheap.value)")
+        // At most a second one, drawing from an 8-bit preview the sweep took from QuickLook while the decode waited.
+        XCTAssertTrue(counts.cheap.value.values.allSatisfy { $0 <= 2 }, "cheap jobs ran again: \(counts.cheap.value)")
+        display(viewer)
+        XCTAssertTrue(cells(list).allSatisfy { !$0.needsThumbnail }, "rows without thumbnails")
+    }
+
     /// The real thumbnails reach the rows: small images, from the embedded previews or the viewer's.
     func testRowsShowTheirThumbnails() throws {
         let viewer = try makeViewer()
@@ -930,38 +1102,52 @@ final class ImageListTests: ViewerTestCase {
 
     // MARK: Speed
 
-    /// Rule #1: with the list open a change of image costs the main thread what it costs without it (one row selected
-    /// and scrolled into view). Measured with the window's layout and display pass and the Core Animation commit.
+    /// Rule #1: with the list open a change of image costs the main thread what it costs without it. A step selects one
+    /// row and scrolls it into view (one row tiled at the edge of the rows in view); a far jump (End and Home, `]` and
+    /// `[` beyond the rows in view) only selects its row, and the list follows once the image is sharp, in a turn of its
+    /// own. Measured with the window's layout and display pass and the Core Animation commit.
     func testNavigationCostsTheSameWithTheListOpen() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)
         openAndWait(viewer, [urls[0]])
         let window = try XCTUnwrap(viewer.window)
-        func measure() -> Double {
-            spin(1)
-            var times: [Double] = []
-            for action in [Action.next, .previous] {
-                for _ in 0..<20 {
-                    let started = Trace.now()
-                    viewer.perform(action)
-                    window.displayIfNeeded()
-                    CATransaction.flush()
-                    times.append(Trace.ms(since: started))
-                    spin(0.15)
+        // `]` and `[` from the row before the last one in view of the default window (17 rows): each lands beyond the
+        // rows in view, but for the first step back.
+        let moves: [(name: String, start: Int, actions: [Action], rounds: Int)] = [
+            ("next / previous", 0, [.next, .previous], 10),
+            ("End / Home", 0, [.last, .first], 5),
+            ("] / [ at the edge", 15, Array(repeating: .jump(10), count: 4) + Array(repeating: .jump(-10), count: 4), 2),
+        ]
+        func measure() -> [Double] {
+            moves.map { move in
+                viewer.perform(.jump(move.start - viewer.pipeline.index))
+                spin(1)
+                var times: [Double] = []
+                for _ in 0..<move.rounds {
+                    for action in move.actions {
+                        let started = Trace.now()
+                        viewer.perform(action)
+                        window.displayIfNeeded()
+                        CATransaction.flush()
+                        times.append(Trace.ms(since: started))
+                        spin(0.15)
+                    }
                 }
+                return times.sorted()[times.count / 2]
             }
-            return times.sorted()[times.count / 2]
         }
         let closed = measure()
         viewer.perform(.imageList)
         let open = measure()
         viewer.perform(.imageList)
         let closedAgain = measure()
-        print(String(format: "navigation main thread (median of 40): list closed %.3f ms, open %.3f ms, closed again %.3f ms",
-                     closed, open, closedAgain))
-        // Against the slower closed phase: the two differ by a few tenths of a millisecond on a busy Mac.
-        let reference = max(closed, closedAgain)
-        XCTAssertLessThan(open, max(2 * reference, reference + 1), "a navigation costs more with the list open")
+        for (i, move) in moves.enumerated() {
+            print(String(format: "navigation main thread, %@ (median of %d): list closed %.3f ms, open %.3f ms, closed again %.3f ms",
+                         move.name, move.rounds * move.actions.count, closed[i], open[i], closedAgain[i]))
+            // Against the slower closed phase: the two differ by a few tenths of a millisecond on a busy Mac.
+            let reference = max(closed[i], closedAgain[i])
+            XCTAssertLessThan(open[i], max(2 * reference, reference + 1), "\(move.name) costs more with the list open")
+        }
     }
 
     /// The list opens quickly (built, then a screenful of rows) on 5,000 images, and toggles (a resize and a refit)

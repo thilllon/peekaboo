@@ -302,9 +302,10 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 
 The **image list** (`view.image_list`, `t`, View › Show Image List) shows every image being browsed at the right edge
 of the window, with its thumbnail and name (and its folder's, when several folders are open together); picks carry a
-⚑, and in the picks-only view it lists the picks. The image on screen is the selected row and stays in view; a click
-on a row shows that image. The list scrolls only when the image on screen changes: files another app adds or removes
-leave the rows you scrolled to where they are. Opening it narrows the image area and the image refits (nothing is
+⚑, and in the picks-only view it lists the picks. The image on screen is the selected row and stays in view (after a
+jump past the rows in view, such as Home or End, the list follows once the image is sharp); a click on a row shows
+that image. The list scrolls only when the image on screen changes: files another app adds, removes or renames leave
+the rows you scrolled to where they are. Opening it narrows the image area and the image refits (nothing is
 decoded again). It is built the first time you open it, and whether it is open is remembered across launches, in
 Peekaboo's defaults (`PeekabooImageListOpen`), not in this file. Thumbnails are made in the background, for the rows
 on screen only, from what the viewer already decoded (the image on screen, its neighbours, previews) or the files'

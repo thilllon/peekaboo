@@ -7,7 +7,7 @@ import PeekabooCore
 /// - From the cheapest source there is, decided when the job starts (so what landed meanwhile counts):
 ///   1. A tier of the file the viewer holds (`tier`: the pipeline's smallest, a preview its sweep made or the screen tier
 ///      of the image on screen and of its prefetched neighbours), drawn smaller: no file read, no decode (a 15–24 MP
-///      screen tier is sampled first: 0.6–1.5 ms, `Thumbnail.make(from:)`).
+///      screen tier is sampled first: 0.6–1.5 ms, `Thumbnail.make(from:)`). An HDR or half-float tier counts as none.
 ///   2. The file's embedded preview (JPEG EXIF thumbnail, HEIC thumbnail item, RAW preview, CR3 rendition).
 ///   Both on a utility queue, two at a time, never while the viewer decodes the image on screen or its window is closed
 ///   (`isPaused`).
@@ -75,12 +75,16 @@ final class ThumbnailLoader {
     }
     /// Drops the work of a ticket `whenIdle` returned unless it started: true when it will not run.
     var cancelIdle: (Int) -> Bool = { _ in false }
+    /// Holds the work handed to `whenIdle` (true: none of it starts) or lets it go (`ImagePipeline.holdsIdleWork`).
+    var holdIdle: (Bool) -> Void = { _ in }
     /// While the viewer decodes the image on screen no job starts (one already running finishes), and the decodes that
-    /// wait for the pipeline are taken back.
+    /// wait for the pipeline are held there (`holdIdle`), so none starts in a gap between its decodes (a skim's dwell).
+    /// They stay queued: a pause and its end cost a lock each, whatever the number of rows waiting.
     var isPaused = false {
         didSet {
             guard isPaused != oldValue else { return }
-            if isPaused { recallDecodes() } else { startJobs() }
+            holdIdle(isPaused)
+            if !isPaused { startJobs() }
         }
     }
     /// Thumbnails made: in all, from the viewer's tiers, and by decoding the file; requests dropped before they started.
@@ -105,6 +109,9 @@ final class ThumbnailLoader {
         let key: NSString
         /// The file has no embedded preview (a cheap job found out): without a tier, it goes to the pipeline at once.
         var needsDecode = false
+        /// A cheap job had a tier and made nothing of it either: only a decode makes this thumbnail, never another cheap
+        /// job (which would make nothing again, over and over).
+        var onlyDecode = false
     }
     /// Asked for, not started.
     private var waiting: [Job] = []
@@ -177,7 +184,10 @@ final class ThumbnailLoader {
     private func startJobs() {
         while !isPaused, !waiting.isEmpty {
             let job = waiting[0]
-            let tier = tier(job.file)
+            // Only a tier a thumbnail can be drawn from counts (`Thumbnail.canMake`): not an HDR or half-float one
+            // (OpenEXR, a float TIFF, `[decode] hdr`'s screen tiers), from which a file without an embedded preview
+            // would come back `.needsDecode` from every cheap job.
+            let tier = job.onlyDecode ? nil : tier(job.file).flatMap { Thumbnail.canMake(from: $0) ? $0 : nil }
             if tier == nil, job.needsDecode {
                 waiting.removeFirst()
                 decodeWhenIdle(job)
@@ -206,9 +216,11 @@ final class ThumbnailLoader {
             store(job.file, key: job.key, image: image, ms: ms, source: fromTier ? "the viewer's tier" : "the file")
             if fromTier { madeFromTiers += 1 }
         case .needsDecode where !left:
-            // `startJobs` hands it to the pipeline, or draws it from a tier of the viewer's that landed while it ran.
+            // `startJobs` hands it to the pipeline, or draws it from a tier of the viewer's that landed while it ran; a
+            // job that had a tier and still made nothing is decoded.
             var next = job
             next.needsDecode = true
+            if fromTier { next.onlyDecode = true }
             waiting.insert(next, at: 0)
         case .needsDecode:
             break  // its row left: asked for again when it comes back
@@ -241,15 +253,6 @@ final class ThumbnailLoader {
         madeByDecoding += 1
         store(job.file, key: job.key, image: image, ms: ms, source: "the file decoded")
         startJobs()
-    }
-
-    /// The viewer decodes the image on screen: the decodes that still wait for the pipeline come back here, so none
-    /// starts in a gap between its decodes (a skim's dwell); they go again once it is sharp.
-    private func recallDecodes() {
-        for (key, pending) in decoding where cancelIdle(pending.ticket) {
-            decoding[key] = nil
-            waiting.insert(pending.job, at: 0)
-        }
     }
 
     private func store(_ file: ImageFile, key: NSString, image: CGImage?, ms: Double, source: String) {

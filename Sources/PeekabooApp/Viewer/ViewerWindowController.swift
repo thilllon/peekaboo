@@ -1948,8 +1948,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if imageListOpen {
             buildImageList()
             rootView.sidebarWidth = ImageListPanel.width
-            imageList?.opened()
+            // Then the selected row comes into view at once, also one a navigation left waiting while it was open.
             syncImageList()
+            imageList?.opened()
         } else {
             imageList?.closed()
             rootView.sidebarWidth = 0
@@ -1966,6 +1967,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         thumbnails.tier = { [weak self] file in self?.pipeline.smallestTier(for: file) }
         thumbnails.whenIdle = { [weak self] lane, work in self?.pipeline.runWhenIdle(lane: lane, work) ?? 0 }
         thumbnails.cancelIdle = { [weak self] ticket in self?.pipeline.cancelWhenIdle(ticket) ?? false }
+        thumbnails.holdIdle = { [weak self] held in self?.pipeline.holdsIdleWork = held }
         let panel = ImageListPanel(thumbnails: thumbnails)
         // The rows are `pipeline.files`, read when the table needs them: a row is a position in the browsing set.
         panel.source = { [weak self] in self?.pipeline.files ?? [] }

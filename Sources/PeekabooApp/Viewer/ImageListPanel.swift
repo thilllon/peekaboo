@@ -8,10 +8,12 @@ import PeekabooCore
 /// - Built the first time it opens, never at launch: when it was open at the last quit, the viewer keeps its width for
 ///   the first frame and builds it once that frame is on screen and the image there is sharp. Closed, it costs nothing.
 /// - A view-based table with a fixed row height: only the rows on screen exist and they are reused, at 50 or 50,000
-///   images alike. A change of image selects one row and scrolls it into view; a new browsing set (an open, a file
-///   operation, a rescan, the picks-only view) reloads the rows on screen and leaves the rows the user scrolled to where
-///   they are. The rows read the pipeline's set when they need it (`source`) and tell a new one from its revision: the
-///   list holds no array, so a restamp never copies the set and a replaced set is never freed on the main thread here.
+///   images alike. A change of image selects one row, and scrolls it into view at once only when that tiles a row at
+///   most: after a far jump (Home, End, `[`, `]`) the list follows once the image is sharp, in a turn of its own, never
+///   tiling a screenful of rows in the navigation's turn. A new browsing set (an open, a file operation, a rescan, the
+///   picks-only view) reloads the rows on screen and leaves the rows the user scrolled to where they are. The rows read
+///   the pipeline's set when they need it (`source`) and tell a new one from its revision: the list holds no array, so a
+///   restamp never copies the set and a replaced set is never freed on the main thread here.
 /// - Rows are layers (thumbnail, name, flag): no controls and no view drawing; text is rasterised off the main thread.
 /// - Thumbnails come from `ThumbnailLoader`: rows on screen only, off the main thread, paused while the viewer decodes
 ///   the image on screen, decoding a file only when the viewer's pipeline is idle.
@@ -44,6 +46,14 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var selectedURL: URL?
     /// The revision of the set the rows show (`ImagePipeline.filesRevision`; nil: none shown yet).
     private var shownRevision: Int?
+    /// The selected row is out of view and waits to be scrolled to (`select`): once the viewer no longer decodes the
+    /// image on screen, in a main-queue turn of its own (`scrollScheduled`).
+    private var scrollPending = false
+    private var scrollScheduled = false
+    /// The rows the user saw at the last reload, from the first the title bar leaves uncovered: each one's file and how
+    /// far the view's top is from its top. Read from the rows' cells, which a reload discards until the next layout: a
+    /// second reload before it keeps these.
+    private var anchors: [(url: URL, offset: CGFloat)] = []
     private let separator = CALayer()
     private var observers: [NSObjectProtocol] = []
 
@@ -122,71 +132,131 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     // MARK: Following the viewer
 
     /// Follow the viewer: the browsing set's `revision` (`ImagePipeline.filesRevision`), the image on screen at `index`,
-    /// and whether the viewer is decoding that image (no thumbnail starts meanwhile). The same set only checks the rows'
-    /// picks, and another image selects its row and scrolls it into view. Another set reloads the rows on screen; with the
-    /// same image on screen (a rescan, a file operation, the picks-only view) the rows the user scrolled to stay where
-    /// they are, and the selected row stays in view if it was.
+    /// and whether the viewer is decoding that image (no thumbnail starts meanwhile, and a selected row out of view
+    /// waits to be scrolled to). The same set only checks the rows' picks, and another image selects its row (`select`).
+    /// Another set reloads the rows on screen; with the same image on screen (a rescan, a file operation, the
+    /// picks-only view) the rows the user scrolled to stay where they are, and the selected row stays in view if it was.
     func update(revision: Int, index: Int, viewerBusy: Bool) {
         thumbnails.isPaused = viewerBusy
         let files = self.files
         let url = files.indices.contains(index) ? files[index].url : nil
         let row = url == nil ? -1 : index
-        guard revision != shownRevision else {
+        if revision == shownRevision {
             refreshPicks()
-            select(row, url: url, scroll: true)
-            return
+            select(row, url: url)
+        } else {
+            reload(revision: revision, row: row, url: url)
         }
-        let sameImage = shownRevision != nil && url != nil && url == selectedURL
-        shownRevision = revision
-        // What the rows show until the reload: the previous set.
-        let anchor = sameImage ? topRow() : nil
-        let selectionInView = selectedRow >= 0 && isOnScreen(selectedRow)
-        table.reloadData()
-        selectedRow = -1
-        select(row, url: url, scroll: !sameImage)
-        guard sameImage, row >= 0 else { return }
-        // The rows in view are gone (another set altogether): show the image on screen.
-        let kept = anchor.map(keepOnTop) ?? false
-        if !kept || selectionInView { table.scrollRowToVisible(row) }
+        if scrollPending, !viewerBusy { scheduleScroll() }
     }
 
-    /// The list opens again: rows on screen whose thumbnail was cancelled when it closed ask for it again.
-    func opened() { requestThumbnailsOnScreen() }
+    /// The list opens again: the selected row comes into view at once (the rows are laid out anew anyway), and rows on
+    /// screen whose thumbnail was cancelled when it closed ask for it again.
+    func opened() {
+        if scrollPending, selectedRow >= 0, selectedRow < table.numberOfRows {
+            scrollPending = false
+            table.scrollRowToVisible(selectedRow)
+        }
+        requestThumbnailsOnScreen()
+    }
 
     /// The list closed: nothing more is made for it.
     func closed() { thumbnails.cancelAll() }
 
-    private func select(_ row: Int, url: URL?, scroll: Bool) {
+    /// Select `row`, the image on screen. A row in view, or next to the rows in view (a step at their edge tiles one row),
+    /// is scrolled to at once. A row farther away (Home, End, a jump) is only selected: scrolling to it would tile and
+    /// commit a screenful of rows (5–6 ms of main thread) in the navigation's turn, ahead of the decode of the image it
+    /// shows. It is scrolled to once that image is sharp (`update`), in a turn of its own.
+    private func select(_ row: Int, url: URL?) {
         selectedURL = url
         guard row != selectedRow else { return }
         selectedRow = row
         guard row >= 0 else {
+            scrollPending = false
             table.deselectAll(nil)
             return
         }
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        if scroll { table.scrollRowToVisible(row) }
+        let inView = table.rows(in: table.visibleRect)
+        scrollPending = row < inView.location - 1 || row > inView.location + inView.length
+        if !scrollPending { table.scrollRowToVisible(row) }
     }
 
-    /// The file of the top row in view, and how far the view's top is from that row's.
-    private func topRow() -> (url: URL, offset: CGFloat)? {
-        let rows = table.rows(in: table.visibleRect)
-        guard rows.length > 0, let url = cell(at: rows.location)?.file?.url else { return nil }
-        return (url, scrollView.contentView.bounds.minY - table.rect(ofRow: rows.location).minY)
-    }
-
-    /// Scroll so that `top`'s file is where it was in view (files came or went above it). False when it left the set.
-    private func keepOnTop(_ top: (url: URL, offset: CGFloat)) -> Bool {
-        guard let row = position(top.url), row < table.numberOfRows else { return false }
-        let clip = scrollView.contentView
-        var bounds = clip.bounds
-        bounds.origin.y = table.rect(ofRow: row).minY + top.offset
-        let origin = clip.constrainBoundsRect(bounds).origin
-        if origin != clip.bounds.origin {
-            clip.scroll(to: origin)
-            scrollView.reflectScrolledClipView(clip)
+    /// Scroll to the selected row in a main-queue turn of its own, once however many updates ask: after the turn that
+    /// made the image on screen sharp.
+    private func scheduleScroll() {
+        guard !scrollScheduled else { return }
+        scrollScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.scrollScheduled = false
+            // Closed meanwhile: it is scrolled to when the list opens again.
+            guard self.scrollPending, !self.isHiddenOrHasHiddenAncestor else { return }
+            self.scrollPending = false
+            guard self.selectedRow >= 0, self.selectedRow < self.table.numberOfRows else { return }
+            self.table.scrollRowToVisible(self.selectedRow)
         }
-        return true
+    }
+
+    /// Show another set (its `revision`) with `row`, the image on screen, selected.
+    private func reload(revision: Int, row: Int, url: URL?) {
+        let sameImage = shownRevision != nil && url != nil && url == selectedURL
+        shownRevision = revision
+        // What the user sees until the reload: rows of the previous set (or, reloaded since the last layout, what the
+        // last reload kept).
+        anchors = sameImage ? (rowsInView() ?? anchors) : []
+        let selectionInView = selectedRow >= 0 && isOnScreen(selectedRow)
+        table.reloadData()
+        selectedURL = url
+        selectedRow = row
+        scrollPending = false
+        guard row >= 0 else { return }
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        // Another image: its row is shown at once (the rows in view are laid out anew wherever the list is).
+        guard sameImage else {
+            table.scrollRowToVisible(row)
+            return
+        }
+        // Every row the user saw left the set (another set altogether): show the image on screen.
+        if !keepAnchors() || selectionInView { table.scrollRowToVisible(row) }
+    }
+
+    /// The rows in view, each one's file and how far the view's top is from its top: from the first row the title bar
+    /// does not cover down, then those under the bar. Nil when the table holds no cell there (reloaded, not laid out
+    /// since).
+    private func rowsInView() -> [(url: URL, offset: CGFloat)]? {
+        let top = scrollView.contentView.bounds.minY
+        let uncovered = top + scrollView.contentInsets.top
+        var below: [(url: URL, offset: CGFloat)] = [], under: [(url: URL, offset: CGFloat)] = []
+        for row in rowsOnScreen {
+            guard let url = cell(at: row)?.file?.url else { continue }
+            let rect = table.rect(ofRow: row)
+            if rect.maxY > uncovered {
+                below.append((url, top - rect.minY))
+            } else {
+                under.append((url, top - rect.minY))
+            }
+        }
+        let rows = below + under.reversed()
+        return rows.isEmpty ? nil : rows
+    }
+
+    /// Scroll so that the first of `anchors` still in the set is where it was in view (files came or went above it).
+    /// False when none is.
+    private func keepAnchors() -> Bool {
+        for anchor in anchors {
+            guard let row = position(anchor.url), row < table.numberOfRows else { continue }
+            let clip = scrollView.contentView
+            var bounds = clip.bounds
+            bounds.origin.y = table.rect(ofRow: row).minY + anchor.offset
+            let origin = clip.constrainBoundsRect(bounds).origin
+            if origin != clip.bounds.origin {
+                clip.scroll(to: origin)
+                scrollView.reflectScrolledClipView(clip)
+            }
+            return true
+        }
+        return false
     }
 
     /// The rows on screen (their range in `files`).

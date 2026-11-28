@@ -2,9 +2,9 @@ import CoreGraphics
 import XCTest
 @testable import PeekabooCore
 
-/// What the image list asks of the pipeline: idle work that waits for every decode of the viewer's and keeps off the
-/// hardware engines while a sweep job holds them, whether a sharp tier is still to come, the revision of the set, and the
-/// smallest tier held of a file.
+/// What the image list asks of the pipeline: idle work that waits for every decode of the viewer's, keeps off the
+/// hardware engines while a sweep job holds them and waits while it is held, whether a sharp tier is still to come, the
+/// revision of the set, and the smallest tier held of a file.
 final class PipelineIdleWorkTests: PipelineTestCase {
     private final class LockedValue<Value>: @unchecked Sendable {
         private let lock = NSLock()
@@ -109,6 +109,33 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         // The plan after it has nothing more to decode.
         scheduler.submit([], visible: [])
         XCTAssertTrue(spin { ran.value })
+    }
+
+    /// Held idle work (the image list holds it while the viewer decodes the image on screen) waits however idle the
+    /// pipeline is, stays queued in its order, and starts once let go; work submitted meanwhile waits with it.
+    func testHeldIdleWorkWaitsUntilLetGo() {
+        let decoder = FakeDecoder(latencyMs: [.preview: 5, .screen: 20, .full: 20])
+        let pipeline = makePipeline(decoder) { config in config.tuning.fullMaxCostMs = 0 }
+        pipeline.setFiles(makeFiles(4), index: 0)
+        // Idle: work submitted now runs.
+        let idle = LockedValue(false)
+        pipeline.runWhenIdle(lane: .cpu) { idle.value = true }
+        XCTAssertTrue(spin(timeout: 5) { idle.value }, "the pipeline never got idle")
+        let ran = LockedValue<[Int]>([])
+        pipeline.holdsIdleWork = true
+        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append(1) } }
+        pipeline.runWhenIdle(lane: .hardware) { ran.mutate { $0.append(2) } }
+        spin(for: 0.2)
+        XCTAssertEqual(ran.value, [], "held idle work started")
+        pipeline.holdsIdleWork = true  // again: nothing changes
+        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append(3) } }
+        spin(for: 0.1)
+        XCTAssertEqual(ran.value, [])
+        pipeline.holdsIdleWork = false
+        XCTAssertTrue(spin(timeout: 5) { ran.value == [1, 2, 3] }, "\(ran.value)")
+        // Let go, the next job starts without a hold of its own.
+        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append(4) } }
+        XCTAssertTrue(spin(timeout: 5) { ran.value == [1, 2, 3, 4] }, "\(ran.value)")
     }
 
     /// Idle work dropped before it started never runs; work that ran cannot be dropped.

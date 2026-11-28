@@ -469,6 +469,13 @@ public final class ImagePipeline {
     @discardableResult
     public func cancelWhenIdle(_ ticket: Int) -> Bool { scheduler.cancelIdle(ticket) }
 
+    /// While true, no idle work (`runWhenIdle`) starts, however idle the pipeline is (one running finishes); the work
+    /// stays queued, in its order. The image list holds it while the viewer decodes the image on screen, which a skim
+    /// leaves gaps in. Setting it takes the scheduler's lock once.
+    public var holdsIdleWork = false {
+        didSet { if holdsIdleWork != oldValue { scheduler.holdIdle(holdsIdleWork) } }
+    }
+
     // MARK: Planning
 
     private func slotIndex(of file: ImageFile) -> Int? {
