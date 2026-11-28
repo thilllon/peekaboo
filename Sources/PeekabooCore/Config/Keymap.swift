@@ -18,6 +18,12 @@ public enum KeymapResult: Equatable, Sendable {
 /// and hides the fallback (`bind(_:to:context:)` with `.none` removes the binding instead).
 public struct Keymap: Sendable, Equatable {
     public var bindings: [KeyContext: [[KeyChord]: [Action]]]
+    /// Plain rating, label and flag keys that `rating.auto_advance` leaves as they are, so that `meta.auto_advance`
+    /// does too (`autoAdvance(_:of:context:on:)`): every such key of a file that only overrides the built-in keymap
+    /// (`defaults = true` and no `generation`), and with `auto_advance` on, a list of the file's that ends in
+    /// `nav.next` (which looks like the step the setting gives). Empty for the built-in keymap and for the file
+    /// Peekaboo writes with `auto_advance` off: nothing more to build at launch.
+    public internal(set) var autoAdvanceExempt: Set<[KeyChord]> = []
 
     public init(bindings: [KeyContext: [[KeyChord]: [Action]]]) {
         self.bindings = bindings
@@ -276,32 +282,46 @@ public struct Keymap: Sendable, Equatable {
     }
 
     /// `rating.auto_advance`: every plain rating, label and flag key also goes to the next image. Applied to the default
-    /// layer (`build`), and to the file's bindings when it lists the keymap or Peekaboo wrote it (`ConfigReader`).
+    /// layer (`build`), and to the file's bindings when it lists the keymap or Peekaboo wrote it (`ConfigReader`),
+    /// once. A list of the file's on such a key that ends in `nav.next` stays as it is, exempt from the session's
+    /// toggle.
     mutating func applyAutoAdvance() {
-        for (sequence, actions) in bindings[.normal] ?? [:] where Self.advancesAutomatically(sequence, actions) {
-            bindings[.normal]?[sequence] = actions + [.next]
+        for (sequence, actions) in bindings[.normal] ?? [:] where Self.isCullingKey(sequence) {
+            guard actions.first?.marks == true else { continue }
+            if actions.count == 1 {
+                bindings[.normal]?[sequence] = actions + [.next]
+            } else if actions.count == 2, actions[1] == .next {
+                autoAdvanceExempt.insert(sequence)
+            }
         }
     }
 
-    /// The actions a key press of `sequence` runs with `rating.auto_advance` turned `on` or off for the session
-    /// (`meta.auto_advance`), from the `actions` the keymap gives it (built with the config's `auto_advance`): a plain
-    /// rating, label or flag key gets the step to the next image, or loses it. Other keys are left as they are. O(1).
-    public static func autoAdvance(_ actions: [Action], of sequence: [KeyChord], on: Bool) -> [Action] {
-        if on {
-            return advancesAutomatically(sequence, actions) ? actions + [.next] : actions
-        }
-        guard actions.count == 2, actions[1] == .next, advancesAutomatically(sequence, [actions[0]]) else { return actions }
-        return [actions[0]]
+    /// A file that only overrides the built-in keymap: `rating.auto_advance` leaves its own keys (`sequences`) as they
+    /// are, and so does the session's toggle.
+    mutating func exemptFromAutoAdvance<S: Sequence>(_ sequences: S) where S.Element == [KeyChord] {
+        for sequence in sequences where Self.isCullingKey(sequence) { autoAdvanceExempt.insert(sequence) }
+    }
+
+    /// The actions a press of `sequence` in `context` runs with `rating.auto_advance` turned `on` or off for the
+    /// session (`meta.auto_advance`), from the `actions` this keymap resolved it to (built with the config's
+    /// `auto_advance`): a plain rating, label or flag key that the setting applies to gets the step to the next image,
+    /// or loses it, as the config with the other value would have it. Other keys run what the keymap says: shift+key, a
+    /// key the setting leaves alone (`autoAdvanceExempt`), a key of `[keys.zoomed]`. A set lookup or two.
+    public func autoAdvance(_ actions: [Action], of sequence: [KeyChord], context: KeyContext, on: Bool) -> [Action] {
+        guard Self.isCullingKey(sequence), context == .normal || bindings[.zoomed]?[sequence] == nil,
+              !autoAdvanceExempt.contains(sequence), actions.first?.marks == true else { return actions }
+        if on { return actions.count == 1 ? actions + [.next] : actions }
+        return actions.count == 2 && actions[1] == .next ? [actions[0]] : actions
     }
 
     /// `0`…`9`, `p`, `x` or `u` without a modifier, running one `meta.rate`, `meta.label` or `meta.flag` action.
     static func advancesAutomatically(_ sequence: [KeyChord], _ actions: [Action]) -> Bool {
-        guard sequence.count == 1, sequence[0].modifiers.isEmpty, cullingKeys.contains(sequence[0].key),
-              actions.count == 1 else { return false }
-        switch actions[0] {
-        case .rate, .label, .flag: return true
-        default: return false
-        }
+        isCullingKey(sequence) && actions.count == 1 && actions[0].marks
+    }
+
+    /// `0`…`9`, `p`, `x` or `u` without a modifier.
+    private static func isCullingKey(_ sequence: [KeyChord]) -> Bool {
+        sequence.count == 1 && sequence[0].modifiers.isEmpty && cullingKeys.contains(sequence[0].key)
     }
 
     private static let cullingKeys: Set<String> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "p", "x", "u"]

@@ -172,6 +172,53 @@ final class SchedulerTests: XCTestCase {
         XCTAssertEqual(nav.direction, -1, "End jumps travel backwards")
     }
 
+    /// Home, End and the jumps head the way they move (#102): the heading sets the direction, also for a move of one
+    /// image the other way (Home from the second image, End from the one before last), and the velocity starts over.
+    /// A jump of one image in its heading is a step.
+    func testHomeEndAndJumpsHeadTheWayTheyMove() {
+        var (nav, now) = steady(1, intervalMs: 300, direction: -1)
+        XCTAssertEqual(nav.direction, -1)
+        now += 300 * ms
+        nav.navigate(to: 0, now: now, count: 2000, isRepeat: false, heading: 1)
+        XCTAssertEqual(nav.direction, 1, "Home from the second image goes on forwards")
+        XCTAssertEqual(nav.emaIntervalMs, 1000)
+        XCTAssertTrue(nav.history.isEmpty)
+        (nav, now) = steady(1998, intervalMs: 300)
+        nav.navigate(to: 1999, now: now + 300 * ms, count: 2000, isRepeat: false, heading: -1)
+        XCTAssertEqual(nav.direction, -1, "End from the image before last goes on backwards")
+        (nav, now) = steady(500, intervalMs: 300, direction: -1)
+        nav.navigate(to: 510, now: now + 300 * ms, count: 2000, isRepeat: false, heading: 1)
+        XCTAssertEqual(nav.direction, 1, "a jump ahead")
+        (nav, now) = steady(500, intervalMs: 300)
+        nav.navigate(to: 490, now: now + 300 * ms, count: 2000, isRepeat: false, heading: -1)
+        XCTAssertEqual(nav.direction, -1, "a jump back, which went forwards before")
+        nav.navigate(to: 0, now: now + 600 * ms, count: 2000, isRepeat: false, heading: -1)
+        XCTAssertEqual(nav.direction, -1, "a jump back to the first image")
+        (nav, now) = steady(500, intervalMs: 300, direction: -1)
+        nav.navigate(to: 499, now: now + 300 * ms, count: 2000, isRepeat: false, heading: -1)
+        XCTAssertEqual(nav.history.count, 6, "a jump of one image back is a step, in the history")
+        XCTAssertEqual(nav.history.last, -1)
+        XCTAssertLessThan(nav.emaIntervalMs, 400, "the rhythm goes on")
+    }
+
+    /// The browsing set changing around the cursor (a removal, an undo) is no step: the direction, the rhythm and the
+    /// A/B history stay, while the navigation clock and the epoch move on.
+    func testARepositionKeepsTheDirectionAndTheRhythm() {
+        var (nav, now) = steady(100, intervalMs: 300, direction: -1)
+        let before = nav
+        now += 2000 * ms
+        nav.reposition(to: 101, now: now)
+        XCTAssertEqual(nav.cursor, 101)
+        XCTAssertEqual(nav.direction, -1)
+        XCTAssertEqual(nav.emaIntervalMs, before.emaIntervalMs)
+        XCTAssertEqual(nav.history, before.history)
+        XCTAssertEqual(nav.lastNav, now)
+        XCTAssertEqual(nav.epoch, before.epoch + 1)
+        nav.reposition(to: 99, now: now + ms)
+        XCTAssertEqual(nav.direction, -1, "not a step forwards or backwards")
+        XCTAssertEqual(nav.history, before.history)
+    }
+
     func testBehindETAIncludesReversalPenalty() {
         let (nav, now) = steady(100, intervalMs: 1000)
         let tuning = PrefetchTuning()

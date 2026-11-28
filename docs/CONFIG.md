@@ -163,7 +163,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cache]` `memory_mb` | `"auto"` | decoded-image memory budget in MB (64–1048576), or `"auto"` to derive it from installed memory |
 | `[rating]` `storage` | `"finder-tags"` | `"finder-tags"` or `"none"` (turns ratings, labels and flags off, and with them [picks](#picks) and the cull counter) |
 | `[rating]` `star` | `"★"` | the character a rating is spelled with: 3 stars is the Finder tag `★★★` |
-| `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does), in the [direction of travel](#picks); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag. `a` (`meta.auto_advance`) turns it on and off for the session, without writing this file |
+| `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does), in the [direction of travel](#picks); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag. `a` (`meta.auto_advance`) turns it on and off for the session, on the same keys, without writing this file |
 | `[cull]` `target` | `0` | the number of picks to cull down to, 0–100000: the HUD counts the picks against it (`Picks 37/40`) and the action that reaches it says so (see [picks](#picks)); `0`: no target |
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
@@ -566,16 +566,20 @@ them, in the order they browse, and a name two folders share is copied under a n
   64 KB), so copying again after picking more adds only the new picks. Copies keep their tags. Copying is not
   undone by ⌘Z (it only adds files): the summary says so.
 - **Auto-advance** (`meta.auto_advance`, `a`, Edit › Auto-Advance After Marking) turns `[rating] auto_advance` on or
-  off for the session: plain `0`–`9`, `p`, `x` and `u` then also go on to the next photo. While it is on, a badge at the
-  right end of the HUD line says so, with the direction it goes on in: `Auto-advance →`, or `Auto-advance ←` while you
-  browse backwards. Nothing is written to this file (the key flips a flag the key presses check), so the setting is
-  what each session starts with; changing it in the file or in Settings applies again.
+  off for the session: plain `0`–`9`, `p`, `x` and `u` then also go on to the next photo, or no longer do, on the keys
+  the setting would change (not the keys of a file that only overrides the built-in keymap, nor a list of yours that
+  ends in `nav.next`: those stay as written either way). While it is on, a badge at the right end of the HUD line says
+  so, with the direction it goes on in: `Auto-advance →`, or `Auto-advance ←` while you browse backwards. Nothing is
+  written to this file (the key flips a flag the key presses check), so the setting is what each session starts with;
+  changing it in the file or in Settings applies again.
 - **Direction of travel.** After a move, a trash or a delete takes the photo on screen away, and after marking and
   going on (`shift+` a culling key, or a plain one with auto-advance), the photo shown next is the neighbour in the
-  direction you were browsing: the previous one while you go backwards (after ← or ↑), else the next one (after →, and
-  after Home and the jumps). At an end of the set it is the other neighbour. Either is prefetched, so it is on screen
-  at once. A key of your own that runs another action and then `nav.next` (`"k" = ["file.copy:3", "nav.next"]`) goes
-  to the next image as written.
+  direction you were browsing: the previous one while you go backwards (after ← or ↑, End, or a jump back with `[`),
+  else the next one (after → or ↓, Home, or a jump ahead with `]`). At an end of the set it is the other neighbour, and
+  the direction stays. A change of the set itself is no step: after an undo brings a photo back, or a move empties the
+  picks-only view, you go on the way you went. Either neighbour is prefetched, so it is on screen at once. A key of
+  your own that runs another action and then `nav.next` (`"k" = ["file.copy:3", "nav.next"]`) goes to the next image
+  as written.
 
 A tag changed in Finder on a photo that is already listed raises no folder event: the counter and the view show it
 after the next copy of the picks (which reads every tag again) or when the folder is opened again. A FAT card

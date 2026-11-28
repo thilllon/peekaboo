@@ -225,8 +225,11 @@ public final class ImagePipeline {
     public var currentFile: ImageFile? { files.indices.contains(index) ? files[index] : nil }
 
     /// Replace the browsing set (e.g. after the folder scan, a sort change or a deletion).
-    /// Cached tiers, metadata and running decodes of files that survive are kept.
-    public func setFiles(_ files: [ImageFile], index: Int) {
+    /// Cached tiers, metadata and running decodes of files that survive are kept. Another file on screen than before
+    /// is a navigation to it (a jump: the velocity starts over), unless `keepingDirection`: the set changed around the
+    /// user (the file on screen left it, or an undo brought one back), which is no step of theirs, so the direction of
+    /// travel and the rhythm stay (`NavModel.reposition`).
+    public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false) {
         let previous = currentFile
         var oldFiles = self.files
         var oldSlots = self.slots
@@ -277,18 +280,27 @@ public final class ImagePipeline {
             self.index = target
             navigation.reindex(to: target)
             replan()
+        } else if keepingDirection, navigation.lastNav != 0 {
+            navigation.reposition(to: target, now: Trace.now())
+            arrive(at: target)
         } else {
             navigate(to: target, isRepeat: false)
         }
     }
 
-    /// The user moved to `index`. `isRepeat` is true for key auto-repeat (skimming).
-    public func navigate(to index: Int, isRepeat: Bool) {
+    /// The user moved to `index`. `isRepeat` is true for key auto-repeat (skimming); `heading` is the way Home, End or
+    /// a jump moves (`NavModel.navigate`).
+    public func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil) {
         guard !files.isEmpty else { return }
         let target = min(max(index, 0), files.count - 1)
-        let now = Trace.now()
+        navigation.navigate(to: target, now: Trace.now(), count: files.count, isRepeat: isRepeat, heading: heading)
+        arrive(at: target)
+    }
+
+    /// The cursor moved to `target` (a navigation, or a set change that put another file on screen): it becomes the
+    /// current file, counted as a prefetch hit or miss, and the plan follows.
+    private func arrive(at target: Int) {
         if files[target].url != currentFile?.url { fullRequested = nil }
-        navigation.navigate(to: target, now: now, count: files.count, isRepeat: isRepeat)
         self.index = target
         // Rewritten in place since it was decoded? That raises no directory event: `stat` it on arrival (off-main).
         if slots[target].hasDecoded { scheduleRecheck(files[target].url, afterMs: 0) }

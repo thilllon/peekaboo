@@ -92,9 +92,13 @@ public struct NavModel: Sendable, Equatable {
 
     public init() {}
 
-    public mutating func navigate(to j: Int, now: UInt64, count: Int, isRepeat: Bool) {
+    /// The user moved to `j`. `heading`: the way Home, End or a jump moves (+1 / −1); it sets the direction, also for
+    /// a move of one image the other way (Home from the second image), and the velocity starts over. Without one, a
+    /// move of ±1 is a step, which sets the direction and the rhythm, and any other move is a jump (first open, an
+    /// image opened or clicked): forwards, backwards on the last image.
+    public mutating func navigate(to j: Int, now: UInt64, count: Int, isRepeat: Bool, heading: Int? = nil) {
         let step = j - cursor
-        if lastNav != 0 && abs(step) == 1 {
+        if lastNav != 0 && abs(step) == 1 && (heading ?? step) == step {
             direction = step
             let interval = min(Double(now &- lastNav) / 1e6, 2000)
             emaIntervalMs = 0.5 * emaIntervalMs + 0.5 * interval
@@ -103,7 +107,11 @@ public struct NavModel: Sendable, Equatable {
         } else if step != 0 || lastNav == 0 {
             // Home/End, random jump or first open: unknown velocity.
             emaIntervalMs = 1000
-            direction = (count > 1 && j == count - 1) ? -1 : 1
+            if let heading {
+                direction = heading < 0 ? -1 : 1
+            } else {
+                direction = (count > 1 && j == count - 1) ? -1 : 1
+            }
             history.removeAll()
         }
         cursor = j
@@ -114,6 +122,16 @@ public struct NavModel: Sendable, Equatable {
 
     /// Same image, new index (the browsing set changed around it).
     public mutating func reindex(to j: Int) { cursor = j }
+
+    /// Another image is on screen at `j` because the browsing set changed around the cursor (the image on screen left
+    /// it, or one came back to it): no step of the user's, so the direction, the rhythm and the A/B history stay. The
+    /// navigation clock starts again, as for a navigation. Only after a first navigation (`lastNav` ≠ 0).
+    public mutating func reposition(to j: Int, now: UInt64) {
+        cursor = j
+        lastNav = now
+        lastWasRepeat = false
+        epoch &+= 1
+    }
 
     public func msSinceNav(now: UInt64) -> Double { lastNav == 0 ? .infinity : Double(now &- lastNav) / 1e6 }
 

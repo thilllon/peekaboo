@@ -78,7 +78,13 @@ private final class TextBox {
 final class HUD {
     private let root = CALayer()
     private let info = TextBox()
-    private let badge = TextBox()
+    /// The badge's box, with the text shown last (`laidOutBadge`).
+    private var badge = TextBox()
+    /// A second badge box, hidden, with the text shown before (`spareBadgeText`) still measured and drawn; nil until a
+    /// second text shows. A badge that turns back and forth (`Auto-advance →` / `←` at each step of an A/B comparison)
+    /// swaps the two boxes, two `isHidden` changes, instead of measuring and drawing its text again at every turn
+    /// (~36 µs per HUD update with its commit).
+    private var spareBadge: TextBox?
     private let details = TextBox()
     private let toast = TextBox(cornerRadius: 8, alpha: 0.7)
     private let message = TextBox(cornerRadius: 10, alpha: 0.0)
@@ -97,6 +103,8 @@ final class HUD {
     private var laidOutDetails: [HUDContent.Row]?
     /// The text the badge box was last set to.
     private var laidOutBadge: String?
+    /// The text the spare badge box holds (nil: none, or one measured for another size).
+    private var spareBadgeText: String?
     private var toastGeneration = 0
     private var messageText: String?
     private var helpSections: [(title: String, lines: [(keys: String, title: String)])]?
@@ -143,6 +151,7 @@ final class HUD {
             root.frame = CGRect(origin: .zero, size: size)
             if scaleChanged {
                 for box in [info, badge, details, toast, message] { box.setScale(scale) }
+                spareBadge?.setScale(scale)
                 for column in helpColumns { column.contentsScale = scale }
             }
             progress.frame = CGRect(x: 0, y: size.height - 2, width: size.width, height: 2)
@@ -192,17 +201,14 @@ final class HUD {
         if relayout {
             laidOutDetails = nil
             laidOutBadge = nil
+            spareBadgeText = nil
         }
         transaction {
             let showLine = !hidesAll && mode != .off && !content.line.isEmpty
             info.box.isHidden = !showLine
             // The badge shows with the line, which keeps clear of it.
             let showBadge = showLine && content.badge != nil
-            if showBadge, let text = content.badge, text != laidOutBadge {
-                laidOutBadge = text
-                badge.set(NSAttributedString(string: text, attributes: [.font: Self.lineFont, .foregroundColor: Self.badgeColor]),
-                          maxWidth: size.width - 24)
-            }
+            if showBadge, let text = content.badge, text != laidOutBadge { setBadge(text) }
             if badge.box.isHidden == showBadge { badge.box.isHidden = !showBadge }
             let badgeRoom = showBadge ? badge.box.bounds.width + 8 : 0
             if showLine {
@@ -229,6 +235,34 @@ final class HUD {
             }
             layoutInfo()
         }
+    }
+
+    /// The badge shows `text` now: in the box shown if it holds nothing measured yet, else in the spare box (drawn
+    /// there unless it holds `text` already), which swaps places with the box shown.
+    private func setBadge(_ text: String) {
+        defer { laidOutBadge = text }
+        guard let shownText = laidOutBadge else {
+            badge.set(Self.badgeString(text), maxWidth: size.width - 24)
+            return
+        }
+        let shown = badge
+        let spare = spareBadge ?? makeSpareBadge()
+        if spareBadgeText != text { spare.set(Self.badgeString(text), maxWidth: size.width - 24) }
+        shown.box.isHidden = true
+        badge = spare
+        spareBadge = shown
+        spareBadgeText = shownText
+    }
+
+    private func makeSpareBadge() -> TextBox {
+        let box = TextBox()
+        box.setScale(scale)
+        root.insertSublayer(box.box, above: badge.box)
+        return box
+    }
+
+    private static func badgeString(_ text: String) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [.font: lineFont, .foregroundColor: badgeColor])
     }
 
     // MARK: Toast

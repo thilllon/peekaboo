@@ -162,6 +162,102 @@ final class CullTests: ViewerTestCase {
                                                            "img09.jpg"])
     }
 
+    /// A set that changes around the photo on screen is no step of the user's: an undo that brings back a photo moved
+    /// out while going backwards, and the redo of that move, keep going backwards, so marking goes on to the photo
+    /// behind, not to one judged already.
+    func testAnUndoOrARedoKeepsTheDirectionOfTravel() throws {
+        let viewer = try makeViewer(toml: "[rating]\nauto_advance = true\n")
+        let urls = writeSequence(8)
+        openAndWait(viewer, [urls[5]])
+        viewer.perform(.previous)
+        XCTAssertEqual(current(viewer), "img04.jpg")
+        viewer.perform(.move("./_out"))
+        XCTAssertEqual(current(viewer), "img03.jpg")
+        viewer.perform(.undo)
+        XCTAssertEqual(current(viewer), "img04.jpg", "the undo shows the photo it brought back")
+        XCTAssertEqual(viewer.pipeline.navigation.direction, -1)
+        XCTAssertEqual(hudContent(viewer).badge, "Auto-advance ←")
+        viewer.perform(.redo)
+        XCTAssertEqual(current(viewer), "img03.jpg", "the redo goes on to the photo behind")
+        viewer.perform(.undo)
+        XCTAssertEqual(current(viewer), "img04.jpg")
+        press(viewer, kVK_ANSI_X, "x")
+        XCTAssertEqual(marks(urls[4]), CullMarks(reject: true))
+        XCTAssertEqual(current(viewer), "img03.jpg", "rejected, then on backwards")
+    }
+
+    /// The other set changes that put another photo on screen are no steps either: a move that empties the picks-only
+    /// view while going backwards (it shows the photo before, and still goes backwards), and a removal at either end of
+    /// the set, which shows the other neighbour and keeps the direction.
+    func testASetChangeAroundThePhotoIsNoStep() throws {
+        let viewer = try makeViewer(toml: "[rating]\nauto_advance = true\n")
+        let urls = writeSequence(8)
+        try mark(urls[3], flag: "pick")
+        openAndWait(viewer, [urls[5]])
+        waitForTags(viewer)
+        viewer.perform(.picksOnly)
+        viewer.perform(.previous)
+        XCTAssertEqual(current(viewer), "img03.jpg")
+        viewer.perform(.move("./_out"))
+        XCTAssertFalse(viewer.isPicksOnly, "the last pick left the view")
+        XCTAssertEqual(current(viewer), "img02.jpg")
+        XCTAssertEqual(hudContent(viewer).badge, "Auto-advance ←")
+        press(viewer, kVK_ANSI_X, "x")
+        XCTAssertEqual(current(viewer), "img01.jpg", "rejected, then on backwards")
+        // The last photo, going forwards: the photo before it shows, and the direction stays.
+        viewer.perform(.last)
+        viewer.perform(.previous)
+        viewer.perform(.next)
+        XCTAssertEqual(current(viewer), "img07.jpg")
+        viewer.perform(.move("./_out"))
+        XCTAssertEqual(current(viewer), "img06.jpg")
+        XCTAssertEqual(viewer.pipeline.navigation.direction, 1)
+        XCTAssertEqual(hudContent(viewer).badge, "Auto-advance →")
+        // The first photo, going backwards: the photo after it shows, and the direction stays.
+        viewer.perform(.first)
+        viewer.perform(.next)
+        viewer.perform(.previous)
+        XCTAssertEqual(current(viewer), "img00.jpg")
+        viewer.perform(.move("./_out"))
+        XCTAssertEqual(current(viewer), "img01.jpg")
+        XCTAssertEqual(viewer.pipeline.navigation.direction, -1)
+    }
+
+    /// Home, End and the jumps set the direction of travel the way they move: Home and a jump ahead forwards, End and a
+    /// jump back backwards, also when the move is one photo (Home from the second photo, End from the one before last).
+    func testHomeEndAndTheJumpsGoOnTheWayTheyMove() throws {
+        let viewer = try makeViewer(toml: "[rating]\nauto_advance = true\n")
+        let urls = writeSequence(24)
+        openAndWait(viewer, [urls[1]])
+        viewer.perform(.first)
+        XCTAssertEqual(current(viewer), "img00.jpg")
+        XCTAssertEqual(hudContent(viewer).badge, "Auto-advance →", "after Home")
+        press(viewer, kVK_ANSI_X, "x")
+        XCTAssertEqual(current(viewer), "img01.jpg", "rejected, then on forwards")
+        XCTAssertEqual(marks(urls[0]), CullMarks(reject: true))
+        viewer.perform(.jump(10))
+        XCTAssertEqual(current(viewer), "img11.jpg")
+        XCTAssertEqual(viewer.pipeline.navigation.direction, 1, "after a jump ahead")
+        viewer.perform(.next)
+        viewer.perform(.next)
+        viewer.perform(.previous)
+        XCTAssertEqual(current(viewer), "img12.jpg")
+        viewer.perform(.jump(-10))
+        XCTAssertEqual(current(viewer), "img02.jpg")
+        XCTAssertEqual(hudContent(viewer).badge, "Auto-advance ←", "after a jump back")
+        press(viewer, kVK_ANSI_X, "x")
+        XCTAssertEqual(current(viewer), "img01.jpg", "rejected, then on backwards")
+        viewer.perform(.jump(10))
+        viewer.perform(.jump(10))
+        viewer.perform(.next)
+        XCTAssertEqual(current(viewer), "img22.jpg")
+        viewer.perform(.last)
+        XCTAssertEqual(current(viewer), "img23.jpg")
+        XCTAssertEqual(hudContent(viewer).badge, "Auto-advance ←", "after End")
+        press(viewer, kVK_ANSI_X, "x")
+        XCTAssertEqual(current(viewer), "img22.jpg", "rejected, then on backwards")
+    }
+
     /// Marking and going on (shift+key, plain keys with `[rating] auto_advance`) goes on in the direction of travel; a
     /// key of the user's that runs another action, then `nav.next`, goes to the next image as written.
     func testMarkingThenGoingOnFollowsTheDirectionOfTravel() throws {

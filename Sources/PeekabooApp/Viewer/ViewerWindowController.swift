@@ -963,7 +963,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func beginNavigation() { navigationStart = Trace.now() }
 
-    private func navigate(to index: Int, isRepeat: Bool) {
+    /// `heading`: the way Home, End or a jump moves, which sets the direction of travel (`NavModel.navigate`).
+    private func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil) {
         guard !pipeline.files.isEmpty else { return }
         let target = min(max(index, 0), pipeline.files.count - 1)
         if target != index, target == pipeline.index {
@@ -982,7 +983,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if target != pipeline.index { holdsPosition = false }  // browsing: the folder is left on the photo gone to
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
         let leaving = picksOnly ? pipeline.currentFile : nil
-        pipeline.navigate(to: target, isRepeat: isRepeat)
+        pipeline.navigate(to: target, isRepeat: isRepeat, heading: heading)
         // Moving on from a photo that is not a pick takes it out of the picks-only view.
         if let leaving, leaving != pipeline.currentFile, !picks.contains(leaving) { dropFromPicksView(leaving) }
         let t1 = Trace.now()
@@ -1346,10 +1347,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// `pipeline.setFiles` for a set that differs from the browsing set by `change` alone (one file gone or come in, or
-    /// none): an open image list moves that one row instead of making every row in view again.
+    /// none): an open image list moves that one row instead of making every row in view again. The set changed around
+    /// the user: another photo it puts on screen keeps the direction of travel.
     private func setFiles(_ files: [ImageFile], index: Int, change: ImageListPanel.SetChange) {
         let before = pipeline.filesRevision
-        pipeline.setFiles(files, index: index)
+        pipeline.setFiles(files, index: index, keepingDirection: true)
         if imageListOpen { imageList?.setChanged(change, from: before, to: pipeline.filesRevision) }
     }
 
@@ -1508,9 +1510,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 return true
             }
             // Auto-advance turned on or off for the session (`meta.auto_advance`): a plain rating, label or flag key gains
-            // or loses its step, where `auto_advance` applies (the [keys] table; `[keys.zoomed]` keeps its own keys).
-            if autoAdvance != config.autoAdvance, context == .normal || config.keymap.bindings[.zoomed]?[sequence] == nil {
-                actions = Keymap.autoAdvance(actions, of: sequence, on: autoAdvance)
+            // or loses its step where `auto_advance` gives it (not on `[keys.zoomed]`'s keys, an override file's own
+            // keys or the user's lists that end in `nav.next`).
+            if autoAdvance != config.autoAdvance {
+                actions = config.keymap.autoAdvance(actions, of: sequence, context: context, on: autoAdvance)
             }
             // Marking, then going on, goes on in the direction of travel (#102).
             for action in Action.inDirectionOfTravel(actions, direction: pipeline.navigation.direction) { perform(action) }
@@ -1581,9 +1584,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         switch action {
         case .next: navigate(to: pipeline.index + 1, isRepeat: isRepeat)
         case .previous: navigate(to: pipeline.index - 1, isRepeat: isRepeat)
-        case .first: navigate(to: 0, isRepeat: false)
-        case .last: navigate(to: pipeline.files.count - 1, isRepeat: false)
-        case .jump(let n): navigate(to: pipeline.index + n, isRepeat: isRepeat)
+        // Home and End go on forwards and backwards from where they land, a jump the way it moves (#102).
+        case .first: navigate(to: 0, isRepeat: false, heading: 1)
+        case .last: navigate(to: pipeline.files.count - 1, isRepeat: false, heading: -1)
+        case .jump(let n): navigate(to: pipeline.index + n, isRepeat: isRepeat, heading: n.signum())
         case .zoomFit: zoom(.fit)
         case .zoomFill: zoom(.fill)
         case .zoomActual: zoom(.scale(1), anchor: mouseInView())
@@ -1736,7 +1740,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 picksOnly = false
                 allFiles = []
                 beginNavigation()
-                pipeline.setFiles(all, index: indexAfterRemoving(at: indexInAll ?? 0, count: all.count))
+                pipeline.setFiles(all, index: indexAfterRemoving(at: indexInAll ?? 0, count: all.count),
+                                  keepingDirection: true)
                 presentCurrent()
                 updateHUD()
                 return true
@@ -1787,7 +1792,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             Retired.release(allFiles)
             allFiles = files
             let view = picks.filter(files, keeping: file)
-            pipeline.setFiles(view, index: view.firstIndex(of: file) ?? 0)
+            pipeline.setFiles(view, index: view.firstIndex(of: file) ?? 0, keepingDirection: true)
         } else {
             let index = files.firstIndex(of: file) ?? pipeline.index
             setFiles(files, index: index, change: inserted ? .inserted(index) : .same)
@@ -2473,13 +2478,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 picksOnly = false
                 allFiles = []
                 let place = current.flatMap { before.firstIndex(of: $0) } ?? 0
-                pipeline.setFiles(files, index: index ?? min(place, files.count - 1))
+                pipeline.setFiles(files, index: index ?? min(place, files.count - 1), keepingDirection: true)
                 viewEnded = true
             } else {
-                pipeline.setFiles(view, index: kept.flatMap { view.firstIndex(of: $0) } ?? min(pipeline.index, view.count - 1))
+                let shown = kept.flatMap { view.firstIndex(of: $0) } ?? min(pipeline.index, view.count - 1)
+                pipeline.setFiles(view, index: shown, keepingDirection: true)
             }
         } else {
-            pipeline.setFiles(files, index: index ?? min(pipeline.index, files.count - 1))
+            // The photo on screen may have gone (another app moved it): the one in its place shows, and the direction
+            // of travel stays.
+            pipeline.setFiles(files, index: index ?? min(pipeline.index, files.count - 1), keepingDirection: true)
         }
         if pipeline.currentFile != current { beginNavigation() }
         // The message was about the previous state (an empty folder, a removed file's error); `presentCurrent`
