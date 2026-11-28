@@ -234,10 +234,10 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(keymap.resolve(seq("3"), context: .normal), .actions([.rate(3), .next]))
         XCTAssertEqual(keymap.resolve(seq("shift+3"), context: .normal), .actions([.rate(3), .next]))
         // A culling key moved to another key does not advance; another action on a culling key does.
-        let moved = text.replacingOccurrences(of: "\"meta.rate:3\" = \"3\"", with: "\"meta.rate:3\" = \"t\"")
+        let moved = text.replacingOccurrences(of: "\"meta.rate:3\" = \"3\"", with: "\"meta.rate:3\" = \"a\"")
             .replacingOccurrences(of: "\"meta.label:blue\" = \"9\"", with: "\"meta.label:purple\" = \"9\"")
         let movedKeymap = try AppConfig(toml: moved).keymap
-        XCTAssertEqual(movedKeymap.resolve(seq("t"), context: .normal), .actions([.rate(3)]))
+        XCTAssertEqual(movedKeymap.resolve(seq("a"), context: .normal), .actions([.rate(3)]))
         XCTAssertEqual(movedKeymap.resolve(seq("9"), context: .normal), .actions([.label("purple"), .next]))
         // An older file (the built-in keymap, its entries on top) is read as before: its own entries do not advance.
         let old = try AppConfig(toml: "[rating]\nauto_advance = true\n[keys]\n\"9\" = \"meta.label:purple\"\n").keymap
@@ -275,16 +275,20 @@ final class ConfigFileTests: XCTestCase {
 
     // MARK: Generations
 
-    /// A later version: `y` for `file.copy_name` and `debug.trace` are generation 2.
+    /// A later version: `y` for `file.copy_name` and `debug.trace` are generation 2, on the settings and keymap of
+    /// generation 1 (this version's own generation 2, the image list's `t`, has a test of its own).
     private var later: ConfigSchema {
-        let settings = ConfigFile.settings.map { setting in
+        let settings = ConfigFile.settings.filter { $0.generation == 1 }.map { setting in
             setting.path == ["debug", "trace"] ? ConfigFile.Setting(setting.table, setting.key, setting.comment, generation: 2, setting.value) : setting
+        }
+        let groups = Keymap.defaultGroups.map { group in
+            Keymap.DefaultGroup(title: group.title, bindings: group.bindings.filter { $0.generation == 1 })
         }
         let added = Keymap.DefaultGroup(title: "Added", bindings: [
             Keymap.DefaultBinding(.normal, [.copyName], ["y"]).since(2),
             Keymap.DefaultBinding(.zoomed, [.panCenter], ["shift+m"]).since(2),
         ])
-        return ConfigSchema(settings: settings, keyGroups: Keymap.defaultGroups + [added])
+        return ConfigSchema(settings: settings, keyGroups: groups + [added])
     }
 
     /// The file of generation 1 that the later version would have written then.
@@ -299,7 +303,7 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.config.keymap.resolve(seq("y"), context: .normal), .actions([.copyName]), "before the file is upgraded")
         XCTAssertEqual(reading.config.keymap.resolve(seq("shift+m"), context: .zoomed), .actions([.panCenter]))
         XCTAssertEqual(reading.added.map(\.keys), [["y"], ["shift+m"]])
-        // Read by this version (generation 1), the same file has no such keys.
+        // Read by this version, which has no such keys, the same file leaves them unbound.
         XCTAssertEqual(try AppConfig.read(toml: generationOne).config.keymap.resolve(seq("y"), context: .normal), .unbound)
         // A key the file uses keeps the file's binding: bound, unbound with "none", or a prefix of a sequence.
         for (line, spec) in [("\"y\" = \"file.trash\"", "y"), ("\"y\" = \"none\"", "y"), ("\"y y\" = \"file.trash\"", "y y")] {
@@ -380,6 +384,39 @@ final class ConfigFileTests: XCTestCase {
         let (upgraded, _) = try XCTUnwrap(ConfigStore.upgraded(deleted, schema: later))
         XCTAssertFalse(upgraded.contains("\"view.hud\""))
         XCTAssertEqual(try AppConfig.read(toml: upgraded, schema: later).config.keymap.resolve(seq("i"), context: .normal), .unbound)
+    }
+
+    /// This version's generation 2: the image list's `t` (`view.image_list`, #93). A full file of generation 1, as the
+    /// version before wrote it, has `t` at once, and in the file once the upgrade appends it to `[keys]` (nothing else
+    /// changes in effect); a file whose own lines use `t` keeps them, and so does one whose vim layer is on.
+    func testAFileOfGenerationOneGetsTheImageListKey() throws {
+        XCTAssertEqual(ConfigFile.generation, 2)
+        let generationOne = ConfigFile.text(.current, generation: 1)
+        XCTAssertFalse(generationOne.contains("view.image_list"))
+        XCTAssertTrue(generationOne.contains(ConfigFile.commented("generation = 1", "the default keys and settings of later versions this file has")))
+        for vim in [false, true] {
+            let text = vim ? generationOne.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : generationOne
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.generation, 1)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("t"), context: .normal), .actions([.imageList]), "vim \(vim)")
+            XCTAssertEqual(reading.added.map(\.keys), [["t"]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: 1, to: 2))
+            XCTAssertTrue(upgraded.contains("\"app.open\" = \"cmd+o\"\n\"view.image_list\" = \"t\"\n"), upgraded)
+            XCTAssertTrue(upgraded.contains(ConfigFile.commented("generation = 2", "the default keys and settings of later versions this file has")))
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(reading.config.keymap, Keymap.written(vim: vim, autoAdvance: false))
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // A file whose own line binds t (or unbinds it) keeps it: nothing is appended, and the file is only raised.
+        for line in ["\"t\" = \"file.trash\"", "\"t\" = \"none\"", "\"t t\" = \"file.trash\""] {
+            let mine = generationOne.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(line)\n\n[keys.zoomed]")
+            let reading = try AppConfig.read(toml: mine)
+            XCTAssertEqual(reading.added.map(\.keys), [], line)
+            XCTAssertNotEqual(reading.config.keymap.resolve(seq("t"), context: .normal), .actions([.imageList]), line)
+            let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine), line)
+            XCTAssertFalse(kept.contains("view.image_list"), line)
+        }
     }
 
     // MARK: Upgrading the files of earlier versions

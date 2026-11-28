@@ -76,8 +76,8 @@ public enum ConfigFile {
 
     /// The generation a file written now records: the newest of the settings' and default bindings'. A literal, so that
     /// reading a file of this generation (at launch) never builds the tables; `ConfigFileTests` checks it. Raise it
-    /// with the generation of a new setting or default binding.
-    public static let generation = 1
+    /// with the generation of a new setting or default binding. 2: the image list's `t` (`view.image_list`, #93).
+    public static let generation = 2
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
