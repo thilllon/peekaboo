@@ -847,34 +847,71 @@ public final class FileOperations {
 
     /// Whether the item at `url` carries the tag "Pick" (`meta.flag:pick`).
     public static func isPicked(_ url: URL) -> Bool {
-        tagEntries(atPath: url.path)?.contains { $0 == pickTag || $0.hasPrefix(pickTag + "\n") } ?? false
+        tagEntries(atPath: url.path).map { marks(ofTags: $0, star: "★").pick } ?? false
     }
 
-    /// The files of `files` that carry the tag "Pick": one attribute read per file, four files at a time (more lanes
-    /// only contend in the file system). Thread-safe; slow on a large folder (≈ 10 µs per file), so never call it on
-    /// the main thread.
-    public static func picked(_ files: [ImageFile]) -> Set<URL> {
+    /// What the cull counter reads in tag names (`"name"`, or an attribute entry `"name\n<colour>"`): the tags "Pick"
+    /// and "Reject", and a rating of 1–5 stars spelled with `star` (or ★, the default star). The attribute's entries
+    /// decode to bridged strings, on which the first UTF-16 unit, equality and prefix tests are cheap and splitting at
+    /// the newline is not.
+    public static func marks(ofTags tags: [String], star: Character) -> CullMarks {
+        var marks = CullMarks()
+        for entry in tags {
+            switch entry.utf16.first {
+            case 0x50 where entry == pickTag || entry.hasPrefix(pickEntryPrefix):  // P
+                marks.pick = true
+            case 0x52 where entry == rejectTag || entry.hasPrefix(rejectEntryPrefix):  // R
+                marks.reject = true
+            default:
+                if marks.rating == 0 { marks.rating = rating(ofTag: entry, star: star) }
+            }
+        }
+        return marks
+    }
+
+    private static let pickEntryPrefix = pickTag + "\n"
+    private static let rejectEntryPrefix = rejectTag + "\n"
+
+    /// The stars of a rating tag (`"★★★"`, or the entry `"★★★\n0"`): 1–5 copies of `star`, or of ★; 0 for any other.
+    static func rating(ofTag entry: String, star: Character) -> Int {
+        // One UTF-16 unit rules out the other tags (words, mostly): cheap on a bridged string, where `first` is not.
+        guard let unit = entry.utf16.first, unit == star.utf16.first || unit == 0x2605,
+              let first = entry.first, first == star || first == "★" else { return 0 }
+        var count = 0
+        for character in entry {
+            if character == "\n" { break }
+            guard character == first, count < 5 else { return 0 }
+            count += 1
+        }
+        return count
+    }
+
+    /// The marks of each of `files` (`marks(ofTags:star:)`): one attribute read per file, four files at a time (more
+    /// lanes only contend in the file system). Thread-safe; slow on a large folder (≈ 10 µs per file), so never call it
+    /// on the main thread.
+    public static func marks(of files: [ImageFile], star: Character) -> [CullMarks] {
         guard !files.isEmpty else { return [] }
-        let flags = UnsafeMutableBufferPointer<Bool>.allocate(capacity: files.count)
-        flags.initialize(repeating: false)
-        defer { flags.deallocate() }
+        let marks = UnsafeMutableBufferPointer<CullMarks>.allocate(capacity: files.count)
+        marks.initialize(repeating: CullMarks())
+        defer { marks.deallocate() }
         let lanes = min(4, files.count)
         DispatchQueue.concurrentPerform(iterations: lanes) { lane in
-            for i in files.count * lane / lanes ..< files.count * (lane + 1) / lanes { flags[i] = isPicked(files[i].url) }
+            for i in files.count * lane / lanes ..< files.count * (lane + 1) / lanes {
+                if let tags = tagEntries(atPath: files[i].url.path) { marks[i] = self.marks(ofTags: tags, star: star) }
+            }
         }
-        var result = Set<URL>()
-        for i in files.indices where flags[i] { result.insert(files[i].url) }
-        return result
+        return Array(marks)
     }
 
-    /// The picks of `listing`. A file of the folder's previous read (`previous`, as listed then; `known`: the picks
-    /// among those files now) keeps what is known of it while its size, modification time and inode are the same
-    /// (writing a tag changes none of them). The others are read (`picked(_:)`): new files, files another app rewrote
-    /// (an editor's save can drop the tags) and the `unknown` ones (a file moved out of the folder may come back), so a
-    /// new listing of the folder reads only what changed. Thread-safe; call it off the main thread.
-    public static func readPicks(of listing: [ImageFile], previous: [ImageFile] = [], known: Set<URL> = [],
-                                 unknown: Set<URL> = []) -> PicksRead {
-        var picks = Set<URL>()
+    /// The picks of `listing`, with its rejects and ratings (`star`: `[rating] star`) for the cull counter. A file of the
+    /// folder's previous read (`previous`, as listed then; `known`: what is known of those files now) keeps what is known
+    /// of it while its size, modification time and inode are the same (writing a tag changes none of them). The others
+    /// are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can drop the tags) and the
+    /// `unknown` ones (a file moved out of the folder may come back), so a new listing of the folder reads only what
+    /// changed. Thread-safe; call it off the main thread.
+    public static func readPicks(of listing: [ImageFile], previous: [ImageFile] = [], known: PickSet = PickSet(),
+                                 unknown: Set<URL> = [], star: String = "★") -> PicksRead {
+        var found: [(url: URL, marks: CullMarks)] = []
         var unread: [ImageFile] = []
         if previous.isEmpty {
             unread = listing
@@ -884,14 +921,17 @@ public final class FileOperations {
             for file in listing {
                 if let old = before[file.url], old.byteSize == file.byteSize, old.modified == file.modified,
                    old.fileID == file.fileID, !unknown.contains(file.url) {
-                    if known.contains(file.url) { picks.insert(file.url) }
+                    let marks = known.marks(of: file.url)
+                    if !marks.isEmpty { found.append((file.url, marks)) }
                 } else {
                     unread.append(file)
                 }
             }
         }
-        picks.formUnion(picked(unread))
-        return PicksRead(picks: picks, listing: listing, read: unread.count)
+        for (file, marks) in zip(unread, Self.marks(of: unread, star: star.first ?? "★")) where !marks.isEmpty {
+            found.append((file.url, marks))
+        }
+        return PicksRead(marks: PickSet(read: found), listing: listing, read: unread.count)
     }
 
     /// Write the tag attribute the way Finder does (so colour tags show their colour), then the label number.

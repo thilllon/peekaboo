@@ -95,8 +95,8 @@ private struct ConfigReader {
     init(schema: ConfigSchema?) { self.schema = schema }
 
     private static let tables: Set<[String]> = [
-        ["view"], ["fullscreen"], ["hud"], ["cache"], ["rating"], ["keymap"], ["decode"], ["debug"], ["slots"], ["apps"],
-        ["updates"], ["keys"], ["keys", "normal"], ["keys", "zoomed"],
+        ["view"], ["fullscreen"], ["hud"], ["cache"], ["rating"], ["cull"], ["keymap"], ["decode"], ["debug"], ["slots"],
+        ["apps"], ["updates"], ["keys"], ["keys", "normal"], ["keys", "zoomed"],
     ]
 
     mutating func fail(_ entry: TOMLEntry, _ message: String) {
@@ -164,6 +164,8 @@ private struct ConfigReader {
                     fail(entry, "rating.star must be a single character, e.g. \"★\"")
                 }
             case "rating.auto_advance": if let v = bool(entry) { config.autoAdvance = v }
+            case "cull.target": if let v = integer(entry, 0...100_000) { config.cullTarget = v }
+            case "cull.min_rating": if let v = integer(entry, 0...5) { config.cullMinRating = v }
             case "keymap.defaults": if let v = bool(entry) { config.keymapDefaults = v }
             case "keymap.vim": if let v = bool(entry) { config.vimKeys = v }
             case "keymap.generation": if let v = integer(entry, 1...1_000_000) { generation = v }

@@ -258,7 +258,7 @@ final class ConfigEditorTests: XCTestCase {
         let advancing = full("auto_advance = false ", "auto_advance = true  ")
         let advanced = try edit(advancing) { editor in
             try editor.unbind(seq("3"), context: .normal)
-            try editor.bind(seq("a"), to: [.rate(3), .next], context: .normal)
+            try editor.bind(seq("s"), to: [.rate(3), .next], context: .normal)
             try editor.reset([.rate(3), .next], context: .normal)
         }
         XCTAssertEqual(advanced, advancing.replacingOccurrences(of: "\"meta.rate:3\" = \"3\"\n", with: "")

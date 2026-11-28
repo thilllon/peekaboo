@@ -171,7 +171,13 @@ final class FilesPane: SettingsForm, SettingsPane {
         row("Star character:", text("rating", "star", default: "★", width: 40) { $0.count == 1 })
         note("3 stars is the Finder tag ★★★ (searchable in Spotlight: tag:★★★).")
         row("", checkbox("Plain rating keys also go to the next image", "rating", "auto_advance", default: false))
-        note("0–9, p, x and u rate, label or flag; with ⇧ they always advance.")
+        note("0–9, p, x and u rate, label or flag; with ⇧ they always advance, in the direction you browse. a turns this on and off while viewing.")
+
+        section("Culling")
+        row("Target:", number("cull", "target", default: 0, range: 0...100_000, step: 1, integer: true,
+                              unit: "picks (the info overlay shows Picks 37/40; 0: none)"))
+        row("Count rated:", number("cull", "min_rating", default: 3, range: 0...5, step: 1, integer: true,
+                                   unit: "stars or more (★3+ 112; 0: no count)"))
         return makeView()
     }
 

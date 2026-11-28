@@ -77,6 +77,8 @@ final class ConfigFileTests: XCTestCase {
         changed.ratingStorage = .none
         changed.starCharacter = "*"
         changed.autoAdvance = true
+        changed.cullTarget = 40
+        changed.cullMinRating = 4
         changed.decodeHDR = true
         changed.fastPath = false
         changed.trace = true
@@ -235,10 +237,10 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(keymap.resolve(seq("3"), context: .normal), .actions([.rate(3), .next]))
         XCTAssertEqual(keymap.resolve(seq("shift+3"), context: .normal), .actions([.rate(3), .next]))
         // A culling key moved to another key does not advance; another action on a culling key does.
-        let moved = text.replacingOccurrences(of: "\"meta.rate:3\" = \"3\"", with: "\"meta.rate:3\" = \"a\"")
+        let moved = text.replacingOccurrences(of: "\"meta.rate:3\" = \"3\"", with: "\"meta.rate:3\" = \"s\"")
             .replacingOccurrences(of: "\"meta.label:blue\" = \"9\"", with: "\"meta.label:purple\" = \"9\"")
         let movedKeymap = try AppConfig(toml: moved).keymap
-        XCTAssertEqual(movedKeymap.resolve(seq("a"), context: .normal), .actions([.rate(3)]))
+        XCTAssertEqual(movedKeymap.resolve(seq("s"), context: .normal), .actions([.rate(3)]))
         XCTAssertEqual(movedKeymap.resolve(seq("9"), context: .normal), .actions([.label("purple"), .next]))
         // An older file (the built-in keymap, its entries on top) is read as before: its own entries do not advance.
         let old = try AppConfig(toml: "[rating]\nauto_advance = true\n[keys]\n\"9\" = \"meta.label:purple\"\n").keymap
@@ -340,9 +342,11 @@ final class ConfigFileTests: XCTestCase {
         for line in upgraded.components(separatedBy: "\n") { if let index = lines.firstIndex(of: line) { lines.remove(at: index) } }
         XCTAssertEqual(lines, [ConfigFile.commented("generation = 1", "the default keys and settings of later versions this file has")])
 
-        // A key the user took meanwhile is not taken, and a setting the user set is kept.
+        // A key the user took meanwhile is not taken, and a setting the user set is kept (the file of generation 1 has no
+        // [debug] table: the user added it).
+        XCTAssertFalse(generationOne.contains("[debug]"))
         let mine = generationOne.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"y\" = \"file.trash\"\n\n[keys.zoomed]")
-            .replacingOccurrences(of: "[debug]\n", with: "[debug]\ntrace = true\n")
+            + "\n[debug]\ntrace = true\n"
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine, schema: later))
         let keptConfig = try AppConfig.read(toml: kept, schema: later).config
         XCTAssertEqual(keptConfig.keymap.resolve(seq("y"), context: .normal), .actions([.trash]))
@@ -399,9 +403,10 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(try AppConfig.read(toml: upgraded, schema: later).config.keymap.resolve(seq("i"), context: .normal), .unbound)
     }
 
-    /// This version's generation 2: the image list's `t` (`view.image_list`, #93). A full file of generation 1, as the
-    /// version before wrote it, has `t` at once, and in the file once the upgrade appends it to `[keys]` (nothing else
-    /// changes in effect); a file whose own lines use `t` keeps them, and so does one whose vim layer is on.
+    /// Generation 2: the image list's `t` (`view.image_list`, #93). A full file of generation 1, as the version before
+    /// wrote it, has `t` at once, and in the file once the upgrade appends it to `[keys]` (nothing else changes in
+    /// effect); a file whose own lines use `t` keeps them, and so does one whose vim layer is on. The upgrade brings the
+    /// later generations too (`testAFileOfTheGenerationBeforeGetsTheCullCounterAndTheAutoAdvanceKey`).
     func testAFileOfGenerationOneGetsTheImageListKey() throws {
         XCTAssertGreaterThanOrEqual(ConfigFile.generation, 2)
         let generationOne = ConfigFile.text(.current, generation: 1)
@@ -412,7 +417,7 @@ final class ConfigFileTests: XCTestCase {
             let reading = try AppConfig.read(toml: text)
             XCTAssertEqual(reading.generation, 1)
             XCTAssertEqual(reading.config.keymap.resolve(seq("t"), context: .normal), .actions([.imageList]), "vim \(vim)")
-            XCTAssertEqual(reading.added.map(\.keys), [["t"]])
+            XCTAssertEqual(reading.added.filter { $0.generation == 2 }.map(\.keys), [["t"]])
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: 1, to: ConfigFile.generation))
             XCTAssertTrue(upgraded.contains("\"app.open\" = \"cmd+o\"\n\"view.image_list\" = \"t\"\n"), upgraded)
@@ -431,7 +436,7 @@ final class ConfigFileTests: XCTestCase {
                 let label = "\(line), defaults = \(defaults)"
                 let mine = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(line)\n\n[keys.zoomed]")
                 let reading = try AppConfig.read(toml: mine)
-                XCTAssertEqual(reading.added.map(\.keys), [], label)
+                XCTAssertEqual(reading.added.filter { $0.generation == 2 }.map(\.keys), [], label)
                 XCTAssertNotEqual(reading.config.keymap.resolve(seq("t"), context: .normal), .actions([.imageList]), label)
                 let (kept, upgrade) = try XCTUnwrap(ConfigStore.upgraded(mine), label)
                 XCTAssertEqual(upgrade, .appended(from: 1, to: ConfigFile.generation), label)
@@ -483,6 +488,58 @@ final class ConfigFileTests: XCTestCase {
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
         XCTAssertFalse(kept.contains(line), kept)
         XCTAssertFalse(try AppConfig.read(toml: kept).config.resume)
+    }
+
+    /// The generation of the cull counter's `[cull]` (#99) and auto-advance's `a` (`meta.auto_advance`, #101): 3, or the
+    /// number it got when another change took 3 first (the test reads it from the settings, and the generations after it
+    /// from the code). A full file of the generation before, as the version before wrote it, loads with `a` and the
+    /// counter's defaults at once, and gets them once: `[cull]` as a new table at the end of the file, `a` at the end of
+    /// `[keys]`; nothing changes in effect. A file whose own line uses `a` keeps it (also with the built-in keymap under
+    /// it), and a value of `[cull]` the file already sets is kept.
+    func testAFileOfTheGenerationBeforeGetsTheCullCounterAndTheAutoAdvanceKey() throws {
+        let cull = ConfigFile.settings.filter { $0.table == "cull" }
+        XCTAssertEqual(cull.map(\.key), ["target", "min_rating"])
+        let generation = try XCTUnwrap(cull.first?.generation)
+        XCTAssertEqual(cull.map(\.generation), [generation, generation])
+        XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.autoAdvance] }.map(\.generation), [generation])
+        XCTAssertGreaterThanOrEqual(ConfigFile.generation, generation)
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("[cull]"))
+        XCTAssertFalse(before.contains("meta.auto_advance"))
+        let table = "\n[cull]\n" + cull.map { ConfigFile.commented("\($0.key) = \($0.value(.default).tomlText)", $0.comment) }
+            .joined(separator: "\n") + "\n"
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("a"), context: .normal), .actions([.autoAdvance]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["a"]])
+            XCTAssertEqual(reading.config.cullTarget, 0)
+            XCTAssertEqual(reading.config.cullMinRating, 3)
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(upgraded.contains("\"app.open\" = \"cmd+o\"\n\"meta.auto_advance\" = \"a\"\n"), upgraded)
+            XCTAssertTrue(upgraded.contains(table), upgraded)
+            XCTAssertGreaterThan(upgraded.range(of: table)!.lowerBound, upgraded.range(of: "\n[keys.zoomed]")!.lowerBound,
+                                 "a table the file lacks goes at its end")
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // The file's own a, and a target it sets already: kept, before the upgrade and after it.
+        for defaults in [false, true] {
+            var editor = ConfigEditor(text: before)
+            try editor.set("defaults", in: "keymap", to: .bool(defaults))
+            try editor.set("target", in: "cull", to: .integer(40))
+            let mine = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"a\" = \"file.trash\"\n\n[keys.zoomed]")
+            let reading = try AppConfig.read(toml: mine)
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [], "defaults = \(defaults)")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("a"), context: .normal), .actions([.trash]))
+            XCTAssertEqual(reading.config.cullTarget, 40)
+            let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
+            XCTAssertFalse(kept.contains("meta.auto_advance"))
+            XCTAssertTrue(kept.contains("target = 40"), kept)
+            XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
+        }
     }
 
     // MARK: Upgrading the files of earlier versions

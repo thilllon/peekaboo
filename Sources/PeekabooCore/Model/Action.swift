@@ -37,6 +37,9 @@ public enum Action: Hashable, Sendable {
     case rate(Int)
     case label(String)
     case flag(String)
+    /// Turn `[rating] auto_advance` on or off for the session: a plain rating, label or flag key also goes on to the
+    /// next image (in the direction of travel). The config file is not written.
+    case autoAdvance
     // app (`config` opens the Settings window, `configFile` the file in an editor)
     case undo, redo, config, configFile, reloadConfig, escape, close, quit, open, makeDefault
     /// Shell template with `{path} {dir} {name} {stem} {ext} {index} {count}` placeholders; each becomes a quoted
@@ -59,7 +62,7 @@ public enum Action: Hashable, Sendable {
         "view.rotate_cw": .rotateClockwise, "view.rotate_ccw": .rotateCounterClockwise,
         "view.flip_h": .flipHorizontal, "view.flip_v": .flipVertical,
         "view.play_pause": .playPause, "view.frame_next": .frameNext, "view.frame_prev": .framePrevious,
-        "view.picks_only": .picksOnly, "view.image_list": .imageList,
+        "view.picks_only": .picksOnly, "view.image_list": .imageList, "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
         "app.undo": .undo, "app.redo": .redo, "app.config": .config, "app.config_file": .configFile,
@@ -148,6 +151,24 @@ public enum Action: Hashable, Sendable {
     public var namespace: String {
         let id = self.id
         return String(id.prefix { $0 != "." && $0 != ":" })
+    }
+
+    /// A rating, a label or a flag: what marking a photo while culling writes.
+    public var marks: Bool {
+        switch self {
+        case .rate, .label, .flag: return true
+        default: return false
+        }
+    }
+
+    /// `actions` (one key's list) going on in the direction of travel: a list of marks, then steps to the next image
+    /// (`shift+x` rejects, then runs `nav.next`; so do the plain keys with `[rating] auto_advance`), steps back instead
+    /// while the user browses backwards (`direction` < 0, `NavModel.direction`). Any other list is left as it is.
+    public static func inDirectionOfTravel(_ actions: [Action], direction: Int) -> [Action] {
+        guard direction < 0, let last = actions.last, last == .next, actions[0].marks,
+              let firstStep = actions.firstIndex(of: .next), actions[..<firstStep].allSatisfy(\.marks),
+              actions[firstStep...].allSatisfy({ $0 == .next }) else { return actions }
+        return actions.map { $0 == .next ? .previous : $0 }
     }
 }
 

@@ -5,10 +5,14 @@ import QuartzCore
 
 /// What the info overlay shows for the current image.
 struct HUDContent: Equatable {
-    /// `name · index/count · Picks N · dims · zoom % · rating/label` (`name · Picks index/count · …` in the picks-only view)
+    /// `name · index/count · ★3+ N · ✗ N · Picks N/T · dims · zoom % · rating/label` (`name · Picks index/count · …` in
+    /// the picks-only view)
     var line = ""
     /// Full-mode rows (label, value).
     var details: [Row] = []
+    /// A state that holds until it is turned off, at the other end of the line's row (`Auto-advance →`); nil: none. It
+    /// shows with the line, which keeps clear of it, and is measured again only when its text changes.
+    var badge: String?
     struct Row: Equatable { var label: String; var value: String }
 }
 
@@ -69,11 +73,12 @@ private final class TextBox {
     }
 }
 
-/// HUD, toasts, progress line, centred message and help overlay: Core Animation layers above
+/// HUD, badge, toasts, progress line, centred message and help overlay: Core Animation layers above
 /// the Metal layer, updated only when their content changes, always with actions disabled.
 final class HUD {
     private let root = CALayer()
     private let info = TextBox()
+    private let badge = TextBox()
     private let details = TextBox()
     private let toast = TextBox(cornerRadius: 8, alpha: 0.7)
     private let message = TextBox(cornerRadius: 10, alpha: 0.0)
@@ -90,6 +95,8 @@ final class HUD {
     /// Rows the details box was last laid out with: re-measuring multi-line text is the HUD's costliest step, and
     /// a zoom gesture changes only the info line (its zoom %), at every event.
     private var laidOutDetails: [HUDContent.Row]?
+    /// The text the badge box was last set to.
+    private var laidOutBadge: String?
     private var toastGeneration = 0
     private var messageText: String?
     private var helpSections: [(title: String, lines: [(keys: String, title: String)])]?
@@ -100,6 +107,7 @@ final class HUD {
     var isHelpVisible: Bool { helpSections != nil }
 
     private static let lineFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    private static let badgeColor = NSColor(calibratedRed: 1, green: 0.84, blue: 0.45, alpha: 1)
     private static let detailFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
     private static let detailLabelFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
     private static let toastFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
@@ -109,7 +117,7 @@ final class HUD {
         root.actions = noActions
         root.isGeometryFlipped = false
         parent.addSublayer(root)
-        for layer in [details.box, info.box, toast.box, message.box, help, progress] { root.addSublayer(layer) }
+        for layer in [details.box, info.box, badge.box, toast.box, message.box, help, progress] { root.addSublayer(layer) }
         help.backgroundColor = CGColor(gray: 0, alpha: 0.78)
         help.cornerRadius = 12
         help.actions = noActions
@@ -134,7 +142,7 @@ final class HUD {
         transaction {
             root.frame = CGRect(origin: .zero, size: size)
             if scaleChanged {
-                for box in [info, details, toast, message] { box.setScale(scale) }
+                for box in [info, badge, details, toast, message] { box.setScale(scale) }
                 for column in helpColumns { column.contentsScale = scale }
             }
             progress.frame = CGRect(x: 0, y: size.height - 2, width: size.width, height: 2)
@@ -154,6 +162,9 @@ final class HUD {
         info.box.frame.origin = CGPoint(x: margin, y: size.height - margin - infoSize.height)
         let detailSize = details.box.bounds.size
         details.box.frame.origin = CGPoint(x: margin, y: info.box.frame.minY - 6 - detailSize.height)
+        // The badge at the other end of the info line's row.
+        let badgeSize = badge.box.bounds.size
+        badge.box.frame.origin = CGPoint(x: size.width - margin - badgeSize.width, y: size.height - margin - badgeSize.height)
     }
 
     private func layoutMessage() {
@@ -171,20 +182,33 @@ final class HUD {
     func setContent(_ new: HUDContent) {
         guard new != content else { return }
         content = new
-        Trace.log("hud: \(new.line)\(new.details.isEmpty ? "" : " | " + new.details.map { "\($0.label)=\($0.value)" }.joined(separator: "; "))")
+        Trace.log("hud: \(new.line)\(new.badge.map { " | badge \($0)" } ?? "")\(new.details.isEmpty ? "" : " | " + new.details.map { "\($0.label)=\($0.value)" }.joined(separator: "; "))")
         refreshInfo()
     }
 
-    /// `relayout`: the size or scale changed, so the details are measured again even if their rows did not change.
+    /// `relayout`: the size or scale changed, so the details and the badge are measured again even if they did not
+    /// change.
     private func refreshInfo(relayout: Bool = false) {
-        if relayout { laidOutDetails = nil }
+        if relayout {
+            laidOutDetails = nil
+            laidOutBadge = nil
+        }
         transaction {
             let showLine = !hidesAll && mode != .off && !content.line.isEmpty
             info.box.isHidden = !showLine
+            // The badge shows with the line, which keeps clear of it.
+            let showBadge = showLine && content.badge != nil
+            if showBadge, let text = content.badge, text != laidOutBadge {
+                laidOutBadge = text
+                badge.set(NSAttributedString(string: text, attributes: [.font: Self.lineFont, .foregroundColor: Self.badgeColor]),
+                          maxWidth: size.width - 24)
+            }
+            if badge.box.isHidden == showBadge { badge.box.isHidden = !showBadge }
+            let badgeRoom = showBadge ? badge.box.bounds.width + 8 : 0
             if showLine {
                 info.set(NSAttributedString(string: content.line, attributes: [
                     .font: Self.lineFont, .foregroundColor: NSColor.white,
-                ]), maxWidth: size.width - 24)
+                ]), maxWidth: size.width - 24 - badgeRoom)
             }
             let showDetails = showLine && mode == .full && !content.details.isEmpty
             details.box.isHidden = !showDetails

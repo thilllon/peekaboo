@@ -41,6 +41,10 @@ public struct AppConfig: Sendable, Equatable {
     public var keymapDefaults = true
     public var vimKeys = false
     public var autoAdvance = false
+    /// `cull.target`: the number of picks to cull down to, shown against the pick count (`Picks 37/40`); 0: none.
+    public var cullTarget = 0
+    /// `cull.min_rating`: the HUD counts the photos rated this many stars or more (`★3+ 112`); 0: no such count.
+    public var cullMinRating = 3
     /// `decode.hdr`: decode gain-map photos and PQ / HLG images to HDR (10–15× the SDR cost). `PEEKABOO_HDR=1` turns it
     /// on whatever this says.
     public var decodeHDR = false

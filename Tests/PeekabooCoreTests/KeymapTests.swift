@@ -99,7 +99,7 @@ final class KeymapTests: XCTestCase {
         "ctrl+x o" = "exec:open -a ImageOptim {path}"
         [keys.zoomed]
         "left" = "none"
-        "a" = "pan.center"
+        "s" = "pan.center"
         """).keymap
         XCTAssertEqual(resolve(map, "space"), .actions([.zoomToggle]))
         XCTAssertEqual(resolve(map, "tab"), .unbound)
@@ -109,8 +109,8 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(resolve(map, "ctrl+x o"), .actions([.exec("open -a ImageOptim {path}")]))
         // "none" in [keys.zoomed] removes the zoomed binding, so the key falls back to [keys].
         XCTAssertEqual(resolve(map, "left", .zoomed), .actions([.previous]))
-        XCTAssertEqual(resolve(map, "a", .zoomed), .actions([.panCenter]))
-        XCTAssertEqual(resolve(map, "a"), .unbound)
+        XCTAssertEqual(resolve(map, "s", .zoomed), .actions([.panCenter]))
+        XCTAssertEqual(resolve(map, "s"), .unbound)
         // Untouched defaults remain.
         XCTAssertEqual(resolve(map, "right"), .actions([.next]))
         XCTAssertEqual(map.sequences(for: .zoomToggle).map { KeyChord.spec(of: $0) }, ["space", "z"])
@@ -178,6 +178,58 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(full.components(separatedBy: "\"t\"").count, 2, "the full file names t once")
         XCTAssertTrue(full.contains("\n\"view.image_list\" = \"t\"\n"))
         XCTAssertEqual(try config(full).keymap.resolve(t, context: .normal), .actions([.imageList]))
+    }
+
+    /// `a` (auto-advance on and off, #101) is bound once, in the default layer: no other layer or context uses it, alone
+    /// or to start a sequence, and the keymaps of the generations before it leave it free, so a full file of those gets
+    /// it (docs/CONFIG.md › Later versions). The full file lists it once.
+    func testTheAutoAdvanceKeyIsFreeInEveryLayer() throws {
+        let a = seq("a")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.autoAdvance] })
+        XCTAssertEqual(binding.keys, ["a"])
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+            let layer = "vim \(vim), auto-advance \(autoAdvance)"
+            XCTAssertEqual(map.resolve(a, context: .normal), .actions([.autoAdvance]), layer)
+            XCTAssertEqual(map.resolve(a, context: .zoomed), .actions([.autoAdvance]), layer)
+            let others = map.bindings.values.flatMap { $0 }
+                .filter { $0.value != [.autoAdvance] && $0.key.contains { $0.key == "a" } }
+            XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(a), layer)
+            XCTAssertEqual(Keymap.written(vim: vim, autoAdvance: autoAdvance).resolve(a, context: .normal),
+                           .actions([.autoAdvance]), layer)
+        }
+        XCTAssertEqual(ConfigFile.defaultText.components(separatedBy: "\"a\"").count, 2, "the full file names a once")
+        XCTAssertTrue(ConfigFile.defaultText.contains("\n\"meta.auto_advance\" = \"a\"\n"))
+    }
+
+    /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
+    /// every other key (shift+key, a moved culling action, navigation) runs what the keymap says.
+    func testTheSessionAutoAdvanceChangesOnlyThePlainCullingKeys() throws {
+        let off = Keymap.default, on = Keymap.build(defaults: true, vim: false, autoAdvance: true)
+        func run(_ map: Keymap, _ spec: String, _ enabled: Bool) -> [Action] {
+            guard case .actions(let actions) = map.resolve(seq(spec), context: .normal) else { return [] }
+            return Keymap.autoAdvance(actions, of: seq(spec), on: enabled)
+        }
+        for spec in ["0", "3", "6", "9", "p", "x", "u"] {
+            let mark = try XCTUnwrap(off.bindings[.normal]?[seq(spec)]?.first)
+            XCTAssertEqual(run(off, spec, true), [mark, .next], spec)
+            XCTAssertEqual(run(on, spec, false), [mark], spec)
+            XCTAssertEqual(run(off, spec, false), [mark], spec)
+            XCTAssertEqual(run(on, spec, true), [mark, .next], spec)
+        }
+        for map in [off, on] {
+            for enabled in [false, true] {
+                XCTAssertEqual(run(map, "shift+x", enabled), [.flag("reject"), .next])
+                XCTAssertEqual(run(map, "right", enabled), [.next])
+                XCTAssertEqual(run(map, "a", enabled), [.autoAdvance])
+            }
+        }
+        // A culling action on another key, or another action on a culling key, is not a culling key.
+        XCTAssertEqual(Keymap.autoAdvance([.rate(3)], of: seq("s"), on: true), [.rate(3)])
+        XCTAssertEqual(Keymap.autoAdvance([.zoomFit], of: seq("3"), on: true), [.zoomFit])
+        XCTAssertEqual(Keymap.autoAdvance([.rate(3), .zoomFit], of: seq("3"), on: false), [.rate(3), .zoomFit])
     }
 
     func testDefaultsOffStartsEmpty() throws {

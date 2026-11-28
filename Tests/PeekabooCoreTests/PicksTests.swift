@@ -33,6 +33,20 @@ final class PicksTests: XCTestCase {
 
     private func file(_ url: URL) -> ImageFile { FileOperations.imageFile(at: url) }
 
+    private let pick = CullMarks(pick: true)
+
+    /// The picks among `files`, as the folder-wide read finds them.
+    private func picked(_ files: [ImageFile]) -> Set<URL> {
+        Set(zip(files, FileOperations.marks(of: files, star: "★")).filter { $0.1.pick }.map { $0.0.url })
+    }
+
+    /// A read that found `picked` and nothing else.
+    private func found(_ picked: [URL], listing: [ImageFile] = [], read: Int = 0) -> PicksRead {
+        var marks = PickSet()
+        for url in picked { marks.set(url, marks: pick) }
+        return PicksRead(marks: marks, listing: listing, read: read)
+    }
+
     // MARK: Reading
 
     func testAPickIsTheTagPickWhateverElseTheFileCarries() throws {
@@ -65,8 +79,47 @@ final class PicksTests: XCTestCase {
         XCTAssertEqual(FileOperations.tags(of: crowded).names.count, 301)
 
         let all = [plain, picked, colouredAndRated, bare, lookalike, rejected, crowded].map(file)
-        XCTAssertEqual(FileOperations.picked(all), Set([plain, picked, colouredAndRated, bare, crowded]))
-        XCTAssertEqual(FileOperations.picked([]), [])
+        XCTAssertEqual(self.picked(all), Set([plain, picked, colouredAndRated, bare, crowded]))
+        XCTAssertEqual(FileOperations.marks(of: [], star: "★"), [])
+    }
+
+    /// The cull counter's rejects and ratings come from the same attribute read as the picks: the tag "Reject", and a
+    /// rating of 1–5 stars spelled with `[rating] star` or ★.
+    func testTheReadFindsRejectsAndRatingsInTheSameAttribute() throws {
+        let entries: [(String, [String], CullMarks)] = [
+            ("a.jpg", [], CullMarks()),
+            ("b.jpg", ["Reject\n0"], CullMarks(reject: true)),
+            ("c.jpg", ["★★★\n0", "Green\n2"], CullMarks(rating: 3)),
+            ("d.jpg", ["Pick\n0", "★★★★★\n0"], CullMarks(pick: true, rating: 5)),
+            ("e.jpg", ["**"], CullMarks(rating: 2)),              // the configured star, bare
+            ("f.jpg", ["★★★★★★\n0"], CullMarks()),                // six stars: no rating
+            ("g.jpg", ["Rejected\n0", "★*\n0", "★ 3\n0"], CullMarks()),  // lookalikes
+            ("h.jpg", ["Reject", "★\n0", "★★\n0"], CullMarks(reject: true, rating: 1)),  // the first rating tag counts
+        ]
+        var files: [ImageFile] = []
+        for (name, tags, _) in entries {
+            let url = try make("shoot/\(name)")
+            if !tags.isEmpty { try tag(url, tags) }
+            files.append(file(url))
+        }
+        XCTAssertEqual(FileOperations.marks(of: files, star: "*"), entries.map(\.2))
+        let read = FileOperations.readPicks(of: files, star: "*")
+        XCTAssertEqual(read.picks, [files[3].url])
+        XCTAssertEqual(read.marks.rejectCount, 2)
+        XCTAssertEqual((0...6).map(read.marks.ratedCount(atLeast:)), [0, 4, 3, 2, 1, 1, 0])
+        for (i, entry) in entries.enumerated() { XCTAssertEqual(read.marks.marks(of: files[i].url), entry.2, entry.0) }
+        // What the actions write is read back the same way.
+        let ops = FileOperations()
+        try ops.setTags(FileOperations.rating(4, star: "*", in: FileOperations.flag("reject", in: FileOperations.tags(of: files[0].url))),
+                        of: files[0].url)
+        XCTAssertEqual(FileOperations.marks(of: [files[0]], star: "*"), [CullMarks(reject: true, rating: 4)])
+        XCTAssertEqual(FileOperations.marks(ofTags: FileOperations.tags(of: files[0].url).names, star: "*"),
+                       CullMarks(reject: true, rating: 4))
+
+        // A new listing keeps what is known of the files it does not read again: their rejects and ratings too.
+        let again = FileOperations.readPicks(of: files, previous: read.listing, known: read.marks, star: "*")
+        XCTAssertEqual(again.read, 0)
+        XCTAssertEqual(again.marks, read.marks)
     }
 
     /// A new listing of the folder reads only the files that are new or changed since the last read; the others keep
@@ -87,20 +140,20 @@ final class PicksTests: XCTestCase {
         let listing = [a, b, c, d].map(file)
         XCTAssertEqual(listing[2], first.listing[2])
         XCTAssertEqual(listing[2].modified, first.listing[2].modified, "a tag write changed the modification time")
-        let second = FileOperations.readPicks(of: listing, previous: first.listing, known: first.picks)
+        let second = FileOperations.readPicks(of: listing, previous: first.listing, known: first.marks)
         XCTAssertEqual(second.picks, [b, d])
         XCTAssertEqual(second.read, 1)
 
         // Another app saves b anew (a new file renamed over it, without its tags): b is read again and is no pick.
         let saved = try make("shoot/.saving-b.jpg", "b, edited")
         XCTAssertEqual(rename(saved.path, b.path), 0)
-        let third = FileOperations.readPicks(of: [a, b, c, d].map(file), previous: second.listing, known: second.picks)
+        let third = FileOperations.readPicks(of: [a, b, c, d].map(file), previous: second.listing, known: second.marks)
         XCTAssertEqual(third.picks, [d])
         XCTAssertEqual(third.read, 1)
 
         // A file the viewer moved away and that came back is read again (here: d, un-tagged meanwhile).
         try tag(d, [])
-        let fourth = FileOperations.readPicks(of: [a, b, c, d].map(file), previous: third.listing, known: third.picks,
+        let fourth = FileOperations.readPicks(of: [a, b, c, d].map(file), previous: third.listing, known: third.marks,
                                               unknown: [d])
         XCTAssertEqual(fourth.picks, [])
         XCTAssertEqual(fourth.read, 1)
@@ -114,9 +167,9 @@ final class PicksTests: XCTestCase {
             if i % 50 == 0 { try tag(url, ["Pick\n0"]) }
             files.append(ImageFile(url: url, name: url.lastPathComponent, byteSize: 0, modified: 0, fileID: 0))
         }
-        _ = FileOperations.picked(files)
+        _ = FileOperations.marks(of: files, star: "★")
         var times: [Double] = []
-        var read = PicksRead(picks: [], listing: [], read: 0)
+        var read = PicksRead(marks: PickSet(), listing: [], read: 0)
         for _ in 0..<3 {
             let started = Trace.now()
             read = FileOperations.readPicks(of: files)
@@ -135,30 +188,69 @@ final class PicksTests: XCTestCase {
         let a = URL(fileURLWithPath: "/shoot/a.jpg"), b = URL(fileURLWithPath: "/shoot/b.jpg")
         let c = URL(fileURLWithPath: "/shoot/c.jpg"), gone = URL(fileURLWithPath: "/shoot/gone.jpg")
         var picks = PickSet()
-        picks.set(gone, picked: true)
+        picks.set(gone, marks: pick)
         XCTAssertFalse(picks.isReading)
         picks.beginRead()
         XCTAssertTrue(picks.isReading)
         // While the folder is read the user picks a and un-picks b (the read saw them before that). A pick of the set
-        // before that the read did not find (it left the folder) is no pick any more.
-        XCTAssertTrue(picks.set(a, picked: true))
-        XCTAssertFalse(picks.set(b, picked: false))
-        picks.finishRead(PicksRead(picks: [b, c], listing: [], read: 3))
+        // before that the read did not find (it left the folder) is no pick any more. `set` returns the marks before.
+        XCTAssertEqual(picks.set(a, marks: pick), CullMarks())
+        XCTAssertEqual(picks.set(b, marks: CullMarks()), CullMarks())
+        picks.finishRead(found([b, c], read: 3))
         XCTAssertEqual(picks.urls, [a, c])
         XCTAssertFalse(picks.isReading)
         XCTAssertEqual(picks.count, 2)
         // With no read in flight, a change is just applied.
-        XCTAssertTrue(picks.set(b, picked: true))
-        XCTAssertFalse(picks.set(b, picked: true))
-        XCTAssertTrue(picks.set(a, picked: false))
+        XCTAssertEqual(picks.set(b, marks: pick), CullMarks())
+        XCTAssertEqual(picks.set(b, marks: pick), pick)
+        XCTAssertEqual(picks.set(a, marks: CullMarks()), pick)
         XCTAssertEqual(picks.urls, [b, c])
+    }
+
+    /// The cull counter's counts follow every change in O(1): a reject, a rating changed or cleared, a file that leaves
+    /// the set; a read in flight keeps the changes made meanwhile, ratings and rejects too.
+    func testTheCountsFollowEveryChange() {
+        let urls = (0..<6).map { URL(fileURLWithPath: "/shoot/\($0).jpg") }
+        var marks = PickSet()
+        marks.set(urls[0], marks: CullMarks(reject: true))
+        marks.set(urls[1], marks: CullMarks(rating: 3))
+        marks.set(urls[2], marks: CullMarks(pick: true, rating: 5))
+        XCTAssertEqual(marks.rejectCount, 1)
+        XCTAssertEqual(marks.ratedCount(atLeast: 3), 2)
+        XCTAssertEqual(marks.ratedCount(atLeast: 4), 1)
+        XCTAssertEqual(marks.count, 1)
+        // Re-rated, rejected and un-picked, then cleared (the file left the set).
+        XCTAssertEqual(marks.set(urls[1], marks: CullMarks(reject: true, rating: 1)), CullMarks(rating: 3))
+        XCTAssertEqual(marks.rejectCount, 2)
+        XCTAssertEqual(marks.ratedCount(atLeast: 3), 1)
+        XCTAssertEqual(marks.ratedCount(atLeast: 1), 2)
+        XCTAssertEqual(marks.set(urls[2], marks: CullMarks()), CullMarks(pick: true, rating: 5))
+        XCTAssertEqual(marks.ratedCount(atLeast: 1), 1)
+        XCTAssertEqual(marks.count, 0)
+        XCTAssertEqual(marks.marks(of: urls[1]), CullMarks(reject: true, rating: 1))
+        XCTAssertEqual(marks.marks(of: urls[2]), CullMarks())
+
+        // A read lands with what the files said when it began; the user rejected 3 and rated 4 meanwhile, and cleared 0.
+        marks.beginRead()
+        marks.set(urls[3], marks: CullMarks(reject: true))
+        marks.set(urls[4], marks: CullMarks(rating: 2))
+        marks.set(urls[0], marks: CullMarks())
+        var read = PickSet()
+        read.set(urls[0], marks: CullMarks(reject: true))
+        read.set(urls[1], marks: CullMarks(reject: true, rating: 1))
+        read.set(urls[5], marks: CullMarks(rating: 4))
+        marks.finishRead(PicksRead(marks: read, listing: [], read: 6))
+        XCTAssertEqual(urls.map(marks.marks(of:)), [CullMarks(), CullMarks(reject: true, rating: 1), CullMarks(),
+                                                    CullMarks(reject: true), CullMarks(rating: 2), CullMarks(rating: 4)])
+        XCTAssertEqual(marks.rejectCount, 2)
+        XCTAssertEqual((1...5).map(marks.ratedCount(atLeast:)), [3, 2, 1, 1, 0])
     }
 
     func testTheViewIsThePicksInOrderPlusThePhotoOnScreen() {
         let files = (0..<6).map { ImageFile(url: URL(fileURLWithPath: "/shoot/\($0).jpg"), name: "\($0).jpg", byteSize: 1,
                                             modified: 1, fileID: UInt64($0)) }
         var picks = PickSet()
-        for i in [4, 1] { picks.set(files[i].url, picked: true) }
+        for i in [4, 1] { picks.set(files[i].url, marks: pick) }
         XCTAssertEqual(picks.filter(files).map(\.name), ["1.jpg", "4.jpg"])
         XCTAssertEqual(picks.filter(files, keeping: files[2]).map(\.name), ["1.jpg", "2.jpg", "4.jpg"])
         XCTAssertEqual(picks.filter(files, keeping: files[4]).map(\.name), ["1.jpg", "4.jpg"])
@@ -171,7 +263,7 @@ final class PicksTests: XCTestCase {
         XCTAssertEqual(picks.view(of: files, keeping: files[2], index: index), picks.filter(files, keeping: files[2]))
         XCTAssertEqual(picks.view(of: files, keeping: files[4], index: index).map(\.name), ["1.jpg", "4.jpg"])
         XCTAssertEqual(picks.view(of: files, keeping: nil, index: { _ in 0 }).map(\.name), ["1.jpg", "4.jpg"])
-        picks.set(URL(fileURLWithPath: "/shoot/gone.jpg"), picked: true)
+        picks.set(URL(fileURLWithPath: "/shoot/gone.jpg"), marks: pick)
         XCTAssertEqual(picks.view(of: files, keeping: files[0], index: index).map(\.name), ["0.jpg", "1.jpg", "4.jpg"])
     }
 

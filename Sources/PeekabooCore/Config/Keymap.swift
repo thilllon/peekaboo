@@ -190,8 +190,9 @@ public struct Keymap: Sendable, Equatable {
             ]),
             DefaultGroup(title: "Move to (opt+N) and copy to (opt+shift+N) the slots named 1 to 9",
                          bindings: (1...9).flatMap { [n(.move("\($0)"), "opt+\($0)"), n(.copy("\($0)"), "opt+shift+\($0)")] }),
+            // a turns auto-advance on and off for the session: generation 4 (#101), so a full file of 1 to 3 gets it once.
             DefaultGroup(title: "Rate, label and flag (Lightroom culling)",
-                         bindings: culling.map { n($0.action, $0.key) }),
+                         bindings: culling.map { n($0.action, $0.key) } + [n(.autoAdvance, "a").since(4)]),
             DefaultGroup(title: "The same, then go to the next image",
                          bindings: culling.map { DefaultBinding(.normal, [$0.action, .next], ["shift+" + $0.key]) }),
             // Then the picks alone: browse only them, copy them all to a folder.
@@ -280,6 +281,17 @@ public struct Keymap: Sendable, Equatable {
         for (sequence, actions) in bindings[.normal] ?? [:] where Self.advancesAutomatically(sequence, actions) {
             bindings[.normal]?[sequence] = actions + [.next]
         }
+    }
+
+    /// The actions a key press of `sequence` runs with `rating.auto_advance` turned `on` or off for the session
+    /// (`meta.auto_advance`), from the `actions` the keymap gives it (built with the config's `auto_advance`): a plain
+    /// rating, label or flag key gets the step to the next image, or loses it. Other keys are left as they are. O(1).
+    public static func autoAdvance(_ actions: [Action], of sequence: [KeyChord], on: Bool) -> [Action] {
+        if on {
+            return advancesAutomatically(sequence, actions) ? actions + [.next] : actions
+        }
+        guard actions.count == 2, actions[1] == .next, advancesAutomatically(sequence, [actions[0]]) else { return actions }
+        return [actions[0]]
     }
 
     /// `0`…`9`, `p`, `x` or `u` without a modifier, running one `meta.rate`, `meta.label` or `meta.flag` action.

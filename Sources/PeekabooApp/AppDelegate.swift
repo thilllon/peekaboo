@@ -410,6 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let viewer else { return action == .open || action == .quit }
         if action == .picksOnly { item.state = viewer.isPicksOnly ? .on : .off }
         if action == .imageList { item.state = viewer.isImageListOpen ? .on : .off }
+        if action == .autoAdvance { item.state = viewer.isAutoAdvance ? .on : .off }
         return viewer.canPerform(action, plainKeyEquivalent: plain)
     }
 }
