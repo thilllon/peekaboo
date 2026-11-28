@@ -59,9 +59,10 @@ func runPicksBench(_ args: ArraySlice<String>) throws {
     let (first, firstMs) = onUtility { FileOperations.readPicks(of: files) }
     var warm: [Double] = []
     for _ in 0..<5 { warm.append(onUtility { FileOperations.readPicks(of: files) }.1) }
-    let (_, rescanMs) = onUtility { FileOperations.readPicks(of: files, previous: first.listing, known: first.picks) }
-    print(String(format: "read (utility QoS): first %.1f ms, warm median %.1f ms (min %.1f), %d picks; after a rescan "
-                 + "(nothing changed) %.2f ms", firstMs, median(warm), warm.min() ?? .nan, first.picks.count, rescanMs))
+    let (_, rescanMs) = onUtility { FileOperations.readPicks(of: files, previous: first.listing, known: first.marks) }
+    print(String(format: "read (utility QoS): first %.1f ms, warm median %.1f ms (min %.1f), %d picks, %d rejects, %d rated; "
+                 + "after a rescan (nothing changed) %.2f ms", firstMs, median(warm), warm.min() ?? .nan, first.picks.count,
+                 first.marks.rejectCount, first.marks.ratedCount(atLeast: 1), rescanMs))
 
     var picks = PickSet()
     picks.beginRead()

@@ -257,7 +257,17 @@ viewers score 21–26 dB and alias 10–25× more.
   pipeline's navigation clock, so the new neighbours are prefetched however long the photo was looked at. Replaced
   lists are freed on a utility queue (their last release is 0.65 ms per 5,000 files on the main thread). Copying
   every pick reads the tags again, then copies on a utility queue through the same never-overwrite placement as
-  `file.copy`.
+  `file.copy`. The cull counter (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says
+  Pick also says Reject and the rating, so the read builds every marked file's marks and the counts (rejects, one per
+  star level) off the main thread, sized once (0.45 ms for 3,750 marked files of 5,000), and every mark, undo or move
+  updates them in O(1) (`PickSet`); the HUD reads the counts, it never walks the set. Auto-advance's key (`a`) flips a session flag that key handling checks (a plain culling key gains or loses
+  its step there), instead of writing `[rating] auto_advance`, which would re-read the file and rebuild the keymap and
+  the menu on the main thread; the keys it changes are those `auto_advance` would (a file of overrides' own keys and the
+  user's lists ending in `nav.next` are exempt, recorded as the config is read, in loops it runs anyway). After a
+  removal or a mark-and-advance the viewer goes on in `NavModel.direction`, which the scheduler already prefetches
+  first (the ETA of the neighbour ahead is one interval, the one behind pays the reversal). A change of the set around
+  the photo on screen (a removal, an undo, the picks-only view ending) is no step (`NavModel.reposition`: the direction,
+  the rhythm and the A/B history stay), and Home, End and the jumps set the direction the way they move.
 - Resume (#100, `[view] resume`): a folder opened again starts at the photo it was left on; a file opens as itself, and
   several folders opened together start at their first image and remember nothing. A position is the photo as it was
   (name, file ID, size, modification time), in one value of the app's defaults (`PeekabooResumePositions`: a compact
@@ -351,7 +361,13 @@ viewers score 21–26 dB and alias 10–25× more.
   cost every click on an undecoded row 0.24 ms of main thread (up to 0.6 ms); now 0.01 ms. Decoded beside the
   prefetch, they had made the next HEIC's screen tier 26 % later on the corpus (44 against 35 ms); now it is 36 against
   34 ms. Cached by file version (`NSCache`, 32 MB); 8-bit BGRA Display P3, which Core Animation composites as it is.
-- HUD as `CATextLayer`s above the Metal layer (no blur views), updated only on state changes; toasts.
+- HUD as `CATextLayer`s above the Metal layer (no blur views), updated only on state changes; toasts. A badge (a
+  state that holds, such as auto-advance) has a box of its own at the other end of the info line's row, measured only
+  when its text is new to it: a second box keeps the text before, so a badge that turns at every step of an A/B
+  comparison (`Auto-advance →` / `←`) swaps two boxes instead of measuring and drawing its text (93 against 129 µs per
+  HUD update with its commit). A symbol the line's font lacks (✕ falls back to Zapf Dingbats, ⚑ to Menlo) makes Core
+  Text lay out a second font run at every update, ~0.1 ms more per HUD update (0.08 against 0.18 ms, `setContent` with
+  its commit, release build): rejects show ✗, a glyph of the font (picks still show the fallback ⚑).
 - Full screen: instant borderless (notch-aware) by default; native as an option.
 - Updates (no Sparkle): `latest.json` of the latest GitHub release, read 11 s after launch (the updater is set up 1 s
   after launch, behind the first frame and its sharp tier), every 6 h and when the network returns (≥ 1 h apart), on a

@@ -62,10 +62,12 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 - Keyboard-first and fully remappable: record new keys in Settings (⌘,) — a key that is taken names its action, and
   pressing it again moves it — or edit the TOML file, which reloads as you save it. Shortcuts keep working with
   non-Latin input methods (Korean, Japanese, …).
-- Culling keys borrowed from Lightroom: 0–5 stars, 6–9 colour labels, P / X / U flags, Shift to act and advance — stored as
-  Finder tags. A pick counter in the HUD, a picks-only view (`v`) and one key to copy every pick to a folder (`shift+c`,
-  never overwriting) take a 5,000-photo shoot down to its keepers, over as many sittings as it takes: a folder opens
-  again at the photo you left it on, and File › Open Recent (and the Dock menu) lists the folders and files you opened.
+- Culling keys borrowed from Lightroom: 0–5 stars, 6–9 colour labels, P / X / U flags, Shift to act and advance (`a`
+  turns auto-advance on for plain keys) — stored as Finder tags. Marking or removing a photo goes on in the direction you
+  browse. A cull counter in the HUD (`★3+ 112 · ✗ 4210 · Picks 37/40`, against a target you set), a picks-only view
+  (`v`) and one key to copy every pick to a folder (`shift+c`, never overwriting) take a 5,000-photo shoot down to its
+  keepers, over as many sittings as it takes: a folder opens again at the photo you left it on, and File › Open Recent
+  (and the Dock menu) lists the folders and files you opened.
 - An image list at the right edge (`t`): the thumbnail and name of every image, picks flagged, the image on screen
   selected; a click shows another. With it open, a change of image only selects one row (after a jump past the rows in
   view, the list follows once the image is sharp); thumbnails come from what the viewer already decoded or the files'

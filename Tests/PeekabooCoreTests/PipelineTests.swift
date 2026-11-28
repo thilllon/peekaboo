@@ -156,6 +156,47 @@ final class PipelineTests: PipelineTestCase {
         XCTAssertEqual(pipeline.best(for: files[1])?.tier, .screen)
     }
 
+    /// `setFiles(keepingDirection:)`: the set changed around the user (the file on screen left it, an undo brought one
+    /// back) and put another file on screen, which is no step: browsing backwards stays backwards, at either end too,
+    /// and the file it shows counts as a prefetch hit. A new set is a navigation, as before.
+    func testASetChangeThatKeepsTheDirectionIsNoStep() {
+        let decoder = FakeDecoder()
+        let pipeline = makePipeline(decoder)
+        let files = makeFiles(10)
+        pipeline.setFiles(files, index: 6)
+        pipeline.navigate(to: 5, isRepeat: false)
+        pipeline.navigate(to: 4, isRepeat: false)
+        XCTAssertEqual(pipeline.navigation.direction, -1)
+        let history = pipeline.navigation.history
+        XCTAssertTrue(spin { self.has(pipeline, files[3], .screen) }, "the image behind is prefetched")
+        // The file on screen leaves: the one before it shows.
+        var without = files
+        without.remove(at: 4)
+        let hits = pipeline.stats.hits, epoch = pipeline.navigation.epoch
+        pipeline.setFiles(without, index: 3, keepingDirection: true)
+        XCTAssertEqual(pipeline.currentFile, files[3])
+        XCTAssertEqual(pipeline.navigation.direction, -1)
+        XCTAssertEqual(pipeline.navigation.history, history)
+        XCTAssertEqual(pipeline.navigation.epoch, epoch + 1)
+        XCTAssertEqual(pipeline.stats.hits, hits + 1)
+        // It comes back on screen (an undo): one image ahead of the cursor, still no step forwards.
+        pipeline.setFiles(files, index: 4, keepingDirection: true)
+        XCTAssertEqual(pipeline.currentFile, files[4])
+        XCTAssertEqual(pipeline.navigation.direction, -1)
+        XCTAssertEqual(pipeline.navigation.history, history)
+        // Forwards at the last file, which leaves: the one before it shows, and the direction stays forwards.
+        pipeline.navigate(to: 8, isRepeat: false)
+        pipeline.navigate(to: 9, isRepeat: false)
+        pipeline.setFiles(Array(files.prefix(9)), index: 8, keepingDirection: true)
+        XCTAssertEqual(pipeline.currentFile, files[8])
+        XCTAssertEqual(pipeline.navigation.direction, 1)
+        // Another set is a navigation: a jump to its file.
+        pipeline.navigate(to: 7, isRepeat: false)
+        pipeline.setFiles(Array(files.prefix(3)), index: 0)
+        XCTAssertEqual(pipeline.navigation.direction, 1)
+        XCTAssertTrue(pipeline.navigation.history.isEmpty)
+    }
+
     func testQueuedJobsCancelOnJump() {
         let decoder = FakeDecoder(latencyMs: [.preview: 30, .screen: 120, .full: 200])
         let pipeline = makePipeline(decoder)

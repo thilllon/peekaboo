@@ -33,6 +33,24 @@ final class ActionTests: XCTestCase {
         }
     }
 
+    /// Auto-advance's toggle is a meta action, and marking then going on goes on in the direction of travel (#102):
+    /// backwards, the marks-then-steps lists step back; anything else runs as it is written.
+    func testMarkingGoesOnInTheDirectionOfTravel() {
+        XCTAssertEqual(Action(id: "meta.auto_advance"), .autoAdvance)
+        XCTAssertEqual(Action.autoAdvance.namespace, "meta")
+        XCTAssertFalse(Action.autoAdvance.marks)
+        XCTAssertTrue([Action.rate(3), .label("red"), .flag("reject")].allSatisfy(\.marks))
+        let marked: [[Action]] = [[.flag("reject"), .next], [.rate(3), .next], [.rate(3), .label("red"), .next],
+                                  [.rate(3), .next, .next]]
+        for actions in marked {
+            XCTAssertEqual(Action.inDirectionOfTravel(actions, direction: 1), actions)
+            XCTAssertEqual(Action.inDirectionOfTravel(actions, direction: -1), actions.map { $0 == .next ? .previous : $0 })
+        }
+        let others: [[Action]] = [[.next], [.previous], [.rate(3)], [.copy("3"), .next], [.next, .rate(3)],
+                                  [.rate(3), .next, .zoomFit], [.rate(3), .zoomFit, .next], [.flag("pick"), .previous]]
+        for actions in others { XCTAssertEqual(Action.inDirectionOfTravel(actions, direction: -1), actions, "\(actions)") }
+    }
+
     func testRejectsInvalidIDs() {
         for bad in ["bogus", "nav.jump:0", "nav.jump:x", "zoom.set:-1", "zoom.set:0", "file.move:", "file.copy_picks:",
                     "view.picks_only:all", "view.image_list:open", "meta.rate:6",

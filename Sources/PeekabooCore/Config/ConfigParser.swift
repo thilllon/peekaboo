@@ -95,8 +95,8 @@ private struct ConfigReader {
     init(schema: ConfigSchema?) { self.schema = schema }
 
     private static let tables: Set<[String]> = [
-        ["view"], ["fullscreen"], ["hud"], ["cache"], ["rating"], ["keymap"], ["decode"], ["debug"], ["slots"], ["apps"],
-        ["updates"], ["keys"], ["keys", "normal"], ["keys", "zoomed"],
+        ["view"], ["fullscreen"], ["hud"], ["cache"], ["rating"], ["cull"], ["keymap"], ["decode"], ["debug"], ["slots"],
+        ["apps"], ["updates"], ["keys"], ["keys", "normal"], ["keys", "zoomed"],
     ]
 
     mutating func fail(_ entry: TOMLEntry, _ message: String) {
@@ -164,6 +164,8 @@ private struct ConfigReader {
                     fail(entry, "rating.star must be a single character, e.g. \"★\"")
                 }
             case "rating.auto_advance": if let v = bool(entry) { config.autoAdvance = v }
+            case "cull.target": if let v = integer(entry, 0...100_000) { config.cullTarget = v }
+            case "cull.min_rating": if let v = integer(entry, 0...5) { config.cullMinRating = v }
             case "keymap.defaults": if let v = bool(entry) { config.keymapDefaults = v }
             case "keymap.vim": if let v = bool(entry) { config.vimKeys = v }
             case "keymap.generation": if let v = integer(entry, 1...1_000_000) { generation = v }
@@ -203,13 +205,14 @@ private struct ConfigReader {
     /// vim layer leave free (in `added`, for `ConfigStore.upgradeFile` to write in); they apply at once with
     /// `defaults = false`, and with `true` the built-in keymap has them already, where they give way to a sequence of
     /// the file's they would conflict with (`giveWay`). `auto_advance` applies to the file's plain rating, label and flag
-    /// keys in a file that lists the keymap or that Peekaboo wrote (it has a generation); an older file of overrides
-    /// keeps its own entries as they are.
+    /// keys in a file that lists the keymap or that Peekaboo wrote (it has a generation), once all is bound; an older
+    /// file of overrides keeps its own entries as they are (`Keymap.autoAdvanceExempt`: the session's toggle does too).
     private mutating func buildKeymap(_ entries: [(entry: TOMLEntry, context: KeyContext, chord: String)],
                                       defaults: Bool, vim: Bool, autoAdvance: Bool) -> Keymap {
+        let coversFile = !defaults || generation != nil
         var keymap = defaults && !vim && !autoAdvance && schema == nil ? Keymap.default
             : Keymap.build(defaults ? schema?.bindings ?? Keymap.defaultBindings : [], vim: vim,
-                           autoAdvance: defaults && autoAdvance)
+                           autoAdvance: defaults && autoAdvance && !coversFile)
         let older = generation.map { $0 < schema?.generation ?? ConfigFile.generation } ?? false
         // With the built-in keymap under the file, the file's own lines and the vim layer: what later bindings must leave
         // free (built only for a full file of an older generation, never at launch for one of this generation).
@@ -253,7 +256,8 @@ private struct ConfigReader {
                 addLaterBindings(after: generation, to: &keymap, used: lineOf)
             }
         }
-        if autoAdvance, !defaults || generation != nil { keymap.applyAutoAdvance() }
+        if autoAdvance, coversFile { keymap.applyAutoAdvance() }
+        if !coversFile, let own = lineOf[.normal] { keymap.exemptFromAutoAdvance(own.keys) }
         var conflicts = keymap.conflicts()
         if defaults, !conflicts.isEmpty { conflicts = giveWay(conflicts, in: &keymap, used: lineOf) }
         for conflict in conflicts {

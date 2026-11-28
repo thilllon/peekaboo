@@ -60,6 +60,13 @@ public enum ConfigFile {
         Setting("rating", "auto_advance", "true: plain 0-9 / p / x / u also go to the next image (shift+key always does)") {
             .bool($0.autoAdvance)
         },
+        // The cull counter (#99): generation 4, so a full file of 1 to 3 gets them once.
+        Setting("cull", "target", "the picks to cull down to: the HUD shows Picks 37/40 (0: no target)", generation: 4) {
+            .integer($0.cullTarget)
+        },
+        Setting("cull", "min_rating", "the HUD counts the photos rated this or more: ★3+ 112 (0: no count)", generation: 4) {
+            .integer($0.cullMinRating)
+        },
         Setting("decode", "hdr", "gain-map and PQ / HLG photos in HDR (10-15x the SDR decode time; PEEKABOO_HDR=1 forces it)") {
             .bool($0.decodeHDR)
         },
@@ -81,8 +88,8 @@ public enum ConfigFile {
     /// The generation a file written now records: the newest of the settings' and default bindings'. A literal, so that
     /// reading a file of this generation (at launch) never builds the tables; `ConfigFileTests` checks it. Raise it
     /// with the generation of a new setting or default binding. 2: the image list's `t` (`view.image_list`, #93). 3:
-    /// `view.resume` (#100).
-    public static let generation = 3
+    /// `view.resume` (#100). 4: the cull counter's `[cull]` (#99) and auto-advance's `a` (`meta.auto_advance`, #101).
+    public static let generation = 4
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
@@ -97,7 +104,8 @@ public enum ConfigFile {
             lines.append(commented("[\(name)]", comment))
         }
         let settings = schema.settings.filter { $0.generation <= generation }
-        for name in settingTables {
+        // A table whose settings came later (`[cull]` in a file of generation 2) is not written either.
+        for name in settingTables where settings.contains(where: { $0.table == name }) {
             table(name)
             for setting in settings where setting.table == name { lines.append(line(setting, config)) }
         }
@@ -135,7 +143,7 @@ public enum ConfigFile {
     }
 
     /// The tables of settings, in file order (`[keymap]` comes with the keys).
-    private static let settingTables = ["view", "fullscreen", "hud", "cache", "rating", "decode", "debug", "updates"]
+    private static let settingTables = ["view", "fullscreen", "hud", "cache", "rating", "cull", "decode", "debug", "updates"]
 
     private static let header = [
         "# Peekaboo configuration: every setting at its built-in default, and the whole keymap.",

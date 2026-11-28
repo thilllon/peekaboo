@@ -133,6 +133,36 @@ final class SettingsWindowTests: ViewerTestCase {
         XCTAssertTrue(fileText().contains("[view]\nbackground = \"checker\"\n"), fileText())
     }
 
+    /// Settings › Files: the cull counter's target and rating (#99) write `[cull]`, refuse a value out of range, and
+    /// follow the file.
+    func testTheCullingFieldsWriteTheirTable() throws {
+        let controller = try makeController(toml: "# mine\n")
+        controller.select(.files)
+        let fields = controls(NSTextField.self, in: controller.pane(.files).view).filter(\.isEditable)
+        let target = try XCTUnwrap(fields.first { $0.stringValue == "0" }, "\(fields.map(\.stringValue))")
+        let rating = try XCTUnwrap(fields.first { $0.stringValue == "3" }, "\(fields.map(\.stringValue))")
+        func commit(_ field: NSTextField, _ text: String) throws {
+            field.stringValue = text
+            try XCTUnwrap(field.delegate as? FieldCommitter)
+                .controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+        }
+        try commit(target, "40")
+        XCTAssertTrue(spin(3) { self.store.config.cullTarget == 40 })
+        try commit(rating, "4")
+        XCTAssertTrue(spin(3) { self.store.config.cullMinRating == 4 })
+        XCTAssertTrue(fileText().hasPrefix("# mine\n"), fileText())
+        XCTAssertTrue(fileText().contains("[cull]\ntarget = 40\nmin_rating = 4\n"), fileText())
+        try commit(rating, "6")
+        spin(0.3)
+        XCTAssertEqual(store.config.cullMinRating, 4, "out of range: not written")
+        XCTAssertEqual(rating.textColor, .systemRed)
+        // A save in another editor shows in the fields.
+        try Data("[cull]\ntarget = 12\n".utf8).write(to: configURL)
+        store.load()
+        XCTAssertEqual(target.stringValue, "12")
+        XCTAssertEqual(rating.stringValue, "3")
+    }
+
     func testAFileWithAnErrorShowsItAndEditsWait() throws {
         let broken = "[view]\nbackground = \"pink\"\n"
         let controller = try makeController(toml: broken)

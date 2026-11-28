@@ -39,7 +39,8 @@ struct FileTags: Equatable {
             return name.allSatisfy { $0 == c }
         }) { parts.append(stars) }
         if names.contains("Pick") { parts.append("⚑ Pick") }
-        if names.contains("Reject") { parts.append("✕ Reject") }
+        // ✗ is a glyph of the HUD's font: ✕ comes from another font, which costs every HUD update ~0.09 ms.
+        if names.contains("Reject") { parts.append("✗ Reject") }
         let labels = Self.labelNames
         if labelNumber > 0, labelNumber < labels.count {
             parts.append("● \(labels[labelNumber])")
@@ -168,6 +169,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// stops the progress toasts, so they never hide what the user did meanwhile.
     private var progressToast: Int?
     private var lastAppliedRatingStorage: AppConfig.RatingStorage?
+    /// `[rating] auto_advance` for this session (`meta.auto_advance` flips it): the keymap is built with the config's
+    /// value, and a key press adds or drops the step of a plain rating, label or flag key when the two differ.
+    private var autoAdvance = false
+    private var lastAppliedAutoAdvance: Bool?
     private var loadingWork: DispatchWorkItem?
     private var navigationStart: UInt64 = 0
     private var lastAppliedHUDMode: AppConfig.HUDMode?
@@ -345,6 +350,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if lastAppliedHUDMode != config.hud {
             hud.mode = config.hud
             lastAppliedHUDMode = config.hud
+        }
+        if lastAppliedAutoAdvance != config.autoAdvance {
+            lastAppliedAutoAdvance = config.autoAdvance
+            autoAdvance = config.autoAdvance
         }
         if lastAppliedRatingStorage != config.ratingStorage {
             // Picks follow the tag storage: turned off, they are forgotten; turned on, the folder's tags are read.
@@ -954,7 +963,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func beginNavigation() { navigationStart = Trace.now() }
 
-    private func navigate(to index: Int, isRepeat: Bool) {
+    /// `heading`: the way Home, End or a jump moves, which sets the direction of travel (`NavModel.navigate`).
+    private func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil) {
         guard !pipeline.files.isEmpty else { return }
         let target = min(max(index, 0), pipeline.files.count - 1)
         if target != index, target == pipeline.index {
@@ -973,7 +983,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if target != pipeline.index { holdsPosition = false }  // browsing: the folder is left on the photo gone to
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
         let leaving = picksOnly ? pipeline.currentFile : nil
-        pipeline.navigate(to: target, isRepeat: isRepeat)
+        pipeline.navigate(to: target, isRepeat: isRepeat, heading: heading)
         // Moving on from a photo that is not a pick takes it out of the picks-only view.
         if let leaving, leaving != pipeline.currentFile, !picks.contains(leaving) { dropFromPicksView(leaving) }
         let t1 = Trace.now()
@@ -1016,27 +1026,40 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let position: String
         var counter: String?
+        let config = self.config
+        let target = config.cullTarget
+        /// `Picks 37`, or against the target: `Picks 37/40`.
+        func picksCounter(_ count: Int) -> String { target > 0 ? "Picks \(count)/\(target)" : "Picks \(count)" }
         if listingPending {
             position = "…/…"
         } else if picksOnly {
             if picks.contains(file) {
                 // Until the folder's first tag read lands, the view's size is not known yet.
                 position = "Picks \(pipeline.index + 1)/\(picksKnown ? "\(pipeline.files.count)" : "…")"
+                // The position counts the picks: the target shows on its own.
+                if target > 0 { counter = "Target \(target)" }
             } else {
                 // A photo that is not a pick (un-picked on screen, or the view began on it) stays until the user moves
                 // on.
                 let picksInView = pipeline.files.count - 1
                 position = "Not a pick"
-                counter = !picksKnown ? "Picks …" : picksInView == 0 ? "No picks left" : "Picks \(picksInView)"
+                counter = !picksKnown ? "Picks …" : picksInView == 0 ? "No picks left" : picksCounter(picksInView)
             }
         } else {
             // A folder that may not be listed has images nobody counted.
             position = "\(pipeline.index + 1)/\(refusedListing == nil ? "\(pipeline.files.count)" : "?")"
             // Shown once the folder's first tag read has landed: before, it would count only the picks seen so far.
-            if picksKnown, !picks.isEmpty { counter = "Picks \(picks.count)" }
+            if picksKnown, !picks.isEmpty || target > 0 { counter = picksCounter(picks.count) }
         }
         let name = displayName(of: file)
         var parts = [name, position]
+        // The cull counter (#99), once the folder's tags are read: every count is kept as the tags change, so this is O(1).
+        if picksKnown {
+            let stars = config.cullMinRating
+            let rated = picks.ratedCount(atLeast: stars)
+            if rated > 0 { parts.append("★\(stars)+ \(rated)") }
+            if picks.rejectCount > 0 { parts.append("✗ \(picks.rejectCount)") }
+        }
         if let counter { parts.append(counter) }
         let info = pipeline.info(for: file)
         let onScreen = isShowing(file) ? renderer.image : nil
@@ -1050,6 +1073,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if failureReason(for: file) != nil { parts.append("cannot open") }
         var content = HUDContent(line: parts.joined(separator: "  ·  "))
         if hud.mode == .full { content.details = detailRows(file, info, onScreen) }
+        // Where marking goes on to while auto-advance is on (#101, #102).
+        if autoAdvance { content.badge = pipeline.navigation.direction < 0 ? "Auto-advance ←" : "Auto-advance →" }
         hud.setContent(content)
         setTitle("\(name) — \(position)")
         // Another photo on screen is remembered at the next pause: while one is awaited, this is one branch.
@@ -1125,10 +1150,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         tagReadSerial &+= 1
         let serial = tagReadSerial
         tagReadSerials[url] = serial
+        let star = config.starCharacter.first ?? "★"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // A fresh URL: NSURL caches resource values, which would hide a tag just written.
             let values = try? URL(fileURLWithPath: url.path, isDirectory: false).resourceValues(forKeys: [.tagNamesKey, .labelNumberKey])
             let result = FileTags(names: values?.tagNames ?? [], labelNumber: values?.labelNumber ?? 0)
+            let marks = FileOperations.marks(ofTags: result.names, star: star)
             DispatchQueue.main.async {
                 guard let self, self.tagReadSerials[url] == serial else { return }
                 self.tagReadSerials[url] = nil
@@ -1136,10 +1163,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 let changed = self.tags[url] != result
                 self.tags[url] = result
                 self.tagSummaries[url] = result.summary
-                // The read also says whether the file is a pick (e.g. one an undo brought back).
-                let pickChanged = self.config.ratingStorage == .finderTags
-                    && self.setPicked(url, result.names.contains(FileOperations.pickTag))
-                if changed || pickChanged, self.pipeline.currentFile?.url == url { self.updateHUD() }
+                // The read also says whether the file is a pick or a reject and how it is rated (e.g. one an undo
+                // brought back).
+                let marksChanged = self.config.ratingStorage == .finderTags && self.setMarks(url, marks)
+                if changed || marksChanged, self.pipeline.currentFile?.url == url { self.updateHUD() }
             }
         }
     }
@@ -1149,6 +1176,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The picks-only view is on (the View menu's check mark).
     var isPicksOnly: Bool { picksOnly }
 
+    /// Auto-advance is on for this session (the Edit menu's check mark).
+    var isAutoAdvance: Bool { autoAdvance }
+
     /// Every file browsed: `allFiles` in the picks-only view, else the pipeline's set.
     private var browsingSet: [ImageFile] { picksOnly ? allFiles : pipeline.files }
 
@@ -1156,9 +1186,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// only the picks seen so far, such as the photo on screen).
     private var picksKnown: Bool { !picksListing.isEmpty }
 
-    /// Which files of the browsing set are picks: read off the main thread (utility QoS) after this run-loop turn, so at
-    /// launch after the first frame. Files of the listing read last keep their known state while they are unchanged on
-    /// disk; new, changed and returning files are read.
+    /// Which files of the browsing set are picks, rejects and rated (the same tag read): read off the main thread (utility
+    /// QoS) after this run-loop turn, so at launch after the first frame. Files of the listing read last keep their known
+    /// state while they are unchanged on disk; new, changed and returning files are read.
     private func readPicks() {
         guard config.ratingStorage == .finderTags else { return }
         let listing = browsingSet
@@ -1166,8 +1196,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         picksReadGeneration &+= 1
         let generation = picksReadGeneration
         let previous = picksListing
-        let known = picks.urls
+        let known = picks
         let unknown = picksForgotten
+        let star = config.starCharacter
         picks.beginRead()
         DispatchQueue.main.async { [weak self] in
             guard let self, generation == self.picksReadGeneration else {
@@ -1176,7 +1207,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let started = Trace.now()
-                let read = FileOperations.readPicks(of: listing, previous: previous, known: known, unknown: unknown)
+                let read = FileOperations.readPicks(of: listing, previous: previous, known: known, unknown: unknown,
+                                                    star: star)
                 let ms = Trace.ms(since: started)
                 DispatchQueue.main.async {
                     guard let self, generation == self.picksReadGeneration else {
@@ -1192,26 +1224,30 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func finishReadingPicks(_ read: PicksRead, ms: Double) {
         let before = picks.urls
         let wasKnown = picksKnown
+        // The marks the read replaces (a folder's rejects, say) are freed off the main thread.
+        Retired.release(picks)
         picks.finishRead(read)
         Retired.release(picksListing)
         picksListing = read.listing
-        Trace.log(String(format: "picks: %d of %d files (%d read in %.1f ms)", picks.count, read.listing.count, read.read,
-                         ms))
+        Trace.log(String(format: "picks: %d of %d files, %d rejects, %d rated (%d read in %.1f ms)", picks.count,
+                         read.listing.count, picks.rejectCount, picks.ratedCount(atLeast: 1), read.read, ms))
         if picksOnly, picks.isEmpty {
             leavePicksOnly(toast: spansFolders ? "No picks in these folders" : "No picks in this folder")
             return
         }
-        guard picks.urls != before || !wasKnown else { return }
-        refreshPicksView()
+        if picks.urls != before || !wasKnown { refreshPicksView() }
+        // The cull counter's counts may have changed without the picks.
         updateHUD()
     }
 
-    /// `url` is a pick now, or no longer (a flag written, a tag read). In the picks-only view another photo joins or
-    /// leaves the view at once; the photo on screen stays until the user moves on. Returns whether the picks changed.
+    /// What the tags of `url` say now (a mark written, a tag read): the picks and the cull counter follow. In the
+    /// picks-only view another photo joins or leaves the view at once; the photo on screen stays until the user moves on.
+    /// Returns whether anything changed.
     @discardableResult
-    private func setPicked(_ url: URL, _ picked: Bool) -> Bool {
-        guard picks.set(url, picked: picked) else { return false }
-        if picksOnly, url != pipeline.currentFile?.url { refreshPicksView() }
+    private func setMarks(_ url: URL, _ marks: CullMarks) -> Bool {
+        let before = picks.set(url, marks: marks)
+        guard before != marks else { return false }
+        if before.pick != marks.pick, picksOnly, url != pipeline.currentFile?.url { refreshPicksView() }
         return true
     }
 
@@ -1311,10 +1347,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// `pipeline.setFiles` for a set that differs from the browsing set by `change` alone (one file gone or come in, or
-    /// none): an open image list moves that one row instead of making every row in view again.
+    /// none): an open image list moves that one row instead of making every row in view again. The set changed around
+    /// the user: another photo it puts on screen keeps the direction of travel.
     private func setFiles(_ files: [ImageFile], index: Int, change: ImageListPanel.SetChange) {
         let before = pipeline.filesRevision
-        pipeline.setFiles(files, index: index)
+        pipeline.setFiles(files, index: index, keepingDirection: true)
         if imageListOpen { imageList?.setChanged(change, from: before, to: pipeline.filesRevision) }
     }
 
@@ -1465,13 +1502,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             result = config.keymap.resolve(pendingChords, context: context)
         }
         switch result {
-        case .actions(let actions):
+        case .actions(var actions):
+            let sequence = pendingChords
             pendingChords.removeAll()
             if actions.count == 1, case .pan(let direction) = actions[0] {
                 motion.pressPanKey(event.keyCode, direction: direction)
                 return true
             }
-            for action in actions { perform(action) }
+            // Auto-advance turned on or off for the session (`meta.auto_advance`): a plain rating, label or flag key gains
+            // or loses its step where `auto_advance` gives it (not on `[keys.zoomed]`'s keys, an override file's own
+            // keys or the user's lists that end in `nav.next`).
+            if autoAdvance != config.autoAdvance {
+                actions = config.keymap.autoAdvance(actions, of: sequence, context: context, on: autoAdvance)
+            }
+            // Marking, then going on, goes on in the direction of travel (#102).
+            for action in Action.inDirectionOfTravel(actions, direction: pipeline.navigation.direction) { perform(action) }
             return true
         case .pending:
             return true
@@ -1500,7 +1545,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return false
         }
         switch action {
-        case .open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo, .background:
+        case .open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo, .background,
+             .autoAdvance:
             return true
         case .fullscreen, .fullscreenNative, .close, .escape, .imageList:
             return window?.isVisible == true
@@ -1538,9 +1584,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         switch action {
         case .next: navigate(to: pipeline.index + 1, isRepeat: isRepeat)
         case .previous: navigate(to: pipeline.index - 1, isRepeat: isRepeat)
-        case .first: navigate(to: 0, isRepeat: false)
-        case .last: navigate(to: pipeline.files.count - 1, isRepeat: false)
-        case .jump(let n): navigate(to: pipeline.index + n, isRepeat: isRepeat)
+        // Home and End go on forwards and backwards from where they land, a jump the way it moves (#102).
+        case .first: navigate(to: 0, isRepeat: false, heading: 1)
+        case .last: navigate(to: pipeline.files.count - 1, isRepeat: false, heading: -1)
+        case .jump(let n): navigate(to: pipeline.index + n, isRepeat: isRepeat, heading: n.signum())
         case .zoomFit: zoom(.fit)
         case .zoomFill: zoom(.fill)
         case .zoomActual: zoom(.scale(1), anchor: mouseInView())
@@ -1564,6 +1611,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .picksOnly: togglePicksOnly()
         case .imageList: toggleImageList()
         case .copyPicks(let target): copyPicks(target)
+        case .autoAdvance:
+            // A flag of the session, checked as keys are handled: nothing is written, reloaded or rebuilt.
+            autoAdvance.toggle()
+            hud.showToast(autoAdvance ? "Auto-advance: on" : "Auto-advance: off")
+            updateHUD()
         case .background:
             let all = Background.allCases
             let next = all[((all.firstIndex(of: renderer.settings.background) ?? 0) + 1) % all.count]
@@ -1622,20 +1674,26 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Update the browsing set after a file action.
     private func handle(_ result: FileActionResult) {
         var toast = result.toast
+        let picksBefore = picks.count
         switch result.outcome {
         case .removed(let file):
             if remove(file), let text = toast { toast = text + " · no picks left" }
         case .restored(let file):
             restore(file)
-        case .changed(let file, let picked):
+        case .changed(let file, let marks):
             // The undo stack outlives a folder: an undo can reach a photo of the folder browsed before, whose tags are
             // not this set's.
             guard isBrowsed(file) else { break }
-            if let picked, config.ratingStorage == .finderTags { setPicked(file.url, picked) }
+            if let marks, config.ratingStorage == .finderTags { setMarks(file.url, marks) }
             loadTags(for: file, force: true)
             updateHUD()
         case .unchanged:
             break
+        }
+        // The cull can stop here: say so when this action brought the picks to the target, from either side.
+        let target = config.cullTarget
+        if target > 0, picksKnown, picksBefore != target, picks.count == target, let text = toast {
+            toast = text + " · Target reached: \(target) \(target == 1 ? "pick" : "picks")"
         }
         guard let toast else { return }
         switch result.progress {
@@ -1669,7 +1727,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A tag read in flight must not bring its tags, or its pick, back; and if the file comes back (Finder, Put
         // Back), its tags are read again.
         tagReadSerials[file.url] = nil
-        picks.set(file.url, picked: false)
+        picks.set(file.url, marks: CullMarks())
         picksForgotten.insert(file.url)
         guard let i = index else {
             updateHUD()  // a photo the picks-only view leaves out: only the counter changes
@@ -1682,7 +1740,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 picksOnly = false
                 allFiles = []
                 beginNavigation()
-                pipeline.setFiles(all, index: min(indexInAll ?? 0, all.count - 1))
+                pipeline.setFiles(all, index: indexAfterRemoving(at: indexInAll ?? 0, count: all.count),
+                                  keepingDirection: true)
                 presentCurrent()
                 updateHUD()
                 return true
@@ -1690,15 +1749,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             showEmpty(currentFolder)
             return false
         }
-        // The file on screen went: show the one that took its place. Another one (a redo, a background move
+        // The file on screen went: show its neighbour in the direction of travel. Another one (a redo, a background move
         // that finished late): stay on the image being viewed.
         let current = pipeline.index
         if current == i { beginNavigation() }
-        setFiles(files, index: current == i ? min(i, files.count - 1) : current > i ? current - 1 : current,
-                 change: .removed(i))
+        let next = current == i ? indexAfterRemoving(at: i, count: files.count) : current > i ? current - 1 : current
+        setFiles(files, index: next, change: .removed(i))
         presentCurrent()
         updateHUD()
         return false
+    }
+
+    /// Where browsing goes on after the photo on screen, at `i`, left a set that holds `count` files now (#102): the
+    /// photo before it while the user browses backwards, else the one after it (which took its place); the other one at
+    /// an end of the set. Either is prefetched: the scheduler orders the neighbours by when the user reaches them.
+    private func indexAfterRemoving(at i: Int, count: Int) -> Int {
+        pipeline.navigation.direction < 0 ? max(i - 1, 0) : min(i, count - 1)
     }
 
     /// An undo (or a move that failed) brought `file` back: it shows again.
@@ -1726,7 +1792,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             Retired.release(allFiles)
             allFiles = files
             let view = picks.filter(files, keeping: file)
-            pipeline.setFiles(view, index: view.firstIndex(of: file) ?? 0)
+            pipeline.setFiles(view, index: view.firstIndex(of: file) ?? 0, keepingDirection: true)
         } else {
             let index = files.firstIndex(of: file) ?? pipeline.index
             setFiles(files, index: index, change: inserted ? .inserted(index) : .same)
@@ -2412,13 +2478,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 picksOnly = false
                 allFiles = []
                 let place = current.flatMap { before.firstIndex(of: $0) } ?? 0
-                pipeline.setFiles(files, index: index ?? min(place, files.count - 1))
+                pipeline.setFiles(files, index: index ?? min(place, files.count - 1), keepingDirection: true)
                 viewEnded = true
             } else {
-                pipeline.setFiles(view, index: kept.flatMap { view.firstIndex(of: $0) } ?? min(pipeline.index, view.count - 1))
+                let shown = kept.flatMap { view.firstIndex(of: $0) } ?? min(pipeline.index, view.count - 1)
+                pipeline.setFiles(view, index: shown, keepingDirection: true)
             }
         } else {
-            pipeline.setFiles(files, index: index ?? min(pipeline.index, files.count - 1))
+            // The photo on screen may have gone (another app moved it): the one in its place shows, and the direction
+            // of travel stays.
+            pipeline.setFiles(files, index: index ?? min(pipeline.index, files.count - 1), keepingDirection: true)
         }
         if pipeline.currentFile != current { beginNavigation() }
         // The message was about the previous state (an empty folder, a removed file's error); `presentCurrent`

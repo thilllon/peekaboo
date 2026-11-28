@@ -10,9 +10,9 @@ enum FileActionOutcome: Equatable {
     case removed(ImageFile)
     /// Undo brought a file back to its original location.
     case restored(ImageFile)
-    /// Metadata changed (tags, rating): refresh the HUD. `picked`: whether the file carries the Pick flag now (nil when
-    /// not known).
-    case changed(ImageFile, picked: Bool?)
+    /// Metadata changed (tags, rating): refresh the HUD. `marks`: the flags and rating the file carries now, for the
+    /// picks and the cull counter (nil when not known).
+    case changed(ImageFile, marks: CullMarks?)
 }
 
 struct FileActionResult: Equatable {
@@ -238,8 +238,7 @@ final class FileActions {
             return FileActionResult(toast: "\(verb): Copy to \(to.deletingLastPathComponent().lastPathComponent)")
         case .tagged(let url, let before, let after):
             let tags = undo ? before : after
-            return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url),
-                                                      picked: tags.names.contains(FileOperations.pickTag)),
+            return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks(of: tags)),
                                     toast: "\(verb): Tags")
         }
     }
@@ -426,8 +425,9 @@ final class FileActions {
         let owner = WeakFileActions(self)
         let onRead = MainThreadCallback(call: onRead)
         let started = Trace.now()
+        let star = config().starCharacter
         DispatchQueue.global(qos: .utility).async {
-            let read = FileOperations.readPicks(of: listing)
+            let read = FileOperations.readPicks(of: listing, star: star)
             let chosen = listing.filter { read.picks.contains($0.url) }
             job.setTotal(chosen.count)
             DispatchQueue.main.async { onRead.call(read) }
@@ -538,11 +538,15 @@ final class FileActions {
         do {
             let tags = change(FileOperations.tags(of: url))
             try operations.setTags(tags, of: url)
-            return FileActionResult(outcome: .changed(context.file, picked: tags.names.contains(FileOperations.pickTag)),
-                                    toast: done)
+            return FileActionResult(outcome: .changed(context.file, marks: marks(of: tags)), toast: done)
         } catch {
             return FileActionResult(toast: "\(error)")
         }
+    }
+
+    /// What the picks and the cull counter know of a file with `tags`.
+    private func marks(of tags: FileOperations.Tags) -> CullMarks {
+        FileOperations.marks(ofTags: tags.names, star: config().starCharacter.first ?? "★")
     }
 
     // MARK: Pasteboard

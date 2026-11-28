@@ -84,6 +84,7 @@ enum MainMenu {
             submenu("Rating", (0...5).map { item(.rate($0)) }),
             submenu("Label", Action.labels.map { item(.label($0)) }),
             submenu("Flag", ["pick", "reject", "none"].map { item(.flag($0)) }),
+            item(.autoAdvance),
         ]))
 
         main.addItem(submenu("View", [

@@ -99,7 +99,7 @@ final class KeymapTests: XCTestCase {
         "ctrl+x o" = "exec:open -a ImageOptim {path}"
         [keys.zoomed]
         "left" = "none"
-        "a" = "pan.center"
+        "s" = "pan.center"
         """).keymap
         XCTAssertEqual(resolve(map, "space"), .actions([.zoomToggle]))
         XCTAssertEqual(resolve(map, "tab"), .unbound)
@@ -109,8 +109,8 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(resolve(map, "ctrl+x o"), .actions([.exec("open -a ImageOptim {path}")]))
         // "none" in [keys.zoomed] removes the zoomed binding, so the key falls back to [keys].
         XCTAssertEqual(resolve(map, "left", .zoomed), .actions([.previous]))
-        XCTAssertEqual(resolve(map, "a", .zoomed), .actions([.panCenter]))
-        XCTAssertEqual(resolve(map, "a"), .unbound)
+        XCTAssertEqual(resolve(map, "s", .zoomed), .actions([.panCenter]))
+        XCTAssertEqual(resolve(map, "s"), .unbound)
         // Untouched defaults remain.
         XCTAssertEqual(resolve(map, "right"), .actions([.next]))
         XCTAssertEqual(map.sequences(for: .zoomToggle).map { KeyChord.spec(of: $0) }, ["space", "z"])
@@ -178,6 +178,133 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(full.components(separatedBy: "\"t\"").count, 2, "the full file names t once")
         XCTAssertTrue(full.contains("\n\"view.image_list\" = \"t\"\n"))
         XCTAssertEqual(try config(full).keymap.resolve(t, context: .normal), .actions([.imageList]))
+    }
+
+    /// `a` (auto-advance on and off, #101) is bound once, in the default layer: no other layer or context uses it, alone
+    /// or to start a sequence, and the keymaps of the generations before it leave it free, so a full file of those gets
+    /// it (docs/CONFIG.md › Later versions). The full file lists it once.
+    func testTheAutoAdvanceKeyIsFreeInEveryLayer() throws {
+        let a = seq("a")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.autoAdvance] })
+        XCTAssertEqual(binding.keys, ["a"])
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+            let layer = "vim \(vim), auto-advance \(autoAdvance)"
+            XCTAssertEqual(map.resolve(a, context: .normal), .actions([.autoAdvance]), layer)
+            XCTAssertEqual(map.resolve(a, context: .zoomed), .actions([.autoAdvance]), layer)
+            let others = map.bindings.values.flatMap { $0 }
+                .filter { $0.value != [.autoAdvance] && $0.key.contains { $0.key == "a" } }
+            XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(a), layer)
+            XCTAssertEqual(Keymap.written(vim: vim, autoAdvance: autoAdvance).resolve(a, context: .normal),
+                           .actions([.autoAdvance]), layer)
+        }
+        XCTAssertEqual(ConfigFile.defaultText.components(separatedBy: "\"a\"").count, 2, "the full file names a once")
+        XCTAssertTrue(ConfigFile.defaultText.contains("\n\"meta.auto_advance\" = \"a\"\n"))
+    }
+
+    /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
+    /// every other key (shift+key, a moved culling action, navigation) runs what the keymap says.
+    func testTheSessionAutoAdvanceChangesOnlyThePlainCullingKeys() throws {
+        let off = Keymap.default, on = Keymap.build(defaults: true, vim: false, autoAdvance: true)
+        func run(_ map: Keymap, _ spec: String, _ enabled: Bool, _ context: KeyContext = .normal) -> [Action] {
+            guard case .actions(let actions) = map.resolve(seq(spec), context: context) else { return [] }
+            return map.autoAdvance(actions, of: seq(spec), context: context, on: enabled)
+        }
+        for spec in ["0", "3", "6", "9", "p", "x", "u"] {
+            let mark = try XCTUnwrap(off.bindings[.normal]?[seq(spec)]?.first)
+            for context in [KeyContext.normal, .zoomed] {
+                XCTAssertEqual(run(off, spec, true, context), [mark, .next], spec)
+                XCTAssertEqual(run(on, spec, false, context), [mark], spec)
+                XCTAssertEqual(run(off, spec, false, context), [mark], spec)
+                XCTAssertEqual(run(on, spec, true, context), [mark, .next], spec)
+            }
+        }
+        for map in [off, on] {
+            for enabled in [false, true] {
+                XCTAssertEqual(run(map, "shift+x", enabled), [.flag("reject"), .next])
+                XCTAssertEqual(run(map, "right", enabled), [.next])
+                XCTAssertEqual(run(map, "a", enabled), [.autoAdvance])
+            }
+        }
+        // A culling action on another key, or another action on a culling key, is not a culling key.
+        XCTAssertEqual(off.autoAdvance([.rate(3)], of: seq("s"), context: .normal, on: true), [.rate(3)])
+        XCTAssertEqual(off.autoAdvance([.zoomFit], of: seq("3"), context: .normal, on: true), [.zoomFit])
+        XCTAssertEqual(on.autoAdvance([.rate(3), .zoomFit], of: seq("3"), context: .normal, on: false),
+                       [.rate(3), .zoomFit])
+        XCTAssertTrue(off.autoAdvanceExempt.isEmpty && on.autoAdvanceExempt.isEmpty)
+    }
+
+    /// `meta.auto_advance` makes every key run what it would with the config's other `[rating] auto_advance`: for the
+    /// built-in keymap, for a file of overrides (its own keys stay as they are either way), for the full file Peekaboo
+    /// writes with a list of the user's that ends in `nav.next` (it keeps its step either way), with the built-in
+    /// keymap under it or not, and for an older full file; in both contexts.
+    func testTheSessionAutoAdvanceDoesWhatTheSettingDoes() throws {
+        func line(_ text: String) -> String { text.replacingOccurrences(of: "'", with: "\"") + "\n" }
+        let full = ConfigFile.defaultText
+            .replacingOccurrences(of: "auto_advance = false", with: "auto_advance = AUTO")
+            .replacingOccurrences(of: line("'meta.label:blue' = '9'"), with: line("'9' = ['meta.label:purple', 'nav.next']"))
+            .replacingOccurrences(of: line("'meta.rate:3' = '3'"), with: line("'meta.rate:3' = 's'") + line("'3' = 'zoom.fit'"))
+            .replacingOccurrences(of: "[keys.zoomed]", with: "[keys.zoomed]\n" + line("'5' = 'meta.rate:4'"))
+        XCTAssertEqual(full.components(separatedBy: "AUTO").count, 2)
+        for edited in ["'9' = [", "'3' = 'zoom.fit'", "'5' = 'meta.rate:4'"] {
+            XCTAssertTrue(full.contains(edited.replacingOccurrences(of: "'", with: "\"")), edited)
+        }
+        let overrides = """
+        [rating]
+        auto_advance = AUTO
+        [keys]
+        "9" = "meta.label:purple"
+        "8" = ["meta.label:green", "nav.next"]
+        "s" = "meta.rate:3"
+        "x" = "file.trash"
+        [keys.zoomed]
+        "3" = "meta.rate:3"
+
+        """
+        let generation = "generation = \(ConfigFile.generation)"
+        let files = [
+            ("the built-in keymap", "[rating]\nauto_advance = AUTO\n"),
+            ("a file of overrides", overrides),
+            ("an older file of overrides with a generation", overrides + "[keymap]\ngeneration = 1\n"),
+            ("the full file", full),
+            ("the full file over the built-in keymap",
+             full.replacingOccurrences(of: "defaults = false", with: "defaults = true")),
+            ("the full file of generation 1", full.replacingOccurrences(of: generation, with: "generation = 1")),
+        ]
+        for (name, text) in files {
+            let off = try config(text.replacingOccurrences(of: "AUTO", with: "false")).keymap
+            let on = try config(text.replacingOccurrences(of: "AUTO", with: "true")).keymap
+            let sequences = Set([off, on].flatMap { $0.bindings.values.flatMap(\.keys) })
+            XCTAssertGreaterThan(sequences.count, 60, name)
+            for sequence in sequences {
+                for context in [KeyContext.normal, .zoomed] {
+                    let spec = "\(name): \(KeyChord.spec(of: sequence)), \(context)"
+                    let withOff = off.resolve(sequence, context: context)
+                    let withOn = on.resolve(sequence, context: context)
+                    guard case .actions(let actionsOff) = withOff, case .actions(let actionsOn) = withOn else {
+                        XCTAssertEqual(withOff, withOn, spec)
+                        continue
+                    }
+                    XCTAssertEqual(off.autoAdvance(actionsOff, of: sequence, context: context, on: true), actionsOn,
+                                   spec)
+                    XCTAssertEqual(on.autoAdvance(actionsOn, of: sequence, context: context, on: false), actionsOff,
+                                   spec)
+                }
+            }
+        }
+        // The cases of the review: an override's own key never advances; the user's list always does.
+        let override = try config(overrides.replacingOccurrences(of: "AUTO", with: "false")).keymap
+        XCTAssertEqual(override.autoAdvance([.label("purple")], of: seq("9"), context: .normal, on: true),
+                       [.label("purple")])
+        let list = try config(full.replacingOccurrences(of: "AUTO", with: "true")).keymap
+        XCTAssertEqual(list.resolve(seq("9"), context: .normal), .actions([.label("purple"), .next]))
+        XCTAssertEqual(list.autoAdvance([.label("purple"), .next], of: seq("9"), context: .normal, on: false),
+                       [.label("purple"), .next])
+        XCTAssertEqual(list.autoAdvanceExempt, [seq("9")])
+        // The file Peekaboo writes, with auto-advance off, needs no exemptions: nothing more is built at launch.
+        XCTAssertTrue(try config(ConfigFile.defaultText).keymap.autoAdvanceExempt.isEmpty)
     }
 
     func testDefaultsOffStartsEmpty() throws {

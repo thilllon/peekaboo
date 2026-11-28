@@ -41,7 +41,8 @@ Every setting and default key binding belongs to a **generation** of the file; t
 own in `[keymap] generation`. When a later version adds settings or default keys (a new action's key),
 it raises the generation, and when it finds a file of an older one it appends, once:
 
-- each new setting the file does not have, with its default and comment;
+- each new setting the file does not have, with its default and comment (in a table of its own at the end of the
+  file when the file has no such table);
 - each new default binding, unless the file already uses its key (in either table, `"none"` included)
   or the key starts a sequence of the file or is the start of one (the vim layer's included, when it
   is on). Until the file is written, the new binding applies already.
@@ -56,6 +57,7 @@ value it lists is the one in effect.
 | 1 | the first full file: every setting and default key |
 | 2 | `"view.image_list" = "t"`, the [image list](#navigation-and-view)'s key |
 | 3 | `[view] resume = true` ([resume](#resume)) |
+| 4 | `[cull]` `target` and `min_rating`, the [cull counter](#picks)'s; `"meta.auto_advance" = "a"`, the key that turns [auto-advance](#picks) on and off |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -110,8 +112,9 @@ errors. A key made of anything other than letters, digits, `_` and `-` must be q
 
 ⌘, opens it; it is built the first time you open it, so it costs nothing at launch. Its panes cover every
 key of this page: General (default viewer per image type, the config file, the version), Viewer, Keyboard,
-Files (move/copy slots, open-with apps, ratings), Performance (memory, HDR decoding, the fast decode path,
-trace logging) and Updates (`[updates]`, **Check Now** and the updater's status line, the version).
+Files (move/copy slots, open-with apps, ratings, the cull counter's target and rating), Performance (memory, HDR
+decoding, the fast decode path, trace logging) and Updates (`[updates]`, **Check Now** and the updater's status line,
+the version).
 
 The file stays the single source of truth. A change in the window is written at once as a minimal edit:
 only the changed line moves, your comments, order and spacing stay, and the value is replaced in place,
@@ -158,9 +161,11 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |
 | `[cache]` `memory_mb` | `"auto"` | decoded-image memory budget in MB (64–1048576), or `"auto"` to derive it from installed memory |
-| `[rating]` `storage` | `"finder-tags"` | `"finder-tags"` or `"none"` (turns `meta.*` actions and [picks](#picks) off) |
+| `[rating]` `storage` | `"finder-tags"` | `"finder-tags"` or `"none"` (turns ratings, labels and flags off, and with them [picks](#picks) and the cull counter) |
 | `[rating]` `star` | `"★"` | the character a rating is spelled with: 3 stars is the Finder tag `★★★` |
-| `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag |
+| `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does), in the [direction of travel](#picks); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag. `a` (`meta.auto_advance`) turns it on and off for the session, on the same keys, without writing this file |
+| `[cull]` `target` | `0` | the number of picks to cull down to, 0–100000: the HUD counts the picks against it (`Picks 37/40`) and the action that reaches it says so (see [picks](#picks)); `0`: no target |
+| `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
 | `[keymap]` `generation` | none (`3` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
@@ -362,6 +367,7 @@ viewer has nothing else to decode.
 | `meta.rate:0`…`meta.rate:5` | star rating; 0 clears it |
 | `meta.label:<colour>` | `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`, or `none` to clear |
 | `meta.flag:pick`, `meta.flag:reject`, `meta.flag:none` | pick / reject flag |
+| `meta.auto_advance` | turn [auto-advance](#picks) (`[rating] auto_advance`) on or off for the session; nothing is written, and a badge in the HUD shows while it is on |
 
 ### App
 
@@ -414,7 +420,8 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `meta.rate:0`…`5` | `0`…`5` |
 | `meta.label:red` `yellow` `green` `blue` | `6` `7` `8` `9` |
 | `meta.flag:pick` `reject` `none` | `p` `x` `u` |
-| the same, then `nav.next` | `shift+` the key: `shift+3` rates 3 and advances, `shift+p` picks and advances |
+| the same, then `nav.next` | `shift+` the key: `shift+3` rates 3 and advances, `shift+p` picks and advances (in the [direction of travel](#picks)) |
+| `meta.auto_advance` | `a` |
 | `view.picks_only` / `file.copy_picks:ask` | `v` / `shift+c` |
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
@@ -466,7 +473,8 @@ key of the vim layer.
 
 ### Trash and undo
 
-`file.trash` moves the file to the Trash at once (a rename on the same volume) and shows the next image.
+`file.trash` moves the file to the Trash at once (a rename on the same volume) and shows the next image (the previous
+one while you browse backwards: the [direction of travel](#picks); so do `file.move` and `file.delete`).
 ⌘Z puts it back where it was, for the whole session. Finder's "Put Back" may not know about files
 trashed by apps, so use ⌘Z. A volume without a Trash reports an error; nothing is deleted silently.
 If the Trash was emptied meanwhile, undo says so (`IMG_0042.jpg is no longer in the Trash`), and
@@ -536,14 +544,18 @@ which can drop their tags) or back (moved out and put back). With several folder
 together), the picks are those of every folder: the counter, the picks-only view and copying the picks work across
 them, in the order they browse, and a name two folders share is copied under a number.
 
-- **Counter.** While the folder has picks the HUD says how many: `IMG_0042.jpg · 42/5000 · Picks 37 · …`. It
-  shows once the folder's tags are read.
+- **Counter.** The HUD counts the photos rated `[cull] min_rating` stars or more (3 by default), the rejects and the
+  picks: `IMG_0042.jpg · 42/5000 · ★3+ 112 · ✗ 4210 · Picks 37 · …`, each count while there is one. With a `[cull]
+  target`, the picks count against it from the start (`Picks 0/40`, `Picks 37/40`), and the toast of the action that
+  brings the picks to the target says so: `Pick · Target reached: 40 picks` for the 40th pick, and the same when you
+  un-pick, reject or move picks down to 40. The counts show once the folder's tags are read (the same read as the
+  picks: no other file access), and follow every mark, undo and move at once.
 - **Picks-only view** (`view.picks_only`, `v`, View › Show Picks Only). Only the picks, in the folder's
   order: next, previous, first, last, jumps and prefetching work within them, and the HUD counts within them
-  (`Picks 12/37`). The photo on screen never changes when you switch the view on or off. A photo on screen that
-  is not a pick (you un-picked it, or the view began on it) stays until you move on, shown as
-  `Not a pick · Picks 36`: → then goes to the next pick after it, ← to the one before. When no pick is left,
-  the next move goes on among every photo. With no picks, the view does not start.
+  (`Picks 12/37`, then the target on its own: `Target 40`). The photo on screen never changes when you switch the
+  view on or off. A photo on screen that is not a pick (you un-picked it, or the view began on it) stays until you
+  move on, shown as `Not a pick · Picks 36`: → then goes to the next pick after it, ← to the one before. When no pick
+  is left, the next move goes on among every photo. With no picks, the view does not start.
 - **Copy all picks** (`file.copy_picks:<target>`, `shift+c` for `ask`, File › Copy All Picks to…). Copies
   every pick of the folder, in its order, to a slot, a path, the last destination (`last`) or a folder you
   choose (`ask`, the same picker as `file.copy:ask`). It reads the tags again first, so picks changed in Finder
@@ -553,13 +565,28 @@ them, in the order they browse, and a name two folders share is copied under a n
   less precisely, such as a FAT or exFAT card, an HFS+ disk or a network share, also the same first and last
   64 KB), so copying again after picking more adds only the new picks. Copies keep their tags. Copying is not
   undone by ⌘Z (it only adds files): the summary says so.
+- **Auto-advance** (`meta.auto_advance`, `a`, Edit › Auto-Advance After Marking) turns `[rating] auto_advance` on or
+  off for the session: plain `0`–`9`, `p`, `x` and `u` then also go on to the next photo, or no longer do, on the keys
+  the setting would change (not the keys of a file that only overrides the built-in keymap, nor a list of yours that
+  ends in `nav.next`: those stay as written either way). While it is on, a badge at the right end of the HUD line says
+  so, with the direction it goes on in: `Auto-advance →`, or `Auto-advance ←` while you browse backwards. Nothing is
+  written to this file (the key flips a flag the key presses check), so the setting is what each session starts with;
+  changing it in the file or in Settings applies again.
+- **Direction of travel.** After a move, a trash or a delete takes the photo on screen away, and after marking and
+  going on (`shift+` a culling key, or a plain one with auto-advance), the photo shown next is the neighbour in the
+  direction you were browsing: the previous one while you go backwards (after ← or ↑, End, or a jump back with `[`),
+  else the next one (after → or ↓, Home, or a jump ahead with `]`). At an end of the set it is the other neighbour, and
+  the direction stays. A change of the set itself is no step: after an undo brings a photo back, or a move empties the
+  picks-only view, you go on the way you went. Either neighbour is prefetched, so it is on screen at once. A key of
+  your own that runs another action and then `nav.next` (`"k" = ["file.copy:3", "nav.next"]`) goes to the next image
+  as written.
 
 A tag changed in Finder on a photo that is already listed raises no folder event: the counter and the view show it
 after the next copy of the picks (which reads every tag again) or when the folder is opened again. A FAT card
 stores local times, so after a change of time zone or daylight saving time its dates are an hour off and copying
 again there makes numbered copies.
 
-`[rating] storage = "none"` turns picks off with the other `meta.*` actions: no tags are read.
+`[rating] storage = "none"` turns picks and the cull counter off with the ratings, labels and flags: no tags are read.
 
 ### exec commands
 
@@ -620,11 +647,15 @@ Each example is a whole file on its own: what it does not set keeps its built-in
 the same values in place instead, and add the bindings to its `[keys]`, where a key is bound once (move
 `"view.play_pause" = "k"` before binding `k` to something else).
 
-A culling setup: keepers and rejects next to the photos, one-key keep, rate-and-advance on plain keys.
+A culling setup: keepers and rejects next to the photos, one-key keep, rate-and-advance on plain keys (`a` turns
+it off for a while), and a target of 40 picks.
 
 ```toml
 [rating]
 auto_advance = true
+
+[cull]
+target = 40
 
 [slots]
 1 = "./_keep"
