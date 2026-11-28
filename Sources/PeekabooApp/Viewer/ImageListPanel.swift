@@ -8,12 +8,14 @@ import PeekabooCore
 /// - Built the first time it opens, never at launch: when it was open at the last quit, the viewer keeps its width for
 ///   the first frame and builds it once that frame is on screen and the image there is sharp. Closed, it costs nothing.
 /// - A view-based table with a fixed row height: only the rows on screen exist and they are reused, at 50 or 50,000
-///   images alike. A change of image selects one row, and scrolls it into view at once only when that tiles a row at
-///   most: after a far jump (Home, End, `[`, `]`) the list follows once the image is sharp, in a turn of its own, never
-///   tiling a screenful of rows in the navigation's turn. A new browsing set (an open, a file operation, a rescan, the
-///   picks-only view) reloads the rows on screen and leaves the rows the user scrolled to where they are. The rows read
-///   the pipeline's set when they need it (`source`) and tell a new one from its revision: the list holds no array, so a
-///   restamp never copies the set and a replaced set is never freed on the main thread here.
+///   images alike. A change of image selects one row and scrolls nothing in the navigation's turn: a step at the edge of
+///   the rows in view scrolls one row in the next main-queue turn, and after a far jump (Home, End, `[`, `]`) the list
+///   follows once the image is sharp, in a turn of its own, never tiling a screenful of rows in the navigation's turn.
+///   A file that leaves the set or comes back (a file operation, an undo, a step on from an un-picked photo in the
+///   picks-only view) moves one row. Another browsing set (a rescan, the picks-only view) reloads the rows on screen and
+///   leaves the rows the user scrolled to where they are; one that an open brings is reloaded once its image is sharp.
+///   The rows read the pipeline's set when they need it (`source`) and tell a new one from its revision: the list holds
+///   no array, so a restamp never copies the set and a replaced set is never freed on the main thread here.
 /// - Rows are layers (thumbnail, name, flag): no controls and no view drawing; text is rasterised off the main thread.
 /// - Thumbnails come from `ThumbnailLoader`: rows on screen only, off the main thread, paused while the viewer decodes
 ///   the image on screen, decoding a file only when the viewer's pipeline is idle.
@@ -42,14 +44,33 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var files: [ImageFile] { source() }
     /// The row of the image on screen (-1: none).
     private(set) var selectedRow = -1
+    /// How many times every row in view was made anew (`reload`; tests).
+    private(set) var reloadCount = 0
     /// Its file: another set that keeps it on screen does not scroll the list.
     private var selectedURL: URL?
     /// The revision of the set the rows show (`ImagePipeline.filesRevision`; nil: none shown yet).
     private var shownRevision: Int?
+    /// How many rows the table was told of (at the last reload, and by each row moved in or out since): the table never
+    /// counts the set anew between a reload and the next, while the set it shows waits to be reloaded (`reloadPending`).
+    private var shownCount = 0
+    /// The last update: the browsing set's revision, the position of the image on screen in it, and whether the viewer
+    /// decodes that image.
+    private var latest = (revision: 0, index: 0, viewerBusy: false)
+    /// The revision of the last set that replaced the browsing set (an open: `setReplaced`).
+    private var replacedRevision: Int?
+    /// A set that replaced the browsing set came while the viewer decodes the image on screen (`update`): the rows show
+    /// the set before, take no click and select nothing until they are reloaded, once that image is sharp, in a
+    /// main-queue turn of its own (`reloadScheduled`), so that its first and sharp frames never wait behind a screenful
+    /// of rows made anew.
+    private var reloadPending = false
+    private var reloadScheduled = false
     /// The selected row is out of view and waits to be scrolled to (`select`): once the viewer no longer decodes the
     /// image on screen, in a main-queue turn of its own (`scrollScheduled`).
     private var scrollPending = false
     private var scrollScheduled = false
+    /// The selected row is at the edge of the rows in view or next to them (a step) and is scrolled to in the next
+    /// main-queue turn (`scrollStep`).
+    private var stepScheduled = false
     /// The rows the user saw at the last reload, from the first the title bar leaves uncovered: each one's file and how
     /// far the view's top is from its top. Read from the rows' cells, which a reload discards until the next layout: a
     /// second reload before it keeps these.
@@ -134,26 +155,85 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     /// Follow the viewer: the browsing set's `revision` (`ImagePipeline.filesRevision`), the image on screen at `index`,
     /// and whether the viewer is decoding that image (no thumbnail starts meanwhile, and a selected row out of view
     /// waits to be scrolled to). The same set only checks the rows' picks, and another image selects its row (`select`).
-    /// Another set reloads the rows on screen; with the same image on screen (a rescan, a file operation, the
-    /// picks-only view) the rows the user scrolled to stay where they are, and the selected row stays in view if it was.
+    /// Another set reloads the rows on screen; with the same image on screen (a rescan, the picks-only view) the rows
+    /// the user scrolled to stay where they are, and the selected row stays in view if it was. A set that replaced the
+    /// browsing set while the viewer decodes the image on screen (an open: `setReplaced`) is reloaded once that image is
+    /// sharp, in a turn of its own. A set that differs by one file (a file operation, an undo) moved its rows already
+    /// (`setChanged`).
     func update(revision: Int, index: Int, viewerBusy: Bool) {
         thumbnails.isPaused = viewerBusy
+        latest = (revision, index, viewerBusy)
         let files = self.files
         let url = files.indices.contains(index) ? files[index].url : nil
         let row = url == nil ? -1 : index
         if revision == shownRevision {
             refreshPicks()
             select(row, url: url)
+        } else if reloadPending || (viewerBusy && shownRevision != nil && revision == replacedRevision) {
+            reloadPending = true
         } else {
             reload(revision: revision, row: row, url: url)
         }
-        if scrollPending, !viewerBusy { scheduleScroll() }
+        guard !viewerBusy else { return }
+        if reloadPending {
+            scheduleReload()
+        } else if scrollPending {
+            scheduleScroll()
+        }
     }
 
-    /// The list opens again: the selected row comes into view at once (the rows are laid out anew anyway), and rows on
-    /// screen whose thumbnail was cancelled when it closed ask for it again.
+    /// The browsing set turned from revision `from` into `to` by one file alone (`ViewerWindowController.setFiles`): it
+    /// left the set at `row` (`removed`, the set's position before), came into it at `row` (`inserted`), or none did
+    /// (`same`).
+    /// If the rows show `from`, they follow by that one row (`NSTableView.removeRows` / `insertRows`): the others keep
+    /// their row views and their contents, and those in view stay where they are when the row was above them; a row in
+    /// view lets the rows below it move up or down. Instead of a reload, which makes every row in view again (13 ms of
+    /// main thread with their names drawn again, in the turn of a file operation on the photo on screen or of a step on
+    /// from an un-picked photo in the picks-only view, against 2 ms closed).
+    func setChanged(_ change: SetChange, from: Int, to: Int) {
+        guard shownRevision == from, !reloadPending else { return }
+        switch change {
+        case .removed(let row):
+            guard row >= 0, row < shownCount else { return }
+            let above = row < firstRowInView
+            shownRevision = to
+            shownCount -= 1
+            // The table drops the selection of a row it removes and moves those after it up.
+            if selectedRow == row { selectedRow = -1 } else if selectedRow > row { selectedRow -= 1 }
+            table.removeRows(at: IndexSet(integer: row), withAnimation: [])
+            if above { scrollBy(rows: -1) }
+        case .inserted(let row):
+            guard row >= 0, row <= shownCount else { return }
+            let above = row < firstRowInView
+            shownRevision = to
+            shownCount += 1
+            if selectedRow >= row { selectedRow += 1 }
+            table.insertRows(at: IndexSet(integer: row), withAnimation: [])
+            if above { scrollBy(rows: 1) }
+        case .same:
+            shownRevision = to
+        }
+    }
+
+    /// The browsing set was replaced, now at `revision` (an open: `ViewerWindowController.replaceFiles`). While the viewer
+    /// decodes the image on screen, its rows wait (`update`).
+    func setReplaced(revision: Int) { replacedRevision = revision }
+
+    /// How the browsing set changed (`setChanged`).
+    enum SetChange: Equatable {
+        case removed(Int)
+        case inserted(Int)
+        /// The same files.
+        case same
+    }
+
+    /// The list opens again: a set left waiting to be reloaded is reloaded and the selected row comes into view at once
+    /// (the rows are laid out anew anyway), and rows on screen whose thumbnail was cancelled when it closed ask for it
+    /// again.
     func opened() {
-        if scrollPending, selectedRow >= 0, selectedRow < table.numberOfRows {
+        if reloadPending {
+            reloadLatest()
+        } else if scrollPending, selectedRow >= 0, selectedRow < table.numberOfRows {
             scrollPending = false
             table.scrollRowToVisible(selectedRow)
         }
@@ -163,8 +243,10 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     /// The list closed: nothing more is made for it.
     func closed() { thumbnails.cancelAll() }
 
-    /// Select `row`, the image on screen. A row in view, or next to the rows in view (a step at their edge tiles one row),
-    /// is scrolled to at once. A row farther away (Home, End, a jump) is only selected: scrolling to it would tile and
+    /// Select `row`, the image on screen. A row in view is scrolled to at once (wholly in view, nothing moves). A row at
+    /// the edge of the rows in view or next to them (a step there) is scrolled to in the next main-queue turn: the table
+    /// tiles one row and the commit draws its name (1–1.5 ms of main thread), after the navigation's turn, which showed
+    /// the image, and its HUD. A row farther away (Home, End, a jump) is only selected: scrolling to it would tile and
     /// commit a screenful of rows (5–6 ms of main thread) in the navigation's turn, ahead of the decode of the image it
     /// shows. It is scrolled to once that image is sharp (`update`), in a turn of its own.
     private func select(_ row: Int, url: URL?) {
@@ -179,7 +261,30 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         let inView = table.rows(in: table.visibleRect)
         scrollPending = row < inView.location - 1 || row > inView.location + inView.length
-        if !scrollPending { table.scrollRowToVisible(row) }
+        guard !scrollPending else { return }
+        if table.visibleRect.contains(table.rect(ofRow: row)) {
+            table.scrollRowToVisible(row)
+        } else {
+            scrollStep()
+        }
+    }
+
+    /// Scroll to the selected row in the next main-queue turn, if it is still next to the rows in view (a far jump since
+    /// waits for its own scroll). Closed meanwhile, the list scrolls to it when it opens again.
+    private func scrollStep() {
+        guard !stepScheduled else { return }
+        stepScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.stepScheduled = false
+            let row = self.selectedRow
+            guard !self.scrollPending, !self.reloadPending, row >= 0, row < self.table.numberOfRows else { return }
+            guard !self.isHiddenOrHasHiddenAncestor else {
+                self.scrollPending = true
+                return
+            }
+            self.table.scrollRowToVisible(row)
+        }
     }
 
     /// Scroll to the selected row in a main-queue turn of its own, once however many updates ask: after the turn that
@@ -190,22 +295,49 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.scrollScheduled = false
-            // Closed meanwhile: it is scrolled to when the list opens again.
-            guard self.scrollPending, !self.isHiddenOrHasHiddenAncestor else { return }
+            // Closed meanwhile: it is scrolled to when the list opens again. Decoding again (another far jump): once
+            // that image is sharp.
+            guard self.scrollPending, !self.latest.viewerBusy, !self.isHiddenOrHasHiddenAncestor else { return }
             self.scrollPending = false
             guard self.selectedRow >= 0, self.selectedRow < self.table.numberOfRows else { return }
             self.table.scrollRowToVisible(self.selectedRow)
         }
     }
 
+    /// Reload the set that waits to be (`reloadPending`) in a main-queue turn of its own, once however many updates ask:
+    /// after the turn that made the image on screen sharp.
+    private func scheduleReload() {
+        guard !reloadScheduled else { return }
+        reloadScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.reloadScheduled = false
+            // Closed meanwhile: it is reloaded when the list opens again. Decoding again: once that image is sharp.
+            guard self.reloadPending, !self.latest.viewerBusy, !self.isHiddenOrHasHiddenAncestor else { return }
+            self.reloadLatest()
+        }
+    }
+
+    /// Reload the set of the last update, with its image on screen selected.
+    private func reloadLatest() {
+        reloadPending = false
+        let files = self.files
+        let url = files.indices.contains(latest.index) ? files[latest.index].url : nil
+        reload(revision: latest.revision, row: url == nil ? -1 : latest.index, url: url)
+    }
+
     /// Show another set (its `revision`) with `row`, the image on screen, selected.
     private func reload(revision: Int, row: Int, url: URL?) {
         let sameImage = shownRevision != nil && url != nil && url == selectedURL
+        // A far jump's row waiting to be scrolled to (`select`) still is with the same image on screen.
+        let scrollWaits = sameImage && scrollPending
         shownRevision = revision
         // What the user sees until the reload: rows of the previous set (or, reloaded since the last layout, what the
         // last reload kept).
         anchors = sameImage ? (rowsInView() ?? anchors) : []
         let selectionInView = selectedRow >= 0 && isOnScreen(selectedRow)
+        shownCount = files.count
+        reloadCount += 1
         table.reloadData()
         selectedURL = url
         selectedRow = row
@@ -218,7 +350,11 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             return
         }
         // Every row the user saw left the set (another set altogether): show the image on screen.
-        if !keepAnchors() || selectionInView { table.scrollRowToVisible(row) }
+        if !keepAnchors() || selectionInView {
+            table.scrollRowToVisible(row)
+        } else {
+            scrollPending = scrollWaits
+        }
     }
 
     /// The rows in view, each one's file and how far the view's top is from its top: from the first row the title bar
@@ -259,6 +395,24 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         return false
     }
 
+    /// The first row in view that the title bar does not cover (`shownCount` when there is none).
+    private var firstRowInView: Int {
+        let uncovered = scrollView.contentView.bounds.minY + scrollView.contentInsets.top
+        let row = table.row(at: NSPoint(x: table.bounds.midX, y: max(uncovered, 0)))
+        return row >= 0 ? row : shownCount
+    }
+
+    /// Scroll by `rows` rows: the rows in view stay where they are when one above them left or came in (`setChanged`).
+    private func scrollBy(rows: Int) {
+        let clip = scrollView.contentView
+        var bounds = clip.bounds
+        bounds.origin.y += CGFloat(rows) * Self.rowHeight
+        let origin = clip.constrainBoundsRect(bounds).origin
+        guard origin != clip.bounds.origin else { return }
+        clip.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clip)
+    }
+
     /// The rows on screen (their range in `files`).
     private var rowsOnScreen: Range<Int> {
         let rows = table.rows(in: table.visibleRect)
@@ -279,8 +433,9 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
     }
 
+    /// A click on `row`, unless the rows show a set that waits to be reloaded (their positions are not the set's).
     private func clicked(_ row: Int) {
-        guard row >= 0, row < files.count, row != selectedRow else { return }
+        guard !reloadPending, row >= 0, row < files.count, row != selectedRow else { return }
         onSelect?(row)
     }
 
@@ -307,7 +462,7 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     // MARK: NSTableViewDataSource, NSTableViewDelegate
 
-    func numberOfRows(in tableView: NSTableView) -> Int { files.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { shownCount }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         tableView.makeView(withIdentifier: ImageListRowView.identifier, owner: nil) as? ImageListRowView ?? ImageListRowView()
