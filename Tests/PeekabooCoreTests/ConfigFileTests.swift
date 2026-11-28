@@ -376,6 +376,18 @@ final class ConfigFileTests: XCTestCase {
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine, schema: later))
         XCTAssertFalse(kept.contains("file.copy_name"), kept)
         XCTAssertEqual(try AppConfig.read(toml: kept, schema: later).config.keymap.resolve(seq("y"), context: .normal), .actions([.trash]))
+
+        // A sequence of the file's own that a later key starts (y in [keys]; shift+m, a key of [keys.zoomed], under one
+        // of [keys]): the built-in key gives way, as it is not appended, and the file loads the same once upgraded.
+        for (line, sequence, context, free) in [("\"y y\" = \"file.trash\"", "y y", KeyContext.normal, "shift+m"),
+                                                ("\"shift+m x\" = \"file.trash\"", "shift+m x", .zoomed, "y")] {
+            let mine = text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(line)\n\n[keys.zoomed]")
+            let reading = try AppConfig.read(toml: mine, schema: later)
+            XCTAssertEqual(reading.added.flatMap(\.keys), [free], line)
+            XCTAssertEqual(reading.config.keymap.resolve(seq(sequence), context: context), .actions([.trash]), line)
+            let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine, schema: later), line)
+            XCTAssertEqual(try AppConfig.read(toml: kept, schema: later).config, reading.config, line)
+        }
     }
 
     /// A deleted binding of the file's own generation never comes back, whatever later versions add.
@@ -408,15 +420,35 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertEqual(reading.config.keymap, Keymap.written(vim: vim, autoAdvance: false))
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
         }
-        // A file whose own line binds t (or unbinds it) keeps it: nothing is appended, and the file is only raised.
-        for line in ["\"t\" = \"file.trash\"", "\"t\" = \"none\"", "\"t t\" = \"file.trash\""] {
-            let mine = generationOne.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(line)\n\n[keys.zoomed]")
-            let reading = try AppConfig.read(toml: mine)
-            XCTAssertEqual(reading.added.map(\.keys), [], line)
-            XCTAssertNotEqual(reading.config.keymap.resolve(seq("t"), context: .normal), .actions([.imageList]), line)
-            let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine), line)
-            XCTAssertFalse(kept.contains("view.image_list"), line)
+        // A file whose own line binds t (or unbinds it, or starts a sequence with it) keeps it: nothing is appended, and
+        // the file is only raised. The same with the built-in keymap under the file (`defaults = true`), where the
+        // built-in t gives way to the file's sequence, before the upgrade and after it.
+        for defaults in [false, true] {
+            var editor = ConfigEditor(text: generationOne)
+            try editor.set("defaults", in: "keymap", to: .bool(defaults))
+            for line in ["\"t\" = \"file.trash\"", "\"t\" = \"none\"", "\"t t\" = \"file.trash\""] {
+                let label = "\(line), defaults = \(defaults)"
+                let mine = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(line)\n\n[keys.zoomed]")
+                let reading = try AppConfig.read(toml: mine)
+                XCTAssertEqual(reading.added.map(\.keys), [], label)
+                XCTAssertNotEqual(reading.config.keymap.resolve(seq("t"), context: .normal), .actions([.imageList]), label)
+                let (kept, upgrade) = try XCTUnwrap(ConfigStore.upgraded(mine), label)
+                XCTAssertEqual(upgrade, .appended(from: 1, to: 2), label)
+                XCTAssertFalse(kept.contains("view.image_list"), label)
+                XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config, label)
+            }
         }
+        // A file of overrides of an earlier version (no generation, the built-in keymap under it) with a sequence that
+        // starts with t loaded before t was a default key, and still does: t gives way to it, in either table.
+        for (table, context) in [("keys", KeyContext.normal), ("keys.zoomed", .zoomed)] {
+            let text = "[\(table)]\n\"t t\" = \"file.trash\"\n"
+            let keymap = try AppConfig.read(toml: text).config.keymap
+            XCTAssertEqual(keymap.resolve(seq("t t"), context: context), .actions([.trash]), text)
+            XCTAssertEqual(keymap.resolve(seq("t"), context: context), .pending, text)
+            XCTAssertNil(ConfigStore.upgraded(text), "a file without a generation is the user's: \(text)")
+        }
+        // A key of the first generation still cannot start a sequence of the file's without being unbound.
+        XCTAssertThrowsError(try AppConfig.read(toml: "[keys]\n\"z z\" = \"file.trash\"\n"))
     }
 
     // MARK: Upgrading the files of earlier versions

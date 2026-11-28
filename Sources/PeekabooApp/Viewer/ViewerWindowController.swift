@@ -570,10 +570,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Replace the whole browsing set. The pixels it drops are freed off the main thread, 250 ms later (after the new
-    /// set's first frames).
+    /// set's first frames); an open image list makes its rows anew once the image on screen is sharp.
     private func replaceFiles(_ files: [ImageFile], index: Int) {
         let dropped = DeferredRelease(cachedImages())
         pipeline.setFiles(files, index: index)
+        if imageListOpen { imageList?.setReplaced(revision: pipeline.filesRevision) }
         dropped.release(after: 0.25)
     }
 
@@ -1201,7 +1202,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var view = pipeline.files
         guard let i = view.firstIndex(of: file) else { return }
         view.remove(at: i)
-        pipeline.setFiles(view, index: pipeline.index > i ? pipeline.index - 1 : pipeline.index)
+        setFiles(view, index: pipeline.index > i ? pipeline.index - 1 : pipeline.index, change: .removed(i))
+    }
+
+    /// `pipeline.setFiles` for a set that differs from the browsing set by `change` alone (one file gone or come in, or
+    /// none): an open image list moves that one row instead of making every row in view again.
+    private func setFiles(_ files: [ImageFile], index: Int, change: ImageListPanel.SetChange) {
+        let before = pipeline.filesRevision
+        pipeline.setFiles(files, index: index)
+        if imageListOpen { imageList?.setChanged(change, from: before, to: pipeline.filesRevision) }
     }
 
     /// Forget the picks: another folder opens, or `[rating] storage` became "none". The picks-only view ends; with
@@ -1580,7 +1589,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // that finished late): stay on the image being viewed.
         let current = pipeline.index
         if current == i { beginNavigation() }
-        pipeline.setFiles(files, index: current == i ? min(i, files.count - 1) : current > i ? current - 1 : current)
+        setFiles(files, index: current == i ? min(i, files.count - 1) : current > i ? current - 1 : current,
+                 change: .removed(i))
         presentCurrent()
         updateHUD()
         return false
@@ -1594,7 +1604,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if picksOnly { mergeViewIntoAllFiles() }
         var files = browsingSet
         listingEpoch &+= 1
-        if !files.contains(file) {
+        let inserted = !files.contains(file)
+        if inserted {
             if case .set(let set) = browseSource, let i = set.insertionIndex(for: file, in: files) {
                 files.insert(file, at: i)  // among its folder's files, or at its own place in the set
             } else {
@@ -1612,7 +1623,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let view = picks.filter(files, keeping: file)
             pipeline.setFiles(view, index: view.firstIndex(of: file) ?? 0)
         } else {
-            pipeline.setFiles(files, index: files.firstIndex(of: file) ?? pipeline.index)
+            let index = files.firstIndex(of: file) ?? pipeline.index
+            setFiles(files, index: index, change: inserted ? .inserted(index) : .same)
         }
         presentCurrent()
         updateHUD()
@@ -2397,7 +2409,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         makeKeyAndOrderFront()
         hud.setMessage(nil)
         beginNavigation()
-        pipeline.setFiles(files, index: index)
+        setFiles(files, index: index, change: .inserted(index))
         presentCurrent()
         updateHUD()
         if folder != nil { rescanSet([k]) }

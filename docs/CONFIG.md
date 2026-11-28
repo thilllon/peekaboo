@@ -64,7 +64,10 @@ text that is not UTF-8. A file without a generation (a file of overrides of an e
 you wrote) gets nothing appended: the built-in keymap and the built-in defaults of a later version
 reach it as before. A full file with `[keymap] defaults = true` gets the same as one with `false`: its
 new keys work through the built-in keymap until then, and the file still lists every default key when
-you turn `defaults` off.
+you turn `defaults` off. In the built-in keymap, a key that a later generation added gives way to a
+sequence of the file's that starts with it (or to a key of the file that starts its sequence): it is
+not bound there, so a file that loaded before that version still loads, as it is. A key of the first
+generation must still be unbound with `"none"` to start a sequence.
 
 ## Reloading and errors
 

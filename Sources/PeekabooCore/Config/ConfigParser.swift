@@ -200,9 +200,10 @@ private struct ConfigReader {
     /// keymap) the vim layer is under the file's bindings; with `true`, the built-in keymap with the vim layer on top.
     /// A full file of an older generation gets the default bindings of the later ones on the keys its own lines and the
     /// vim layer leave free (in `added`, for `ConfigStore.upgradeFile` to write in); they apply at once with
-    /// `defaults = false`, and with `true` the built-in keymap has them already. `auto_advance` applies to the file's
-    /// plain rating, label and flag keys in a file that lists the keymap or that Peekaboo wrote (it has a generation);
-    /// an older file of overrides keeps its own entries as they are.
+    /// `defaults = false`, and with `true` the built-in keymap has them already, where they give way to a sequence of
+    /// the file's they would conflict with (`giveWay`). `auto_advance` applies to the file's plain rating, label and flag
+    /// keys in a file that lists the keymap or that Peekaboo wrote (it has a generation); an older file of overrides
+    /// keeps its own entries as they are.
     private mutating func buildKeymap(_ entries: [(entry: TOMLEntry, context: KeyContext, chord: String)],
                                       defaults: Bool, vim: Bool, autoAdvance: Bool) -> Keymap {
         var keymap = defaults && !vim && !autoAdvance && schema == nil ? Keymap.default
@@ -252,12 +253,37 @@ private struct ConfigReader {
             }
         }
         if autoAdvance, !defaults || generation != nil { keymap.applyAutoAdvance() }
-        for conflict in keymap.conflicts() {
+        var conflicts = keymap.conflicts()
+        if defaults, !conflicts.isEmpty { conflicts = giveWay(conflicts, in: &keymap, used: lineOf) }
+        for conflict in conflicts {
             let line = [conflict.sequence, conflict.prefix].compactMap { lineOf[.normal]?[$0] ?? lineOf[.zoomed]?[$0] }.first ?? 0
             errors.append(TOMLError(line: line, column: 1, message:
                 "\"\(KeyChord.spec(of: conflict.sequence))\" conflicts with \"\(KeyChord.spec(of: conflict.prefix))\" (a bound key cannot start a sequence; unbind it with \"none\")"))
         }
         return keymap
+    }
+
+    /// With the built-in keymap under the file (`defaults = true`), a default binding that a generation after the first
+    /// added gives way to the file's own lines it conflicts with (a sequence of the file that starts with its key, or a
+    /// key of the file that starts its sequence): it is unbound there, as it is never added to a file that lists the
+    /// keymap. A file that loaded before a version added a key still loads, and loads the same once that version raised
+    /// its generation; a key of the first generation still has to be unbound with "none". Runs only for a keymap with a
+    /// conflict. Returns the conflicts that remain.
+    private func giveWay(_ conflicts: [(sequence: [KeyChord], prefix: [KeyChord])], in keymap: inout Keymap,
+                         used: [KeyContext: [[KeyChord]: Int]]) -> [(sequence: [KeyChord], prefix: [KeyChord])] {
+        let conflicting = Set(conflicts.flatMap { [$0.sequence, $0.prefix] })
+        var gaveWay = false
+        for binding in schema?.bindings ?? Keymap.defaultBindings where binding.generation > 1 {
+            for sequence in binding.sequences
+            where conflicting.contains(sequence) && used[binding.context]?[sequence] == nil {
+                // Still the built-in binding (with `rating.auto_advance`'s step, if any): not the vim layer's.
+                guard let bound = keymap.bindings[binding.context]?[sequence],
+                      bound == binding.actions || bound == binding.actions + [.next] else { continue }
+                keymap.bindings[binding.context]?[sequence] = nil
+                gaveWay = true
+            }
+        }
+        return gaveWay ? keymap.conflicts() : conflicts
     }
 
     /// The default bindings of the generations after `generation`, bound in `keymap` on each of their keys that the file

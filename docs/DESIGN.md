@@ -270,15 +270,25 @@ viewers score 21–26 dB and alias 10–25× more.
   reused (18 row views for 5,000 images). The list follows the viewer from `updateHUD`. It holds no copy of the browsing
   set: it reads `pipeline.files` when a row needs it and tells a new set by `ImagePipeline.filesRevision`, so a file
   restamped in place stays an O(1) write (a second owner of 50,000 files made each one copy the array, 0.63 ms) and a
-  replaced set is freed by the pipeline's releaser, never on the main thread (5.7 ms for 50,000). A new set reloads the
-  rows on screen; with the same image on screen (a rescan, a file operation) the rows the user scrolled to stay where
-  they are, also when files come in above them or the file of a row in view leaves: the first row in view still in the
-  set (from the first one the title bar leaves uncovered) keeps its place. A step selects one row and scrolls it into
-  view (0.02 ms, the commit +0.055 ms; one row tiled at the edge of the rows in view). A row farther away (Home, End,
-  `[` and `]` past the rows in view) is only selected in the navigation's turn, and the list follows in a main-queue
-  turn of its own once the image is sharp (or cannot be opened): tiling and committing a screenful of rows in the turn
-  had made End and Home cost 8.8–9.3 ms against 3.0–3.6 ms closed, and an undecoded photo's first frame 1.3–2.4 ms
-  later. Pick flags are refreshed in every row the table holds, those prepared out of view too. AppKit's selection
+  replaced set is freed by the pipeline's releaser, never on the main thread (5.7 ms for 50,000). A reload makes every
+  row in view anew, their names drawn again: 12–14 ms of main thread with the display pass and the commit. So a file
+  that leaves the set or comes back (a file operation on the photo on screen, its undo, a step on from an un-picked
+  photo in the picks-only view) moves one row (`NSTableView.removeRows` / `insertRows`, told by the viewer with the
+  revision it applies to): 2–3 ms, NSTableView's, where the reload had made a move cost 17.3 against 4.8 ms closed. A
+  set an open brings (another folder, a photo of one) waits while the viewer decodes its image and is reloaded once
+  that image is sharp, in a turn of its own (the rows of the set before take no click meanwhile): reloaded at once, it
+  had put the first frame of another folder at 25–27.6 ms against 9.6–9.9 ms closed. Another set with the same image
+  on screen (a rescan, the picks-only view) reloads at once, and the rows the user scrolled to stay where they are,
+  also when files come in above them or the file of a row in view leaves: the first row in view still in the set (from
+  the first one the title bar leaves uncovered) keeps its place, as the rows in view do when one row above them moves.
+  A step selects one row (0.02 ms, the commit +0.055 ms). At the edge of the rows in view it scrolls one row in the
+  next main-queue turn, after the navigation's turn: NSTableView's scroll and the commit of the row that comes in
+  (1–1.5 ms) had made a step forward past the rows in view cost 5.3 against 3.6 ms closed. A row farther away (Home,
+  End, `[` and `]` past the rows in view) is only selected in the navigation's turn, and the list follows in a
+  main-queue turn of its own once the image is sharp (or cannot be opened), also through a new set that keeps that
+  image on screen meanwhile: tiling and committing a screenful of rows in the turn had made End and Home cost 8.8–9.3
+  ms against 3.0–3.6 ms closed, and an undecoded photo's first frame 1.3–2.4 ms later. Pick flags are refreshed in
+  every row the table holds, those prepared out of view too. AppKit's selection
   rendering is off (`selectionHighlightStyle = .none`, the row's own layer shows it): with it, every change of image
   cost the display pass 0.13–0.17 ms and the commit 0.2–0.7 ms more. The table never takes the keyboard focus and
   handles a click itself (it navigates at mouse-down; no selection tracking, no type-select). Opening or closing it
