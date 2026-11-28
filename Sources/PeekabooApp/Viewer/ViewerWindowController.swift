@@ -191,7 +191,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var imageList: ImageListPanel?
     private var imageListBuildScheduled = false
     /// Makes the list's thumbnails, off the main thread (tests pass their own).
-    nonisolated private let makeThumbnail: ThumbnailLoader.Make
+    nonisolated private let thumbnailMaker: ThumbnailLoader.Maker
 
     // Full screen and chrome
     private var instantFullscreen: (frame: NSRect, style: NSWindow.StyleMask)?
@@ -224,13 +224,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var pendingTitle: String?
 
     /// `uiState`: where window state is kept across launches; by default the app's defaults, in memory when headless.
-    /// `makeThumbnail`: how the image list makes its thumbnails (tests pass their own).
+    /// `thumbnailMaker`: how the image list makes its thumbnails, and `decoder` the pipeline's decoder (tests pass their
+    /// own).
     init(configStore: ConfigStore, presentation: Presentation = .interactive, uiState: ViewerUIState? = nil,
-         makeThumbnail: @escaping ThumbnailLoader.Make = ThumbnailLoader.standardMake) {
+         thumbnailMaker: ThumbnailLoader.Maker = ThumbnailLoader.standard, decoder: ImageDecoder = ImageIODecoder()) {
         self.configStore = configStore
         self.presentation = presentation
         self.uiState = uiState ?? (presentation == .headless ? .inMemory() : .standard)
-        self.makeThumbnail = makeThumbnail
+        self.thumbnailMaker = thumbnailMaker
         imageListOpen = self.uiState.isImageListOpen()
         NSWindow.allowsAutomaticWindowTabbing = false
         let window = ViewerWindow(
@@ -260,7 +261,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let pool = PixelBufferPool(device: RenderContext.shared.device)
         let pipelineConfig = Self.pipelineConfig(
             configStore.config, base: PipelineConfig(screenLongSide: Self.largestScreenLongSide()))
-        pipeline = ImagePipeline(decoder: ImageIODecoder(), pool: pool, config: pipelineConfig)
+        pipeline = ImagePipeline(decoder: decoder, pool: pool, config: pipelineConfig)
         super.init(window: window)
         window.delegate = self
         rootView.delegate = self
@@ -620,6 +621,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         updateHUD()
         showWindow(nil)
+        // An image list open since the last launch is built once this frame is on screen (launched without a document).
+        syncImageList()
     }
 
     /// Re-show the window (Dock click) with the last image.
@@ -632,6 +635,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else {
             presentCurrent()   // an animation closed with the window shows its still again and plays from there
             renderFrame()
+            syncImageList()    // an open list not built yet (the window closed before) is built now
         }
     }
 
@@ -648,6 +652,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     // MARK: Pipeline → screen
 
     private func decoded(_ image: DecodedImage, for file: ImageFile) {
+        // A row of the image list waiting to decode this file draws its thumbnail from the new tier instead.
+        if let imageList, !image.isApproximate, Thumbnail.canMake(from: image) { imageList.thumbnails.tierLanded(file) }
         // Pixels arrived (another tier, or a new version of the file): it is no longer a failure.
         let hadFailed = failures.removeValue(forKey: file.url) != nil
         guard file == pipeline.currentFile else {
@@ -766,8 +772,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func failed(_ file: ImageFile, _ error: Error) {
         Trace.log("decode failed \(file.name): \(error)")
-        // Another tier (a preview) is still worth showing; only a file without any pixels has failed.
-        guard pipeline.best(for: file) == nil else { return }
+        // Another tier (a preview) is still worth showing; only a file without any pixels has failed. On screen, it stays
+        // there and no sharp tier will come: the image list stops waiting for one (`isDecodingCurrent`).
+        guard pipeline.best(for: file) == nil else {
+            if file == pipeline.currentFile { updateHUD() }
+            return
+        }
         // Recorded for every file, current or prefetched: the pipeline never retries it (and never reports it again),
         // so reaching it later must show this error.
         let reason = Self.failureReason(error, file: file)
@@ -1950,33 +1960,40 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func buildImageList() {
         guard imageList == nil else { return }
-        let panel = ImageListPanel(thumbnails: ThumbnailLoader(maxPixelSize: ImageListPanel.thumbnailPixels,
-                                                               make: makeThumbnail))
-        // The rows are `pipeline.files`: a row is a position in the browsing set.
+        let thumbnails = ThumbnailLoader(maxPixelSize: ImageListPanel.thumbnailPixels, maker: thumbnailMaker)
+        // A tier the pipeline holds (a preview of its sweep, the screen tiers of the image on screen and its neighbours)
+        // makes a row's thumbnail without reading the file; a file that must be decoded waits until the pipeline is idle.
+        thumbnails.tier = { [weak self] file in self?.pipeline.smallestTier(for: file) }
+        thumbnails.whenIdle = { [weak self] lane, work in self?.pipeline.runWhenIdle(lane: lane, work) ?? 0 }
+        thumbnails.cancelIdle = { [weak self] ticket in self?.pipeline.cancelWhenIdle(ticket) ?? false }
+        let panel = ImageListPanel(thumbnails: thumbnails)
+        // The rows are `pipeline.files`, read when the table needs them: a row is a position in the browsing set.
+        panel.source = { [weak self] in self?.pipeline.files ?? [] }
+        panel.position = { [weak self] url in self?.pipeline.index(of: url) }
         panel.onSelect = { [weak self] row in self?.navigate(to: row, isRepeat: false) }
         panel.isPick = { [weak self] file in self?.picks.contains(file) ?? false }
-        // A preview the pipeline holds (its sweep decodes them around the image on screen) makes the row's thumbnail
-        // without reading the file again.
-        panel.thumbnails.preview = { [weak self] file in self?.pipeline.preview(for: file) }
         imageList = panel
         rootView.sidebar = panel
     }
 
     /// The list follows the browsing set, the image on screen and the picks. `updateHUD` calls it, so it changes in the
-    /// frame of the change; closed, it costs a branch.
+    /// frame of the change; closed, it costs a branch. Its thumbnails wait while the viewer decodes the image on screen
+    /// and while the window is closed.
     private func syncImageList() {
         guard imageListOpen else { return }
         guard let imageList else {
             // Open since the last launch: its width was kept for the first frame, and it is built in a main-queue turn of
-            // its own once the image on screen is sharp (or failed, or there is none), never before.
-            guard !imageListBuildScheduled, !isDecodingCurrent else { return }
+            // its own once that frame is on screen (the window is) and the image there is sharp (or failed, or there is
+            // none), never before. Launched without a document, `showEmpty` asks again once the window is in.
+            guard !imageListBuildScheduled, window?.isVisible == true, !isDecodingCurrent else { return }
             imageListBuildScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.imageListBuildScheduled = false
                 // An image opened meanwhile (at launch: after this was scheduled) is decoded first; the `updateHUD` that
                 // shows it sharp schedules the build again.
-                guard self.imageListOpen, self.imageList == nil, !self.isDecodingCurrent else { return }
+                guard self.imageListOpen, self.imageList == nil, self.window?.isVisible == true, !self.isDecodingCurrent
+                else { return }
                 let started = Trace.now()
                 self.buildImageList()
                 self.syncImageList()
@@ -1984,14 +2001,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             return
         }
-        imageList.update(files: pipeline.files, index: pipeline.index, viewerBusy: isDecodingCurrent)
+        imageList.update(revision: pipeline.filesRevision, index: pipeline.index,
+                         viewerBusy: isClosed || isDecodingCurrent)
     }
 
-    /// The viewer is decoding the image on screen (no exact sharp tier shown yet, and no error): the list starts no
-    /// thumbnail meanwhile.
+    /// The viewer is decoding the image on screen: no exact sharp tier is shown yet and one is still to come (its decode
+    /// has not failed; with a preview decoded, that preview stays on screen). The list starts no thumbnail meanwhile.
     private var isDecodingCurrent: Bool {
         guard let file = pipeline.currentFile else { return false }
-        return !currentIsSharp && failureReason(for: file) == nil
+        return !currentIsSharp && failureReason(for: file) == nil && pipeline.awaitsSharpTier(file)
     }
 
     // MARK: Cursor & chrome auto-hide
@@ -2058,6 +2076,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Stay resident but give back the big caches; the current image stays for a Dock reopen. Not through
         // `handleMemoryPressure`, which would halve the budgets and pause the preview sweep of the next session.
         isClosed = true
+        // Nothing is made for the image list while the window is closed (`syncImageList` resumes it).
+        imageList?.thumbnails.isPaused = true
         let trimmed = DeferredRelease(cachedImages())
         applyPipelineConfig(config)
         trimmed.release(drainingPool: pipeline.pool)

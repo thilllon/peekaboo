@@ -10,11 +10,12 @@ import UniformTypeIdentifiers
 /// The image list's thumbnails: `Thumbnail.make` for each file at the list's size (default 96 px, twice its row height),
 /// on a utility-QoS thread as the app makes them. Per file: the first call (the file and ImageIO cold), the median of the
 /// next N (default 5), where the pixels came from (the embedded preview, a CR3's container rendition, the image itself)
-/// and the size; then the median of N made from the viewer's `.preview` tier of the file (decoded first as the pipeline
-/// does, at 512 px, not timed), which the list uses when the pipeline holds one. Last, the wall time to fill one screen
-/// of the list, 20 rows of a folder on the app's two utility lanes, from the files and from their previews. Without
-/// arguments: every image of `$PEEKABOO_CORPUS` (default ~/Library/Caches/peekaboo-corpus) but `nav/`, which is the
-/// screenful, plus two synthetic 24 MP JPEGs of noise, with and without an EXIF thumbnail.
+/// and the size; then the median of N made from the viewer's `.preview` tier of the file and from its `.screen` tier
+/// (decoded first as the pipeline does, at 512 and 3456 px, not timed), which the list uses when the pipeline holds them.
+/// Last, the wall time to fill one screen of the list, 20 rows of a folder on the app's two utility lanes, from the files,
+/// their previews and their screen tiers. Without arguments: every image of `$PEEKABOO_CORPUS` (default
+/// ~/Library/Caches/peekaboo-corpus) but `nav/`, which is the screenful, plus two synthetic 24 MP JPEGs of noise, with and
+/// without an EXIF thumbnail.
 func runThumbsBench(_ args: ArraySlice<String>) throws {
     var size = 96
     var iterations = 5
@@ -59,13 +60,17 @@ func runThumbsBench(_ args: ArraySlice<String>) throws {
     let pixels = size
     let pool = MTLCreateSystemDefaultDevice().map { PixelBufferPool(device: $0) }
     let decoder = ImageIODecoder()
-    /// The viewer's `.preview` tier of `url`, as its pipeline decodes it.
-    func preview(_ url: URL) -> DecodedImage? {
+    /// The viewer's `tier` of `url`, as its pipeline decodes it.
+    func decoded(_ url: URL, _ tier: Tier) -> DecodedImage? {
         guard let pool else { return nil }
-        return try? decoder.decode(url, tier: .preview, targetLongSide: PipelineConfig().previewLongSide, pool: pool)
+        let config = PipelineConfig()
+        return try? decoder.decode(url, tier: tier, targetLongSide: tier == .preview ? config.previewLongSide : config.screenLongSide,
+                                   pool: pool)
     }
+    func preview(_ url: URL) -> DecodedImage? { decoded(url, .preview) }
     var bySource: [String: [Double]] = [:]
     var fromPreviews: [Double] = []
+    var fromScreenTiers: [Double] = []
     for url in files {
         let (first, firstMs) = onUtilityThread { Thumbnail.make(url, maxPixelSize: pixels) }
         var times: [Double] = []
@@ -77,14 +82,20 @@ func runThumbsBench(_ args: ArraySlice<String>) throws {
         var line = url.lastPathComponent.padding(toLength: 46, withPad: " ", startingAt: 0)
             + source.padding(toLength: 10, withPad: " ", startingAt: 0) + shape.padding(toLength: 8, withPad: " ", startingAt: 0)
             + String(format: "first %8.2f ms   median %8.2f ms", firstMs, warm)
-        if let decoded = preview(url) {
-            var previewTimes: [Double] = []
+        for (tier, label) in [(Tier.preview, "preview"), (.screen, "screen tier")] {
+            guard let held = decoded(url, tier) else { continue }
+            var times: [Double] = []
+            var made = false
             for _ in 0..<iterations {
-                previewTimes.append(onUtilityThread { Thumbnail.make(from: decoded, maxPixelSize: pixels) }.1)
+                let (image, ms) = onUtilityThread { Thumbnail.make(from: held, maxPixelSize: pixels) }
+                made = image != nil
+                times.append(ms)
             }
-            let median = previewTimes.sorted()[previewTimes.count / 2]
-            fromPreviews.append(median)
-            line += String(format: "   from the viewer's %dx%d preview %6.3f ms", decoded.pixels.width, decoded.pixels.height, median)
+            // HDR and half-float tiers make none: the list asks the file then.
+            guard made else { continue }
+            let median = times.sorted()[times.count / 2]
+            if tier == .preview { fromPreviews.append(median) } else { fromScreenTiers.append(median) }
+            line += String(format: "   from the viewer's %dx%d %@ %6.3f ms", held.pixels.width, held.pixels.height, label, median)
         }
         print(line)
     }
@@ -93,9 +104,9 @@ func runThumbsBench(_ args: ArraySlice<String>) throws {
         print(String(format: "%@: %d files, median of the medians %.2f ms (%.2f–%.2f)", source, times.count,
                      sorted[sorted.count / 2], sorted.first ?? 0, sorted.last ?? 0))
     }
-    if !fromPreviews.isEmpty {
-        let sorted = fromPreviews.sorted()
-        print(String(format: "from the viewer's preview: %d files, median of the medians %.3f ms (%.3f–%.3f)", sorted.count,
+    for (label, times) in [("preview", fromPreviews), ("screen tier", fromScreenTiers)] where !times.isEmpty {
+        let sorted = times.sorted()
+        print(String(format: "from the viewer's %@: %d files, median of the medians %.3f ms (%.3f–%.3f)", label, sorted.count,
                      sorted[sorted.count / 2], sorted.first ?? 0, sorted.last ?? 0))
     }
     if let screenful {
@@ -114,8 +125,11 @@ func runThumbsBench(_ args: ArraySlice<String>) throws {
         let fromFiles = fill(rows.map { url in { _ = Thumbnail.make(url, maxPixelSize: pixels) } })
         let previews = rows.compactMap(preview)
         let fromPreviewTiers = fill(previews.map { decoded in { _ = Thumbnail.make(from: decoded, maxPixelSize: pixels) } })
-        print(String(format: "a screenful: %d rows of %@ in %.1f ms from the files, %.1f ms from the viewer's previews "
-                     + "(two utility lanes)", rows.count, screenful.lastPathComponent, fromFiles, fromPreviewTiers))
+        let screens = rows.compactMap { decoded($0, .screen) }
+        let fromScreens = fill(screens.map { decoded in { _ = Thumbnail.make(from: decoded, maxPixelSize: pixels) } })
+        print(String(format: "a screenful: %d rows of %@ in %.1f ms from the files, %.1f ms from the viewer's previews, "
+                     + "%.1f ms from its screen tiers (two utility lanes)", rows.count, screenful.lastPathComponent,
+                     fromFiles, fromPreviewTiers, fromScreens))
     }
 }
 

@@ -6,14 +6,15 @@ import PeekabooCore
 ///
 /// Speed first:
 /// - Built the first time it opens, never at launch: when it was open at the last quit, the viewer keeps its width for
-///   the first frame and builds it once the image on screen is sharp. Closed, it costs nothing.
+///   the first frame and builds it once that frame is on screen and the image there is sharp. Closed, it costs nothing.
 /// - A view-based table with a fixed row height: only the rows on screen exist and they are reused, at 50 or 50,000
 ///   images alike. A change of image selects one row and scrolls it into view; a new browsing set (an open, a file
-///   operation, a rescan, the picks-only view) reloads the rows on screen. The set is the pipeline's array, shared:
-///   telling a new one from the one shown compares two pointers.
+///   operation, a rescan, the picks-only view) reloads the rows on screen and leaves the rows the user scrolled to where
+///   they are. The rows read the pipeline's set when they need it (`source`) and tell a new one from its revision: the
+///   list holds no array, so a restamp never copies the set and a replaced set is never freed on the main thread here.
 /// - Rows are layers (thumbnail, name, flag): no controls and no view drawing; text is rasterised off the main thread.
 /// - Thumbnails come from `ThumbnailLoader`: rows on screen only, off the main thread, paused while the viewer decodes
-///   the image on screen.
+///   the image on screen, decoding a file only when the viewer's pipeline is idle.
 /// - It never takes the keyboard focus: every key stays the viewer's.
 final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     static let width: CGFloat = 240
@@ -29,10 +30,18 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onSelect: ((Int) -> Void)?
     /// Whether `file` is a pick (the viewer's picks).
     var isPick: (ImageFile) -> Bool = { _ in false }
-    /// The browsing set the rows show: the pipeline's array, shared.
-    private(set) var files: [ImageFile] = []
+    /// The browsing set (the pipeline's), read when a row needs it.
+    var source: () -> [ImageFile] = { [] }
+    /// Where a file is in the browsing set (the pipeline's lookup by name, O(1)); nil when it is not there.
+    var position: (URL) -> Int? = { _ in nil }
+    /// The browsing set the rows show.
+    var files: [ImageFile] { source() }
     /// The row of the image on screen (-1: none).
     private(set) var selectedRow = -1
+    /// Its file: another set that keeps it on screen does not scroll the list.
+    private var selectedURL: URL?
+    /// The revision of the set the rows show (`ImagePipeline.filesRevision`; nil: none shown yet).
+    private var shownRevision: Int?
     private let separator = CALayer()
     private var observers: [NSObjectProtocol] = []
 
@@ -110,19 +119,33 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     // MARK: Following the viewer
 
-    /// Follow the viewer: the browsing set `newFiles` (the pipeline's), the image on screen at `index`, and whether the
-    /// viewer is decoding that image (no thumbnail starts meanwhile). Another set reloads the rows on screen; the same one
-    /// only checks their picks. Another `index` selects its row and scrolls it into view.
-    func update(files newFiles: [ImageFile], index: Int, viewerBusy: Bool) {
+    /// Follow the viewer: the browsing set's `revision` (`ImagePipeline.filesRevision`), the image on screen at `index`,
+    /// and whether the viewer is decoding that image (no thumbnail starts meanwhile). The same set only checks the rows'
+    /// picks, and another image selects its row and scrolls it into view. Another set reloads the rows on screen; with the
+    /// same image on screen (a rescan, a file operation, the picks-only view) the rows the user scrolled to stay where
+    /// they are, and the selected row stays in view if it was.
+    func update(revision: Int, index: Int, viewerBusy: Bool) {
         thumbnails.isPaused = viewerBusy
-        if !Self.sameStorage(newFiles, files) {
-            files = newFiles
-            selectedRow = -1
-            table.reloadData()
-        } else {
+        let files = self.files
+        let url = files.indices.contains(index) ? files[index].url : nil
+        let row = url == nil ? -1 : index
+        guard revision != shownRevision else {
             refreshPicks()
+            select(row, url: url, scroll: true)
+            return
         }
-        select(newFiles.indices.contains(index) ? index : -1)
+        let sameImage = shownRevision != nil && url != nil && url == selectedURL
+        shownRevision = revision
+        // What the rows show until the reload: the previous set.
+        let anchor = sameImage ? topRow() : nil
+        let selectionInView = selectedRow >= 0 && isOnScreen(selectedRow)
+        table.reloadData()
+        selectedRow = -1
+        select(row, url: url, scroll: !sameImage)
+        guard sameImage, row >= 0 else { return }
+        // The rows in view are gone (another set altogether): show the image on screen.
+        let kept = anchor.map(keepOnTop) ?? false
+        if !kept || selectionInView { table.scrollRowToVisible(row) }
     }
 
     /// The list opens again: rows on screen whose thumbnail was cancelled when it closed ask for it again.
@@ -131,16 +154,8 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     /// The list closed: nothing more is made for it.
     func closed() { thumbnails.cancelAll() }
 
-    /// `a` and `b` share their storage: the same browsing set, unchanged. A new set is another array, and the panel keeps
-    /// the one it shows, so that storage cannot be reused for another one. O(1), where comparing the files would hash
-    /// every URL.
-    static func sameStorage(_ a: [ImageFile], _ b: [ImageFile]) -> Bool {
-        guard a.count == b.count else { return false }
-        guard !a.isEmpty else { return true }
-        return a.withUnsafeBufferPointer { x in b.withUnsafeBufferPointer { y in x.baseAddress == y.baseAddress } }
-    }
-
-    private func select(_ row: Int) {
+    private func select(_ row: Int, url: URL?, scroll: Bool) {
+        selectedURL = url
         guard row != selectedRow else { return }
         selectedRow = row
         guard row >= 0 else {
@@ -148,13 +163,34 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             return
         }
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        table.scrollRowToVisible(row)
+        if scroll { table.scrollRowToVisible(row) }
+    }
+
+    /// The file of the top row in view, and how far the view's top is from that row's.
+    private func topRow() -> (url: URL, offset: CGFloat)? {
+        let rows = table.rows(in: table.visibleRect)
+        guard rows.length > 0, let url = cell(at: rows.location)?.file?.url else { return nil }
+        return (url, scrollView.contentView.bounds.minY - table.rect(ofRow: rows.location).minY)
+    }
+
+    /// Scroll so that `top`'s file is where it was in view (files came or went above it). False when it left the set.
+    private func keepOnTop(_ top: (url: URL, offset: CGFloat)) -> Bool {
+        guard let row = position(top.url), row < table.numberOfRows else { return false }
+        let clip = scrollView.contentView
+        var bounds = clip.bounds
+        bounds.origin.y = table.rect(ofRow: row).minY + top.offset
+        let origin = clip.constrainBoundsRect(bounds).origin
+        if origin != clip.bounds.origin {
+            clip.scroll(to: origin)
+            scrollView.reflectScrolledClipView(clip)
+        }
+        return true
     }
 
     /// The rows on screen (their range in `files`).
     private var rowsOnScreen: Range<Int> {
         let rows = table.rows(in: table.visibleRect)
-        let lower = max(rows.location, 0), upper = min(rows.location + rows.length, files.count)
+        let lower = max(rows.location, 0), upper = min(rows.location + rows.length, table.numberOfRows)
         return lower < upper ? lower..<upper : 0..<0
     }
 
@@ -162,13 +198,17 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageListCell
     }
 
-    /// Picks change without another set (P, X, U, an undo, a tag read): the rows on screen show them.
+    /// Picks change without another set (P, X, U, an undo, a tag read): every row the table holds shows them, those it
+    /// prepared beyond the visible ones too (they come on screen as they are). A few dozen `Set` lookups.
     private func refreshPicks() {
-        for row in rowsOnScreen { cell(at: row)?.setPick(isPick(files[row])) }
+        table.enumerateAvailableRowViews { rowView, _ in
+            guard let cell = rowView.view(atColumn: 0) as? ImageListCell, let file = cell.file else { return }
+            cell.setPick(isPick(file))
+        }
     }
 
     private func clicked(_ row: Int) {
-        guard files.indices.contains(row), row != selectedRow else { return }
+        guard row >= 0, row < files.count, row != selectedRow else { return }
         onSelect?(row)
     }
 
@@ -202,6 +242,7 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let files = self.files
         guard files.indices.contains(row) else { return nil }
         let cell = tableView.makeView(withIdentifier: ImageListCell.identifier, owner: nil) as? ImageListCell ?? ImageListCell()
         let file = files[row]

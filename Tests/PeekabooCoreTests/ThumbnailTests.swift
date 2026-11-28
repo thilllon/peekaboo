@@ -1,5 +1,6 @@
 import CoreGraphics
 import ImageIO
+import IOSurface
 import Metal
 import UniformTypeIdentifiers
 import XCTest
@@ -206,6 +207,7 @@ final class ThumbnailTests: XCTestCase {
             for orientation in [CGImagePropertyOrientation.up, .right] {
                 let decoded = DecodedImage(pixels: pixels, tier: .preview, fullWidth: 64, fullHeight: 40,
                                            orientation: orientation, isHDR: false, decodeNanos: 0)
+                XCTAssertTrue(Thumbnail.canMake(from: decoded), "\(layout)")
                 let made = try XCTUnwrap(Thumbnail.make(from: decoded, maxPixelSize: 96), "\(layout)")
                 assertLayout(made)
                 let turned = orientation == .right
@@ -214,10 +216,98 @@ final class ThumbnailTests: XCTestCase {
                 XCTAssertEqual(quarter(made, turned ? 0.2 : 0.8, 0.8), "white", "\(layout) \(orientation)")
             }
         }
+        // HDR, and half floats even when not HDR: none, and `canMake` says so (the list then asks the file).
         let hdr = try XCTUnwrap(pool.make(width: 8, height: 8, layout: .rgba16f, alpha: .opaque,
                                           colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!))
-        XCTAssertNil(Thumbnail.make(from: DecodedImage(pixels: hdr, tier: .preview, fullWidth: 8, fullHeight: 8, orientation: .up,
-                                                       isHDR: true, decodeNanos: 0), maxPixelSize: 96))
+        for isHDR in [true, false] {
+            let decoded = DecodedImage(pixels: hdr, tier: .preview, fullWidth: 8, fullHeight: 8, orientation: .up,
+                                       isHDR: isHDR, decodeNanos: 0)
+            XCTAssertFalse(Thumbnail.canMake(from: decoded), "HDR \(isHDR)")
+            XCTAssertNil(Thumbnail.make(from: decoded, maxPixelSize: 96), "HDR \(isHDR)")
+        }
+        let sdr = try XCTUnwrap(pool.make(width: 8, height: 8, layout: .bgra8, alpha: .opaque, colorSpace: space))
+        XCTAssertFalse(Thumbnail.canMake(from: DecodedImage(pixels: sdr, tier: .screen, fullWidth: 8, fullHeight: 8,
+                                                            orientation: .up, isHDR: true, decodeNanos: 0)))
+    }
+
+    /// The tiers of 10-bit HEIFs and AVIFs (`.bgr10a2`, packed by `YCbCrConverter`) and those ImageIO decoded into an
+    /// IOSurface (read while it is locked) make thumbnails too.
+    func testTenBitAndSurfaceTiersMakeTheThumbnail() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let pool = PixelBufferPool(device: device)
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        // Quarters as in `quarters`: top left red, top right green, bottom left blue, bottom right white (top row first).
+        func rgb(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> (Double, Double, Double) {
+            switch (x < width / 2, y < height / 2) {
+            case (true, true): return (1, 0, 0)
+            case (false, true): return (0, 1, 0)
+            case (true, false): return (0, 0, 1)
+            case (false, false): return (1, 1, 1)
+            }
+        }
+        let deep = try XCTUnwrap(pool.make(width: 64, height: 40, layout: .bgr10a2, alpha: .opaque, colorSpace: space))
+        let words = deep.baseAddress
+        for y in 0..<40 {
+            for x in 0..<64 {
+                let (r, g, b) = rgb(x, y, 64, 40)
+                let packed = UInt32(r * 1023) << 20 | UInt32(g * 1023) << 10 | UInt32(b * 1023)
+                words.storeBytes(of: packed.littleEndian, toByteOffset: y * deep.bytesPerRow + x * 4, as: UInt32.self)
+            }
+        }
+        let properties: [CFString: Any] = [kIOSurfaceWidth: 64, kIOSurfaceHeight: 40, kIOSurfaceBytesPerElement: 4,
+                                           kIOSurfacePixelFormat: 0x4247_5241]  // 'BGRA'
+        let surface = try XCTUnwrap(IOSurfaceCreate(properties as CFDictionary))
+        IOSurfaceLock(surface, [], nil)
+        let base = IOSurfaceGetBaseAddress(surface), rowBytes = IOSurfaceGetBytesPerRow(surface)
+        for y in 0..<40 {
+            for x in 0..<64 {
+                let (r, g, b) = rgb(x, y, 64, 40)
+                let p = base.advanced(by: y * rowBytes + x * 4).assumingMemoryBound(to: UInt8.self)
+                (p[0], p[1], p[2], p[3]) = (UInt8(b * 255), UInt8(g * 255), UInt8(r * 255), 255)
+            }
+        }
+        IOSurfaceUnlock(surface, [], nil)
+        let surfacePixels = PixelBuffer(width: 64, height: 40, bytesPerRow: rowBytes, layout: .bgra8, alpha: .opaque,
+                                        colorSpace: space, storage: .surface(surface))
+        for (label, pixels) in [("10-bit", deep), ("IOSurface", surfacePixels)] {
+            let decoded = DecodedImage(pixels: pixels, tier: .screen, fullWidth: 640, fullHeight: 400, orientation: .up,
+                                       isHDR: false, decodeNanos: 0)
+            let made = try XCTUnwrap(Thumbnail.make(from: decoded, maxPixelSize: 96), label)
+            assertLayout(made)
+            XCTAssertEqual([made.width, made.height], [64, 40], label)
+            XCTAssertEqual(quarter(made, 0.2, 0.2), "red", label)
+            XCTAssertEqual(quarter(made, 0.8, 0.2), "green", label)
+            XCTAssertEqual(quarter(made, 0.2, 0.8), "blue", label)
+            XCTAssertEqual(quarter(made, 0.8, 0.8), "white", label)
+        }
+    }
+
+    /// `embedded` never decodes the image: a file without an embedded preview says so (`fromImage` then makes it), one
+    /// ImageIO cannot read is unreadable. The decode of a HEIC or AVIF takes the hardware engines, any other a core.
+    func testTheEmbeddedPreviewIsToldFromADecode() throws {
+        let embedded = write(quarters(1200, 800), "with.jpg", embedThumbnail: true)
+        let plain = write(quarters(1200, 800), "without.jpg")
+        guard case .image(let image, .embedded) = Thumbnail.embedded(embedded, maxPixelSize: 96) else {
+            return XCTFail("the EXIF thumbnail was not used")
+        }
+        assertLayout(image)
+        guard case .needsDecode = Thumbnail.embedded(plain, maxPixelSize: 96) else {
+            return XCTFail("a JPEG without EXIF thumbnail was decoded, or not readable")
+        }
+        let decoded = try XCTUnwrap(Thumbnail.fromImage(plain, maxPixelSize: 96))
+        assertLayout(decoded)
+        XCTAssertEqual([decoded.width, decoded.height], [96, 64])
+        XCTAssertEqual(quarter(decoded, 0.1, 0.1), "red")
+        let garbage = directory.appendingPathComponent("garbage.png")
+        try Data("not an image".utf8).write(to: garbage)
+        guard case .unreadable = Thumbnail.embedded(garbage, maxPixelSize: 96) else { return XCTFail("garbage was readable") }
+        XCTAssertNil(Thumbnail.fromImage(garbage, maxPixelSize: 96))
+        for name in ["a.heic", "b.HEIF", "c.avif", "d.hif"] {
+            XCTAssertEqual(Thumbnail.decodeLane(for: URL(fileURLWithPath: "/x/\(name)")), .hardware, name)
+        }
+        for name in ["a.jpg", "b.png", "c.webp", "d.tiff"] {
+            XCTAssertEqual(Thumbnail.decodeLane(for: URL(fileURLWithPath: "/x/\(name)")), .cpu, name)
+        }
     }
 
     /// A CR3 has no preview ImageIO exposes: its container's rendition is used (the corpus CR3, when it is there).

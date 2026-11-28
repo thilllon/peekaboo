@@ -1,19 +1,23 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import IOSurface
 import UniformTypeIdentifiers
 
 /// Small thumbnails for lists (the viewer's image list): an 8-bit BGRA image (premultiplied, Display P3) whose long side
 /// is at most the size asked for, turned the way the photo is shown, in the format Core Animation composites as it is (a
 /// layer's `contents` in another format is converted on the main thread when the layer tree is committed).
 ///
-/// From a decoded tier the viewer holds (`make(from:)`), or from the file's embedded preview where it has one, so a whole
-/// image is not decoded for it: the EXIF thumbnail of a JPEG (without the black bars cameras add to fit a 3:2 photo into
-/// 4:3; 0.3–3 ms), the thumbnail item of a HEIC (1–3 ms), the preview of a camera RAW (11–33 ms), the container rendition
-/// of a CR3 (13 ms), for which ImageIO has no preview (asking it runs a RAW decode). Without one (PNG, WebP, a HEIC
-/// without thumbnail item, a JPEG without EXIF thumbnail) ImageIO makes it from the image, which decodes the file
-/// (24 MP JPEG 34–69 ms, HEIC 48–77 ms, PNG 119–288 ms, WebP 327–386 ms). Times: `peekaboo-bench thumbs`, 96 px, warm.
-/// Blocking: call it off the main thread.
+/// From the cheapest source there is:
+/// - a decoded tier the viewer holds (`make(from:)`): no file read, no decode;
+/// - the file's embedded preview (`embedded`): the EXIF thumbnail of a JPEG (without the black bars cameras add to fit a
+///   3:2 photo into 4:3; 0.3–3 ms), the thumbnail item of a HEIC (1–3 ms), the preview of a camera RAW (11–33 ms), the
+///   container rendition of a CR3 (13 ms), for which ImageIO has no preview (asking it runs a RAW decode);
+/// - QuickLook's thumbnail cache (`quickLook`: ≈ 1.2 ms for a file seen before);
+/// - the image itself (`fromImage`) for a file without an embedded preview (PNG, WebP, a HEIC without thumbnail item, a
+///   JPEG without EXIF thumbnail), which decodes the whole file: 24 MP JPEG 34–69 ms, HEIC 48–77 ms (on the HEVC engine,
+///   which the viewer's decodes need), PNG 119–288 ms, WebP 327–386 ms.
+/// Times: `peekaboo-bench thumbs`, 96 px, warm. Blocking: call them off the main thread.
 public enum Thumbnail {
     /// Where the pixels came from.
     public enum Source: String, Sendable {
@@ -25,17 +29,37 @@ public enum Thumbnail {
         case image
     }
 
+    /// What a file gives without decoding its image.
+    public enum Embedded {
+        /// Its embedded preview (or a CR3's container rendition) as a thumbnail.
+        case image(CGImage, Source)
+        /// It has none: only decoding the image makes one (`fromImage`).
+        case needsDecode
+        /// Not an image ImageIO reads, or its preview cannot be read.
+        case unreadable
+    }
+
+    /// The thumbnail of `url`: its embedded preview, else the image decoded (`embedded`, then `fromImage`).
     public static func make(_ url: URL, maxPixelSize: Int) -> (image: CGImage, source: Source)? {
+        switch embedded(url, maxPixelSize: maxPixelSize) {
+        case .image(let image, let source): return (image, source)
+        case .needsDecode: return fromImage(url, maxPixelSize: maxPixelSize).map { ($0, .image) }
+        case .unreadable: return nil
+        }
+    }
+
+    /// The thumbnail of `url` from its embedded preview, never decoding the image: `.needsDecode` when it has none.
+    public static func embedded(_ url: URL, maxPixelSize: Int) -> Embedded {
         let size = max(maxPixelSize, 1)
         guard let source = CGImageSourceCreateWithURL(url as CFURL, DecodeProbe.sourceOptions),
-              CGImageSourceGetCount(source) > 0 else { return nil }
+              CGImageSourceGetCount(source) > 0 else { return .unreadable }
         let index = CGImageSourceGetPrimaryImageIndex(source)
         let type = CGImageSourceGetType(source) as String? ?? ""
         if type == cr3Type {
-            return containerPreview(url, raw: source, index: index, size: size).map { ($0, .container) }
+            return containerPreview(url, raw: source, index: index, size: size).map { .image($0, .container) } ?? .unreadable
         }
         // ImageIO takes the embedded thumbnail when there is one, and otherwise makes one from the image, with or
-        // without `…FromImageIfAbsent` (macOS 26). What the file holds says which it will be.
+        // without `…FromImageIfAbsent` (macOS 26). What the file holds says which it would be.
         let embedded: Bool
         let exifThumbnail = type == UTType.jpeg.identifier && JPEGScan.scan(url: url)?.hasEXIFThumbnail == true
         if type == UTType.jpeg.identifier {
@@ -45,23 +69,64 @@ public enum Thumbnail {
         } else {
             embedded = UTType(type)?.conforms(to: .rawImage) ?? false
         }
+        guard embedded else { return .needsDecode }
         let options: [CFString: Any] = [
             kCGImageSourceThumbnailMaxPixelSize: size,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceShouldCache: false,
         ]
-        guard let made = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return nil }
+        guard let made = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return .unreadable }
         let thumbnail = exifThumbnail ? trimmed(made, source: source, index: index) : made
-        return redraw(thumbnail, maxPixelSize: size).map { ($0, embedded ? .embedded : .image) }
+        return redraw(thumbnail, maxPixelSize: size).map { .image($0, .embedded) } ?? .unreadable
     }
 
-    /// A decoded tier of the file (the viewer's cached preview) as a thumbnail: no file read and no decode, its pixels
-    /// drawn smaller: 0.1–0.6 ms from previews of up to 512 px, 1–4 ms from the 1,000–1,500 px ones of some JPEGs, HEICs
-    /// and PNGs. Nil for HDR and 10-bit pixels, which the file then gives.
+    /// The thumbnail of `url` made from its image: the whole file is decoded (ImageIO: a HEIC or AVIF on the hardware
+    /// engines, anything else on this thread; `decodeLane`). For a file without an embedded preview.
+    public static func fromImage(_ url: URL, maxPixelSize: Int) -> CGImage? {
+        let size = max(maxPixelSize, 1)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, DecodeProbe.sourceOptions),
+              CGImageSourceGetCount(source) > 0 else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceThumbnailMaxPixelSize: size,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let made = CGImageSourceCreateThumbnailAtIndex(source, CGImageSourceGetPrimaryImageIndex(source),
+                                                             options as CFDictionary) else { return nil }
+        return redraw(made, maxPixelSize: size)
+    }
+
+    /// QuickLook's thumbnail of `url` (turned like the photo), from its persistent cache when QuickLook has seen the file
+    /// (≈ 1.2 ms, any app's view of it counts), else made by QuickLook in its own processes (≈ 85 ms, which decode it as
+    /// `fromImage` would); nil when it has none or `timeout` passes.
+    public static func quickLook(_ url: URL, maxPixelSize: Int, timeout: TimeInterval) -> CGImage? {
+        let size = max(maxPixelSize, 1)
+        return QuickLookPreview.image(url, longSide: size, timeout: timeout).flatMap { redraw($0, maxPixelSize: size) }
+    }
+
+    /// The resource decoding `url`'s image for a thumbnail occupies (`fromImage`, or QuickLook making it): the hardware
+    /// engines for HEIC and AVIF (HEVC, AV1: 73 ms of engine time for 6 ms of CPU on a 12 MP HEIC), a CPU core for the
+    /// rest (ImageIO reduces a JPEG in software: 38 ms of CPU in 38 ms on the corpus's 12 MP photos).
+    public static func decodeLane(for url: URL) -> DecodeLane {
+        switch url.pathExtension.lowercased() {
+        case "heic", "heif", "hif", "heics", "avif", "avis", "avci": return .hardware
+        default: return .cpu
+        }
+    }
+
+    /// A decoded tier of the file (the viewer's) as a thumbnail: no file read and no decode, its pixels drawn smaller:
+    /// 0.1–0.6 ms from previews of up to 512 px, 1–4 ms from the 1,000–1,500 px ones of some JPEGs, HEICs and PNGs,
+    /// about 8 ms from a 3456 px screen tier. Nil for HDR and half-float pixels, which the file then gives.
     public static func make(from decoded: DecodedImage, maxPixelSize: Int) -> CGImage? {
         let pixels = decoded.pixels
         guard !decoded.isHDR, let info = bitmapInfo(pixels.layout, pixels.alpha) else { return nil }
+        // A surface ImageIO decoded into is read on the CPU while it is locked (read only: the renderer's GPU reads go on).
+        var surface: IOSurfaceRef?
+        if case .surface(let decodedInto) = pixels.storage { surface = decodedInto }
+        if let surface { IOSurfaceLock(surface, .readOnly, nil) }
+        defer { if let surface { IOSurfaceUnlock(surface, .readOnly, nil) } }
         // The image reads the buffer in place and keeps it alive until it is drawn (a pooled buffer is reused once
         // released).
         let retained = Unmanaged.passRetained(pixels)
@@ -79,6 +144,11 @@ public enum Thumbnail {
         return redraw(image, maxPixelSize: maxPixelSize, orientation: decoded.orientation)
     }
 
+    /// `make(from:)` draws a thumbnail from `decoded`: an SDR tier of 8, 10 or 16 bits (not HDR, not half floats).
+    public static func canMake(from decoded: DecodedImage) -> Bool {
+        !decoded.isHDR && bitmapInfo(decoded.pixels.layout, decoded.pixels.alpha) != nil
+    }
+
     /// CoreGraphics' description of `layout` with `alpha` (an opaque buffer's fourth byte is padding).
     private static func bitmapInfo(_ layout: PixelLayout, _ alpha: AlphaMode) -> UInt32? {
         func info(last: Bool) -> CGImageAlphaInfo {
@@ -93,7 +163,9 @@ public enum Thumbnail {
         case .argb8: return info(last: false).rawValue
         case .bgra8: return info(last: false).rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         case .rgba16: return info(last: true).rawValue | CGBitmapInfo.byteOrder16Little.rawValue
-        case .rgba16f, .bgr10a2: return nil
+        // 10-bit HEIF and AVIF tiers (`YCbCrConverter`): always opaque.
+        case .bgr10a2: return layout.cgBitmapInfo
+        case .rgba16f: return nil
         }
     }
 

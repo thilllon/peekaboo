@@ -67,7 +67,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   never overwriting) take a 5,000-photo shoot down to its keepers.
 - An image list at the right edge (`t`): the thumbnail and name of every image, picks flagged, the image on screen
   selected; a click shows another. With it open, a change of image only selects one row and scrolls it into view;
-  thumbnails come from the viewer's own previews or the files' embedded ones, in the background, for the rows on screen.
+  thumbnails come from what the viewer already decoded or the files' embedded previews, in the background, for the rows
+  on screen, and a file is decoded for one only when the viewer has nothing else to decode.
 - Trash with undo, move/copy to configurable slots, reveal, copy path or image, open with your editor, shell templates.
 - Instant (non-animated) full screen that respects the notch; HDR/EDR photos on XDR displays.
 - Pinch/scroll zoom around the pointer, pixel-exact 100 %, pixel grid when you zoom far in.
