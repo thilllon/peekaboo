@@ -69,7 +69,7 @@ public struct ResumePositions: Sendable, Equatable {
 
     /// The key of a folder: its path, with `.` and `..` resolved as text. Never `standardizedFileURL`, which asks the
     /// file system about a path in /private (50 µs). A folder renamed or moved since has another key, so it opens at its
-    /// first photo; a folder now at the old path opens there too, as its files are not the photo remembered
+    /// first photo; so does another folder now at the old path, as none of its files is the photo remembered
     /// (`ResumePosition.index(in:)`).
     public static func key(_ folder: URL) -> String {
         let path = folder.path

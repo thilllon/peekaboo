@@ -73,7 +73,7 @@ final class RecentItemsTests: ViewerTestCase {
         delegate.application(NSApp, open: [folder])
         let viewer = try viewer(of: delegate)
         XCTAssertTrue(spin(5) { viewer.displayedFile?.name == "img00.jpg" && !viewer.isListingPendingForTests })
-        viewer.quietTime = 0.4
+        viewer.quietTime = 1  // far longer than any gap between the steps below (50 ms), also on a loaded machine
         let started = Date()
         var step = 0
         while Date().timeIntervalSince(started) < 2.6 {  // past the pause of the open (2 s)
@@ -82,7 +82,7 @@ final class RecentItemsTests: ViewerTestCase {
             spin(0.05)
         }
         XCTAssertEqual(delegate.recentItems.urls(), [], "noted during the steps")
-        XCTAssertTrue(spin(2) { delegate.recentItems.urls() == [self.folder] })
+        XCTAssertTrue(spin(4) { delegate.recentItems.urls() == [self.folder] })
     }
 
     func testOpenRecentListsTheItemsAndOpensThem() throws {

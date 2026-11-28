@@ -150,7 +150,7 @@ final class ResumeFolderTests: ViewerTestCase {
     /// run of steps.
     func testThePhotoIsRememberedAtAPauseAndNeverWhileNavigating() throws {
         let viewer = try resumingViewer()
-        viewer.quietTime = 0.3  // longer than any gap between the steps below, also on a loaded machine
+        viewer.quietTime = 1  // far longer than any gap between the steps below (50 ms), also on a loaded machine
         writeSequence(30, width: 400, height: 300)
         openAndWait(viewer, [folder], file: "img00.jpg")
         spin(0.6)

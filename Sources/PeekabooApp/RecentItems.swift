@@ -26,7 +26,7 @@ struct RecentItems {
         let box = Box()
         return RecentItems(note: { urls in
             for url in urls {
-                box.urls.removeAll { $0.standardizedFileURL.path == url.standardizedFileURL.path }
+                box.urls.removeAll { $0.path == url.path }
                 box.urls.insert(url, at: 0)
             }
             box.urls = Array(box.urls.prefix(limit))
