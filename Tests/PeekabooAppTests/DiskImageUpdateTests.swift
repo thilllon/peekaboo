@@ -4,8 +4,8 @@ import XCTest
 @testable import PeekabooCore
 
 /// A newer Peekaboo opened from a disk image while an older one runs (`DiskImageUpdate`, issue #86), with every hook
-/// faked: the volumes are folders of the test's, staging copies a fake bundle, the updater is a stand-in, and nothing is
-/// spawned, opened, ejected or quit. The running copy is build 25.
+/// faked: the volumes are folders of the test's, staging copies a fake bundle, the updater is a stand-in, the question is
+/// answered by the test (no alert is shown), and nothing is spawned, opened, ejected or quit. The running copy is build 25.
 final class DiskImageUpdateTests: ViewerTestCase {
     /// The system behind the hooks. `volumes` and `stage` are called on the utility queue: that state is locked.
     private final class System: @unchecked Sendable {
@@ -25,6 +25,20 @@ final class DiskImageUpdateTests: ViewerTestCase {
         var terminations = 0
         var active = false
         var spawnError: Error?
+        /// The questions asked, in order.
+        var questions: [InstallAlert<DiskImageUpdate.Choice>] = []
+        /// How each question is answered, once its alert would have closed; nil: the test answers it (`reply`).
+        var answer: DiskImageUpdate.Choice? = .replace
+        private var waiting: ((DiskImageUpdate.Choice) -> Void)?
+        /// A question waits for the test's answer.
+        var isAsking: Bool { waiting != nil }
+
+        /// Answer the question that is up, as its alert would.
+        func reply(_ choice: DiskImageUpdate.Choice) {
+            let reply = waiting
+            waiting = nil
+            reply?(choice)
+        }
 
         var volumes: [AppInstall.Volume] {
             get { lock.withLock { mounted } }
@@ -76,6 +90,12 @@ final class DiskImageUpdateTests: ViewerTestCase {
                 let staged = folder.appendingPathComponent("Peekaboo.app", isDirectory: true)
                 try FileManager.default.copyItem(at: app, to: staged)
                 return staged
+            }, ask: { [unowned self] question, reply in
+                XCTAssertTrue(Thread.isMainThread, "asked on the main thread")
+                XCTAssertFalse(isAsking, "a second question while one is up")
+                questions.append(question)
+                guard let answer else { waiting = reply; return }
+                RunLoop.main.perform(inModes: [.default]) { reply(answer) }
             }, spawn: { [unowned self] job in
                 XCTAssertTrue(Thread.isMainThread)
                 if let spawnError { throw spawnError }
@@ -92,7 +112,12 @@ final class DiskImageUpdateTests: ViewerTestCase {
 
     /// The in-app updater, as the disk-image update sees it.
     private final class FakeUpdater: UpdateInstalling {
-        var readyBuild: Int?
+        var readyVersion: AppVersion?
+        /// The build of `readyVersion` (nil: no download is ready).
+        var readyBuild: Int? {
+            get { readyVersion?.build }
+            set { readyVersion = newValue.map { releaseVersion($0) } }
+        }
         var helperStarted = false
         var installsOnQuit = false
         var restartSucceeds = true
@@ -397,8 +422,21 @@ final class DiskImageUpdateTests: ViewerTestCase {
         try mount("Peekaboo 26", releaseVersion(26))
         XCTAssertTrue(spin(5) { update.pending != nil })
         XCTAssertEqual(system.jobs, [], "staging alone installs nothing")
+        // The activation asks first: nothing installs or quits before the answer.
+        system.answer = nil
         system.active = true
         delegate.applicationDidBecomeActive(Self.activation)
+        XCTAssertTrue(spin(5) { self.system.isAsking })
+        // No default button: the question also comes at a plain click into the window, where Return is full screen.
+        XCTAssertEqual(system.questions, [InstallAlert(
+            message: "Peekaboo 20261126-000026 is on the disk image. Replace 20261125-000025 with it now?",
+            information: "Peekaboo restarts on this photo. Later installs it when you quit.",
+            buttons: [.init(title: "Replace and Restart", choice: .replace), .init(title: "Later", choice: .later)],
+            escape: .later, hasDefault: false)])
+        spin(0.1)
+        XCTAssertEqual(system.jobs, [])
+        XCTAssertEqual(system.terminations, 0)
+        system.reply(.replace)
         XCTAssertTrue(spin(5) { self.system.jobs.count == 1 })
         let shown = try XCTUnwrap(viewer.pipeline.currentFile?.url)
         XCTAssertEqual(shown.lastPathComponent, "a.jpg")
@@ -417,6 +455,7 @@ final class DiskImageUpdateTests: ViewerTestCase {
         XCTAssertEqual(system.terminations, 1)
         XCTAssertEqual(updater.quitInstalls, 0, "nor the updater's")
         XCTAssertTrue(updater.restarts.isEmpty)
+        XCTAssertEqual(system.questions.count, 1, "nor a second question")
     }
 
     func testTheRelaunchedCopyOpensTheFileOpenedWithTheActivation() throws {
@@ -472,6 +511,7 @@ final class DiskImageUpdateTests: ViewerTestCase {
         XCTAssertFalse(update.activated(), "a copy or move runs")
         spin(0.2)
         XCTAssertEqual(system.jobs, [])
+        XCTAssertEqual(system.questions, [], "not even asked")
         busy = false
         update.fileOperationsEnded()
         XCTAssertTrue(spin(5) { self.system.jobs.count == 1 }, "the hand-over follows once it has ended")
@@ -547,6 +587,7 @@ final class DiskImageUpdateTests: ViewerTestCase {
         RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.1))
         XCTAssertEqual(result, false)
         XCTAssertEqual(system.jobs, [], "nothing while the panel is up")
+        XCTAssertEqual(system.questions, [], "not even a question on top of it")
         XCTAssertTrue(spin(5) { self.system.jobs.count == 1 }, "once the run loop is back in its default mode")
     }
 
@@ -612,24 +653,51 @@ final class DiskImageUpdateTests: ViewerTestCase {
     }
 
     func testTheUpdatersDownloadInstallsInsteadWhenItIsAsNewOrNewer() throws {
+        // The disk image holds 26. The updater's download installs instead when it is as new or newer and the updater
+        // installs it on this quit anyway (auto-install, or asked for): then both answers install it, now with Restart to
+        // Update or on the quit, and the question names the version that installs.
         let photo = URL(fileURLWithPath: "/Photos/a.jpg")
-        for (ready, viaUpdater) in [(26, true), (27, true), (25, false)] {
-            let system = System(), updater = FakeUpdater()
-            updater.readyBuild = ready
-            system.active = true
-            let update = try stagedUpdate(system: system, updater: updater)
-            update.shownFile = { photo }
-            update.activated()
-            XCTAssertTrue(spin(5) { system.terminations == 1 }, "\(ready)")
-            XCTAssertEqual(updater.restarts.map(\.file), viaUpdater ? [photo] : [], "\(ready)")
-            XCTAssertEqual(updater.restarts.map(\.eject), viaUpdater ? [true] : [], "the relaunched copy ejects the images")
-            XCTAssertEqual(system.jobs.map(\.version), viaUpdater ? [] : [releaseVersion(26)], "one installer: \(ready)")
-            XCTAssertEqual(system.terminations, 1)
-            try FileManager.default.removeItem(at: root.appendingPathComponent("Volumes"))
+        let onTheImage = "Peekaboo 20261126-000026 is on the disk image. Replace 20261125-000025 with it now?"
+        let cases: [(ready: Int, installsOnQuit: Bool, viaUpdater: Bool, message: String)] = [
+            (26, true, true, onTheImage),
+            (27, true, true, "Peekaboo 20261127-000027 is ready to install (the disk image holds 20261126-000026)."
+                + " Replace 20261125-000025 with it now?"),
+            (25, true, false, onTheImage),
+            // Downloaded before auto-install was turned off: the quit would not install it, so neither answer does.
+            (27, false, false, onTheImage),
+        ]
+        for answer in [DiskImageUpdate.Choice.replace, .later] {
+            for (ready, installsOnQuit, viaUpdater, message) in cases {
+                let label = "\(answer), ready \(ready), installs on quit \(installsOnQuit)"
+                let system = System(), updater = FakeUpdater()
+                (updater.readyBuild, updater.installsOnQuit) = (ready, installsOnQuit)
+                (system.active, system.answer) = (true, answer)
+                let update = try stagedUpdate(system: system, updater: updater)
+                update.shownFile = { photo }
+                update.activated()
+                XCTAssertTrue(spin(5) { answer == .later ? update.postponed != nil : system.terminations == 1 }, label)
+                XCTAssertEqual(system.questions.map(\.message), [message], label)
+                if answer == .later {
+                    XCTAssertEqual(system.terminations, 0, label)
+                    update.willTerminate()
+                }
+                if viaUpdater {
+                    XCTAssertEqual(updater.restarts.map(\.file), answer == .replace ? [photo] : [], label)
+                    XCTAssertEqual(updater.restarts.map(\.eject), answer == .replace ? [true] : [], "the relaunched copy ejects")
+                    XCTAssertEqual(updater.quitInstalls, answer == .later ? 1 : 0, label)
+                    XCTAssertEqual(system.jobs, [], "one installer: \(label)")
+                } else {
+                    XCTAssertEqual(system.jobs.map(\.version), [releaseVersion(26)], label)
+                    XCTAssertEqual(system.jobs.map(\.relaunch), [answer == .replace], label)
+                    XCTAssertTrue(updater.restarts.isEmpty, label)
+                    XCTAssertEqual(updater.quitInstalls, 0, label)
+                }
+                try FileManager.default.removeItem(at: root.appendingPathComponent("Volumes"))
+            }
         }
 
         // The updater's installer cannot start: it says why, and the app keeps running.
-        updater.readyBuild = 27
+        (updater.readyBuild, updater.installsOnQuit) = (27, true)
         updater.restartSucceeds = false
         system.active = true
         let update = try stagedUpdate()
@@ -668,6 +736,7 @@ final class DiskImageUpdateTests: ViewerTestCase {
         XCTAssertEqual(system.jobs, [])
         XCTAssertEqual(system.terminations, 0)
         XCTAssertEqual(toasts.count, 1)
+        XCTAssertEqual(system.questions.count, 1, "nor asks about it again")
         XCTAssertEqual(updater.quitInstalls, 1, "the updater's quit as before")
     }
 
@@ -688,6 +757,152 @@ final class DiskImageUpdateTests: ViewerTestCase {
         replaced.willTerminate()
         XCTAssertEqual(system.jobs + later.jobs, [])
         XCTAssertEqual(system.terminations + later.terminations, 0)
+        XCTAssertEqual(system.questions + later.questions, [], "never asked about")
+    }
+
+    // MARK: Asking
+
+    func testLaterInstallsOnQuitAndAsksAgainOnlyForANewerCopy() throws {
+        system.answer = .later
+        system.active = true
+        let update = try stagedUpdate()
+        XCTAssertFalse(update.activated())
+        XCTAssertTrue(spin(5) { update.postponed == releaseVersion(26) }, "\(system.questions)")
+        XCTAssertEqual(system.questions.map(\.message),
+                       ["Peekaboo 20261126-000026 is on the disk image. Replace 20261125-000025 with it now?"])
+        XCTAssertEqual(system.questions.first?.information, "Peekaboo restarts. Later installs it when you quit.", "no photo shown")
+        XCTAssertEqual(system.jobs, [])
+        XCTAssertEqual(system.terminations, 0)
+        XCTAssertEqual(update.pending?.version, releaseVersion(26), "kept for the quit")
+        XCTAssertEqual(property(update, "armed") as Bool?, false, "an activation costs one check again")
+
+        // A plain click back into the window, a Dock click: nothing is asked again, and nothing restarts.
+        XCTAssertFalse(update.activated())
+        XCTAssertFalse(update.activated())
+        spin(0.2)
+        XCTAssertEqual(system.questions.count, 1)
+        // The same image opened again, and the app activated while it is looked at: still nothing.
+        unmount(try XCTUnwrap(system.volumes.first))
+        try mount("Peekaboo 26", releaseVersion(26))
+        update.activated()
+        XCTAssertTrue(spin(5) { update.looking == 0 })
+        spin(0.2)
+        XCTAssertEqual(system.questions.count, 1)
+        XCTAssertEqual(system.jobs, [])
+
+        // A newer copy is asked about, at the next activation.
+        try mount("Peekaboo 27", releaseVersion(27))
+        XCTAssertTrue(spin(5) { update.pending?.version == releaseVersion(27) && update.looking == 0 })
+        XCTAssertEqual(system.questions.count, 1)
+        update.activated()
+        XCTAssertTrue(spin(5) { update.postponed == releaseVersion(27) })
+        XCTAssertEqual(system.questions.map(\.message).last,
+                       "Peekaboo 20261127-000027 is on the disk image. Replace 20261125-000025 with it now?")
+        XCTAssertEqual(system.questions.count, 2)
+        XCTAssertEqual(system.jobs, [])
+
+        // Quitting installs the one left for later, without a relaunch: the version the user opened.
+        update.willTerminate()
+        XCTAssertEqual(system.jobs, [UpdateInstaller.Job(pid: getpid(), staged: staged(releaseVersion(27)), target: running,
+                                                         version: releaseVersion(27))])
+        XCTAssertEqual(system.terminations, 0)
+        XCTAssertEqual(updater.quitInstalls, 0)
+    }
+
+    func testAnActivationWhileTheQuestionIsUpAsksNothingMore() throws {
+        let update = try stagedUpdate()
+        system.answer = nil
+        system.active = true
+        update.activated()
+        XCTAssertTrue(spin(5) { self.system.isAsking })
+        XCTAssertTrue(update.asking)
+        // The Dock icon or the window clicked while the alert is up (the fake fails on a second question).
+        XCTAssertFalse(update.activated())
+        XCTAssertFalse(update.activated())
+        spin(0.2)
+        XCTAssertEqual(system.questions.count, 1)
+        system.reply(.replace)
+        XCTAssertTrue(spin(5) { self.system.jobs.count == 1 })
+        XCTAssertEqual(system.jobs.first?.version, releaseVersion(26))
+        XCTAssertEqual(system.jobs.first?.relaunch, true)
+        XCTAssertEqual(system.terminations, 1)
+        XCTAssertFalse(update.asking)
+        spin(0.2)
+        XCTAssertEqual(system.questions.count, 1, "nothing more once it is answered")
+    }
+
+    func testACopyStagedWhileTheQuestionIsUpIsAskedAboutInstead() throws {
+        // 27 is staged while the question about 26 is up, and supersedes it (26's copy goes): Replace and Restart asks
+        // about 27 then, so that no copy installs that the user was not asked about.
+        let update = try stagedUpdate()
+        system.answer = nil
+        system.active = true
+        update.activated()
+        XCTAssertTrue(spin(5) { self.system.isAsking })
+        try mount("Peekaboo 27", releaseVersion(27))
+        XCTAssertTrue(spin(5) { update.pending?.version == releaseVersion(27) && update.looking == 0 })
+        system.reply(.replace)
+        XCTAssertTrue(spin(5) { self.system.isAsking }, "asked about 27")
+        XCTAssertEqual(system.questions.map(\.message).last,
+                       "Peekaboo 20261127-000027 is on the disk image. Replace 20261125-000025 with it now?")
+        XCTAssertEqual(system.jobs, [])
+        system.reply(.replace)
+        XCTAssertTrue(spin(5) { self.system.jobs.count == 1 })
+        XCTAssertEqual(system.jobs.first?.version, releaseVersion(27))
+        XCTAssertEqual(system.questions.count, 2)
+
+        // Later about 26 leaves 27 for the next activation, not at once.
+        let later = System()
+        let second = try stagedUpdate(system: later)
+        later.answer = nil
+        later.active = true
+        second.activated()
+        XCTAssertTrue(spin(5) { later.isAsking })
+        try mount("Peekaboo 27", releaseVersion(27), in: later)
+        XCTAssertTrue(spin(5) { second.pending?.version == releaseVersion(27) && second.looking == 0 })
+        later.reply(.later)
+        spin(0.2)
+        XCTAssertEqual(later.questions.count, 1)
+        XCTAssertEqual(second.postponed, releaseVersion(26))
+        later.answer = .later
+        second.activated()
+        XCTAssertTrue(spin(5) { later.questions.count == 2 })
+        XCTAssertEqual(later.questions.last?.message,
+                       "Peekaboo 20261127-000027 is on the disk image. Replace 20261125-000025 with it now?")
+        XCTAssertEqual(later.jobs, [])
+    }
+
+    func testQuittingWhileTheQuestionIsUpInstallsWithoutARelaunch() throws {
+        let update = try stagedUpdate()
+        system.answer = nil
+        system.active = true
+        update.activated()
+        XCTAssertTrue(spin(5) { self.system.isAsking })
+        // Logging out, or Quit in the Dock menu, while the alert is up: the copy installs as on any quit.
+        update.willTerminate()
+        let expected = UpdateInstaller.Job(pid: getpid(), staged: staged(releaseVersion(26)), target: running,
+                                           version: releaseVersion(26))
+        XCTAssertEqual(system.jobs, [expected])
+        system.reply(.replace)
+        spin(0.1)
+        XCTAssertEqual(system.jobs, [expected], "the answer comes too late")
+        XCTAssertEqual(system.terminations, 0)
+
+        // The updater installs its download on that quit instead: the late answer restarts nothing either.
+        let other = System(), updater = FakeUpdater()
+        (updater.readyBuild, updater.installsOnQuit) = (27, true)
+        let second = try stagedUpdate(system: other, updater: updater)
+        other.answer = nil
+        other.active = true
+        second.activated()
+        XCTAssertTrue(spin(5) { other.isAsking })
+        second.willTerminate()
+        XCTAssertEqual(updater.quitInstalls, 1)
+        other.reply(.replace)
+        spin(0.1)
+        XCTAssertTrue(updater.restarts.isEmpty)
+        XCTAssertEqual(other.jobs, [])
+        XCTAssertEqual(other.terminations, 0)
     }
 
     // MARK: Quitting

@@ -225,6 +225,97 @@ final class AppInstallTests: XCTestCase {
         }
     }
 
+    func testFindSaysWhatInstallFindsInBothApplicationsFolders() throws {
+        // What `install` decides by, and what the copy started from a disk image tells the user before it installs
+        // anything (`Installation.question`): one answer for every state of the two folders.
+        let version = releaseVersion(26)
+        func found() throws -> AppInstall.Found { try AppInstall.find(version, at: target, elsewhere: [other]) }
+        // The scratch folders are this user's: every copy found may be replaced.
+        func copy(_ app: URL, _ build: Int) -> AppInstall.Installed {
+            AppInstall.Installed(app: app, build: build, version: releaseVersion(build).name, isReplaceable: true)
+        }
+        /// The target and the other folder's copy hold these builds (nil: nothing).
+        func put(_ atTarget: Int?, _ inOther: Int?) throws {
+            for (app, build) in [(target, atTarget), (other, inOther)] {
+                try? FileManager.default.removeItem(at: app)
+                if let build { try makeApp(app, version: releaseVersion(build), sign: false) }
+            }
+        }
+        for (atTarget, inOther, expected) in [
+            (nil, nil, AppInstall.Found.nothing),
+            (nil, 25, .nothing),  // an older one in the other folder: the copy goes to the target all the same
+            (25, nil, .replaced(copy(target, 25))),
+            (25, 25, .replaced(copy(target, 25))),
+            (26, nil, .replaced(copy(target, 26))),  // replacing it repairs it
+            (26, 26, .replaced(copy(target, 26))),
+            (nil, 26, .kept(copy(other, 26))),  // installing it would make two
+            (25, 26, .kept(copy(other, 26))),
+            (27, nil, .kept(copy(target, 27))),
+            (nil, 27, .kept(copy(other, 27))),
+            (25, 27, .kept(copy(other, 27))),
+            (26, 27, .kept(copy(other, 27))),
+            (27, 28, .kept(copy(other, 28))),  // the newest
+            (28, 27, .kept(copy(target, 28))),
+            (27, 27, .kept(copy(target, 27))),  // a tie: the target's
+        ] as [(Int?, Int?, AppInstall.Found)] {
+            try put(atTarget, inOther)
+            XCTAssertEqual(try found(), expected, "target \(String(describing: atTarget)), other \(String(describing: inOther))")
+        }
+
+        // The version as the bundle has it, for the question: the first release's `0.1.0`, or none at all.
+        try put(nil, nil)
+        try makeApp(target, version: releaseVersion(1), shortVersion: "0.1.0", sign: false)
+        XCTAssertEqual(try found(), .replaced(AppInstall.Installed(app: target, build: 1, version: "0.1.0", isReplaceable: true)))
+        try makeApp(other, version: releaseVersion(27), shortVersion: "", sign: false)
+        XCTAssertEqual(try found(), .kept(AppInstall.Installed(app: other, build: 27, version: nil, isReplaceable: true)))
+        XCTAssertEqual(try found().installed?.app, other)
+        XCTAssertNil(AppInstall.Found.nothing.installed)
+
+        // Another app at the target is never touched, so there is nothing to ask about: `install` fails the same way.
+        try put(nil, nil)
+        try makeApp(target, version: releaseVersion(25), identifier: "com.example.Peekaboo", sign: false)
+        XCTAssertThrowsError(try found()) { error in
+            XCTAssertEqual(AppInstall.failureReason(error), "Peekaboo.app in Applications is another app")
+        }
+        // One in the other folder is no Peekaboo: nothing is there.
+        try put(nil, nil)
+        try makeApp(other, version: releaseVersion(28), identifier: "com.example.Peekaboo", sign: false)
+        XCTAssertEqual(try found(), .nothing)
+    }
+
+    func testFindSaysWhetherThisUserMayReplaceTheCopyItFinds() throws {
+        // The copy started from a disk image offers Reinstall only over a copy this user may replace (`Installation`),
+        // by the test `target` applies to /Applications: its folder and the bundle writable. Another account's copy in
+        // /Applications, while the target is the home folder's, is not.
+        let version = releaseVersion(26)
+        try makeApp(other, version: version, sign: false)
+        var asked: [String] = []
+        func found(writable: (URL) -> Bool) throws -> AppInstall.Installed? {
+            try AppInstall.find(version, at: target, elsewhere: [other]) { url in
+                asked.append(url.path)
+                return writable(url)
+            }.installed
+        }
+        XCTAssertEqual(try found { _ in true }?.isReplaceable, true)
+        XCTAssertEqual(asked, [other.deletingLastPathComponent().path, other.path], "its folder, then the bundle")
+        XCTAssertEqual(try found { $0 != self.other }?.isReplaceable, false, "a bundle folder it cannot move")
+        XCTAssertEqual(try found { $0 != self.other.deletingLastPathComponent() }?.isReplaceable, false, "a folder it cannot write")
+        // Nothing found: nothing is looked at.
+        try FileManager.default.removeItem(at: other)
+        asked = []
+        XCTAssertNil(try found { _ in true })
+        XCTAssertEqual(asked, [])
+
+        // The real check (`access`), on the copy at the target, and `installed(at:)`, which does not look.
+        try makeApp(target, version: version, sign: false)
+        XCTAssertEqual(try AppInstall.find(version, at: target).installed?.isReplaceable, true)
+        XCTAssertEqual(AppInstall.installed(at: target)?.isReplaceable, false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: target.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path) }
+        guard access(target.path, W_OK) != 0 else { throw XCTSkip("read-only folders are writable here (root?)") }
+        XCTAssertEqual(try AppInstall.find(version, at: target).installed?.isReplaceable, false)
+    }
+
     func testLeavesARunningTargetAlone() throws {
         try makeApp(target, version: releaseVersion(25))
         XCTAssertEqual(try install(try source(releaseVersion(26)), releaseVersion(26), running: true), .running(target, build: 25))

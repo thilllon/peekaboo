@@ -122,7 +122,7 @@ One-time setup on the maintainer's Mac (never commit any of it):
    release's (from that release's `latest.json`);
 2. builds `build/Peekaboo.app`, signed with the Developer ID (hardened runtime, no entitlements, secure timestamp);
 3. zips it, notarizes the zip, staples the app and zips it again: `Peekaboo-<v>.zip`, the updater's payload;
-4. builds `Peekaboo-<v>.dmg` (volume `Peekaboo <v>`, the app and an Applications link), signs, notarizes, staples it;
+4. builds `Peekaboo-<v>.dmg` (volume `Peekaboo <v>`, Peekaboo.app alone at its top), signs, notarizes, staples it;
 5. writes `latest.json` (`version`, `build`, `minimumSystemVersion`, `url`, `sha256`, `size`, `dmg`, `notes`, `published`);
 6. tags the commit it built as `v<version>` (it stops if the checkout changed meanwhile), pushes the tag and publishes the
    GitHub Release with `Peekaboo-<v>.dmg`, `Peekaboo-<v>.zip` and `latest.json`. Every download carries its version: there is
@@ -146,18 +146,27 @@ signature carries the running app's identifier and team.
 
 There is always one Peekaboo.app (`Sources/PeekabooCore/Update/AppInstall.swift`,
 `Sources/PeekabooApp/Update/Installation.swift`): a copy started from a disk image (a read-only volume under
-`/Volumes`) or an App Translocation path installs itself into `/Applications` (`~/Applications` when it may not
-replace the Peekaboo there), verified like an update and without its quarantine flag, after quitting an older copy
-that runs there; a newer copy in either Applications folder is kept instead. It opens its files in the installed copy
-with `--eject-disk-images=<pid>` (and `--kept-newer` when it installed nothing) and quits; the installed copy quits
-the older copies that run from the disk images and ejects every read-only disk image this user mounted with a
-Peekaboo.app of this bundle identifier at its top. A disk image another account mounted is never ejected, nor installed
-from (below): `statfs`'s `f_owner` names the user who mounted a volume (`AppInstall.Volume.owner`), while `st_uid`
-cannot tell, as disk images are mounted with `MNT_IGNORE_OWNERSHIP` (#90). Keep the disk image's layout (Peekaboo.app
-at the top of the volume) and those arguments stable: every released version relies on them. main.swift decides before
-any warm-up: a normal launch pays two C string comparisons on `argv[0]` for it, a copy on a writable drive under
-`/Volumes` one `statfs` more. To try it, open the app from a disk image of `mise run dmg`: it replaces
-`/Applications/Peekaboo.app`.
+`/Volumes`) or an App Translocation path first says what it finds in both Applications folders and asks, in one alert
+with the app's icon that names the versions (`Installation.question`; the state comes from `AppInstall.find`, which
+`install` decides by too, read off the main thread): nothing installed (Install / Quit), an older build (Replace /
+Quit), the same build (Open / Reinstall, or Open / Quit when this user may not replace that copy) or a newer one (Open
+It / Quit). Quit installs and opens nothing and leaves the disk image as it is. An older build is never opened
+instead, so only this build or a newer one ever gets `--eject-disk-images`: 20261126-6c7b06 and 517cb0 eject the disk
+images of other accounts too (they predate #95), and 517cb0 and later would stage the newer copy from the image still
+mounted and install it after all. After the answer it runs as before: it installs itself into `/Applications`
+(`~/Applications` when it may not replace the Peekaboo there), verified like an update and without its quarantine flag,
+after quitting an older copy that runs there (Reinstall replaces the copy of the same build where it is, quitting it
+too); a newer copy in either Applications folder is kept instead. It opens its files in the installed copy with
+`--eject-disk-images=<pid>` (and `--kept-newer` when it installed nothing) and quits; the installed copy quits the older
+copies that run from the disk images and ejects every read-only disk image this user mounted with a Peekaboo.app of
+this bundle identifier at its top. A disk image another account mounted is never ejected, nor installed from (below):
+`statfs`'s `f_owner` names the user who mounted a volume (`AppInstall.Volume.owner`), while `st_uid` cannot tell, as
+disk images are mounted with `MNT_IGNORE_OWNERSHIP` (#90).
+The disk image holds Peekaboo.app alone (`mise run dmg`, #139): no Applications link, onto which a drag copied the app
+over the installed copy behind Peekaboo's back. Keep that layout (Peekaboo.app at the top of the volume) and those
+arguments stable: every released version relies on them. main.swift decides before any warm-up: a normal launch pays
+two C string comparisons on `argv[0]` for it, a copy on a writable drive under `/Volumes` one `statfs` more. To try it,
+open the app from a disk image of `mise run dmg`: it asks, then replaces `/Applications/Peekaboo.app`.
 
 A freshly downloaded copy never gets that far while another Peekaboo runs: it is quarantined and was never opened, so
 Finder hands its launch to Gatekeeper (CoreServicesUIAgent), which only brings the running copy to the front
@@ -167,12 +176,18 @@ at the top of a disk image under `/Volumes` (DiskArbitration's device model: no 
 prompt) is staged like a download (`AppInstall.stage`: the updater's staging folder, verified against the running
 app's Developer ID requirement and the macOS it needs, then cleared of its quarantine flag; a Peekaboo.app that is a
 symbolic link, an ad-hoc signed app and a version whose install failed here before are left). The next activation,
-which is what that double-click causes (one while the mount is still being looked at waits for it), has the update
-installer swap it in and relaunch the app on the photo shown, if it still exists, with
-`--eject-disk-images=<installer pid>` (only after a successful install); quitting first installs it without a relaunch.
-The updater's ready download wins when it is as new or newer, and there is never a second installer. No hand-over in
-tests (headless), the self-test, scripted runs, an installing copy, an app that cannot replace itself, while a
-background file operation runs or a menu or modal panel is up. To try it, run a Developer ID build from
+which is what that double-click causes (one while the mount is still being looked at waits for it; a plain click back
+into the window too), asks first: "Peekaboo <new> is on the disk image. Replace <old> with it now?" (Replace and
+Restart / Later; no default button, so a Return typed for the viewer answers nothing, and Escape is Later). Replace and
+Restart has the update installer swap it in and relaunch the app on the photo shown, if it still exists, with
+`--eject-disk-images=<installer pid>` (only after a successful install). Later leaves it for the quit, and only a
+newer copy is asked about again; an activation costs one flag check again until then. Quitting installs it without a
+relaunch, asked about or not. The updater's ready download wins when it is as new or newer and installs on that quit
+anyway (auto-install, or asked for): both answers then install it, and the question names it. There is never a second
+installer. No question and no hand-over in tests (headless), the self-test, scripted runs, an installing copy, an app
+that cannot replace itself, while a background file operation runs or a menu or modal panel is up. Both alerts go
+through hooks (`Installation.Hooks.ask`, `DiskImageUpdate.Hooks.ask`, shown by `InstallAlert`): tests answer them and
+never show one (`InstallAlertTests` builds each alert without running it). To try it, run a Developer ID build from
 `/Applications` and open a newer, quarantined disk image (a download, or `xattr -w com.apple.quarantine …` on one of
 `mise run dmg`). Releases up to 20261126-6c7b06 cannot do this: quit them before opening a newer one.
 
@@ -202,9 +217,10 @@ background file operation runs or a menu or modal panel is up. To try it, run a 
 - Tests never show a window or take the keyboard focus: derive window tests from `ViewerTestCase` (`.prohibited`
   activation policy; a test fails if the process activates, a window comes on screen, or the test leaves a window
   open) and build controllers with `presentation: .headless` (ordered in transparent and off every screen, never
-  key; frames still render). They never install, open, eject or quit anything either: only main.swift (which tests
-  never run) starts an installation, a headless app delegate never ejects, and tests of that flow fake the
-  `Installation` and `DiskImageEjector` hooks.
+  key; frames still render). They never install, open, eject or quit anything either, nor show an alert: only
+  main.swift (which tests never run) starts an installation, a headless app delegate never ejects, and tests of that
+  flow fake the `Installation`, `DiskImageUpdate` and `DiskImageEjector` hooks, answering the install questions
+  themselves.
 - Prefer Apple frameworks (ImageIO, Metal, Accelerate) and static C libraries over new
   dependencies.
 - config.toml lists every setting and the whole default keymap, generated from the code (`ConfigFile.settings`,

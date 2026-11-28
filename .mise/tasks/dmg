@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Package build/Peekaboo.app as build/Peekaboo-<version>.dmg (volume \"Peekaboo <version>\", drag to Applications) and build/Peekaboo-<version>.zip (the updater's payload); Developer ID builds are notarized and stapled (NOTARIZE=0 skips it, DRY_RUN=1 prints it)"
+#MISE description="Package build/Peekaboo.app as build/Peekaboo-<version>.dmg (volume \"Peekaboo <version>\" with Peekaboo.app alone: opened there, it asks and installs itself) and build/Peekaboo-<version>.zip (the updater's payload); Developer ID builds are notarized and stapled (NOTARIZE=0 skips it, DRY_RUN=1 prints it)"
 # mise runs file tasks from the project root.
 set -euo pipefail
 source .mise/lib/signing.sh
@@ -28,11 +28,12 @@ if [[ $NOTARY == 1 ]]; then
   ditto -c -k --keepParent "$APP" "$ZIP"
 fi
 
-# The disk image: the app next to a link to /Applications → sign → notarize → staple.
+# The disk image: Peekaboo.app alone, at the top of the volume (every released version looks for it there) → sign →
+# notarize → staple. No Applications link: opened from the image, Peekaboo asks and installs itself (#139), and an app
+# dragged onto such a link would be copied over the installed one behind its back.
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 ditto "$APP" "$STAGE/Peekaboo.app"
-ln -s /Applications "$STAGE/Applications"
 hdiutil create -quiet -volname "Peekaboo $VERSION" -srcfolder "$STAGE" -format UDZO -ov "$DMG"
 if [[ $SIGNED == 1 ]] || dry; then
   run codesign --force --sign "$IDENTITY" --timestamp "$DMG"

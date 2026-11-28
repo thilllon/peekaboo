@@ -7,9 +7,9 @@ if CommandLine.arguments.count > 1, CommandLine.arguments[1] == UpdateInstaller.
     exit(UpdateInstaller.runHelper(Array(CommandLine.arguments.dropFirst())))
 }
 LaunchClock.mainWall = LaunchClock.wallNow()
-// A copy on a disk image or a translocated path installs itself into Applications and hands its files over instead of
-// opening a window (`Installation`, docs/DESIGN.md §5). Decided first, so that it skips the warm-ups it would throw away;
-// a normal launch pays two C string comparisons on argv[0] for it.
+// A copy on a disk image or a translocated path asks, installs itself into Applications and hands its files over instead
+// of opening a window (`Installation`, docs/DESIGN.md §5). Decided first, so that it skips the warm-ups it would throw
+// away; a normal launch pays two C string comparisons on argv[0] for it.
 let installation = CommandLine.unsafeArgv[0].flatMap {
     AppInstall.needsInstalling(executable: $0) ? Installation.forLaunch(arguments: Array(CommandLine.arguments.dropFirst())) : nil
 }

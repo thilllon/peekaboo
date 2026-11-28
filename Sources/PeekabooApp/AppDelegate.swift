@@ -26,8 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var installation: Installation?
     /// Ejects the Peekaboo disk images in a copy that one of them installed (tests set one).
     lazy var diskImageEjector = DiskImageEjector()
-    /// A newer Peekaboo on a disk image the user opened, installed over this one when the app comes to the front (set a
-    /// second after launch in the interactive Peekaboo.app only; tests set one).
+    /// A newer Peekaboo on a disk image the user opened, installed over this one if the user agrees when the app comes to
+    /// the front (set a second after launch in the interactive Peekaboo.app only; tests set one).
     var diskImageUpdate: DiskImageUpdate? {
         didSet { if let diskImageUpdate { connect(diskImageUpdate) } }
     }
@@ -91,8 +91,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         finishLaunchingViewer()
     }
 
-    /// Install into Applications and hand over to the installed copy, which quits this one. If Peekaboo stays here
-    /// instead (the install or the start failed), launch as usual now, with the files collected meanwhile.
+    /// Ask, then install into Applications and hand over to the installed copy, which quits this one (or just quit). If
+    /// Peekaboo stays here instead (the install or the start failed), launch as usual now, with the files collected
+    /// meanwhile.
     private func install(_ installation: Installation) {
         installation.run { [weak self] reason in
             guard let self else { return }
@@ -137,9 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         configStore.upgradeFile()
     }
 
-    /// From a second after launch: a newer Peekaboo on a disk image the user opens is staged on a utility queue, and
-    /// installed over this one the next time the app comes to the front (`DiskImageUpdate`). The main thread only creates
-    /// it; its workspace observers are registered on its queue.
+    /// From a second after launch: a newer Peekaboo on a disk image the user opens is staged on a utility queue; the next
+    /// time the app comes to the front it asks whether to install it now or when the app quits (`DiskImageUpdate`). The
+    /// main thread only creates it; its workspace observers are registered on its queue.
     private func watchDiskImages() {
         let started = Trace.now()
         guard let update = DiskImageUpdate.forApp(presentation: presentation, selfTest: selfTest != nil,
@@ -212,9 +213,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if let diskImageUpdate { diskImageUpdate.willTerminate() } else { updates?.updater.installOnQuit() }
     }
 
-    /// In front: a newer Peekaboo staged from a disk image installs (a quarter second later). Double-clicking it in Finder
-    /// brings this copy forward instead of starting it (Gatekeeper's first launch of a quarantined copy). One check when
-    /// none is staged.
+    /// In front: a newer Peekaboo staged from a disk image is asked about (a quarter second later). Double-clicking it in
+    /// Finder brings this copy forward instead of starting it (Gatekeeper's first launch of a quarantined copy). One check
+    /// when none is staged, or the one staged was left for later.
     func applicationDidBecomeActive(_ notification: Notification) {
         diskImageUpdate?.activated()
     }
