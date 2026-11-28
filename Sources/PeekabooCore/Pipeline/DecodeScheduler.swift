@@ -78,7 +78,7 @@ struct LaneLimits: Sendable, Equatable {
 ///   CPU fills the rest);
 /// - sweep jobs run on their own utility lanes only while no decode-lane work is queued or gated;
 /// - idle work from outside the pipeline (`submitIdle`) runs on a thread of its own only while no decode-lane work is
-///   queued or running, one job at a time.
+///   queued or running and the plan after the last decode queued none, one job at a time.
 final class DecodeScheduler: @unchecked Sendable {
     private struct Active {
         var job: DecodeJob
@@ -103,6 +103,10 @@ final class DecodeScheduler: @unchecked Sendable {
     /// Idle work waiting to start, oldest first (`submitIdle`).
     private var idle: [IdleJob] = []
     private var idleSequence = 0
+    /// The last plan (`submit`) queued no decode-lane work, and no decode-lane job finished since. A finished decode
+    /// clears it until the pipeline has seen its outcome and planned again (the image on screen sharp, it plans the
+    /// neighbours), so idle work never starts in the moment between a decode and the plan that follows it.
+    private var planIsIdle = false
     /// The idle-work thread was started (with the first job: a pipeline whose idle work is never used has none).
     private var idleThreadStarted = false
     private let limits: LaneLimits
@@ -180,6 +184,7 @@ final class DecodeScheduler: @unchecked Sendable {
         queued = next
         visibleKeys = visible
         partialKeys = partial
+        planIsIdle = !next.values.contains { $0.kind != .sweep }
         condition.broadcast()
         condition.unlock()
     }
@@ -213,10 +218,11 @@ final class DecodeScheduler: @unchecked Sendable {
         let work: @Sendable () -> Void
     }
 
-    /// Run `work` on the idle-work thread (QoS utility) once no decode-lane work is queued or running: after the visible
-    /// image, its neighbours and any full resolution, as the image list's thumbnails that decode their file. One job at a
-    /// time, oldest first. It counts with the sweep on `lane`, so it and a sweep job never take the hardware engines
-    /// together. A job already running when decode-lane work arrives finishes. Returns the job's id for `cancelIdle`.
+    /// Run `work` on the idle-work thread (QoS utility) once no decode-lane work is queued or running and the plan after
+    /// the last decode queued none (`planIsIdle`): after the visible image, its neighbours and any full resolution, as the
+    /// image list's thumbnails that decode their file. One job at a time, oldest first. It counts with the sweep on
+    /// `lane`, so it and a sweep job never take the hardware engines together. A job already running when decode-lane
+    /// work arrives finishes. Returns the job's id for `cancelIdle`.
     func submitIdle(lane: DecodeLane, _ work: @escaping @Sendable () -> Void) -> Int {
         condition.lock()
         idleSequence += 1
@@ -265,12 +271,11 @@ final class DecodeScheduler: @unchecked Sendable {
         }
     }
 
-    /// The oldest idle job that may start now: none while decode-lane work is queued or running, and none on the hardware
-    /// engines while a sweep job is on them.
+    /// The oldest idle job that may start now: none while decode-lane work is queued or running or a decode's outcome
+    /// awaits its plan, and none on the hardware engines while a sweep job is on them.
     private func pickIdleLocked() -> Int? {
-        guard !idle.isEmpty, runningTotal == runningSweep, !queued.values.contains(where: { $0.kind != .sweep }) else {
-            return nil
-        }
+        guard planIsIdle, !idle.isEmpty, runningTotal == runningSweep,
+              !queued.values.contains(where: { $0.kind != .sweep }) else { return nil }
         let enginesBusy = sweepByLane[.hardware, default: 0] > 0
         return idle.firstIndex { $0.lane != .hardware || !enginesBusy }
     }
@@ -311,7 +316,7 @@ final class DecodeScheduler: @unchecked Sendable {
             chargeLocked(job, -1)
             runningTotal -= 1
             if job.kind == .prefetch { runningPrefetch -= 1 }
-            if job.kind == .sweep { runningSweep -= 1 }
+            if job.kind == .sweep { runningSweep -= 1 } else { planIsIdle = false }  // until the plan that follows it
             condition.broadcast()
             condition.unlock()
             deliver(outcome)

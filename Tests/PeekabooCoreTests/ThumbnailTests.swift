@@ -230,6 +230,63 @@ final class ThumbnailTests: XCTestCase {
                                                             orientation: .up, isHDR: true, decodeNanos: 0)))
     }
 
+    /// A large tier (a screen tier: here 3000×1800) is reduced by sampling before CoreGraphics finishes it, in every layout
+    /// the decoders hand over, turned by its orientation; a pattern finer than the samples' spacing averages to its mean
+    /// instead of aliasing to one of its colours.
+    func testALargeTierIsSampledInEveryLayout() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let pool = PixelBufferPool(device: device)
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let image = quarters(3000, 1800)
+        for layout in [PixelLayout.rgba8, .bgra8, .argb8, .rgba16, .bgr10a2] {
+            let pixels = try XCTUnwrap(pool.make(width: 3000, height: 1800, layout: layout, alpha: .opaque, colorSpace: space))
+            if layout == .bgr10a2 {
+                // Quarters packed by hand (CoreGraphics draws no 10-bit context): top left red, top right green, bottom
+                // left blue, bottom right white.
+                for y in 0..<1800 {
+                    for x in 0..<3000 {
+                        let (r, g, b): (UInt32, UInt32, UInt32) = switch (x < 1500, y < 900) {
+                        case (true, true): (1023, 0, 0)
+                        case (false, true): (0, 1023, 0)
+                        case (true, false): (0, 0, 1023)
+                        case (false, false): (1023, 1023, 1023)
+                        }
+                        pixels.baseAddress.storeBytes(of: (r << 20 | g << 10 | b).littleEndian,
+                                                      toByteOffset: y * pixels.bytesPerRow + x * 4, as: UInt32.self)
+                    }
+                }
+            } else {
+                try XCTUnwrap(pixels.makeContext(), "\(layout)").draw(image, in: CGRect(x: 0, y: 0, width: 3000, height: 1800))
+            }
+            for orientation in [CGImagePropertyOrientation.up, .right] {
+                let decoded = DecodedImage(pixels: pixels, tier: .screen, fullWidth: 6000, fullHeight: 3600,
+                                           orientation: orientation, isHDR: false, decodeNanos: 0)
+                let made = try XCTUnwrap(Thumbnail.make(from: decoded, maxPixelSize: 96), "\(layout)")
+                assertLayout(made)
+                let turned = orientation == .right
+                XCTAssertEqual([made.width, made.height], turned ? [58, 96] : [96, 58], "\(layout) \(orientation)")
+                XCTAssertEqual(quarter(made, turned ? 0.8 : 0.2, 0.2), "red", "\(layout) \(orientation)")
+                XCTAssertEqual(quarter(made, turned ? 0.8 : 0.2, 0.8), turned ? "green" : "blue", "\(layout) \(orientation)")
+                XCTAssertEqual(quarter(made, turned ? 0.2 : 0.8, 0.8), "white", "\(layout) \(orientation)")
+            }
+        }
+        // One-pixel stripes of black and white: a thumbnail of mid grey, not of either.
+        let stripes = try XCTUnwrap(pool.make(width: 2000, height: 1200, layout: .bgra8, alpha: .opaque, colorSpace: space))
+        for y in 0..<1200 {
+            for x in 0..<2000 {
+                let v: UInt32 = x % 2 == 0 ? 0 : 255
+                stripes.baseAddress.storeBytes(of: (v | v << 8 | v << 16 | 255 << 24).littleEndian,
+                                               toByteOffset: y * stripes.bytesPerRow + x * 4, as: UInt32.self)
+            }
+        }
+        let striped = try XCTUnwrap(Thumbnail.make(from: DecodedImage(pixels: stripes, tier: .screen, fullWidth: 2000,
+                                                                      fullHeight: 1200, orientation: .up, isHDR: false,
+                                                                      decodeNanos: 0), maxPixelSize: 96))
+        for (x, y) in [(0.25, 0.25), (0.5, 0.5), (0.75, 0.75)] {
+            for channel in colour(striped, x, y) { XCTAssertEqual(Double(channel), 128, accuracy: 40, "stripes alias at \(x), \(y)") }
+        }
+    }
+
     /// The tiers of 10-bit HEIFs and AVIFs (`.bgr10a2`, packed by `YCbCrConverter`) and those ImageIO decoded into an
     /// IOSurface (read while it is locked) make thumbnails too.
     func testTenBitAndSurfaceTiersMakeTheThumbnail() throws {

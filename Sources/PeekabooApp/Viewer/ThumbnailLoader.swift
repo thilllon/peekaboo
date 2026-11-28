@@ -6,14 +6,16 @@ import PeekabooCore
 ///
 /// - From the cheapest source there is, decided when the job starts (so what landed meanwhile counts):
 ///   1. A tier of the file the viewer holds (`tier`: the pipeline's smallest, a preview its sweep made or the screen tier
-///      of the image on screen and of its prefetched neighbours), drawn smaller: no file read, no decode.
+///      of the image on screen and of its prefetched neighbours), drawn smaller: no file read, no decode (a 15–24 MP
+///      screen tier is sampled first: 0.6–1.5 ms, `Thumbnail.make(from:)`).
 ///   2. The file's embedded preview (JPEG EXIF thumbnail, HEIC thumbnail item, RAW preview, CR3 rendition).
-///   Both on a utility queue, two at a time, never while the viewer decodes the image on screen (`isPaused`).
+///   Both on a utility queue, two at a time, never while the viewer decodes the image on screen or its window is closed
+///   (`isPaused`).
 ///   3. A file without either is decoded, QuickLook's thumbnail cache first, only as the viewer's pipeline allows it
-///      (`whenIdle`: once nothing of its own is queued or decoding, one at a time, never on the hardware engines beside a
-///      sweep job). Whole-file decodes would otherwise take the HEVC engine the next image needs (a 12 MP HEIC: 73 ms of
-///      engine time each, and a screen tier beside two of them takes 50 % longer). A tier that lands for such a file
-///      while it waits is used instead (`tierLanded`).
+///      (`whenIdle`: once nothing of its own is queued or decoding and the plan after its last decode has nothing more,
+///      one at a time, never on the hardware engines beside a sweep job). Whole-file decodes beside the prefetch took
+///      the HEVC engine the next image needs: on the corpus's HEICs its screen tier came 26 % later (44 against 35 ms).
+///      A tier that lands for such a file while it waits is used instead (`tierLanded`).
 /// - Asked for only by the rows on screen; a row that leaves takes its waiting job with it.
 /// - Cached by file version (`NSCache`, 32 MB: about 1,200 rows), so a file saved anew gets a new one; a file without a
 ///   thumbnail is remembered too and not tried again. Small images only: at most `maxPixelSize` on their long side, in

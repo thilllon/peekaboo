@@ -455,8 +455,9 @@ public final class ImagePipeline {
 
     // MARK: Idle work
 
-    /// Run `work` (blocking, on a utility thread of the pipeline's) once no decode is queued or running: after the image
-    /// on screen, its neighbours and any full resolution. The image list decodes a file for its thumbnail this way.
+    /// Run `work` (blocking, on a utility thread of the pipeline's) once no decode is queued or running and the plan after
+    /// the last one has nothing more: after the image on screen, its neighbours and any full resolution. The image list
+    /// decodes a file for its thumbnail this way.
     /// `lane` is the resource the work occupies: it and a sweep job never take the hardware engines together. One job at
     /// a time, oldest first; one running when the user moves on finishes. Returns a ticket for `cancelWhenIdle`.
     @discardableResult

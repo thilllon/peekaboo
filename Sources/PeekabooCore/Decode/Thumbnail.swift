@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 /// layer's `contents` in another format is converted on the main thread when the layer tree is committed).
 ///
 /// From the cheapest source there is:
-/// - a decoded tier the viewer holds (`make(from:)`): no file read, no decode;
+/// - a decoded tier the viewer holds (`make(from:)`): no file read, no decode, 0.1–1.5 ms (a large one is sampled);
 /// - the file's embedded preview (`embedded`): the EXIF thumbnail of a JPEG (without the black bars cameras add to fit a
 ///   3:2 photo into 4:3; 0.3–3 ms), the thumbnail item of a HEIC (1–3 ms), the preview of a camera RAW (11–33 ms), the
 ///   container rendition of a CR3 (13 ms), for which ImageIO has no preview (asking it runs a RAW decode);
@@ -116,9 +116,12 @@ public enum Thumbnail {
         }
     }
 
-    /// A decoded tier of the file (the viewer's) as a thumbnail: no file read and no decode, its pixels drawn smaller:
-    /// 0.1–0.6 ms from previews of up to 512 px, 1–4 ms from the 1,000–1,500 px ones of some JPEGs, HEICs and PNGs,
-    /// about 8 ms from a 3456 px screen tier. Nil for HDR and half-float pixels, which the file then gives.
+    /// A decoded tier of the file (the viewer's) as a thumbnail: no file read and no decode, its pixels drawn smaller.
+    /// A tier more than four times the thumbnail's size (a screen tier, a large preview) is first reduced to twice its
+    /// size by averaging a few samples per block (`sampled`), which CoreGraphics' filter then finishes: 0.6–1.5 ms on a
+    /// utility thread for a 15–24 MP screen tier, where that filter over every pixel took 25–55 ms, and 0.1–0.9 ms for
+    /// previews (`peekaboo-bench thumbs`, the corpus's `nav/`). Nil for HDR and half-float pixels, which the file then
+    /// gives.
     public static func make(from decoded: DecodedImage, maxPixelSize: Int) -> CGImage? {
         let pixels = decoded.pixels
         guard !decoded.isHDR, let info = bitmapInfo(pixels.layout, pixels.alpha) else { return nil }
@@ -127,6 +130,15 @@ public enum Thumbnail {
         if case .surface(let decodedInto) = pixels.storage { surface = decodedInto }
         if let surface { IOSurfaceLock(surface, .readOnly, nil) }
         defer { if let surface { IOSurfaceUnlock(surface, .readOnly, nil) } }
+        let size = max(maxPixelSize, 1)
+        let longSide = max(pixels.width, pixels.height)
+        if longSide > 4 * size {
+            let scale = Double(2 * size) / Double(longSide)
+            let width = max(1, Int((Double(pixels.width) * scale).rounded()))
+            let height = max(1, Int((Double(pixels.height) * scale).rounded()))
+            guard let reduced = sampled(pixels, width: width, height: height, bitmapInfo: info) else { return nil }
+            return redraw(reduced, maxPixelSize: size, orientation: decoded.orientation)
+        }
         // The image reads the buffer in place and keeps it alive until it is drawn (a pooled buffer is reused once
         // released).
         let retained = Unmanaged.passRetained(pixels)
@@ -141,7 +153,87 @@ public enum Thumbnail {
                                   bitsPerPixel: pixels.layout.bytesPerPixel * 8, bytesPerRow: pixels.bytesPerRow,
                                   space: pixels.colorSpace, bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider,
                                   decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
-        return redraw(image, maxPixelSize: maxPixelSize, orientation: decoded.orientation)
+        return redraw(image, maxPixelSize: size, orientation: decoded.orientation)
+    }
+
+    /// `pixels` reduced to `width`×`height` (in its own layout and colour space, as stored: not turned) by averaging up
+    /// to 4×4 samples spread over each pixel's block of the source: some 400,000 reads for a thumbnail's 192 px, however
+    /// large the source. Channels are averaged one by one, so the channel order does not matter; the padding byte of
+    /// an opaque buffer is averaged too and stays padding. Nil for half floats.
+    static func sampled(_ pixels: PixelBuffer, width: Int, height: Int, bitmapInfo: UInt32) -> CGImage? {
+        let layout = pixels.layout
+        guard layout != .rgba16f, width > 0, height > 0 else { return nil }
+        /// The sample positions of each of `count` blocks along `total` source pixels: up to 4, spread evenly.
+        func positions(_ count: Int, _ total: Int) -> [[Int]] {
+            (0..<count).map { i in
+                let start = i * total / count, end = max((i + 1) * total / count, start + 1)
+                let n = min(4, end - start)
+                return (0..<n).map { j in min(start + (2 * j + 1) * (end - start) / (2 * n), total - 1) }
+            }
+        }
+        let rows = positions(height, pixels.height)
+        // The byte offset of each sample in a row, block by block (a block's samples end where the next block's start).
+        let columns = positions(width, pixels.width)
+        let offsets = columns.flatMap { $0.map { $0 * layout.bytesPerPixel } }
+        let ends = columns.reduce(into: [Int]()) { ends, block in ends.append((ends.last ?? 0) + block.count) }
+        // Four sums per output pixel of one output row; 10-bit fields and 16-bit channels fit in 32 bits for 16 samples.
+        var sums = [UInt32](repeating: 0, count: 4 * width)
+        let bytesPerPixel = layout.bytesPerPixel, outRowBytes = width * bytesPerPixel
+        var out = [UInt8](repeating: 0, count: outRowBytes * height)
+        let source = UnsafeRawPointer(pixels.baseAddress), sourceRowBytes = pixels.bytesPerRow
+        out.withUnsafeMutableBytes { destination in
+            sums.withUnsafeMutableBufferPointer { sums in
+                guard let base = destination.baseAddress else { return }
+                for y in 0..<height {
+                    for i in sums.indices { sums[i] = 0 }
+                    // Row by row of the source, left to right: sequential reads.
+                    for row in rows[y] {
+                        let line = source + row * sourceRowBytes
+                        var sample = 0
+                        for x in 0..<width {
+                            let s = 4 * x
+                            while sample < ends[x] {
+                                let pixel = line + offsets[sample]
+                                switch layout {
+                                case .rgba16:
+                                    let w = pixel.loadUnaligned(as: UInt64.self)
+                                    sums[s] += UInt32(w & 0xFFFF); sums[s + 1] += UInt32(w >> 16 & 0xFFFF)
+                                    sums[s + 2] += UInt32(w >> 32 & 0xFFFF); sums[s + 3] += UInt32(w >> 48)
+                                case .bgr10a2:
+                                    let w = pixel.loadUnaligned(as: UInt32.self)
+                                    sums[s] += w & 0x3FF; sums[s + 1] += w >> 10 & 0x3FF; sums[s + 2] += w >> 20 & 0x3FF
+                                default:
+                                    let w = pixel.loadUnaligned(as: UInt32.self)
+                                    sums[s] += w & 0xFF; sums[s + 1] += w >> 8 & 0xFF
+                                    sums[s + 2] += w >> 16 & 0xFF; sums[s + 3] += w >> 24
+                                }
+                                sample += 1
+                            }
+                        }
+                    }
+                    let line = base + y * outRowBytes
+                    for x in 0..<width {
+                        let count = UInt32(rows[y].count * columns[x].count), half = count / 2, s = 4 * x
+                        let c = ((sums[s] + half) / count, (sums[s + 1] + half) / count, (sums[s + 2] + half) / count,
+                                 (sums[s + 3] + half) / count)
+                        switch layout {
+                        case .rgba16:
+                            let w = UInt64(c.0) | UInt64(c.1) << 16 | UInt64(c.2) << 32 | UInt64(c.3) << 48
+                            (line + x * 8).storeBytes(of: w.littleEndian, as: UInt64.self)
+                        case .bgr10a2:
+                            (line + x * 4).storeBytes(of: (c.0 | c.1 << 10 | c.2 << 20).littleEndian, as: UInt32.self)
+                        default:
+                            (line + x * 4).storeBytes(of: (c.0 | c.1 << 8 | c.2 << 16 | c.3 << 24).littleEndian, as: UInt32.self)
+                        }
+                    }
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(out) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: layout.bitsPerComponent,
+                       bitsPerPixel: bytesPerPixel * 8, bytesPerRow: outRowBytes, space: pixels.colorSpace,
+                       bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo), provider: provider, decode: nil,
+                       shouldInterpolate: true, intent: .defaultIntent)
     }
 
     /// `make(from:)` draws a thumbnail from `decoded`: an SDR tier of 8, 10 or 16 bits (not HDR, not half floats).

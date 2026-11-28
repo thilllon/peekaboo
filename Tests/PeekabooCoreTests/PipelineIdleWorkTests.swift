@@ -54,12 +54,19 @@ final class PipelineIdleWorkTests: PipelineTestCase {
                                   lanes: [.preview: .hardware, .screen: .hardware, .full: .hardware])
         var limits = LaneLimits()
         limits.sweepLanes = 1
-        let scheduler = DecodeScheduler(decoder: decoder, pool: PixelBufferPool(device: device), limits: limits) { _ in }
+        // As the pipeline does, every outcome is followed by a plan: here the last jobs submitted, again.
+        let plan = LockedValue<(scheduler: DecodeScheduler?, jobs: [DecodeJob])>((nil, []))
+        let scheduler = DecodeScheduler(decoder: decoder, pool: PixelBufferPool(device: device), limits: limits) { _ in
+            let (scheduler, jobs) = plan.value
+            scheduler?.submit(jobs, visible: [])
+        }
         defer { scheduler.stop() }
         let files = makeFiles(2)
         let prefetch = DecodeJob(key: JobKey(url: files[0].url, tier: .screen), file: files[0], prio: 10, kind: .prefetch,
                                  lane: .hardware, targetLongSide: 1024, estimateMs: 150)
         let started = Trace.now()
+        defer { plan.value = (nil, []) }
+        plan.value = (scheduler, [prefetch])
         scheduler.submit([prefetch], visible: [])
         XCTAssertTrue(spin { decoder.inFlightNow == 1 })
         let onCore = LockedValue<UInt64?>(nil), onEngines = LockedValue<UInt64?>(nil)
@@ -70,6 +77,7 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         // The prefetch decode ends; a sweep job takes the engines before the idle work comes round.
         let sweep = DecodeJob(key: JobKey(url: files[1].url, tier: .preview), file: files[1], prio: 1e6, kind: .sweep,
                               lane: .hardware, targetLongSide: 256, estimateMs: 150)
+        plan.value = (scheduler, [sweep])
         scheduler.submit([sweep], visible: [])
         XCTAssertTrue(spin { onCore.value != nil && onEngines.value != nil })
         let sweepStart = decoder.calls(.preview).first?.start ?? 0
@@ -79,6 +87,28 @@ final class PipelineIdleWorkTests: PipelineTestCase {
             XCTAssertGreaterThan(Double((onEngines.value ?? 0) &- sweepStart) / 1e6, 140,
                                  "the idle job on the engines started beside the sweep job on them")
         }
+    }
+
+    /// A decode that finishes holds idle work back until the pipeline has seen its outcome and planned again: once the
+    /// image on screen is sharp the next plan queues its neighbours, and idle work must not slip in before it.
+    func testIdleWorkWaitsForThePlanAfterADecode() {
+        let decoder = FakeDecoder(latencyMs: [.preview: 5, .screen: 60, .full: 60])
+        let scheduler = DecodeScheduler(decoder: decoder, pool: PixelBufferPool(device: device), limits: LaneLimits()) { _ in }
+        defer { scheduler.stop() }
+        let file = makeFiles(1)[0]
+        let visible = DecodeJob(key: JobKey(url: file.url, tier: .screen), file: file, prio: -2, kind: .visible, lane: .cpu,
+                                targetLongSide: 1024, estimateMs: 60)
+        scheduler.submit([visible], visible: [visible.key])
+        XCTAssertTrue(spin { decoder.inFlightNow == 1 })
+        let ran = LockedValue<Bool>(false)
+        _ = scheduler.submitIdle(lane: .cpu) { ran.value = true }
+        // The decode ends: nothing is queued or running, but its outcome has not been planned on yet.
+        XCTAssertTrue(spin { decoder.inFlightNow == 0 && decoder.calls.count == 1 })
+        spin(for: 0.15)
+        XCTAssertFalse(ran.value, "idle work started between a decode and the plan that follows it")
+        // The plan after it has nothing more to decode.
+        scheduler.submit([], visible: [])
+        XCTAssertTrue(spin { ran.value })
     }
 
     /// Idle work dropped before it started never runs; work that ran cannot be dropped.

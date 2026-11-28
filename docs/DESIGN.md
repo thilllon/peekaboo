@@ -261,23 +261,35 @@ viewers score 21–26 dB and alias 10–25× more.
 - Image list (`view.image_list`, `t`): a view-based `NSTableView` at the right edge (240 pt), built the first time it
   opens (first open on 5,000 images 11–21 ms, half of it committing the new layer tree). When it was open at the last
   quit (`PeekabooImageListOpen` in the app's defaults, one flag read when the viewer is built), the viewer view keeps
-  its width for the first frame and the list is built in a main-queue turn of its own once the image on screen is
-  sharp. Rows have a fixed height and are layers (thumbnail, name, ⚑), so only the rows on screen exist and are reused
-  (18 row views for 5,000 images). The list follows the viewer from `updateHUD`: a new browsing set is told from the
-  one shown by its array's storage (two pointers; the list keeps the array it shows, so that storage is never reused for
-  another) and reloads the rows on screen; a change of image selects one row and scrolls it into view (0.06–0.09 ms
-  within a navigation, display pass +0.002 ms, commit +0.03 ms). AppKit's selection rendering is off
-  (`selectionHighlightStyle = .none`, the row's own layer shows it): with it, every change of image cost the display
-  pass 0.13–0.17 ms and the commit 0.2–0.7 ms more. The table never takes the keyboard focus and handles a click itself
-  (it navigates at mouse-down; no selection tracking, no type-select). Opening or closing it resizes the viewer view,
-  and the image refits from the tier on screen (a toggle 2 ms; nothing is decoded again). Thumbnails (`ThumbnailLoader`,
-  `Thumbnail`, 96 px: twice the row height): from the pipeline's cached `.preview` tier when it holds one (no file read,
-  0.04–3.9 ms), else ImageIO's thumbnail, which takes the embedded preview (JPEG EXIF thumbnail 0.3–3 ms, its letterbox
-  trimmed; HEIC thumbnail item 1–3 ms; RAW preview 11–33 ms; a CR3's container rendition 13 ms) or decodes the image
-  (24 MP JPEG 34–69 ms, PNG 119–288 ms, WebP 327–386 ms); the source is chosen when the job starts, so a preview the
-  sweep made meanwhile counts (a screenful of the corpus's `nav/` rows: 26 ms from previews, 636 ms from the files). Two
-  jobs at a time on a utility queue, only for the rows on screen (a waiting job leaves with its row), none started while
-  the image on screen decodes; cached by file version (`NSCache`, 32 MB); 8-bit BGRA Display P3, which Core Animation
+  its width for the first frame and the list is built in a main-queue turn of its own once that frame is on screen and
+  the image there is sharp, or its sharp tier failed or waits for the file to settle. Launched without a document, the
+  empty window's first frame is as soon as with the list closed (41.6 against 40.9 ms cold, the list 5.5 ms after it;
+  built ahead of the window, it had delayed that frame by 7 ms); with a 24 MP photo, the first frame's turn costs the
+  same and the list follows 7 ms after the sharp tier. Rows have a fixed height and are layers (thumbnail, name, ⚑; in
+  a set of several folders the name carries its folder's, as in the HUD), so only the rows on screen exist and are
+  reused (18 row views for 5,000 images). The list follows the viewer from `updateHUD`. It holds no copy of the browsing
+  set: it reads `pipeline.files` when a row needs it and tells a new set by `ImagePipeline.filesRevision`, so a file
+  restamped in place stays an O(1) write (a second owner of 50,000 files made each one copy the array, 0.63 ms) and a
+  replaced set is freed by the pipeline's releaser, never on the main thread (5.7 ms for 50,000). A new set reloads the
+  rows on screen; with the same image on screen (a rescan, a file operation) the rows the user scrolled to stay where
+  they are, also when files come in above them. A change of image selects one row and scrolls it into view (0.02 ms,
+  the commit +0.055 ms); pick flags are refreshed in every row the table holds, those prepared out of view too. AppKit's
+  selection rendering is off (`selectionHighlightStyle = .none`, the row's own layer shows it): with it, every change of
+  image cost the display pass 0.13–0.17 ms and the commit 0.2–0.7 ms more. The table never takes the keyboard focus and
+  handles a click itself (it navigates at mouse-down; no selection tracking, no type-select). Opening or closing it
+  resizes the viewer view, and the image refits from the tier on screen (a toggle 2 ms; nothing is decoded again).
+  Thumbnails (`ThumbnailLoader`, `Thumbnail`, 96 px: twice the row height) come from the cheapest source, chosen when a
+  job starts: a tier the viewer holds (its smallest; one more than four times the thumbnail is first reduced by
+  averaging up to 4×4 samples per block, 0.6–1.5 ms for a 15–24 MP screen tier where CoreGraphics' filter over every
+  pixel took 25–55 ms), else the file's embedded preview (JPEG EXIF thumbnail 0.3–3 ms, its letterbox trimmed; HEIC
+  thumbnail item 1–3 ms; RAW preview 11–33 ms; a CR3's container rendition 13 ms), two at a time on a utility queue, for
+  the rows on screen only (a waiting job leaves with its row), none started while the image on screen decodes or the
+  window is closed. A file with neither is decoded, QuickLook's thumbnail cache first, else ImageIO from the image (24 MP
+  JPEG 34–69 ms, HEIC 48–77 ms on the HEVC engine, PNG 119–288 ms, WebP 327–386 ms), only as the pipeline's idle work
+  (`runWhenIdle`): one at a time on a thread of its own, once nothing is queued or decoding and the plan after the last
+  decode has nothing more, never on the hardware engines beside a sweep job; a tier that lands meanwhile is used instead.
+  Decoded beside the prefetch, they had made the next HEIC's screen tier 26 % later on the corpus (44 against 35 ms);
+  now it is 36 against 34 ms. Cached by file version (`NSCache`, 32 MB); 8-bit BGRA Display P3, which Core Animation
   composites as it is.
 - HUD as `CATextLayer`s above the Metal layer (no blur views), updated only on state changes; toasts.
 - Full screen: instant borderless (notch-aware) by default; native as an option.
