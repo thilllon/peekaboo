@@ -22,21 +22,23 @@ struct DP {
 
 /// Frees what the main thread lets go of on a utility queue: the last reference to an evicted image's pyramid and
 /// fit canvas (tens of MB of textures) or a dropped canvas costs the main thread up to milliseconds to free (#147).
-/// Held 100 ms, so that the main thread's own references (locals of the turn that let go) are gone first and the
-/// last release happens on the queue. Command buffers in flight keep what they read alive by themselves.
+/// Held 20 ms, so that the main thread's own references (locals of the turn that let go) are gone first and the
+/// last release happens on the queue, and no longer: while skimming every step lets go of an image, whose pixels it may
+/// hold last. Command buffers in flight keep what they read alive by themselves.
 enum Retire {
     private static let queue = DispatchQueue(label: "com.thilllon.peekaboo.retire", qos: .utility)
+    private static let delay = 0.02
 
     static func later(_ object: AnyObject?) {
         guard let object else { return }
         let box = RetiredObject(object)
-        queue.asyncAfter(deadline: .now() + 0.1) { box.drop() }
+        queue.asyncAfter(deadline: .now() + delay) { box.drop() }
     }
 
     static func later(_ objects: [AnyObject]) {
         guard !objects.isEmpty else { return }
         let box = RetiredObject(objects as AnyObject)
-        queue.asyncAfter(deadline: .now() + 0.1) { box.drop() }
+        queue.asyncAfter(deadline: .now() + delay) { box.drop() }
     }
 }
 

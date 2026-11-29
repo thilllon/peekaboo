@@ -52,7 +52,7 @@ final class PreparedNeighbourTests: XCTestCase {
             XCTAssertEqual(r.preparedStats.evicted - before.evicted, 1, "step \(c): one evicted")
             XCTAssertFalse(r.isPrepared(images[c - 2]), "step \(c): the image two back is the one evicted")
         }
-        // Retired images are freed on the utility queue 100 ms after they were let go.
+        // Retired images are freed on the utility queue 20 ms after they were let go.
         _ = spin(0.4) { false }
         XCTAssertEqual(GPUImage.freedOnMainThread - freedOnMain, 0, "a GPU image was freed on the main thread")
     }

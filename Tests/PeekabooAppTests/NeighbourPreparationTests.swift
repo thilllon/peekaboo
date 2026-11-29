@@ -35,7 +35,7 @@ final class NeighbourPreparationTests: ViewerTestCase {
             XCTAssertEqual(r.preparedStats.made - before.made, 1, "step \(step): GPU images made")
             XCTAssertEqual(r.preparedStats.evicted - before.evicted, 1, "step \(step): GPU images evicted")
         }
-        spin(0.4)   // retired images are freed 100 ms after they were let go
+        spin(0.4)   // retired images are freed 20 ms after they were let go
         XCTAssertEqual(GPUImage.freedOnMainThread - freedOnMain, 0, "a GPU image was freed on the main thread")
     }
 }
