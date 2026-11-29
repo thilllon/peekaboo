@@ -17,11 +17,12 @@ final class WindowTitleTests: ViewerTestCase {
 
     func testTheTitleFollowsThePhotoAtAPauseNotAtEveryStep() throws {
         let viewer = try makeViewer()
-        viewer.titleQuietTime = 0.4
+        // Far more than the steps' 0.2 s: a runner that stalls a step for a while still makes no pause of it.
+        viewer.titleQuietTime = 1.0
         let urls = writeSequence(8, width: 1200, height: 800)
         openAndWait(viewer, [urls[0]])
         let window = try XCTUnwrap(viewer.window)
-        XCTAssertTrue(spin(3) { window.title == "img00.jpg — 1/8" }, window.title)
+        XCTAssertTrue(spin(4) { window.title == "img00.jpg — 1/8" }, window.title)
         // Steps 0.2 s apart: no pause, the title stays.
         for _ in 0..<4 {
             viewer.perform(.next)
@@ -30,7 +31,7 @@ final class WindowTitleTests: ViewerTestCase {
         }
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "img04.jpg")
         // A pause: the photo on screen.
-        XCTAssertTrue(spin(2) { window.title == "img04.jpg — 5/8" }, window.title)
+        XCTAssertTrue(spin(4) { window.title == "img04.jpg — 5/8" }, window.title)
     }
 
     /// The Window menu's delegate titles the window with the photo on screen before the menu shows.

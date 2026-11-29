@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import QuartzCore
 import XCTest
 @testable import PeekabooApp
@@ -6,6 +7,12 @@ import XCTest
 import PeekabooRender
 
 final class HUDTests: XCTestCase {
+    /// The info overlay's boxes are Metal textures (`HUD` takes the render context's device).
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
+    }
+
     private func text(_ hud: HUD, _ box: String) -> String? {
         guard let box = Mirror(reflecting: hud).children.first(where: { $0.label == box })?.value,
               let layer = Mirror(reflecting: box).children.first(where: { $0.label == "text" })?.value as? CATextLayer

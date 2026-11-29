@@ -56,9 +56,15 @@ final class NeighbourPreparationTests: ViewerTestCase {
             }
         }
         XCTAssertTrue(spin(10) { ready([1, 2]) }, "the neighbours of the first image")
+        /// The fit canvas of the photo `offset` away is rendered (it lands with its pyramid level).
+        func canvas(_ offset: Int) -> Bool {
+            let j = pipeline.index + offset
+            guard pipeline.files.indices.contains(j), let best = pipeline.best(for: pipeline.files[j]) else { return false }
+            return r.gpuImageForTests(best)?.fitCanvas != nil
+        }
         for (k, action) in [Action.next, .next, .next, .previous, .next, .previous, .previous].enumerated() {
             let started = Date()
-            spin(0.2)   // the fit canvases land with their pyramid levels
+            XCTAssertTrue(spin(10) { canvas(action == .next ? 1 : -1) }, "step \(k): no fit canvas for its photo")
             viewer.perform(action)
             XCTAssertEqual(viewer.displayedFile, pipeline.currentFile, "step \(k): not shown in its frame")
             XCTAssertEqual(r.lastPath, "canvas", "step \(k) (\(action.id))")

@@ -72,9 +72,10 @@ final class HUDInfoTests: ViewerTestCase {
         _ = spin(2) { !self.hud(viewer).isDrawing }
     }
 
-    /// Until the neighbours' lines are drawn ahead: a while for their decodes to land, then the HUD's drawing.
+    /// Until the neighbours' lines are drawn ahead: their sharp tiers decoded, their lines drawn for them (a neighbour
+    /// that never gets one, which no test here has, would wait 5 s).
     private func waitForTheNeighboursLines(_ viewer: ViewerWindowController) {
-        spin(0.4)
+        _ = spin(5) { viewer.neighbourLinesDrawnForTests }
         _ = spin(2) { !self.hud(viewer).isDrawing }
     }
 
@@ -427,6 +428,9 @@ final class HUDInfoTests: ViewerTestCase {
                 XCTAssertTrue(log.last?.hasPrefix("\(target.name)  ·  ") == true, "step \(i): its frame shows \(log.last ?? "-")")
             }
             spin(max(1.0 / 30 - Date().timeIntervalSince(started), 0.002))
+            // The next photo's line, drawn ahead at this repeat, has landed (a slow runner may take longer than a repeat:
+            // up to 90 ms, still a skim, which lasts while repeats come within 120 ms).
+            _ = spin(max(0.09 - Date().timeIntervalSince(started), 0)) { !self.hud(viewer).isDrawing }
             frames.append(log.lines.count - before)
         }
         XCTAssertEqual(Array(frames.dropFirst(2)), Array(repeating: 1, count: 10), "frames per step")

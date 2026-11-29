@@ -1714,6 +1714,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return true
     }
 
+    /// A step to every neighbour would swap its line in (tests): each has its sharp tier and its tags read, its line is
+    /// drawn ahead for them in the state of now, and the HUD draws nothing more.
+    var neighbourLinesDrawnForTests: Bool {
+        guard !hud.isDrawing else { return false }
+        guard hud.drawsInfo else { return true }
+        let files = pipeline.files
+        let state = hudState
+        return neighbourOffsets().allSatisfy { offset in
+            let j = pipeline.index + offset
+            guard files.indices.contains(j) else { return true }
+            let url = files[j].url
+            guard let best = pipeline.best(for: files[j]), best.tier != .preview, tagReadSerials[url] == nil else { return false }
+            return state == neighbourInfoState && neighbourInfo[url]?.pixels == ObjectIdentifier(best.pixels)
+        }
+    }
+
     /// The HUD `updateInfo` would build for the photo on screen now (tests: a line swapped in must be it).
     var builtHUDContentForTests: HUDContent? {
         guard let file = pipeline.currentFile else { return nil }
