@@ -16,12 +16,13 @@ public struct Rescan: Sendable {
     }
 
     /// The new set, with the unlisted file (one the listing leaves out, which the set keeps while it is on screen) at
-    /// its place.
+    /// its place, as the browsing set has it: the pipeline stamps it with the size and date it read once it decodes it,
+    /// and comparing it with the placeholder's instead would make every rescan a new set.
     public let outcome: Outcome
     /// The new set without the unlisted file, for when the user has moved on from it: nil when there is none, or when
     /// the listing has it.
     public let withoutUnlisted: Outcome?
-    /// The listing has the unlisted file now: it is a file of the set like the others.
+    /// The listing of the unlisted file's own folder has it now: it is a file of the set like the others.
     public let listsUnlisted: Bool
     /// A set of several (`init(set:)`): the folders whose files were replaced, and those that could be listed, by item
     /// in item order. Empty for one folder.
@@ -50,49 +51,51 @@ public struct Rescan: Sendable {
             return
         }
         listsUnlisted = false
-        outcome = compared(NaturalSort.sort(listing + [unlisted], by: \.name))
+        outcome = compared(NaturalSort.sort(listing + [browsing.first { $0 == unlisted } ?? unlisted], by: \.name))
         withoutUnlisted = compared(listing)
     }
 
     /// New listings of some folders of `set` (by item) against `browsing`, the set's files as they were when the
     /// listing began (item after item): each replaces its folder's files where they changed (`BrowseSet.sameFiles`),
-    /// the other folders keep theirs. A new set when any folder was replaced or one that was refused lists now; the
-    /// unlisted file goes back among its folder's files.
+    /// the other folders keep theirs. A new set when any folder was replaced or one that was refused lists now. The
+    /// unlisted file is a file of its folder only once that folder's listing has it: until then it stays among its
+    /// folder's files (a listing of that folder is compared with it there), whichever folders this batch lists.
     public init(set listed: [(item: Int, result: Result<[ImageFile], Error>)], browsing: [ImageFile], in set: BrowseSet,
                 unlisted: ImageFile?, shown: ImageFile?) {
         comparedOnMainThread = Thread.isMainThread
+        let own = unlisted.flatMap { set.item(of: $0.url) }
         var files = browsing
         var replaced: [Int] = []
         var readable: [Int] = []
+        var listsUnlisted = false
         for (k, result) in listed.reversed() {
-            guard case .success(let listing) = result else { continue }  // still not readable: as it was
+            guard case .success(var listing) = result else { continue }  // still not readable: as it was
             readable.insert(k, at: 0)
             let range = set.range(of: k, in: files)
+            if k == own, let unlisted {
+                if listing.contains(unlisted) {
+                    listsUnlisted = true
+                } else if let i = set.insertionIndex(for: unlisted, in: listing) {
+                    listing.insert(files[range].first { $0 == unlisted } ?? unlisted, at: i)
+                }
+            }
             guard !BrowseSet.sameFiles(files[range], listing) else { continue }
             files.replaceSubrange(range, with: listing)
             replaced.insert(k, at: 0)
         }
         self.replaced = replaced
         self.readable = readable
+        self.listsUnlisted = listsUnlisted
         let changed = !replaced.isEmpty || readable.contains(where: set.refused.contains)
-        func compared(_ files: [ImageFile]) -> Outcome {
-            changed ? .changed(files: files, shown: Self.place(of: shown, in: files)) : .unchanged
-        }
-        guard changed, let unlisted, !files.contains(unlisted) else {
-            listsUnlisted = changed && unlisted != nil
-            outcome = compared(files)
+        outcome = changed ? .changed(files: files, shown: Self.place(of: shown, in: files)) : .unchanged
+        // Taking it out is a new set even when nothing else changed, as for one folder.
+        guard !listsUnlisted, let unlisted, let i = set.index(of: unlisted.url, in: files) else {
             withoutUnlisted = nil
             return
         }
-        listsUnlisted = false
-        var kept = files
-        if let i = set.insertionIndex(for: unlisted, in: files) {
-            kept.insert(unlisted, at: i)  // among its folder's files: the rest of the set keeps its order
-        } else {
-            kept = NaturalSort.sort(files + [unlisted], by: \.name)
-        }
-        outcome = compared(kept)
-        withoutUnlisted = compared(files)
+        var without = files
+        without.remove(at: i)
+        withoutUnlisted = .changed(files: without, shown: Self.place(of: shown, in: without))
     }
 
     /// The result holds a new set: the main thread takes one over, and frees the rest off the main thread.

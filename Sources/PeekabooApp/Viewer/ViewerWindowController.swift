@@ -478,10 +478,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// What `open` lists: the browsing set or the error; when access to the folder was refused, the text that says so
-    /// and how to allow it; the folder's key in the store (`resumeKey`); and where its position was found.
-    private typealias Listing = (result: Result<(files: [ImageFile], index: Int), Error>, refusal: String?,
-                                 resumeKey: String?, resume: ResumeMatch)
+    /// What `open` lists: the browsing set or the error (`FolderScanner.browse`); when access to the folder was refused,
+    /// the text that says so and how to allow it; the folder's key in the store (`resumeKey`); and where its position
+    /// was found.
+    private typealias Listing = (result: Result<(files: [ImageFile], index: Int, unlisted: Bool), Error>,
+                                 refusal: String?, resumeKey: String?, resume: ResumeMatch)
 
     /// The photo the folder was left on, in its listing: none (or none asked for), there (the set starts at it), or
     /// not there as it was.
@@ -533,7 +534,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             guard let index else { return (result, nil, key, .notThere) }
             guard index > 0 else { return (result, nil, key, .none) }
-            return (.success((browsed.files, index)), nil, key, .resumed)
+            return (.success((browsed.files, index, false)), nil, key, .resumed)
         }
     }
 
@@ -560,10 +561,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         var files = browsed.files
         var index = browsed.index
-        if singleFile, let url = urls.first,
+        if singleFile, browsed.unlisted {
+            // A hidden image, browsed at its Finder position with its size, date and inode: the folder's rescans leave
+            // it out too, and keep it while it is on screen.
+            unlistedFile = files[index]
+        } else if singleFile, let url = urls.first,
            !(files.indices.contains(index) && files[index].url.standardizedFileURL == url.standardizedFileURL) {
-            // The opened file is not in its folder's listing (a type the scan skips, a hidden file, a path typed in
-            // another letter case): it stays on screen, among the folder's images.
+            // The opened file is not in its folder's listing (a type the scan skips, a path typed in another letter
+            // case): it stays on screen, among the folder's images.
             let file = Self.placeholder(for: url)
             files = NaturalSort.sort(files + [file], by: \.name)
             index = files.firstIndex(of: file) ?? 0
@@ -2435,7 +2440,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// The rescans whose listing was compared with the browsing set (internal for tests): how many, how many replaced
-    /// it, how many were compared on the main thread (none: #148), and the main thread's share of the last one.
+    /// it, how many were compared on the main thread (none: #148), and the main thread's share of the last one, freeing
+    /// what its result still held there included (`take`).
     private(set) var rescanStats = RescanStats()
     struct RescanStats {
         var compared = 0
@@ -2460,10 +2466,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let snapshot = browsingSnapshot
         let always = refusedListing != nil  // a folder that was refused lists now: its set, whatever it holds
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let rescan = (try? FolderScanner.scan(folder)).map {
+            let result = RescanHandover((try? FolderScanner.scan(folder)).map {
                 Rescan(folder: $0, browsing: Self.merged(snapshot), unlisted: base.unlisted, shown: base.shown,
                        always: always)
-            }
+            })
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()
@@ -2471,12 +2477,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 let session = base.generation == self.openGeneration && !self.listingPending
                 // A file action during the scan: the listing may still hold a file just moved away.
                 let current = session && base.epoch == self.listingEpoch
-                if current, let rescan {
-                    let replaced = self.applyRescan(rescan, of: folder, shown: base.shown)
-                    self.counted(rescan, replaced: replaced, since: started)
-                }
-                // The sets not taken are freed off the main thread.
-                if let rescan, rescan.holdsFiles { Retired.release(rescan) }
+                self.take(result, since: started) { current ? self.applyRescan($0, of: folder, shown: base.shown) : nil }
                 // Stale, or changes arrived meanwhile: list again.
                 if self.rescanQueued || (session && !current) {
                     self.rescanQueued = false
@@ -2486,15 +2487,24 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// A rescan's result was taken (`replaced`: it replaced the browsing set), `started` when its turn began: counted
-    /// (tests) and traced.
-    private func counted(_ rescan: Rescan, replaced: Bool, since started: UInt64) {
+    /// The main thread's part of a rescan's result, from `started`, when its turn began: `apply` takes the result when
+    /// it is current (true: it replaced the browsing set; nil: stale), and the sets it does not take are freed off the
+    /// main thread. The result's last reference here goes before that share is measured, so the span counts whatever
+    /// the result still holds and frees on the main thread. Counted (tests) and traced.
+    private func take(_ result: RescanHandover, since started: UInt64, apply: (Rescan) -> Bool?) {
+        let taken: (replaced: Bool, onMainThread: Bool)?
+        do {
+            guard let rescan = result.take() else { return }
+            taken = apply(rescan).map { ($0, rescan.comparedOnMainThread) }
+            if rescan.holdsFiles { Retired.release(rescan) }
+        }
+        guard let taken else { return }
         rescanStats.compared += 1
-        if replaced { rescanStats.changed += 1 }
-        if rescan.comparedOnMainThread { rescanStats.comparedOnMainThread += 1 }
+        if taken.replaced { rescanStats.changed += 1 }
+        if taken.onMainThread { rescanStats.comparedOnMainThread += 1 }
         rescanStats.mainThreadMs = Trace.ms(since: started)
         Trace.log(String(format: "rescan compared %@ the main thread: %@, main thread %.3f ms",
-                         rescan.comparedOnMainThread ? "on" : "off", replaced ? "new set" : "nothing changed",
+                         taken.onMainThread ? "on" : "off", taken.replaced ? "new set" : "nothing changed",
                          rescanStats.mainThreadMs))
     }
 
@@ -2700,7 +2710,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setRefusal = refusal
         let shown = setShown ? pipeline.currentFile : nil
         let index = shown.flatMap { listing.set.index(of: $0.url, in: listing.files) } ?? 0
-        applyListing((.success((listing.files, index)), nil, nil, .none), urls: urls, singleFile: false, opened: opened)
+        applyListing((.success((listing.files, index, false)), nil, nil, .none), urls: urls, singleFile: false,
+                     opened: opened)
         if let refusal, !listing.files.isEmpty { hud.showToast(refusal, seconds: Self.accessDeniedToastSeconds) }
         Trace.log(String(format: "set listed: %d items, %d files, main thread %.2f ms", listing.set.items.count,
                          listing.files.count, Trace.ms(since: started)))
@@ -2806,8 +2817,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 return Self.accessDeniedToast(error, folder: set.items[entry.item].url)
             }.first
             let items = listed.map(\.item)
-            let rescan = Rescan(set: listed, browsing: Self.merged(snapshot), in: set, unlisted: base.unlisted,
-                                shown: base.shown)
+            let result = RescanHandover(Rescan(set: listed, browsing: Self.merged(snapshot), in: set,
+                                               unlisted: base.unlisted, shown: base.shown))
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()
@@ -2816,13 +2827,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 // The folders not listed again keep their files as the set had them when the listing began: once the
                 // pipeline has restamped one since (or the picks-only view changed), those are stale too.
                 let current = session && base.epoch == self.listingEpoch && base.revision == self.pipeline.filesRevision
-                if current {
-                    let replaced = self.applySetRescan(rescan, items: items, refusal: refusal, shown: base.shown)
-                    self.counted(rescan, replaced: replaced, since: started)
-                } else if session {
+                if session, !current {
                     self.setRescans.formUnion(batch)  // a file action during the listing, or stale stamps: list again
                 }
-                if rescan.holdsFiles { Retired.release(rescan) }
+                self.take(result, since: started) {
+                    current ? self.applySetRescan($0, items: items, refusal: refusal, shown: base.shown) : nil
+                }
                 if self.rescanQueued || (session && !current) {
                     self.rescanQueued = false
                     if case .set = self.browseSource { self.rescanSet([]) } else { self.rescanFolder() }
@@ -2845,10 +2855,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         lastSetRescan = SetRescan(serial: lastSetRescan.serial + 1, listed: items, replaced: rescan.replaced)
         Trace.log("set rescanned: items \(items) listed, \(rescan.replaced) changed")
-        guard changed else { return false }
-        browseSource = .set(set)
-        setRefusal = set.refused.isEmpty ? nil : refusal ?? setRefusal
-        watchFolders()
+        if changed {
+            browseSource = .set(set)
+            setRefusal = set.refused.isEmpty ? nil : refusal ?? setRefusal
+            watchFolders()
+        }
+        // Unchanged, it takes nothing (O(1)), unless the user has moved on from the unlisted file: it leaves the set
+        // with this listing, as in one folder.
         return applyRescan(rescan, of: nil, shown: shown)
     }
 
@@ -3053,5 +3066,20 @@ private final class Retired: @unchecked Sendable {
     static func release(_ values: Any...) {
         let retired = Retired(values)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.1) { retired.values.removeAll() }
+    }
+}
+
+/// Carries a rescan's result from the thread that made it to the main thread, which takes it out (`take`): a block
+/// that captured the result itself would release it only after it ran, past the span that measures the main thread's
+/// share (`rescanStats`). Filled before the main-queue block is submitted, taken in it.
+private final class RescanHandover: @unchecked Sendable {
+    private var rescan: Rescan?
+
+    init(_ rescan: Rescan?) { self.rescan = rescan }
+
+    func take() -> Rescan? {
+        let taken = rescan
+        rescan = nil
+        return taken
     }
 }

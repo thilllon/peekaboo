@@ -28,6 +28,12 @@ final class UnlistedFileTests: ViewerTestCase {
         XCTAssertEqual(watcher?.directory.standardizedFileURL.path, folder.standardizedFileURL.path,
                        "the folder watcher does not watch the folder")
 
+        // The pipeline stamps it with the size and date it read. A folder event that changes no image (another app
+        // writes a text file there) compares the listing with those stamps, not the placeholder's: nothing is replaced.
+        XCTAssertTrue(spin(10) { viewer.pipeline.currentFile?.byteSize == 12 }, "never stamped")
+        assertEventsThatChangeNoImageChangeNothing(viewer, current: "logo.svg")
+        XCTAssertEqual(viewer.pipeline.currentFile?.byteSize, 12, "the placeholder's stamps went back into the set")
+
         // A change in the folder keeps it in the set, on screen.
         writeImage(folder.appendingPathComponent("a3.jpg"), width: 900, height: 600, gray: 0.9)
         XCTAssertTrue(spin(30) { self.names(viewer).contains("a3.jpg") }, "no rescan (utility queue)")
@@ -54,6 +60,8 @@ final class UnlistedFileTests: ViewerTestCase {
         XCTAssertTrue(viewer.pipeline.currentFile?.name.unicodeScalars.elementsEqual(stored.unicodeScalars) == true)
     }
 
+    /// A hidden image opened on its own stays while it is on screen: the folder's listing leaves it out, at every rescan
+    /// too, which must not take it from under the user. Once they have moved on, the next rescan takes it out.
     func testOpeningAHiddenImageKeepsItOnScreen() throws {
         let viewer = try makeViewer()
         writeImage(folder.appendingPathComponent("a1.jpg"), width: 900, height: 600, gray: 0.3)
@@ -64,5 +72,39 @@ final class UnlistedFileTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.currentFile?.name, ".x.jpg", "jumped to another image after the listing")
         XCTAssertEqual(viewer.displayedFile?.name, ".x.jpg")
         XCTAssertEqual(names(viewer), [".x.jpg", "a1.jpg", "a2.jpg"])
+        XCTAssertNotEqual(viewer.pipeline.currentFile?.fileID, 0, "browsed with what its folder's listing has")
+
+        // Another app writes a text file into the folder, then a photo: the hidden one stays on screen.
+        assertEventsThatChangeNoImageChangeNothing(viewer, current: ".x.jpg")
+        writeImage(folder.appendingPathComponent("a3.jpg"), width: 900, height: 600, gray: 0.5)
+        XCTAssertTrue(spin(30) { self.names(viewer).contains("a3.jpg") }, "no rescan (utility queue)")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, ".x.jpg", "the hidden photo on screen left the set")
+        XCTAssertEqual(names(viewer), [".x.jpg", "a1.jpg", "a2.jpg", "a3.jpg"])
+
+        viewer.perform(.next)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "a1.jpg")
+        let before = viewer.rescanStats
+        try Data("y".utf8).write(to: folder.appendingPathComponent("notes-after.txt"))
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > before.compared }, "no rescan (utility queue)")
+        XCTAssertEqual(names(viewer), ["a1.jpg", "a2.jpg", "a3.jpg"], "moved on from it: it leaves with the listing")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "a1.jpg")
+    }
+
+    /// Another app writes a text file into the browsed folder (twice): each folder event is compared, and none replaces
+    /// the browsing set or moves the photo on screen.
+    private func assertEventsThatChangeNoImageChangeNothing(_ viewer: ViewerWindowController, current: String,
+                                                           line: UInt = #line) {
+        let before = viewer.rescanStats
+        let set = names(viewer)
+        for i in 0..<2 {
+            let stats = viewer.rescanStats
+            XCTAssertNoThrow(try Data("x".utf8).write(to: folder.appendingPathComponent("notes\(i).txt")), line: line)
+            XCTAssertTrue(spin(30) { viewer.rescanStats.compared > stats.compared }, "no rescan (utility queue)",
+                          line: line)
+        }
+        XCTAssertEqual(viewer.rescanStats.changed, before.changed, "a folder event that changes no image replaced the set",
+                       line: line)
+        XCTAssertEqual(names(viewer), set, line: line)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, current, line: line)
     }
 }

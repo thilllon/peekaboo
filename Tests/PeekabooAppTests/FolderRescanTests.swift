@@ -50,7 +50,8 @@ final class FolderRescanTests: ViewerTestCase {
         }
         XCTAssertEqual(viewer.pipeline.files.count, 5_003)
         print("rescan: the main thread took the app's own changes in", shares.map { String(format: "%.3f ms", $0) })
-        XCTAssertLessThan(shares.min()!, 0.5, "a regression guard: ~0.002 ms on an M4 Pro (debug build), 2 ms when the "
+        // The share counts freeing what the result still holds there: 0.65 ms when it keeps the listing.
+        XCTAssertLessThan(shares.min()!, 0.2, "a regression guard: ~0.004 ms on an M4 Pro (debug build), 2 ms when the "
                           + "comparison runs on the main thread")
     }
 
