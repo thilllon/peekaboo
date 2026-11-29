@@ -1093,7 +1093,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let hadFailed = failures.removeValue(forKey: file.url) != nil
         guard file == pipeline.currentFile else {
             prepareIfNeighbour(image, for: file)
-            // Its first pixels: the line drawn ahead for it (without a zoom) is not the one a step will show.
             // Its first pixels, or a better tier: the line drawn ahead for it (its zoom, full mode's tier) is not the one a
             // step will show.
             if let prepared = neighbourInfo[file.url], let best = pipeline.best(for: file),
@@ -1547,7 +1546,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                         zoom: renderer.keepZoom ? renderer.zoomMode : .fit)
     }
 
-    /// The state the neighbours' lines were drawn ahead for, and the neighbours drawn (by file: whether it had pixels).
+    /// The state the neighbours' lines were drawn ahead for.
     private var neighbourInfoState = HUDState()
     /// The neighbours' lines drawn ahead, by file: the pixels it had then (the tier a step there shows), the line and
     /// the title's parts.
@@ -1584,7 +1583,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let best = pipeline.best(for: file)
         let pixels = best.map { ObjectIdentifier($0.pixels) }
         if let prepared = neighbourInfo[file.url], prepared.pixels == pixels { return nil }
-        if tags[file.url] == nil { loadTags(for: file) }
+        if tags[file.url] == nil, tagReadSerials[file.url] == nil { loadTags(for: file) }
         // A step there shows its best tier at the scale it opens with, heading that way.
         let zoom = best.map(renderer.openingScale(of:)) ?? 1
         let built = hudContent(for: file, at: j, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - pipeline.index)
