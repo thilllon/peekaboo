@@ -103,9 +103,12 @@ final class DecodeScheduler: @unchecked Sendable {
     /// Idle work waiting to start, oldest first (`submitIdle`).
     private var idle: [IdleJob] = []
     private var idleSequence = 0
-    /// The last plan (`submit`) queued no decode-lane work, and no decode-lane job finished since. A finished decode
-    /// clears it until the pipeline has seen its outcome and planned again (the image on screen sharp, it plans the
-    /// neighbours), so idle work never starts in the moment between a decode and the plan that follows it.
+    /// The last plan (`submit`) queued no decode-lane work and came after the pipeline had seen (`acknowledge`) the
+    /// outcome of every decode-lane job that finished, and none finished since. A finished decode clears it until the
+    /// pipeline has seen its outcome and planned again (the image on screen sharp, it plans the neighbours), so idle work
+    /// never starts in the moment between a decode and the plan that follows it, not even after a plan made before the
+    /// pipeline saw that outcome (two decodes end together: the plan the first outcome queued is submitted after the
+    /// second decode ended and before its outcome is handled).
     private var planIsIdle = false
     /// No idle work starts, whatever the lanes (`holdIdle`: the viewer decodes the image on screen).
     private var idleHeld = false
@@ -189,7 +192,9 @@ final class DecodeScheduler: @unchecked Sendable {
         queued = next
         visibleKeys = visible
         partialKeys = partial
+        // A decode that ended without its outcome seen yet was not planned on: idle work waits for the plan after it.
         planIsIdle = !next.values.contains { $0.kind != .sweep }
+            && !active.values.contains { !$0.running && $0.job.kind != .sweep }
         condition.broadcast()
         condition.unlock()
     }

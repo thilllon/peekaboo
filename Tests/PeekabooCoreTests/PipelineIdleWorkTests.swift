@@ -5,6 +5,11 @@ import XCTest
 /// What the image list asks of the pipeline: idle work that waits for every decode of the viewer's, keeps off the
 /// hardware engines while a sweep job holds them and waits while it is held, whether a sharp tier is still to come, the
 /// revision of the set, and the smallest tier held of a file.
+///
+/// Told by the order of events (#155), not by how long a decode or a wait takes: a decode that idle work must wait for
+/// runs until the test lets it go (`FakeDecoder.hold`), and the idle work that must then start does so within
+/// `promptMs` of the moment the scheduler lets it. Waits for what must happen give up after 10 s only: a busy runner
+/// stretches every decode and every wake-up.
 final class PipelineIdleWorkTests: PipelineTestCase {
     private final class LockedValue<Value>: @unchecked Sendable {
         private let lock = NSLock()
@@ -17,27 +22,56 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         func mutate(_ body: (inout Value) -> Void) { lock.lock(); body(&stored); lock.unlock() }
     }
 
+    /// Closed until the test opens it; a decoding thread waits on it (10 s at most, so that a test that fails never
+    /// leaves a decode waiting).
+    private final class Gate: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var isOpen = false
+
+        func open() {
+            condition.lock()
+            isOpen = true
+            condition.broadcast()
+            condition.unlock()
+        }
+
+        func wait() {
+            let deadline = Date().addingTimeInterval(10)
+            condition.lock()
+            while !isOpen, condition.wait(until: deadline) {}
+            condition.unlock()
+        }
+    }
+
+    /// Idle work starts this soon once nothing holds it back: the idle thread is woken by the change that lets it
+    /// start (a plan, a job that ends, the end of a hold), after a main-queue hop and a plan when the pipeline makes
+    /// it. Under 1 ms on an idle Mac; loose for CI, as `PipelineGateTests.promptMs`. Idle work woken by a timer, or by
+    /// the next change only, fails it.
+    private static let promptMs = 1000.0
+
+    private func ms(_ from: UInt64, _ to: UInt64) -> Double { Double(Int64(bitPattern: to &- from)) / 1e6 }
+
     /// Idle work starts once every decode the pipeline planned is done (the image on screen, its prefetch), and runs
     /// one job at a time.
-    func testIdleWorkWaitsForEveryDecode() {
+    func testIdleWorkWaitsForEveryDecode() throws {
         let decoder = FakeDecoder(latencyMs: [.preview: 5, .screen: 40, .full: 60])
         // No speculative full resolution: nothing is decoded after the plan of the open.
         let pipeline = makePipeline(decoder) { config in config.tuning.fullMaxCostMs = 0 }
         let files = makeFiles(20)
-        let starts = LockedValue<[(decodesInFlight: Int, decodesMade: Int)]>([])
+        let starts = LockedValue<[(decodesInFlight: Int, decodesMade: Int, at: UInt64)]>([])
         let running = LockedValue(0), most = LockedValue(0)
         pipeline.setFiles(files, index: 0)
         for _ in 0..<3 {
             pipeline.runWhenIdle(lane: .hardware) {
-                starts.mutate { $0.append((decoder.inFlightNow, decoder.calls.count)) }
+                starts.mutate { $0.append((decoder.inFlightNow, decoder.calls.count, Trace.now())) }
                 running.mutate { $0 += 1 }
                 most.mutate { $0 = max($0, running.value) }
                 usleep(20_000)
                 running.mutate { $0 -= 1 }
             }
         }
-        XCTAssertTrue(spin(timeout: 5) { starts.value.count == 3 })
-        spin(for: 0.3)
+        XCTAssertTrue(spin(timeout: 10) { starts.value.count == 3 }, "the idle work did not run")
+        spin(for: 0.3)  // room for a decode that would start after the idle work
         XCTAssertGreaterThan(decoder.calls.count, 3, "nothing was decoded")
         for start in starts.value {
             XCTAssertEqual(start.decodesInFlight, 0, "idle work beside a decode")
@@ -45,100 +79,159 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         }
         XCTAssertEqual(most.value, 1, "idle jobs ran at once")
         XCTAssertTrue(has(pipeline, files[1], .screen))
+        let after = ms(try XCTUnwrap(decoder.calls.compactMap(\.end).max()), try XCTUnwrap(starts.value.first?.at))
+        XCTAssertLessThan(after, Self.promptMs, "idle work started \(after) ms after the last decode")
     }
 
     /// Idle work on the hardware engines waits for a sweep job on them; idle work on a core does not. A prefetch job
-    /// holds all of it back.
-    func testIdleWorkKeepsOffTheEnginesASweepJobHolds() {
-        let decoder = FakeDecoder(latencyMs: [.preview: 150, .screen: 150, .full: 150],
-                                  lanes: [.preview: .hardware, .screen: .hardware, .full: .hardware])
+    /// holds all of it back. The prefetch decode and the sweep job each run until the test lets them go.
+    func testIdleWorkKeepsOffTheEnginesASweepJobHolds() throws {
+        let decoder = FakeDecoder(lanes: [.preview: .hardware, .screen: .hardware, .full: .hardware])
+        let files = makeFiles(2)
+        let prefetchGoes = Gate(), sweepGoes = Gate()
+        decoder.hold = { url, _ in
+            (url == files[0].url ? prefetchGoes : sweepGoes).wait()
+            return true
+        }
         var limits = LaneLimits()
         limits.sweepLanes = 1
-        // As the pipeline does, every outcome is followed by a plan: here the last jobs submitted, again.
+        // As the pipeline does, every outcome is seen (`acknowledge`) and followed by a plan: the jobs still to decode.
         let plan = LockedValue<(scheduler: DecodeScheduler?, jobs: [DecodeJob])>((nil, []))
-        let scheduler = DecodeScheduler(decoder: decoder, pool: PixelBufferPool(device: device), limits: limits) { _ in
+        let pool = PixelBufferPool(device: device)
+        let scheduler = DecodeScheduler(decoder: decoder, pool: pool, limits: limits) { outcome in
+            plan.mutate { $0.jobs.removeAll { $0.key == outcome.job.key } }
             let (scheduler, jobs) = plan.value
+            scheduler?.acknowledge(outcome.job.key)
             scheduler?.submit(jobs, visible: [])
         }
-        defer { scheduler.stop() }
-        let files = makeFiles(2)
+        defer {
+            plan.value = (nil, [])
+            prefetchGoes.open()
+            sweepGoes.open()
+            scheduler.stop()
+        }
         let prefetch = DecodeJob(key: JobKey(url: files[0].url, tier: .screen), file: files[0], prio: 10, kind: .prefetch,
                                  lane: .hardware, targetLongSide: 1024, estimateMs: 150)
-        let started = Trace.now()
-        defer { plan.value = (nil, []) }
         plan.value = (scheduler, [prefetch])
         scheduler.submit([prefetch], visible: [])
-        XCTAssertTrue(spin { decoder.inFlightNow == 1 })
-        let onCore = LockedValue<UInt64?>(nil), onEngines = LockedValue<UInt64?>(nil)
+        XCTAssertTrue(spin(timeout: 10) { decoder.calls(.screen).count == 1 }, "the prefetch decode did not start")
+        let onEngines = LockedValue<UInt64?>(nil), onCore = LockedValue<UInt64?>(nil)
         _ = scheduler.submitIdle(lane: .hardware) { onEngines.value = Trace.now() }
         _ = scheduler.submitIdle(lane: .cpu) { onCore.value = Trace.now() }
-        spin(for: 0.05)
-        XCTAssertNil(onCore.value, "idle work beside a prefetch decode")
-        // The prefetch decode ends; a sweep job takes the engines before the idle work comes round.
+        // A sweep job takes the engines beside the prefetch decode: the sweep lanes are counted apart.
         let sweep = DecodeJob(key: JobKey(url: files[1].url, tier: .preview), file: files[1], prio: 1e6, kind: .sweep,
                               lane: .hardware, targetLongSide: 256, estimateMs: 150)
-        plan.value = (scheduler, [sweep])
+        plan.mutate { $0.jobs = [sweep] }
         scheduler.submit([sweep], visible: [])
-        XCTAssertTrue(spin { onCore.value != nil && onEngines.value != nil })
-        let sweepStart = decoder.calls(.preview).first?.start ?? 0
-        let ms = { (time: UInt64?) in Double((time ?? 0) &- started) / 1e6 }
-        XCTAssertGreaterThan(ms(onCore.value), 140, "the idle job on a core did not wait for the prefetch")
-        if (onEngines.value ?? 0) > sweepStart {
-            XCTAssertGreaterThan(Double((onEngines.value ?? 0) &- sweepStart) / 1e6, 140,
-                                 "the idle job on the engines started beside the sweep job on them")
-        }
+        XCTAssertTrue(spin(timeout: 10) { decoder.calls(.preview).count == 1 }, "the sweep job did not start")
+        spin(for: 0.05)  // room for idle work that would start beside the prefetch decode
+        XCTAssertTrue(onCore.value == nil, "idle work beside a prefetch decode")
+        XCTAssertTrue(onEngines.value == nil, "idle work beside a prefetch decode")
+        // The prefetch decode ends: the idle job on a core starts beside the sweep job, the one on the engines waits.
+        prefetchGoes.open()
+        XCTAssertTrue(spin(timeout: 10) { onCore.value != nil }, "the idle job on a core waited for the sweep job")
+        spin(for: 0.05)  // room for the idle job on the engines to start beside the sweep job
+        XCTAssertTrue(onEngines.value == nil, "the idle job on the engines started beside the sweep job on them")
+        sweepGoes.open()
+        XCTAssertTrue(spin(timeout: 10) { onEngines.value != nil }, "the idle job on the engines never started")
+        // Each idle job started after the decode it waited for had returned, and promptly.
+        let onCoreAfter = ms(try XCTUnwrap(decoder.calls(.screen).first?.end), try XCTUnwrap(onCore.value))
+        let onEnginesAfter = ms(try XCTUnwrap(decoder.calls(.preview).first?.end), try XCTUnwrap(onEngines.value))
+        XCTAssertGreaterThan(onCoreAfter, 0, "the idle job on a core started beside the prefetch decode")
+        XCTAssertGreaterThan(onEnginesAfter, 0, "the idle job on the engines started beside the sweep job on them")
+        XCTAssertLessThan(onCoreAfter, Self.promptMs,
+                          "the idle job on a core started \(onCoreAfter) ms after the prefetch decode")
+        XCTAssertLessThan(onEnginesAfter, Self.promptMs,
+                          "the idle job on the engines started \(onEnginesAfter) ms after the sweep job")
     }
 
     /// A decode that finishes holds idle work back until the pipeline has seen its outcome and planned again: once the
-    /// image on screen is sharp the next plan queues its neighbours, and idle work must not slip in before it.
-    func testIdleWorkWaitsForThePlanAfterADecode() {
-        let decoder = FakeDecoder(latencyMs: [.preview: 5, .screen: 60, .full: 60])
-        let scheduler = DecodeScheduler(decoder: decoder, pool: PixelBufferPool(device: device), limits: LaneLimits()) { _ in }
-        defer { scheduler.stop() }
-        let file = makeFiles(1)[0]
-        let visible = DecodeJob(key: JobKey(url: file.url, tier: .screen), file: file, prio: -2, kind: .visible, lane: .cpu,
-                                targetLongSide: 1024, estimateMs: 60)
-        scheduler.submit([visible], visible: [visible.key])
-        XCTAssertTrue(spin { decoder.inFlightNow == 1 })
-        let ran = LockedValue<Bool>(false)
-        _ = scheduler.submitIdle(lane: .cpu) { ran.value = true }
-        // The decode ends: nothing is queued or running, but its outcome has not been planned on yet.
-        XCTAssertTrue(spin { decoder.inFlightNow == 0 && decoder.calls.count == 1 })
-        spin(for: 0.15)
-        XCTAssertFalse(ran.value, "idle work started between a decode and the plan that follows it")
-        // The plan after it has nothing more to decode.
+    /// image on screen is sharp the next plan queues its neighbours, and idle work must not slip in before it, even
+    /// when the plan before had nothing to queue. A plan made before the pipeline saw an outcome does not count: two
+    /// decodes end together, and the plan that the first outcome queued is submitted once the second one has ended,
+    /// before the pipeline handles it.
+    func testIdleWorkWaitsForThePlanAfterADecode() throws {
+        let decoder = FakeDecoder(lanes: [.preview: .cpu, .screen: .cpu, .full: .cpu])
+        let files = makeFiles(2)
+        let firstGoes = Gate(), secondGoes = Gate()
+        decoder.hold = { url, _ in
+            (url == files[0].url ? firstGoes : secondGoes).wait()
+            return true
+        }
+        let delivered = LockedValue(0)
+        let pool = PixelBufferPool(device: device)
+        let scheduler = DecodeScheduler(decoder: decoder, pool: pool, limits: LaneLimits()) { _ in
+            delivered.mutate { $0 += 1 }
+        }
+        defer {
+            firstGoes.open()
+            secondGoes.open()
+            scheduler.stop()
+        }
+        let jobs = files.map { file in
+            DecodeJob(key: JobKey(url: file.url, tier: .screen), file: file, prio: 10, kind: .prefetch, lane: .cpu,
+                      targetLongSide: 1024, estimateMs: 60)
+        }
+        scheduler.submit(jobs, visible: [])
+        XCTAssertTrue(spin(timeout: 10) { decoder.calls.count == 2 }, "the decodes did not start")
+        let ran = LockedValue<UInt64?>(nil)
+        _ = scheduler.submitIdle(lane: .cpu) { ran.value = Trace.now() }
+        // A plan while both run, with nothing to queue (the pipeline makes one for another outcome, a preview's).
         scheduler.submit([], visible: [])
-        XCTAssertTrue(spin { ran.value })
+        // Both decodes end: nothing is queued or running, but no plan has followed their outcomes yet.
+        firstGoes.open()
+        secondGoes.open()
+        XCTAssertTrue(spin(timeout: 10) { delivered.value == 2 }, "the decodes did not end")
+        spin(for: 0.1)  // room for idle work that would start before the plan
+        XCTAssertTrue(ran.value == nil, "idle work started between a decode and the plan that follows it")
+        // The pipeline has seen the first outcome; the plan it queued has nothing more to decode.
+        scheduler.acknowledge(jobs[0].key)
+        scheduler.submit([], visible: [])
+        spin(for: 0.1)
+        XCTAssertTrue(ran.value == nil, "idle work started after a plan made before the pipeline saw an outcome")
+        // The pipeline has seen the second one; the plan after it has nothing more to decode either.
+        scheduler.acknowledge(jobs[1].key)
+        let planned = Trace.now()
+        scheduler.submit([], visible: [])
+        XCTAssertTrue(spin(timeout: 10) { ran.value != nil }, "idle work did not start after the plan")
+        let after = ms(planned, try XCTUnwrap(ran.value))
+        XCTAssertLessThan(after, Self.promptMs, "idle work started \(after) ms after the plan")
     }
 
     /// Held idle work (the image list holds it while the viewer decodes the image on screen) waits however idle the
     /// pipeline is, stays queued in its order, and starts once let go; work submitted meanwhile waits with it.
-    func testHeldIdleWorkWaitsUntilLetGo() {
+    func testHeldIdleWorkWaitsUntilLetGo() throws {
         let decoder = FakeDecoder(latencyMs: [.preview: 5, .screen: 20, .full: 20])
         let pipeline = makePipeline(decoder) { config in config.tuning.fullMaxCostMs = 0 }
         pipeline.setFiles(makeFiles(4), index: 0)
         // Idle: work submitted now runs.
         let idle = LockedValue(false)
         pipeline.runWhenIdle(lane: .cpu) { idle.value = true }
-        XCTAssertTrue(spin(timeout: 5) { idle.value }, "the pipeline never got idle")
-        let ran = LockedValue<[Int]>([])
+        XCTAssertTrue(spin(timeout: 10) { idle.value }, "the pipeline never got idle")
+        let ran = LockedValue<[(job: Int, at: UInt64)]>([])
         pipeline.holdsIdleWork = true
-        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append(1) } }
-        pipeline.runWhenIdle(lane: .hardware) { ran.mutate { $0.append(2) } }
+        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append((1, Trace.now())) } }
+        pipeline.runWhenIdle(lane: .hardware) { ran.mutate { $0.append((2, Trace.now())) } }
         spin(for: 0.2)
-        XCTAssertEqual(ran.value, [], "held idle work started")
+        XCTAssertEqual(ran.value.map { $0.job }, [], "held idle work started")
         pipeline.holdsIdleWork = true  // again: nothing changes
-        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append(3) } }
+        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append((3, Trace.now())) } }
         spin(for: 0.1)
-        XCTAssertEqual(ran.value, [])
+        XCTAssertEqual(ran.value.map { $0.job }, [])
+        let letGo = Trace.now()
         pipeline.holdsIdleWork = false
-        XCTAssertTrue(spin(timeout: 5) { ran.value == [1, 2, 3] }, "\(ran.value)")
+        XCTAssertTrue(spin(timeout: 10) { ran.value.count == 3 }, "\(ran.value.map { $0.job })")
+        XCTAssertEqual(ran.value.map { $0.job }, [1, 2, 3])
+        let after = ms(letGo, try XCTUnwrap(ran.value.first?.at))
+        XCTAssertLessThan(after, Self.promptMs, "held idle work started \(after) ms after it was let go")
         // Let go, the next job starts without a hold of its own.
-        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append(4) } }
-        XCTAssertTrue(spin(timeout: 5) { ran.value == [1, 2, 3, 4] }, "\(ran.value)")
+        pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append((4, Trace.now())) } }
+        XCTAssertTrue(spin(timeout: 10) { ran.value.count == 4 }, "\(ran.value.map { $0.job })")
+        XCTAssertEqual(ran.value.map { $0.job }, [1, 2, 3, 4])
     }
 
-    /// Idle work dropped before it started never runs; work that ran cannot be dropped.
+    /// Idle work dropped before it started never runs; work that ran cannot be dropped. The pipeline decodes when the
+    /// first job is dropped (the open queued the image on screen, synchronously): it cannot have started.
     func testDroppedIdleWorkNeverRuns() {
         let decoder = FakeDecoder(latencyMs: [.preview: 5, .screen: 200, .full: 200])
         let pipeline = makePipeline(decoder) { config in config.tuning.fullMaxCostMs = 0 }
@@ -149,7 +242,7 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         XCTAssertTrue(pipeline.cancelWhenIdle(dropped))
         XCTAssertFalse(pipeline.cancelWhenIdle(dropped))
         let kept = pipeline.runWhenIdle(lane: .cpu) { ran.mutate { $0.append(2) } }
-        XCTAssertTrue(spin(timeout: 5) { ran.value == [2] })
+        XCTAssertTrue(spin(timeout: 10) { ran.value == [2] }, "\(ran.value)")
         XCTAssertFalse(pipeline.cancelWhenIdle(kept))
         spin(for: 0.1)
         XCTAssertEqual(ran.value, [2])
@@ -160,14 +253,17 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         let decoder = FakeDecoder(latencyMs: [.preview: 5, .screen: 60, .full: 80])
         decoder.failing = ["img0003.jpg"]
         decoder.failingTiers = [.screen, .full]
-        let pipeline = makePipeline(decoder)
+        // The previews stay cheap however long a busy runner takes for these: the image jumped to gets one. Otherwise
+        // the cost model, which learns from what the decodes take, may find them expensive and decode only the screen
+        // tier, which fails here (#155: the 5 ms preview measured 40 ms, the 60 ms screen tier 106 ms).
+        let pipeline = makePipeline(decoder) { config in config.tuning.cheapPreviewMs = .infinity }
         let files = makeFiles(10)
         pipeline.setFiles(files, index: 0)
         XCTAssertTrue(pipeline.awaitsSharpTier(files[0]))
-        XCTAssertTrue(spin { self.has(pipeline, files[0], .screen) })
+        XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[0], .screen) })
         XCTAssertFalse(pipeline.awaitsSharpTier(files[0]))
         pipeline.navigate(to: 3, isRepeat: false)
-        XCTAssertTrue(spin { self.has(pipeline, files[3], .preview) && pipeline.stats.failures > 0 })
+        XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[3], .preview) && pipeline.stats.failures > 0 })
         XCTAssertFalse(pipeline.awaitsSharpTier(files[3]), "a failed screen tier is still awaited")
         XCTAssertEqual(pipeline.best(for: files[3])?.tier, .preview)
         let elsewhere = ImageFile(url: URL(fileURLWithPath: "/elsewhere/x.jpg"), name: "x.jpg", byteSize: 1, modified: 1, fileID: 0)
@@ -194,18 +290,20 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         pipeline.setFiles(files, index: 0)
         let listedRevision = pipeline.filesRevision
         XCTAssertNotEqual(listedRevision, before, "a new set kept the revision")
-        XCTAssertTrue(spin { pipeline.files[0].byteSize == 1000 }, "not restamped")
+        XCTAssertTrue(spin(timeout: 10) { pipeline.files[0].byteSize == 1000 }, "not restamped")
         let restamped = pipeline.filesRevision
         XCTAssertNotEqual(restamped, listedRevision, "the restamp kept the revision")
         pipeline.navigate(to: 2, isRepeat: false)
         pipeline.navigate(to: 0, isRepeat: false)
         XCTAssertEqual(pipeline.filesRevision, restamped, "a navigation changed the revision")
 
-        XCTAssertTrue(spin { self.has(pipeline, pipeline.files[0], .preview) && self.has(pipeline, pipeline.files[0], .screen) })
+        XCTAssertTrue(spin(timeout: 10) {
+            self.has(pipeline, pipeline.files[0], .preview) && self.has(pipeline, pipeline.files[0], .screen)
+        })
         XCTAssertEqual(pipeline.smallestTier(for: pipeline.files[0])?.tier, .preview)
         XCTAssertNil(pipeline.smallestTier(for: listed), "a tier of another version of the file")
         // img0001's preview fails: its screen tier is the smallest.
-        XCTAssertTrue(spin { self.has(pipeline, files[2], .screen) })
+        XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[2], .screen) })
         XCTAssertEqual(pipeline.smallestTier(for: files[2])?.tier, .screen)
     }
 }
