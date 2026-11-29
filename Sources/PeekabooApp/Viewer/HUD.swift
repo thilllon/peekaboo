@@ -77,12 +77,12 @@ final class TextBox {
 }
 
 /// The HUD. The info line and full mode's details are drawn in the Metal frame (`Renderer.overlay`): each box is
-/// rasterised off the main thread, the lines of the neighbours the viewer prepares ahead of time, so that a navigation
-/// only swaps a prepared texture in, in the frame of the image, and commits no Core Animation layer (a text change
-/// cost 0.7–0.9 ms to commit on an efficiency core, #147). A line not drawn yet (a rating, a zoom %, a filter, a
-/// resize) keeps the one shown until it lands, a frame or two later. The badge, toasts, progress line, centred message
-/// and help overlay are Core Animation layers above the Metal layer (they change rarely), updated only when their
-/// content changes, always with actions disabled.
+/// rasterised off the main thread, the lines of the neighbours the viewer prepares ahead of time (kept until they are no
+/// neighbours), so that a navigation only swaps a prepared texture in, in the frame of the image, and commits no Core
+/// Animation layer (a text change cost 0.7–0.9 ms to commit on an efficiency core, #147). A line not drawn yet (a
+/// rating, a zoom %, a filter, a resize) keeps the one shown until it lands, and the host draws a frame for it then
+/// (`onNeedsFrame`). The badge, toasts, progress line, centred message and help overlay are Core Animation layers above
+/// the Metal layer (they change rarely), updated only when their content changes, always with actions disabled.
 final class HUD {
     private let root = CALayer()
     /// The badge's box, with the text shown last (`laidOutBadge`).
@@ -118,10 +118,17 @@ final class HUD {
     var onOverlay: (([Renderer.OverlayBox]) -> Void)?
     /// The overlay changed: a frame should show it (a navigation renders one right after anyway).
     var onNeedsFrame: (() -> Void)?
-    /// The boxes drawn, by text and scale (at most `drawnLimit`, the least recently used dropped first).
+    /// The boxes drawn, by text and scale (at most `drawnLimit`, the least recently used dropped first; never those shown
+    /// or `pinned`).
     private var drawn: [HUDBoxKey: HUDBox] = [:]
     private var drawnOrder: [HUDBoxKey] = []
     private static let drawnLimit = 16
+    /// The boxes of the lines drawn ahead for the neighbours (the last pinning `prepare`): kept like the ones shown, so
+    /// that a zoom gesture's lines (one per zoom %) cannot push them out before the step that shows one.
+    private var pinned: Set<HUDBoxKey> = []
+    /// The line of the same photo drawn before something every line shows changed (`setContent(_:frameFollows:interim:)`),
+    /// shown while the content's own boxes are drawn.
+    private var interim: (line: HUDBoxKey?, details: HUDBoxKey?)?
     /// Boxes being drawn off the main thread.
     private var drawing: Set<HUDBoxKey> = []
     /// What the content and the layout want on screen (nil: no such box), and what is there.
@@ -208,21 +215,24 @@ final class HUD {
     // MARK: Info
 
     /// Show `new`. `frameFollows`: the caller renders a frame right after (a navigation), so a box drawn already asks
-    /// for none.
-    func setContent(_ new: HUDContent, frameFollows: Bool = false) {
+    /// for none. `interim`: the same photo's line as it was before something every line shows changed (a mark's counters
+    /// just before the step a key makes with it): shown in the meantime if it is drawn, rather than the line of the photo
+    /// left.
+    func setContent(_ new: HUDContent, frameFollows: Bool = false, interim: HUDContent? = nil) {
         guard new != content else { return }
         content = new
         self.frameFollows = frameFollows
         defer { self.frameFollows = false }
         Trace.log("hud: \(new.line)\(new.badge.map { " | badge \($0)" } ?? "")\(new.details.isEmpty ? "" : " | " + new.details.map { "\($0.label)=\($0.value)" }.joined(separator: "; "))")
-        refreshInfo()
+        refreshInfo(interim: interim)
     }
 
-    /// Within `setContent(_:frameFollows:)`: the caller's frame shows the boxes.
+    /// Within `setContent(_:frameFollows:interim:)`: the caller's frame shows the boxes.
     private var frameFollows = false
 
-    /// `relayout`: the size or scale changed, so the badge is measured again even if it did not change.
-    private func refreshInfo(relayout: Bool = false) {
+    /// `relayout`: the size or scale changed, so the badge is measured again even if it did not change. `interim`: see
+    /// `setContent(_:frameFollows:interim:)`.
+    private func refreshInfo(relayout: Bool = false, interim interimContent: HUDContent? = nil) {
         if relayout {
             laidOutBadge = nil
             spareBadgeText = nil
@@ -239,6 +249,7 @@ final class HUD {
             }
         }
         wanted = keys(for: content, showBadge: showBadge)
+        interim = interimContent.map { keys(for: $0, showBadge: showBadge) }
         applyWanted()
     }
 
@@ -251,13 +262,19 @@ final class HUD {
         return (line, HUDBoxKey(text: .details(content.details), maxWidth: min(size.width - 24, 560), scale: scale))
     }
 
-    /// Draw ahead the boxes of `contents` (the neighbours' lines: a navigation to one only swaps its line in).
-    func prepare(_ contents: [HUDContent]) {
+    /// Draw ahead the boxes of `contents` that are not drawn (the neighbours' lines: a navigation to one only swaps its
+    /// line in). `pin`: these are all the neighbours' lines now; their boxes are kept until the next pinning call.
+    func prepare(_ contents: [HUDContent], pin: Bool = true) {
         guard drawsInfo else { return }
+        var slots = Set<HUDBoxKey>()
         for next in contents {
             let keys = keys(for: next, showBadge: next.badge != nil)
-            for key in [keys.line, keys.details].compactMap({ $0 }) where box(for: key) == nil { draw(key) }
+            for key in [keys.line, keys.details].compactMap({ $0 }) {
+                if pin { slots.insert(Self.slot(key)) }
+                if box(for: key) == nil { draw(key) }
+            }
         }
+        if pin { pinned = slots }
     }
 
     /// Where the box of `key` is kept: one per text and scale, whatever the width.
@@ -274,7 +291,8 @@ final class HUD {
         return box
     }
 
-    /// Show what is wanted once every box of it is drawn (until then the boxes shown stay); draw the missing ones.
+    /// Show what is wanted once every box of it is drawn; draw the missing ones. Until then the boxes shown stay, or the
+    /// interim's (the same photo's earlier line) show if they are drawn.
     private func applyWanted() {
         let line = wanted.line.flatMap(box(for:)), details = wanted.details.flatMap(box(for:))
         var missing = false
@@ -282,7 +300,17 @@ final class HUD {
             missing = true
             draw(key!)
         }
-        guard !missing, shown.line !== line || shown.details !== details else { return }
+        if missing {
+            guard let interim, let interimLine = interim.line.flatMap(box(for:)) else { return }
+            let interimDetails = interim.details.flatMap(box(for:))
+            guard interim.details == nil || interimDetails != nil,
+                  shown.line !== interimLine || shown.details !== interimDetails else { return }
+            shown = (interimLine, interimDetails)
+            publishOverlay()
+            return
+        }
+        interim = nil
+        guard shown.line !== line || shown.details !== details else { return }
         shown = (line, details)
         publishOverlay()
     }
@@ -304,9 +332,16 @@ final class HUD {
         boxesDrawn += 1
         if drawn.updateValue(box, forKey: slot) == nil {
             drawnOrder.append(slot)
-            while drawnOrder.count > Self.drawnLimit {
+            // The least recently used go, never a box shown or pinned (at most 8 of the 16), each looked at once.
+            var looked = 0
+            while drawnOrder.count > Self.drawnLimit, looked < drawnOrder.count {
+                looked += 1
                 let old = drawnOrder.removeFirst()
-                if drawn[old] !== shown.line, drawn[old] !== shown.details { drawn[old] = nil } else { drawnOrder.append(old) }
+                if drawn[old] !== shown.line, drawn[old] !== shown.details, !pinned.contains(old) {
+                    drawn[old] = nil
+                } else {
+                    drawnOrder.append(old)
+                }
             }
         } else if let i = drawnOrder.firstIndex(of: slot) {
             drawnOrder.remove(at: i)
