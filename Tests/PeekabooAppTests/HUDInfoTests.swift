@@ -42,7 +42,24 @@ final class HUDInfoTests: ViewerTestCase {
                 // In the same turn as the frame: the line is the new photo's, and its box is on the renderer.
                 XCTAssertEqual(shown(viewer), content(viewer).line, "\(what): the line was not drawn ahead")
                 XCTAssertTrue(content(viewer).line.hasPrefix(viewer.pipeline.currentFile?.name ?? "?"), what)
+                XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "\(what): the line drawn ahead is not the photo's")
                 XCTAssertEqual(r.overlay.count, 1, what)
+            }
+        }
+    }
+
+    /// Full mode: the details box of the neighbour (its tier among them) is drawn ahead too, and is the photo's.
+    func testAStepInFullModeShowsTheNeighboursDetailsInItsFrame() throws {
+        let viewer = try makeViewer(toml: "[hud]\nmode = \"full\"\n")
+        let urls = writeSequence(8, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[2]])
+        settle(viewer)
+        spin(0.4)
+        for action in [Action.next, .next, .previous, .previous, .previous] {
+            step(viewer, action) { what in
+                XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "\(what): the line drawn ahead is not the photo's")
+                XCTAssertEqual(hud(viewer).shownText.details, content(viewer).details, "\(what): details not drawn ahead")
+                XCTAssertEqual(renderer(viewer).overlay.count, 2, what)
             }
         }
     }

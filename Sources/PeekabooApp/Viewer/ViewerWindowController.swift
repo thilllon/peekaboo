@@ -1094,7 +1094,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard file == pipeline.currentFile else {
             prepareIfNeighbour(image, for: file)
             // Its first pixels: the line drawn ahead for it (without a zoom) is not the one a step will show.
-            if neighbourInfo[file.url]?.hadPixels == false { neighbourInfoChanged(file) }
+            // Its first pixels, or a better tier: the line drawn ahead for it (its zoom, full mode's tier) is not the one a
+            // step will show.
+            if let prepared = neighbourInfo[file.url], let best = pipeline.best(for: file),
+               prepared.pixels != ObjectIdentifier(best.pixels) { neighbourInfoChanged(file) }
             return
         }
         if hadFailed { hud.setMessage(nil) }
@@ -1147,9 +1150,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// next-but-one in the direction of travel. With the image on screen that is the renderer's limit of 4 prepared
     /// images, so preparing never evicts what the next key press will show.
     private func neighbourOffsets() -> [Int] {
-        let direction = pipeline.navigation.direction >= 0 ? 1 : -1
-        return [direction, -direction, 2 * direction]
+        pipeline.navigation.direction >= 0 ? Self.forwardNeighbours : Self.backwardNeighbours
     }
+
+    private static let forwardNeighbours = [1, -1, 2]
+    private static let backwardNeighbours = [-1, 1, -2]
 
     /// Neighbours are prepared only once the current image shows a sharp tier: until then the renderer's LRU still
     /// holds the current preview, which it draws while the screen tier's pyramid builds.
@@ -1225,7 +1230,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // so reaching it later must show this error.
         let reason = Self.failureReason(error, file: file)
         failures[file.url] = Failure(version: Self.knownVersion(file), reason: reason)
-        guard file == pipeline.currentFile else { return }
+        guard file == pipeline.currentFile else {
+            neighbourInfoChanged(file)   // its line says it cannot be opened
+            return
+        }
         showFailure(file, reason: reason)
     }
 
@@ -1269,13 +1277,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setShown(file, image)
         setLoading(false)
         if failureReason(for: file) == nil { hud.setMessage(nil) }
-        // The info overlay is part of the frame: a neighbour's line drawn ahead is swapped in now (a lookup); the line
-        // is built after the frame, and corrected if it differs (a line not drawn ahead could not be in this frame).
-        let swapped = wasNewFile && swapInPreparedInfo(for: file)
+        // The info overlay is part of the frame: a neighbour's line drawn ahead is swapped in now (a lookup). Any other
+        // line is built after the frame (it could not be drawn in time for it anyway) and shows once drawn.
+        let state = wasNewFile && hud.drawsInfo ? hudState : nil
+        let swapped = state.map { swapInPreparedInfo(for: file, showing: image, state: $0) } ?? false
         let t1 = Trace.now()
         renderFrame()
         let t2 = Trace.now()
-        updateInfo()
+        if !swapped { updateInfo() }
         let t3 = Trace.now()
         requestFullResolutionIfNeeded()
         prepareNeighbours()
@@ -1284,7 +1293,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let t5 = Trace.now()
         afterHUD()
         let t6 = Trace.now()
-        prepareNeighbourInfo()
+        prepareNeighbourInfo(state)
         let t7 = Trace.now()
         if resumeToast != nil { resumeToastShown(file) }
         if Trace.enabled {
@@ -1510,7 +1519,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var content = HUDContent(line: parts.joined(separator: "  ·  "))
         if hud.mode == .full { content.details = detailRows(file, info, onScreen, tier: tier) }
         // Where marking goes on to while auto-advance is on (#101, #102).
-        if autoAdvance { content.badge = direction < 0 ? "Auto-advance ←" : "Auto-advance →" }
+        content.badge = autoAdvanceBadge(direction: direction)
         return (content, name, position)
     }
 
@@ -1527,28 +1536,35 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     private var hudState: HUDState {
-        let config = configStore.config
+        // The two settings read from the store's config, not a copy of all of it.
+        let minRating = configStore.config.cullMinRating
         return HUDState(open: openGeneration, files: pipeline.files.count, filesRevision: pipeline.filesRevision,
                         listing: listingPending, tree: treeListing != nil, refused: refusedListing != nil,
                         filter: filter == nil ? "" : filterName, picksKnown: picksKnown, picks: picks.count,
-                        rated: picks.ratedCount(atLeast: config.cullMinRating), rejects: picks.rejectCount,
-                        target: config.cullTarget, minRating: config.cullMinRating, autoAdvance: autoAdvance, mode: hud.mode,
+                        rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
+                        target: configStore.config.cullTarget, minRating: minRating, autoAdvance: autoAdvance, mode: hud.mode,
                         drawable: viewerView.metalLayer.drawableSize, keepZoom: renderer.keepZoom,
                         zoom: renderer.keepZoom ? renderer.zoomMode : .fit)
     }
 
     /// The state the neighbours' lines were drawn ahead for, and the neighbours drawn (by file: whether it had pixels).
     private var neighbourInfoState = HUDState()
-    /// The neighbours' lines drawn ahead, by file: whether it had pixels then, and the line.
-    private var neighbourInfo: [URL: (hadPixels: Bool, content: HUDContent)] = [:]
+    /// The neighbours' lines drawn ahead, by file: the pixels it had then (the tier a step there shows), the line and
+    /// the title's parts.
+    private var neighbourInfo: [URL: PreparedInfo] = [:]
+    private struct PreparedInfo {
+        let pixels: ObjectIdentifier?
+        let content: HUDContent
+        let name: String, position: String
+    }
 
     /// Draw ahead, off the main thread, the info lines of the neighbours the renderer prepares (±1, +2), as each will
     /// be once a step shows it, so that the step only swaps its line in (#147). A step builds the line of the new
     /// next-but-one only; the others were drawn at an earlier step, unless something every line shows changed. Their tags
     /// are read now too, so that a rating or a label is in the line drawn.
-    private func prepareNeighbourInfo() {
+    private func prepareNeighbourInfo(_ state: HUDState? = nil) {
         guard hud.drawsInfo, !pipeline.isSkimming else { return }
-        let state = hudState
+        let state = state ?? hudState
         if state != neighbourInfoState {
             neighbourInfoState = state
             neighbourInfo.removeAll(keepingCapacity: true)
@@ -1566,20 +1582,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The line of neighbour `file` (photo `j`) to draw, nil when the one drawn is still its line.
     private func neighbourContent(_ file: ImageFile, at j: Int) -> HUDContent? {
         let best = pipeline.best(for: file)
-        guard neighbourInfo[file.url]?.hadPixels != (best != nil) else { return nil }
+        let pixels = best.map { ObjectIdentifier($0.pixels) }
+        if let prepared = neighbourInfo[file.url], prepared.pixels == pixels { return nil }
         if tags[file.url] == nil { loadTags(for: file) }
         // A step there shows its best tier at the scale it opens with, heading that way.
         let zoom = best.map(renderer.openingScale(of:)) ?? 1
-        let content = hudContent(for: file, at: j, onScreen: best, tier: best?.tier, zoom: zoom,
-                                 direction: j - pipeline.index).content
+        let built = hudContent(for: file, at: j, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - pipeline.index)
         // Only the last few matter (a long browse would keep every file it passed): forgetting them costs a line built
         // again, whose box the HUD still has.
         if neighbourInfo.count >= 32 { neighbourInfo.removeAll(keepingCapacity: true) }
-        neighbourInfo[file.url] = (best != nil, content)
-        return content
+        neighbourInfo[file.url] = PreparedInfo(pixels: pixels, content: built.content, name: built.name, position: built.position)
+        return built.content
     }
 
-    /// A neighbour's pixels or tags changed after its line was drawn ahead: draw it again now.
+    /// A neighbour's pixels, tags or decode outcome changed after its line was drawn ahead: draw it again now.
     private func neighbourInfoChanged(_ file: ImageFile) {
         guard neighbourInfo.removeValue(forKey: file.url) != nil, hud.drawsInfo else { return }
         let files = pipeline.files
@@ -1590,12 +1606,35 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// A step shows `file`: its line drawn ahead goes into this frame (a lookup, no line built before the frame), if it
-    /// was drawn with pixels and nothing every line shows changed since. True if it did.
-    private func swapInPreparedInfo(for file: ImageFile) -> Bool {
-        guard let prepared = neighbourInfo[file.url], prepared.hadPixels, hudState == neighbourInfoState else { return false }
-        hud.setContent(prepared.content, frameFollows: true)
+    /// A step shows `image` of `file`: the line drawn ahead for it goes into this frame, if it was drawn for these very
+    /// pixels and nothing every line shows changed since (`state`): a lookup, no line built for the step. Its tags, pixels
+    /// and decode outcome changing since drew it again (`neighbourInfoChanged`), so it is the line `updateInfo` would
+    /// build. True if it went in.
+    private func swapInPreparedInfo(for file: ImageFile, showing image: DecodedImage, state: HUDState) -> Bool {
+        guard let prepared = neighbourInfo[file.url], prepared.pixels == ObjectIdentifier(image.pixels),
+              state == neighbourInfoState else { return false }
+        hudUpdates &+= 1
+        hudTitle = (prepared.name, prepared.position)
+        if Trace.enabled { lastHUDSplit.content = 0; lastHUDSplit.info = 0 }
+        // The badge follows the direction of travel the step set (Home and End head the way they go on, not the way
+        // they move); everything else is the line's.
+        var content = prepared.content
+        content.badge = autoAdvanceBadge(direction: pipeline.navigation.direction)
+        hud.setContent(content, frameFollows: true)
         return true
+    }
+
+    /// The HUD `updateInfo` would build for the photo on screen now (tests: a line swapped in must be it).
+    var builtHUDContentForTests: HUDContent? {
+        guard let file = pipeline.currentFile else { return nil }
+        return hudContent(for: file, at: pipeline.index, onScreen: isShowing(file) ? renderer.image : nil, tier: shownTier,
+                          zoom: renderer.effectiveScale, direction: pipeline.navigation.direction).content
+    }
+
+    /// Where marking goes on to while auto-advance is on (#101, #102); nil while it is off.
+    private func autoAdvanceBadge(direction: Int) -> String? {
+        guard autoAdvance else { return nil }
+        return direction < 0 ? "Auto-advance ←" : "Auto-advance →"
     }
 
     // MARK: Title
@@ -1685,7 +1724,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         tagReadSerial &+= 1
         let serial = tagReadSerial
         tagReadSerials[url] = serial
-        let star = config.starCharacter.first ?? "★"
+        let star = configStore.config.starCharacter.first ?? "★"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // The tag attribute itself, as the folder-wide read does: the tags' colours too, which the filter reads. Its
             // label number from a fresh URL: NSURL caches resource values, which would hide a tag just written.
@@ -1697,14 +1736,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 self.tagReadSerials[url] = nil
                 if self.tags.count > 4096 { self.tags.removeAll(); self.tagSummaries.removeAll() }
                 let changed = self.tags[url] != result
+                let summary = result.summary
+                let summaryChanged = (self.tagSummaries[url] ?? "") != summary
                 self.tags[url] = result
-                self.tagSummaries[url] = result.summary
+                self.tagSummaries[url] = summary
                 // The read also says whether the file is a pick or a reject and how it is rated (e.g. one an undo
                 // brought back).
-                let marksChanged = self.config.ratingStorage == .finderTags && self.setMarks(file, marks)
+                let marksChanged = self.configStore.config.ratingStorage == .finderTags && self.setMarks(file, marks)
                 if changed || marksChanged, self.pipeline.currentFile?.url == url { self.updateHUD() }
                 // A neighbour's tags, read ahead: its line drawn without them is drawn again with them.
-                else if changed, self.tagSummaries[url]?.isEmpty == false { self.neighbourInfoChanged(file) }
+                else if summaryChanged { self.neighbourInfoChanged(file) }
             }
         }
     }

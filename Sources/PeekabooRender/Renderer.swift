@@ -609,8 +609,9 @@ public final class Renderer {
         }
     }
 
-    /// Main-thread callbacks of `g` (shown or prepared).
+    /// Main-thread callbacks of `g` (shown or prepared); once (an eviction or a trim clears them).
     private func attach(_ g: GPUImage) {
+        guard g.onLevelReady == nil else { return }
         g.onLevelReady = { [weak self, weak g] _ in
             guard let self, let g else { return }
             if g === self.gpu, self.waitingForLevel { self.requestDisplay() }

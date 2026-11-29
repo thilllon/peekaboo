@@ -87,7 +87,12 @@ enum KeyLabels {
     }
 
     /// `factor` as a whole percentage ("200" for 2). Any finite factor: `Int(_:)` would trap above Int.max.
-    static func percent(_ factor: Double) -> String { String(format: "%.0f", (factor * 100).rounded()) }
+    static func percent(_ factor: Double) -> String {
+        let value = (factor * 100).rounded()
+        // An integer's description: as "%.0f" prints it, without the formatter (the HUD's line is built at every step).
+        guard value.isFinite, abs(value) < 1e15 else { return String(format: "%.0f", value) }
+        return String(Int64(value))
+    }
 
     /// Short description of an action for menus and the help overlay.
     static func title(_ action: Action) -> String {
