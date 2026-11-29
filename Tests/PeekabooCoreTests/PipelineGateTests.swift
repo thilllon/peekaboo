@@ -4,9 +4,11 @@ import XCTest
 
 /// The foreground gate holds prefetch back only while the visible image's own decodes run, and only until it is sharp.
 ///
-/// Told by the order of events, not by the clock (#85): the slow work of the visible image (a QuickLook probe, its own
-/// preview) lasts until the prefetch it must not hold back has started. A gate that waited for it would hold that
-/// prefetch until the work gave up, 10 s later; a busy machine, which stretches every decode, changes nothing.
+/// Told by the order of events first (#85): the slow work of the visible image (a QuickLook probe, its own preview)
+/// lasts until the prefetch it must not hold back has started. A gate that waited for it would hold that prefetch until
+/// the work gave up, 10 s later. Then by the clock: prefetch starts within `promptMs` of the moment the gate must let
+/// it go, once the visible screen tier has returned (with only a QuickLook probe visible, once the jobs are submitted).
+/// Neither check counts the visible image's own decode, which a busy machine stretches.
 final class PipelineGateTests: PipelineTestCase {
     private final class Outcomes: @unchecked Sendable {
         private let lock = NSLock()
@@ -44,6 +46,14 @@ final class PipelineGateTests: PipelineTestCase {
                             fullHeight: info?.orientedHeight ?? 48, orientation: .up, isHDR: false, decodeNanos: 0)
     }
 
+    /// Prefetch starts this soon once nothing holds it back: a decode lane wakes up, after a replan on the main thread
+    /// when the image on screen still decodes its own preview. That takes under 1 ms on an idle Mac, under 20 ms with
+    /// the tests 9× slower. Loose for CI, where the whole jump to the neighbour's start (the visible decode included)
+    /// once took 401 ms; a gate that holds prefetch back for a second fails all the same.
+    private static let promptMs = 1000.0
+
+    private func ms(_ from: UInt64, _ to: UInt64) -> Double { Double(Int64(bitPattern: to &- from)) / 1e6 }
+
     /// A visible QuickLook probe uses no decode resource: prefetch does not wait for it. QuickLook, which takes
     /// 60–500 ms in its own processes for a file it has not seen, answers here once the prefetch has started.
     func testQuickLookProbeDoesNotGatePrefetch() {
@@ -62,9 +72,12 @@ final class PipelineGateTests: PipelineTestCase {
                               lane: .general, targetLongSide: 256, estimateMs: 1, quickLook: true)
         let prefetch = DecodeJob(key: JobKey(url: files[1].url, tier: .screen), file: files[1], prio: 1000,
                                  kind: .prefetch, lane: .hardware, targetLongSide: 1024, estimateMs: 20)
+        let submitted = Trace.now()
         scheduler.submit([probe, prefetch], visible: [probe.key, JobKey(url: files[0].url, tier: .screen)])
         XCTAssertTrue(spin(timeout: 15) { outcomes.count == 2 })
         XCTAssertEqual(answered.value, true, "the prefetch waited for the QuickLook probe")
+        let started = decoder.calls(.screen).first.map { ms(submitted, $0.start) } ?? .infinity
+        XCTAssertLessThan(started, Self.promptMs, "the prefetch started \(started) ms after the submit")
     }
 
     /// After a jump to a file whose own preview is expensive, the visible image asks QuickLook while its screen tier
@@ -96,10 +109,7 @@ final class PipelineGateTests: PipelineTestCase {
         pipeline.navigate(to: 15, isRepeat: false)
         XCTAssertTrue(spin(timeout: 15) { pipeline.stats.wasted > wasted }, "QuickLook's preview did not land")
         XCTAssertEqual(answered.value, true, "the neighbour's prefetch waited for the QuickLook probe")
-        let screenEnded = try XCTUnwrap(decoder.calls(.screen).first { $0.url == files[15].url }?.end)
-        let neighbourStarted = try XCTUnwrap(decoder.calls(.screen).first { $0.url == files[16].url }?.start)
-        XCTAssertGreaterThanOrEqual(neighbourStarted, screenEnded,
-                                    "the neighbour started before the image on screen was sharp")
+        try assertPrompt(decoder, after: files[15], neighbour: files[16])
         XCTAssertFalse(has(pipeline, files[15], .preview), "a QuickLook preview after the sharp tier is dropped")
     }
 
@@ -119,9 +129,20 @@ final class PipelineGateTests: PipelineTestCase {
         pipeline.setFiles(files, index: 0)
         XCTAssertTrue(spin(timeout: 15) { self.has(pipeline, files[1], .screen) && held.value != nil })
         XCTAssertEqual(held.value, true, "the neighbour's prefetch waited for the preview of the image on screen")
-        let screenEnded = try XCTUnwrap(decoder.calls(.screen).first { $0.url == files[0].url }?.end)
-        let neighbourStarted = try XCTUnwrap(decoder.calls(.screen).first { $0.url == files[1].url }?.start)
-        XCTAssertGreaterThanOrEqual(neighbourStarted, screenEnded,
-                                    "the neighbour started before the image on screen was sharp")
+        try assertPrompt(decoder, after: files[0], neighbour: files[1])
+    }
+
+    /// `neighbour`'s screen tier started decoding once that of `visible`, the image on screen, had returned, and within
+    /// `promptMs` of it.
+    private func assertPrompt(_ decoder: FakeDecoder, after visible: ImageFile, neighbour: ImageFile,
+                              file: StaticString = #filePath, line: UInt = #line) throws {
+        let sharp = try XCTUnwrap(decoder.calls(.screen).first { $0.url == visible.url }?.end, file: file, line: line)
+        let started = try XCTUnwrap(decoder.calls(.screen).first { $0.url == neighbour.url }?.start, file: file,
+                                    line: line)
+        let gap = ms(sharp, started)
+        XCTAssertGreaterThanOrEqual(gap, 0, "the neighbour started before the image on screen was sharp", file: file,
+                                    line: line)
+        XCTAssertLessThan(gap, Self.promptMs, "the neighbour started \(gap) ms after the image on screen was sharp",
+                          file: file, line: line)
     }
 }
