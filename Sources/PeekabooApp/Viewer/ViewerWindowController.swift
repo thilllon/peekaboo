@@ -2122,26 +2122,46 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// Frames rendered (tests).
+    /// Frames rendered: a frame drawn after an overlay change showed it.
     private var framesRendered = 0
-    /// The HUD's overlay changed since the last frame, which did not show it (every frame clears this).
-    private var overlayNeedsFrame = false
+    /// The latest overlay change not drawn by its own frame: when a frame for it is due, and the frames rendered then.
+    private var overlayChange: (due: UInt64, rendered: Int)?
+    /// When the pending check for it runs (nil: none).
+    private var overlayCheckDue: UInt64?
 
     /// The HUD's overlay changed outside a frame (a line drawn off the main thread landed, a mark, `hud_hide`): a frame
-    /// must show it, the next one whatever draws it. Each change asks for one at its own time, and every frame drawn by
-    /// then makes that request moot, so a change is never lost behind an earlier one, nor drawn twice.
+    /// must show it, the next one whatever draws it. The latest change counts: once its wait is over, a frame is drawn
+    /// unless one came since it, so a change is never lost behind an earlier one, nor drawn twice. One check is pending
+    /// at a time (a pinch's lines land at every event: they wake the main thread once per wait, not once each).
     private func overlayChanged() {
-        overlayNeedsFrame = true
         let delay = overlayFrameDelay
-        let draw: () -> Void = { [weak self] in
-            guard let self, self.overlayNeedsFrame else { return }
-            self.renderFrame()
-        }
-        if delay == 0 {
-            DispatchQueue.main.async(execute: draw)
+        let due = Trace.now() &+ UInt64(delay * 1e9)
+        overlayChange = (due, framesRendered)
+        scheduleOverlayCheck(at: due)
+    }
+
+    private func scheduleOverlayCheck(at due: UInt64) {
+        if let pending = overlayCheckDue, pending <= due { return }   // it comes first, and looks at the latest change
+        overlayCheckDue = due
+        let check: () -> Void = { [weak self] in self?.overlayCheck(due) }
+        let now = Trace.now()
+        if due <= now {
+            DispatchQueue.main.async(execute: check)
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: draw)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(due - now) / 1e9, execute: check)
         }
+    }
+
+    private func overlayCheck(_ scheduled: UInt64) {
+        guard overlayCheckDue == scheduled else { return }   // an earlier check took over
+        overlayCheckDue = nil
+        guard let change = overlayChange, change.rendered == framesRendered else {
+            overlayChange = nil   // a frame came since the latest change: it showed it
+            return
+        }
+        guard change.due <= Trace.now() else { return scheduleOverlayCheck(at: change.due) }   // it waits longer
+        overlayChange = nil
+        renderFrame()
     }
 
     /// How long a frame for the overlay alone waits for another frame to show it instead (seconds):
@@ -2174,7 +2194,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func renderFrame() {
         renderScheduled = false
         framesRendered &+= 1
-        overlayNeedsFrame = false
         guard tracksFrames else {
             renderer.render()
             return

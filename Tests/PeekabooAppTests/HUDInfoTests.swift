@@ -233,15 +233,25 @@ final class HUDInfoTests: ViewerTestCase {
             XCTAssertEqual(log.last, second, "trial \(trial): the second line did not reach a frame at once")
             XCTAssertTrue(lastFrameIsCurrent(log, viewer), "trial \(trial)")
         }
-        // A line drawn before shows at once and asks for a frame; one that comes first (in the same turn) shows it, and no
-        // frame is drawn for the line alone after it.
-        let frames = log.lines.count
-        h.setContent(HUDContent(line: "img00.jpg  ·  1/3  ·  trial 0"))
+        // Lines drawn before show at once and ask for a frame. One that comes first (in the same turn) shows the change,
+        // and no frame is drawn for it after; the latest change still gets its own: two changes in one turn, a frame
+        // between them.
+        let first = "img00.jpg  ·  1/3  ·  trial 0", second = "img00.jpg  ·  1/3  ·  trial 0 again"
+        var frames = log.lines.count
+        h.setContent(HUDContent(line: first))
         viewer.redraw()
         drainMainQueue()
         spin(0.05)
         XCTAssertEqual(log.lines.count - frames, 1, "a frame for the line alone came after the one that showed it")
-        XCTAssertEqual(log.last, "img00.jpg  ·  1/3  ·  trial 0")
+        XCTAssertEqual(log.last, first)
+        frames = log.lines.count
+        h.setContent(HUDContent(line: second))
+        viewer.redraw()
+        h.setContent(HUDContent(line: first))
+        drainMainQueue()
+        spin(0.05)
+        XCTAssertEqual(log.last, first, "the change after the frame was not drawn")
+        XCTAssertEqual(log.lines.count - frames, 2, "the frame between the changes, and one for the last")
     }
 
     /// A resize that cuts the line elsewhere: the resize's frame shows the box drawn for the old width, and the box drawn
