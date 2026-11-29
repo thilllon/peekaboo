@@ -46,6 +46,9 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private(set) var selectedRow = -1
     /// How many times every row in view was made anew (`reload`; tests).
     private(set) var reloadCount = 0
+    /// How many cells the table asked for (`tableView(_:viewFor:row:)`: a row that came into view, a reload of rows;
+    /// tests).
+    private(set) var cellRequests = 0
     /// Its file: another set that keeps it on screen does not scroll the list.
     private var selectedURL: URL?
     /// The revision of the set the rows show (`ImagePipeline.filesRevision`; nil: none shown yet).
@@ -486,6 +489,7 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        cellRequests += 1
         let files = self.files
         guard files.indices.contains(row) else { return nil }
         let cell = tableView.makeView(withIdentifier: ImageListCell.identifier, owner: nil) as? ImageListCell ?? ImageListCell()
