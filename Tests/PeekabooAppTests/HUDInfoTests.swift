@@ -774,4 +774,86 @@ final class HUDInfoTests: ViewerTestCase {
         }
         XCTAssertGreaterThanOrEqual(checked, 4, "the animation did not advance")
     }
+
+    /// Frames that come late (a slow decode, a stalled display: here every 150 ms for 40 ms frames) are each 100 ms or
+    /// more after the one before: full mode refreshes at each and draws the next one's details ahead, so each frame
+    /// shows its own number in that frame, as frames on time do 10 times a second.
+    func testFullModeShowsTheNumberOfEachFrameThatComesLate() throws {
+        let gif = try writeGIF(folder.appendingPathComponent("late.gif"), delay: 0.04, frames: 24)
+        let viewer = try makeViewer(toml: "[hud]\nmode = \"full\"\n")
+        openAndWait(viewer, [gif])
+        let player: () -> AnimationPlayer? = { self.property(viewer, "player") }
+        if player()?.isPlaying != true { viewer.perform(.playPause) }
+        guard let playing = player(), playing.isPlaying else { throw XCTSkip("not playing") }
+        XCTAssertTrue(spin(3) { playing.deadline != nil }, "the animation's timing was not read")
+        waitForTheTags(viewer)
+        let clock: AnimationClock = try XCTUnwrap(property(viewer, "animationClock"))
+        func frameRow() -> String? { hud(viewer).shownText.details?.first { $0.label == "Frame" }?.value }
+        var shown: [(index: Int, row: String?)] = []
+        var last: Int? = property(viewer, "shownFrame") ?? nil
+        var lastTick = CACurrentMediaTime()
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline, shown.count < 8 {
+            if CACurrentMediaTime() >= lastTick + 0.15 {
+                // The details drawn ahead have landed (a slow runner: the frame comes later still, as late ones do).
+                _ = spin(0.5) { !self.hud(viewer).isDrawing }
+                let now = CACurrentMediaTime()
+                lastTick = now
+                clock.onTick?(now + 1.0 / 120, 1.0 / 120)   // as a display link that stalls between ticks
+                let index: Int? = property(viewer, "shownFrame") ?? nil
+                if let index, index != last {
+                    last = index
+                    shown.append((index, frameRow()))   // the details box the tick's frame drew
+                }
+            }
+            spin(0.002)
+        }
+        XCTAssertEqual(shown.count, 8, "the animation did not advance")
+        // The first frame late came after details drawn ahead for frames on time; from the next one on, each shows its own.
+        for (index, row) in shown.dropFirst() {
+            XCTAssertEqual(row, "\(index + 1)/24", "frame \(index + 1) was drawn with another frame's number")
+        }
+    }
+
+    /// Full mode with the info hidden (`hud_hide`) builds no details while an animation plays (nothing would show them),
+    /// and the first frame after the info shows again names itself.
+    func testHiddenInfoBuildsNoDetailsWhileAnAnimationPlays() throws {
+        let gif = try writeGIF(folder.appendingPathComponent("b.gif"), delay: 0.25)
+        let viewer = try makeViewer(toml: "[hud]\nmode = \"full\"\n")
+        openAndWait(viewer, [gif])
+        let player: () -> AnimationPlayer? = { self.property(viewer, "player") }
+        if player()?.isPlaying != true { viewer.perform(.playPause) }
+        guard let playing = player(), playing.isPlaying else { throw XCTSkip("not playing") }
+        XCTAssertTrue(spin(3) { playing.deadline != nil }, "the animation's timing was not read")
+        waitForTheTags(viewer)
+        let clock: AnimationClock = try XCTUnwrap(property(viewer, "animationClock"))
+        var last: Int? = property(viewer, "shownFrame") ?? nil
+        /// Ticks at each deadline (the display link emulated) until `count` more frames have shown.
+        func play(_ count: Int, line: UInt = #line) {
+            var frames = 0
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline, frames < count {
+                if let due = playing.deadline, CACurrentMediaTime() >= due - 1.0 / 120 {
+                    clock.onTick?(CACurrentMediaTime() + 1.0 / 120, 1.0 / 120)
+                    let now: Int? = property(viewer, "shownFrame") ?? nil
+                    if now != last {
+                        last = now
+                        frames += 1
+                    }
+                }
+                spin(0.004)
+            }
+            XCTAssertEqual(frames, count, "the animation did not advance", line: line)
+        }
+        func frameRow() -> String? { content(viewer).details.first { $0.label == "Frame" }?.value }
+        play(2)
+        viewer.perform(.hudHide)
+        let updates: Int = try XCTUnwrap(property(viewer, "hudUpdates"))
+        // Two frames (of four): the frame after them is not the one shown last with the info.
+        play(2)
+        XCTAssertEqual(property(viewer, "hudUpdates") as Int?, updates, "details built while the info was hidden")
+        viewer.perform(.hudHide)
+        play(1)
+        XCTAssertEqual(frameRow(), "\((last ?? -1) + 1)/4", "the first frame after the info shows again names another")
+    }
 }

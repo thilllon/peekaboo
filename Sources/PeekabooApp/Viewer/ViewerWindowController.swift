@@ -100,6 +100,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The frame of the playing animation whose details full mode shows next (drawn ahead; nil: the next one shown). It
     /// follows playback at most 10 times a second.
     private var frameHUDRefresh: Int?
+    /// When full mode last refreshed a playing animation's details, when the last frame was shown and how long after the
+    /// one before (`Trace.now()` ns).
+    private var frameHUDRefreshed: UInt64 = 0
+    private var frameShownAt: UInt64 = 0
+    private var framePace: UInt64 = 0
 
     /// Open requests from the window (drag & drop) and the `app.open` action.
     var onOpenURLs: (([URL]) -> Void)?
@@ -2757,6 +2762,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         self.player = player
         shownFrame = nil
+        frameShownAt = Trace.now()   // its first frame, the still, is on screen
         player.start(at: CACurrentMediaTime())
         animationStateChanged()
         Trace.log("animation \(file.name): \(info.frameCount) frames, \(player.keepsAllFrames ? "every frame kept" : "a window kept")")
@@ -2813,10 +2819,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         shownTier = .full
         shownApproximate = false
         shownFrame = index
+        let now = Trace.now()
+        framePace = now &- frameShownAt
+        frameShownAt = now
         // Full mode shows the frame's number in the frame: while playing, at frames about 100 ms apart, whose details are
-        // drawn ahead (a box drawn after its frame would show with the next one).
-        let refreshesHUD = hud.mode == .full && (!playing || frameHUDRefresh.map { $0 == index } ?? true)
-        if refreshesHUD { updateInfo() }
+        // drawn ahead (a box drawn after its frame would show with the next one). A frame shown 100 ms or more after the
+        // last refresh refreshes too: frames that come late (a slow decode, a stalled display) are each that far apart.
+        // Nothing while the info is hidden (`hud_hide`): the first frame after it shows again refreshes.
+        let refreshesHUD = hud.mode == .full && hud.drawsInfo
+            && (!playing || frameHUDRefresh.map { $0 == index } ?? true || now &- frameHUDRefreshed >= 100_000_000)
+        if refreshesHUD {
+            updateInfo()
+            frameHUDRefreshed = now
+        }
         renderFrame()
         guard refreshesHUD else { return }
         afterHUD()
@@ -2824,14 +2839,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Draw ahead the details of the frame of the playing animation that full mode shows next: the first one due 100 ms
-    /// or more from now. Returns its index (nil: its timing is not known yet).
+    /// or more from now, or the next one while frames come 100 ms or more apart (late ones: the player's timeline
+    /// re-anchors at each, so its deadlines say nothing about when the next one shows). Returns its index (nil: its
+    /// timing is not known yet).
     private func prepareFrameHUD() -> Int? {
         guard let player, player.isPlaying, let timing = player.timing, var due = player.deadline,
               timing.delays.count == player.frameCount, player.frameCount > 1, hud.drawsInfo,
               let file = pipeline.currentFile, player.url == file.url else { return nil }
         let now = CACurrentMediaTime()
         var k = (player.index + 1) % player.frameCount, passed = 0
-        while due - now < 0.1, passed < 64 {
+        while due - now < 0.1, passed < 64, framePace < 100_000_000 {
             due += timing.delays[k]
             k = (k + 1) % player.frameCount
             passed += 1
