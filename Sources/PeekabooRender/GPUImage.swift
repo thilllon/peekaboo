@@ -40,6 +40,14 @@ enum Retire {
         let box = RetiredObject(objects as AnyObject)
         queue.asyncAfter(deadline: .now() + delay) { box.drop() }
     }
+
+    /// Free `object` on the queue as soon as it gets to it: for an object the caller holds no other reference to once
+    /// this returns (an image evicted from the prepared ones), so that its memory is gone before the next image's
+    /// pyramid takes as much (held 20 ms it was still there, a peak 20–30 MB higher).
+    static func now(_ object: AnyObject) {
+        let box = RetiredObject(object)
+        queue.async { box.drop() }
+    }
 }
 
 /// The one reference `Retire` keeps, dropped on its queue.

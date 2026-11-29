@@ -647,7 +647,7 @@ public final class Renderer {
             evicted.onLevelReady = nil
             evicted.onColorReady = nil
             preparedStats.evicted += 1
-            Retire.later(evicted)
+            Retire.now(evicted)   // the last reference here: freed before the next image's pyramid is built
         }
     }
 
