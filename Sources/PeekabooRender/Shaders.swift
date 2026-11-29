@@ -445,5 +445,35 @@ enum Shaders {
         }
         return float4(lin, 1.0f);
     }
+
+    // ---------------- HUD overlay: a box of the info overlay over the frame (render pipeline, blended) ----------------
+    // White text (its coverage, colour alpha included, one byte per pixel of the box) over a black box of opacity
+    // `boxAlpha` with rounded corners: what Core Animation composited from a box layer and its text layer, in one step,
+    // premultiplied over the frame in the drawable's own encoding (encoded Display P3 in SDR, linear in EDR, as Core
+    // Animation blends into each). White and black are the same in every encoding, so the text is SDR white in EDR.
+    struct OverlayP {
+        float4 rect;           // the box in drawable pixels (x0, y0, x1, y1)
+        float2 viewport;       // the drawable's size in pixels
+        float radius;          // corner radius in pixels
+        float boxAlpha;
+    };
+    struct OverlayOut { float4 position [[position]]; };
+    vertex OverlayOut overlayVS(uint vid [[vertex_id]], constant OverlayP& o [[buffer(0)]]) {
+        float2 corner = float2(float(vid & 1), float(vid >> 1));   // triangle strip
+        float2 p = mix(o.rect.xy, o.rect.zw, corner);
+        OverlayOut out; out.position = float4(p.x / o.viewport.x * 2.0f - 1.0f, 1.0f - p.y / o.viewport.y * 2.0f, 0.0f, 1.0f);
+        return out;
+    }
+    fragment float4 overlayFS(OverlayOut in [[stage_in]], texture2d<float, access::read> text [[texture(0)]],
+                              constant OverlayP& o [[buffer(0)]])
+    {
+        float2 size = o.rect.zw - o.rect.xy;
+        float2 p = in.position.xy - o.rect.xy;                     // pixel centre in the box
+        float2 k = abs(p - size * 0.5f) - (size * 0.5f - o.radius);  // rounded rectangle: signed distance
+        float d = length(max(k, 0.0f)) + min(max(k.x, k.y), 0.0f) - o.radius;
+        float box = clamp(0.5f - d, 0.0f, 1.0f) * o.boxAlpha;
+        float c = text.read(uint2(clamp(p, 0.0f, size - 1.0f))).r;
+        return float4(c, c, c, c + box * (1.0f - c));
+    }
     """
 }

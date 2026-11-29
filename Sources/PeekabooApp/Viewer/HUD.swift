@@ -1,6 +1,8 @@
 import AppKit
 import CoreText
+import Metal
 import PeekabooCore
+import PeekabooRender
 import QuartzCore
 
 /// What the info overlay shows for the current image.
@@ -13,7 +15,7 @@ struct HUDContent: Equatable {
     /// A state that holds until it is turned off, at the other end of the line's row (`Auto-advance →`); nil: none. It
     /// shows with the line, which keeps clear of it, and is measured again only when its text changes.
     var badge: String?
-    struct Row: Equatable { var label: String; var value: String }
+    struct Row: Hashable { var label: String; var value: String }
 }
 
 /// Removes implicit animations from a layer (the HUD changes in one frame, never fades in).
@@ -23,8 +25,9 @@ private let noActions: [String: CAAction] = [
     "sublayers": NSNull(), "onOrderIn": NSNull(), "onOrderOut": NSNull(), "contentsScale": NSNull(),
 ]
 
-/// A rounded, translucent black box holding one `CATextLayer`.
-private final class TextBox {
+/// A rounded, translucent black box holding one `CATextLayer`: the badge, the toast and the message (and, in the tests,
+/// the reference the info overlay's boxes are compared with: they were such boxes).
+final class TextBox {
     let box = CALayer()
     let text = CATextLayer()
     var padding = CGSize(width: 9, height: 5)
@@ -73,11 +76,15 @@ private final class TextBox {
     }
 }
 
-/// HUD, badge, toasts, progress line, centred message and help overlay: Core Animation layers above
-/// the Metal layer, updated only when their content changes, always with actions disabled.
+/// The HUD. The info line and full mode's details are drawn in the Metal frame (`Renderer.overlay`): each box is
+/// rasterised off the main thread, the lines of the neighbours the viewer prepares ahead of time, so that a navigation
+/// only swaps a prepared texture in, in the frame of the image, and commits no Core Animation layer (a text change
+/// cost 0.7–0.9 ms to commit on an efficiency core, #147). A line not drawn yet (a rating, a zoom %, a filter, a
+/// resize) keeps the one shown until it lands, a frame or two later. The badge, toasts, progress line, centred message
+/// and help overlay are Core Animation layers above the Metal layer (they change rarely), updated only when their
+/// content changes, always with actions disabled.
 final class HUD {
     private let root = CALayer()
-    private let info = TextBox()
     /// The badge's box, with the text shown last (`laidOutBadge`).
     private var badge = TextBox()
     /// A second badge box, hidden, with the text shown before (`spareBadgeText`) still measured and drawn; nil until a
@@ -85,7 +92,6 @@ final class HUD {
     /// swaps the two boxes, two `isHidden` changes, instead of measuring and drawing its text again at every turn
     /// (~36 µs per HUD update with its commit).
     private var spareBadge: TextBox?
-    private let details = TextBox()
     private let toast = TextBox(cornerRadius: 8, alpha: 0.7)
     private let message = TextBox(cornerRadius: 10, alpha: 0.0)
     private let help = CALayer()
@@ -98,9 +104,6 @@ final class HUD {
     /// 0 until the first layout, so the text layers always receive the real backing scale.
     private var scale: CGFloat = 0
     private var content = HUDContent()
-    /// Rows the details box was last laid out with: re-measuring multi-line text is the HUD's costliest step, and
-    /// a zoom gesture changes only the info line (its zoom %), at every event.
-    private var laidOutDetails: [HUDContent.Row]?
     /// The text the badge box was last set to.
     private var laidOutBadge: String?
     /// The text the spare badge box holds (nil: none, or one measured for another size).
@@ -109,23 +112,40 @@ final class HUD {
     private var messageText: String?
     private var helpSections: [(title: String, lines: [(keys: String, title: String)])]?
 
+    // The info overlay (drawn in the frame).
+    private let device: MTLDevice
+    /// Puts the overlay's boxes on the frame (the renderer's `overlay`).
+    var onOverlay: (([Renderer.OverlayBox]) -> Void)?
+    /// The overlay changed: a frame should show it (a navigation renders one right after anyway).
+    var onNeedsFrame: (() -> Void)?
+    /// The boxes drawn, by text and scale (at most `drawnLimit`, the least recently used dropped first).
+    private var drawn: [HUDBoxKey: HUDBox] = [:]
+    private var drawnOrder: [HUDBoxKey] = []
+    private static let drawnLimit = 16
+    /// Boxes being drawn off the main thread.
+    private var drawing: Set<HUDBoxKey> = []
+    /// What the content and the layout want on screen (nil: no such box), and what is there.
+    private var wanted: (line: HUDBoxKey?, details: HUDBoxKey?)
+    private var shown: (line: HUDBox?, details: HUDBox?)
+    private static let drawQueue = DispatchQueue(label: "com.thilllon.peekaboo.hud", qos: .userInitiated)
+
     var mode: AppConfig.HUDMode = .minimal { didSet { if mode != oldValue { refreshInfo() } } }
     /// `view.hud_hide`: hide every overlay (the toast still confirms actions).
     var hidesAll = false { didSet { if hidesAll != oldValue { refreshInfo() } } }
     var isHelpVisible: Bool { helpSections != nil }
+    /// The info line shows (not off, not hidden): the neighbours' lines are worth drawing ahead.
+    var drawsInfo: Bool { !hidesAll && mode != .off }
 
-    private static let lineFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
     private static let badgeColor = NSColor(calibratedRed: 1, green: 0.84, blue: 0.45, alpha: 1)
-    private static let detailFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-    private static let detailLabelFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
     private static let toastFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
     private static let messageFont = NSFont.systemFont(ofSize: 15, weight: .medium)
 
-    init(parent: CALayer) {
+    init(parent: CALayer, device: MTLDevice = RenderContext.shared.device) {
+        self.device = device
         root.actions = noActions
         root.isGeometryFlipped = false
         parent.addSublayer(root)
-        for layer in [details.box, info.box, badge.box, toast.box, message.box, help, progress] { root.addSublayer(layer) }
+        for layer in [badge.box, toast.box, message.box, help, progress] { root.addSublayer(layer) }
         help.backgroundColor = CGColor(gray: 0, alpha: 0.78)
         help.cornerRadius = 12
         help.actions = noActions
@@ -150,30 +170,29 @@ final class HUD {
         transaction {
             root.frame = CGRect(origin: .zero, size: size)
             if scaleChanged {
-                for box in [info, badge, details, toast, message] { box.setScale(scale) }
+                for box in [badge, toast, message] { box.setScale(scale) }
                 spareBadge?.setScale(scale)
                 for column in helpColumns { column.contentsScale = scale }
             }
             progress.frame = CGRect(x: 0, y: size.height - 2, width: size.width, height: 2)
             progressBar.frame = CGRect(x: 0, y: 0, width: max(size.width * 0.22, 60), height: 2)
-            layoutInfo()
+            layoutBadge()
             layoutMessage()
             layoutToast()
         }
-        // Re-measure so the info line truncates to the new width (and re-rasterises at a new scale).
+        // The boxes on screen move with the size; the line truncates to the new width (and is drawn at a new scale).
+        publishOverlay()
         if widthChanged || scaleChanged { refreshInfo(relayout: true) }
         if helpSections != nil { renderHelp() }
     }
 
-    private func layoutInfo() {
-        let margin: CGFloat = 12
-        let infoSize = info.box.bounds.size
-        info.box.frame.origin = CGPoint(x: margin, y: size.height - margin - infoSize.height)
-        let detailSize = details.box.bounds.size
-        details.box.frame.origin = CGPoint(x: margin, y: info.box.frame.minY - 6 - detailSize.height)
-        // The badge at the other end of the info line's row.
+    private static let margin: CGFloat = 12
+
+    /// The badge at the other end of the info line's row.
+    private func layoutBadge() {
         let badgeSize = badge.box.bounds.size
-        badge.box.frame.origin = CGPoint(x: size.width - margin - badgeSize.width, y: size.height - margin - badgeSize.height)
+        badge.box.frame.origin = CGPoint(x: size.width - Self.margin - badgeSize.width,
+                                         y: size.height - Self.margin - badgeSize.height)
     }
 
     private func layoutMessage() {
@@ -195,46 +214,134 @@ final class HUD {
         refreshInfo()
     }
 
-    /// `relayout`: the size or scale changed, so the details and the badge are measured again even if they did not
-    /// change.
+    /// `relayout`: the size or scale changed, so the badge is measured again even if it did not change.
     private func refreshInfo(relayout: Bool = false) {
         if relayout {
-            laidOutDetails = nil
             laidOutBadge = nil
             spareBadgeText = nil
         }
-        transaction {
-            let showLine = !hidesAll && mode != .off && !content.line.isEmpty
-            info.box.isHidden = !showLine
-            // The badge shows with the line, which keeps clear of it.
-            let showBadge = showLine && content.badge != nil
-            if showBadge, let text = content.badge, text != laidOutBadge { setBadge(text) }
-            if badge.box.isHidden == showBadge { badge.box.isHidden = !showBadge }
-            let badgeRoom = showBadge ? badge.box.bounds.width + 8 : 0
-            if showLine {
-                info.set(NSAttributedString(string: content.line, attributes: [
-                    .font: Self.lineFont, .foregroundColor: NSColor.white,
-                ]), maxWidth: size.width - 24 - badgeRoom)
+        let showLine = !hidesAll && mode != .off && !content.line.isEmpty
+        // The badge shows with the line, which keeps clear of it (a Core Animation box: it changes rarely).
+        let showBadge = showLine && content.badge != nil
+        let newBadge = showBadge && content.badge != laidOutBadge
+        if newBadge || badge.box.isHidden == showBadge || relayout {
+            transaction {
+                if showBadge, let text = content.badge, text != laidOutBadge { setBadge(text) }
+                if badge.box.isHidden == showBadge { badge.box.isHidden = !showBadge }
+                layoutBadge()
             }
-            let showDetails = showLine && mode == .full && !content.details.isEmpty
-            details.box.isHidden = !showDetails
-            if showDetails, laidOutDetails != content.details {
-                laidOutDetails = content.details
-                let width = content.details.map(\.label.count).max() ?? 0
-                let text = NSMutableAttributedString()
-                for (i, row) in content.details.enumerated() {
-                    let label = row.label.padding(toLength: width + 2, withPad: " ", startingAt: 0)
-                    text.append(NSAttributedString(string: label, attributes: [
-                        .font: Self.detailLabelFont, .foregroundColor: NSColor(white: 1, alpha: 0.62),
-                    ]))
-                    text.append(NSAttributedString(string: row.value + (i + 1 < content.details.count ? "\n" : ""), attributes: [
-                        .font: Self.detailFont, .foregroundColor: NSColor.white,
-                    ]))
-                }
-                details.set(text, maxWidth: min(size.width - 24, 560))
-            }
-            layoutInfo()
         }
+        wanted = keys(for: content, showBadge: showBadge)
+        applyWanted()
+    }
+
+    /// The boxes `content` shows at the current layout (nil: none).
+    private func keys(for content: HUDContent, showBadge: Bool) -> (line: HUDBoxKey?, details: HUDBoxKey?) {
+        guard scale > 0, !hidesAll, mode != .off, !content.line.isEmpty else { return (nil, nil) }
+        let badgeRoom = showBadge ? badge.box.bounds.width + 8 : 0
+        let line = HUDBoxKey(text: .line(content.line), maxWidth: size.width - 24 - badgeRoom, scale: scale)
+        guard mode == .full, !content.details.isEmpty else { return (line, nil) }
+        return (line, HUDBoxKey(text: .details(content.details), maxWidth: min(size.width - 24, 560), scale: scale))
+    }
+
+    /// Draw ahead the boxes of `contents` (the neighbours' lines: a navigation to one only swaps its line in).
+    func prepare(_ contents: [HUDContent]) {
+        guard drawsInfo else { return }
+        for next in contents {
+            let keys = keys(for: next, showBadge: next.badge != nil)
+            for key in [keys.line, keys.details].compactMap({ $0 }) where box(for: key) == nil { draw(key) }
+        }
+    }
+
+    /// Where the box of `key` is kept: one per text and scale, whatever the width.
+    private static func slot(_ key: HUDBoxKey) -> HUDBoxKey { HUDBoxKey(text: key.text, maxWidth: 0, scale: key.scale) }
+
+    /// The box drawn for `key`: one of its text and scale whose width it fits (the same box at any width it fits in).
+    private func box(for key: HUDBoxKey) -> HUDBox? {
+        let slot = Self.slot(key)
+        guard let box = drawn[slot], box.fits(key) else { return nil }
+        if drawnOrder.last != slot, let i = drawnOrder.firstIndex(of: slot) {
+            drawnOrder.remove(at: i)
+            drawnOrder.append(slot)
+        }
+        return box
+    }
+
+    /// Show what is wanted once every box of it is drawn (until then the boxes shown stay); draw the missing ones.
+    private func applyWanted() {
+        let line = wanted.line.flatMap(box(for:)), details = wanted.details.flatMap(box(for:))
+        var missing = false
+        for (key, box) in [(wanted.line, line), (wanted.details, details)] where key != nil && box == nil {
+            missing = true
+            draw(key!)
+        }
+        guard !missing, shown.line !== line || shown.details !== details else { return }
+        shown = (line, details)
+        publishOverlay()
+    }
+
+    /// Draw `key` off the main thread; it joins the drawn boxes in a later turn (and shows if it is still wanted).
+    private func draw(_ key: HUDBoxKey) {
+        let slot = Self.slot(key)
+        guard drawing.insert(slot).inserted else { return }
+        let device = self.device
+        Self.drawQueue.async { [weak self] in
+            let box = HUDBox.draw(key, device: device)
+            DispatchQueue.main.async { self?.landed(box, slot: slot) }
+        }
+    }
+
+    private func landed(_ box: HUDBox?, slot: HUDBoxKey) {
+        drawing.remove(slot)
+        guard let box else { return }
+        boxesDrawn += 1
+        if drawn.updateValue(box, forKey: slot) == nil {
+            drawnOrder.append(slot)
+            while drawnOrder.count > Self.drawnLimit {
+                let old = drawnOrder.removeFirst()
+                if drawn[old] !== shown.line, drawn[old] !== shown.details { drawn[old] = nil } else { drawnOrder.append(old) }
+            }
+        } else if let i = drawnOrder.firstIndex(of: slot) {
+            drawnOrder.remove(at: i)
+            drawnOrder.append(slot)
+        }
+        // Wanted now and drawn for another width: the box wanted is drawn next.
+        if wanted.line?.text == box.key.text || wanted.details?.text == box.key.text { applyWanted() }
+    }
+
+    /// The shown boxes on the frame: the line at the bottom left, the details above it.
+    private func publishOverlay() {
+        var boxes: [Renderer.OverlayBox] = []
+        if let line = shown.line, line.key.scale == scale {
+            let y = size.height - Self.margin - line.size.height
+            boxes.append(line.overlay(at: CGPoint(x: Self.margin, y: y)))
+            if let details = shown.details, details.key.scale == scale {
+                boxes.append(details.overlay(at: CGPoint(x: Self.margin, y: y - 6 - details.size.height)))
+            }
+        }
+        onOverlay?(boxes)
+        onNeedsFrame?()
+    }
+
+    /// Boxes are being drawn off the main thread (tests).
+    var isDrawing: Bool { !drawing.isEmpty }
+    /// Boxes drawn so far (tests).
+    private(set) var boxesDrawn = 0
+
+    /// The text of the boxes on screen (tests): the line and the details, nil where none shows.
+    var shownText: (line: String?, details: [HUDContent.Row]?) {
+        var line: String?, details: [HUDContent.Row]?
+        if case .line(let text)? = shown.line?.key.text { line = text }
+        if case .details(let rows)? = shown.details?.key.text { details = rows }
+        return (line, details)
+    }
+
+    /// Frames of the boxes on screen, in points (tests).
+    var shownFrames: (line: CGRect?, details: CGRect?) {
+        guard let line = shown.line else { return (nil, nil) }
+        let y = size.height - Self.margin - line.size.height
+        let lineFrame = CGRect(origin: CGPoint(x: Self.margin, y: y), size: line.size)
+        return (lineFrame, shown.details.map { CGRect(origin: CGPoint(x: Self.margin, y: y - 6 - $0.size.height), size: $0.size) })
     }
 
     /// The badge shows `text` now: in the box shown if it holds nothing measured yet, else in the spare box (drawn
@@ -262,7 +369,7 @@ final class HUD {
     }
 
     private static func badgeString(_ text: String) -> NSAttributedString {
-        NSAttributedString(string: text, attributes: [.font: lineFont, .foregroundColor: badgeColor])
+        NSAttributedString(string: text, attributes: [.font: HUDBox.lineFont, .foregroundColor: badgeColor])
     }
 
     // MARK: Toast

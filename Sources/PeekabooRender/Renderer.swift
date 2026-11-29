@@ -59,6 +59,9 @@ public final class RenderContext: @unchecked Sendable {
     public let queue: MTLCommandQueue
     let presentSDR: MTLRenderPipelineState
     let presentFloat: MTLRenderPipelineState
+    /// The HUD overlay's boxes over the frame (premultiplied over).
+    let overlaySDR: MTLRenderPipelineState
+    let overlayFloat: MTLRenderPipelineState
     let axisWeights: MTLComputePipelineState
     let resampleHLevel: MTLComputePipelineState
     let resampleHFast: MTLComputePipelineState
@@ -127,6 +130,21 @@ public final class RenderContext: @unchecked Sendable {
             }
             presentSDR = try present(.bgra8Unorm)
             presentFloat = try present(.rgba16Float)
+            func overlay(_ format: MTLPixelFormat) throws -> MTLRenderPipelineState {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = library.makeFunction(name: "overlayVS")
+                descriptor.fragmentFunction = library.makeFunction(name: "overlayFS")
+                let attachment = descriptor.colorAttachments[0]!
+                attachment.pixelFormat = format
+                attachment.isBlendingEnabled = true
+                attachment.sourceRGBBlendFactor = .one
+                attachment.sourceAlphaBlendFactor = .one
+                attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                return try device.makeRenderPipelineState(descriptor: descriptor)
+            }
+            overlaySDR = try overlay(.bgra8Unorm)
+            overlayFloat = try overlay(.rgba16Float)
             axisWeights = try compute("axisWeights")
             resampleHLevel = try compute("resampleH_level")
             resampleHFast = try compute("resampleH_fast")
@@ -160,6 +178,10 @@ public final class RenderContext: @unchecked Sendable {
 
     func presentPipeline(for format: MTLPixelFormat) -> MTLRenderPipelineState {
         format == .rgba16Float ? presentFloat : presentSDR
+    }
+
+    func overlayPipeline(for format: MTLPixelFormat) -> MTLRenderPipelineState {
+        format == .rgba16Float ? overlayFloat : overlaySDR
     }
 
     /// Bind the level-0 tiles of `image` to compute texture slots 0..<16.
@@ -229,6 +251,13 @@ struct RP {
 }
 
 struct AW { var o: Float = 0, s: Float = 1, k: Float = 1, radius: Float = 3, B: Float = 0, C: Float = 0; var filter: Int32 = 0, n: Int32 = 0 }
+
+struct OverlayP {
+    var rect: SIMD4<Float>
+    var viewport: SIMD2<Float>
+    var radius: Float
+    var boxAlpha: Float
+}
 
 struct PresentP {
     var imageRect = SIMD4<Float>(0, 0, 0, 0)
@@ -304,6 +333,25 @@ public final class Renderer {
     /// vsync-aligned while it runs so continuous motion never tears.
     public var isAnimating = false { didSet { updatePresentMode() } }
 
+    /// A box of the HUD overlay, composited over every frame: `text` holds the coverage of its white text (one byte per
+    /// pixel, `rect`'s size), over a black box of opacity `boxAlpha` with corners of `cornerRadius` (drawable pixels).
+    public struct OverlayBox {
+        public let text: MTLTexture
+        public let rect: CGRect
+        public let cornerRadius: CGFloat
+        public let boxAlpha: Float
+
+        public init(text: MTLTexture, rect: CGRect, cornerRadius: CGFloat, boxAlpha: Float) {
+            self.text = text
+            self.rect = rect
+            self.cornerRadius = cornerRadius
+            self.boxAlpha = boxAlpha
+        }
+    }
+
+    /// The HUD's info line and details (`HUD`): drawn in the frame, so they change with the image and no Core
+    /// Animation layer is committed when they do (#147). The host renders a frame after changing them.
+    public var overlay: [OverlayBox] = []
     /// EDR headroom (× SDR white) the drawables of HDR images are tagged with (`contentsHeadroom`): 3 stops, above
     /// what current gain-map photos use (≈ 2–3 stops); the compositor clamps to what the display can show.
     public static let hdrHeadroom: CGFloat = 8
@@ -664,6 +712,19 @@ public final class Renderer {
         }
     }
 
+    /// The `effectiveScale` `image` opens with as another file (`setImage` with a new key): fit, or with `keepZoom` the
+    /// zoom mode on screen; no rotation. The HUD's line of a neighbour is drawn ahead with it.
+    public func openingScale(of image: DecodedImage) -> Double {
+        let display = SIMD2(Double(image.fullWidth), Double(image.fullHeight))
+        guard display.x > 0, display.y > 0 else { return 1 }
+        let drawable = drawableSize
+        switch keepZoom ? zoomMode : .fit {
+        case .fit: return min(drawable.x / display.x, drawable.y / display.y)
+        case .fill: return max(drawable.x / display.x, drawable.y / display.y)
+        case .scale(let s): return s
+        }
+    }
+
     /// True when the view shows more detail than the current tier holds (ask the pipeline for `.full`).
     public var wantsFullResolution: Bool {
         guard let image, image.tier != .full else { return false }
@@ -721,6 +782,9 @@ public final class Renderer {
         interacting = true
         updatePresentMode()
     }
+
+    /// A gesture is in progress (between `beginInteraction()` and `endInteraction()`): its events draw the frames.
+    public var isInteracting: Bool { interacting }
 
     public func endInteraction() {
         interacting = false
@@ -982,8 +1046,20 @@ public final class Renderer {
         encoder.setFragmentTexture(levelB ?? context.dummy, index: 2)
         encoder.setFragmentTextures(context.tileArray(g), range: 3..<19)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        let overlay = self.overlay
+        if !overlay.isEmpty {
+            encoder.setRenderPipelineState(context.overlayPipeline(for: target.pixelFormat))
+            for box in overlay {
+                var o = OverlayP(rect: SIMD4(Float(box.rect.minX), Float(box.rect.minY), Float(box.rect.maxX), Float(box.rect.maxY)),
+                                 viewport: SIMD2(Float(D.x), Float(D.y)), radius: Float(box.cornerRadius), boxAlpha: box.boxAlpha)
+                encoder.setVertexBytes(&o, length: MemoryLayout<OverlayP>.stride, index: 0)
+                encoder.setFragmentBytes(&o, length: MemoryLayout<OverlayP>.stride, index: 0)
+                encoder.setFragmentTexture(box.text, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
         encoder.endEncoding()
-        let retained = (g, canvasTex, levelA, levelB)
+        let retained = (g, canvasTex, levelA, levelB, overlay)
         let gpuTime = frameGPUTime
         commands.addCompletedHandler { cb in
             _ = retained
