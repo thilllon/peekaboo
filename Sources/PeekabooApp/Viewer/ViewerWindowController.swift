@@ -2132,9 +2132,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The HUD's overlay changed outside a frame (a line drawn off the main thread landed, a mark, `hud_hide`): a frame
     /// must show it, the next one whatever draws it. The latest change counts: once its wait is over, a frame is drawn
     /// unless one came since it, so a change is never lost behind an earlier one, nor drawn twice. One check is pending
-    /// at a time (a pinch's lines land at every event: they wake the main thread once per wait, not once each).
+    /// at a time.
     private func overlayChanged() {
-        let delay = overlayFrameDelay
+        guard let delay = overlayFrameDelay else { return }
         let due = Trace.now() &+ UInt64(delay * 1e9)
         overlayChange = (due, framesRendered)
         scheduleOverlayCheck(at: due)
@@ -2165,14 +2165,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// How long a frame for the overlay alone waits for another frame to show it instead (seconds):
-    /// - a gesture that draws a frame at every event (a pinch, a drag, momentum, held pan keys): its next event's, unless
-    ///   the gesture holds still for 50 ms;
+    /// - a gesture that draws a frame at every event (a pinch, a drag, momentum, held pan keys): always, its next event's
+    ///   frame or the one its end draws shows it (nil: no frame of its own; a pinch's zoom % lands at every event, and a
+    ///   check for each cost the main thread more);
     /// - a playing animation whose next frame is due within two refreshes: that frame's, if it comes;
     /// - an image frame on its way (the pixels of an open or of a navigation to a photo still decoding, the pyramid level
     ///   the frame on screen waits for) or a mouse-wheel zoom's next notch: about a display refresh;
     /// - nothing else coming (a mark, a tag read or a key zoom on a sharp still): none, the frame is drawn in this turn.
-    private var overlayFrameDelay: TimeInterval {
-        if magnifying || dragging || motion.isActive { return 0.05 }
+    private var overlayFrameDelay: TimeInterval? {
+        if magnifying || dragging || motion.isActive { return nil }
         if renderer.isAnimating, let player, let deadline = player.deadline {
             let lead = deadline - CACurrentMediaTime()
             if lead < 0.02 { return max(lead, 0) + 0.008 }
