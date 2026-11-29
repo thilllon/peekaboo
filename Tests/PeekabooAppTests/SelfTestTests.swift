@@ -73,6 +73,14 @@ final class SelfTestTests: ViewerTestCase {
             let perNavigation = try XCTUnwrap((summary["main_thread_cpu_per_step_p50_ms"] as? NSNumber)?.doubleValue)
             XCTAssertGreaterThan(perNavigation, 0, phase)
             XCTAssertNotNil(summary["main_thread_cpu_per_step_p90_ms"] as? NSNumber)
+            // The step's whole turn: at least `perform`'s CPU time, measured for every step.
+            let turns = try XCTUnwrap(summary["step_turn_cpu_ms"] as? [NSNumber], phase)
+            XCTAssertEqual(turns.count, steps, phase)
+            let turn = try XCTUnwrap((summary["turn_cpu_p50_ms"] as? NSNumber)?.doubleValue, phase)
+            XCTAssertGreaterThanOrEqual(turn + 0.01, performCPU, phase)
+            XCTAssertTrue(e == 0 ? summary["turn_cpu_e_p50_ms"] is NSNull : summary["turn_cpu_e_p50_ms"] is NSNumber)
+            // The gate is read only from a run whose steps mostly started on efficiency cores (10 at least).
+            XCTAssertTrue(summary["gate_main_thread_ms"] is NSNull, "\(phase): 4 steps are too few to read the gate from")
         }
     }
 }

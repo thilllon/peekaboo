@@ -99,8 +99,11 @@ enum CPUClusters {
 ///     the target; `stale` counts steps whose target had no pixels at the action (the previous
 ///     image stayed on screen), `never_shown` steps whose target never reached the glass.
 ///     Each step also records the CPU it started and ended on (efficiency or performance core,
-///     `CPUClusters`) and the main thread's CPU time from its start to the next step's: what the
-///     navigation cost the main thread in every turn, not only inside `perform`.
+///     `CPUClusters`), the main thread's CPU time in its whole turn (`perform` and what the turn
+///     does after it, until the run loop waits) and from its start to the next step's: what the
+///     navigation cost the main thread in every turn, not only inside `perform`. The gate (#147),
+///     `gate_main_thread_ms`, is the `perform` median of the steps that started on an efficiency
+///     core, read only when at least half of them did: a loaded Mac runs them on performance cores.
 final class SelfTest {
     private struct Step {
         let start: UInt64
@@ -115,6 +118,9 @@ final class SelfTest {
         /// The main thread's CPU time at the step's start (ns), and its share inside `perform` (ms).
         let threadStart: UInt64
         let performCPUMs: Double
+        /// The main thread's CPU time in the step's whole turn (ms): from its start until the run loop next waits, after
+        /// the main-queue blocks the step queued, Core Animation's commit and AppKit's observers (`perform` is only part).
+        var turnCPUMs: Double?
         var committed: UInt64?
         var presented: UInt64?
         var tier: Tier?
@@ -130,6 +136,8 @@ final class SelfTest {
     private var phase = "launch"
     private var steps: [Step] = []
     private var results: [String: Any] = [:]
+    /// Ends each step's turn (`Step.turnCPUMs`): the last observer before the main run loop waits.
+    private var turnObserver: CFRunLoopObserver?
     /// Steps of the 3 Hz and the 30 Hz phase (tests run fewer).
     var stepCounts = (slow: 40, fast: 20)
     /// How long to wait for the first frame on glass before navigating anyway (tests: none is ever presented).
@@ -205,6 +213,14 @@ final class SelfTest {
 
     private func runNavigation() {
         recordLaunch()
+        // After every other observer of the turn (Core Animation's commit is at 2,000,000), before the run loop waits.
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, Int.max) {
+            [weak self] _, _ in
+            guard let self, let i = self.steps.indices.last, self.steps[i].turnCPUMs == nil else { return }
+            self.steps[i].turnCPUMs = Double(CPUClusters.threadNanos() &- self.steps[i].threadStart) / 1e6
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        turnObserver = observer
         phase = "nav_3hz"
         run(count: stepCounts.slow, interval: 1.0 / 3, isRepeat: false) { [weak self] in
             guard let self else { return }
@@ -278,6 +294,11 @@ final class SelfTest {
         // The main thread's CPU time from one step's start to the next one's: the navigation's every turn (the frame,
         // the HUD, later decode landings, pyramid levels, the title...), not only `perform`.
         let perStep = zip(steps, steps.dropFirst()).map { Double($1.threadStart &- $0.threadStart) / 1e6 }
+        // The gate (#147) is read from the steps that started on an efficiency core, where an idle Mac runs a 3 Hz step:
+        // load on the Mac moves steps to performance cores, which would read faster. Without at least half the steps
+        // there (and 10), the run says nothing about the gate.
+        let gate = onEfficiency.count >= max(10, (steps.count + 1) / 2)
+            ? percentile(onEfficiency.map(\.mainThreadMs), 0.5) : NSNull()
         return [
             "steps": steps.count,
             "presented": latencies.count,
@@ -300,10 +321,15 @@ final class SelfTest {
             "perform_cpu_p50_ms": percentile(steps.map(\.performCPUMs), 0.5),
             "main_thread_cpu_per_step_p50_ms": percentile(perStep, 0.5),
             "main_thread_cpu_per_step_p90_ms": percentile(perStep, 0.9),
-            // Per step, for pooling runs: the CPUs, `perform` (ms) and the main thread's CPU time to the next step (ms).
+            "gate_main_thread_ms": gate,
+            "turn_cpu_p50_ms": percentile(steps.compactMap(\.turnCPUMs), 0.5),
+            "turn_cpu_e_p50_ms": percentile(onEfficiency.compactMap(\.turnCPUMs), 0.5),
+            // Per step, for pooling runs: the CPUs, `perform` (ms), the step's turn's CPU time (ms) and the main thread's
+            // CPU time to the next step (ms).
             "step_cpu_start": steps.map(\.cpuStart),
             "step_cpu_end": steps.map(\.cpuEnd),
             "step_main_thread_ms": steps.map { SelfTest.number($0.mainThreadMs, digits: 3) },
+            "step_turn_cpu_ms": steps.map { $0.turnCPUMs.map { SelfTest.number($0, digits: 3) } ?? NSNull() },
             "step_cpu_to_next_ms": perStep.map { SelfTest.number($0, digits: 3) },
         ]
     }
@@ -328,6 +354,8 @@ final class SelfTest {
         guard phase != "done" else { return }
         if firstCommitWall != nil, results["launch_to_main_ms"] == nil { recordLaunch() }
         phase = "done"
+        if let turnObserver { CFRunLoopRemoveObserver(CFRunLoopGetMain(), turnObserver, .commonModes) }
+        turnObserver = nil
         let stats = viewer.pipeline.stats
         results["selftest"] = "peekaboo"
         results["timed_out"] = timedOut
