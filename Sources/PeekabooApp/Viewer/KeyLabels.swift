@@ -97,6 +97,8 @@ enum KeyLabels {
         case .first: return "First Image"
         case .last: return "Last Image"
         case .jump(let n): return n > 0 ? "Forward \(n)" : "Back \(-n)"
+        case .nextFolder: return "Next Folder"
+        case .previousFolder: return "Previous Folder"
         case .zoomFit: return "Zoom to Fit"
         case .zoomFill: return "Zoom to Fill"
         case .zoomActual: return "Actual Size (100 %)"
@@ -186,7 +188,7 @@ enum KeyLabels {
     /// Help-overlay section of an action.
     static func section(_ action: Action) -> Int {
         switch action {
-        case .next, .previous, .first, .last, .jump: return 0
+        case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder: return 0
         case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomSet: return 1
         case .pan, .panEdge, .panCenter: return 2
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,

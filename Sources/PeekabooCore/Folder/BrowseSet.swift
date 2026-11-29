@@ -11,6 +11,9 @@ import Foundation
 /// paths the listing met it by and its resolved ones) and an item's files from two binary searches: a rescan of one
 /// folder replaces that folder's files only, and an undo finds where a file goes back without sorting the whole set
 /// again.
+///
+/// A folder opened with its subfolders (#120, `FolderTree`) is a set too, of its folders depth first: `tree` holds the
+/// folder opened and each item's place under it.
 public struct BrowseSet: Sendable {
     /// One opened URL.
     public enum Item: Sendable, Equatable {
@@ -32,6 +35,8 @@ public struct BrowseSet: Sendable {
     public var refused: [Int]
     /// The images come from more than one folder: the viewer names the folder of the image on screen.
     public let spansFolders: Bool
+    /// A folder and its subfolders (#120): nil for a set opened from several URLs.
+    public let tree: Tree?
     /// The item of each folder and of each file item, by path (`URL.path`, as the URLs of the set spell it). A folder is
     /// also found under the other paths the listing met it by (`aliases`).
     private let folderItems: [String: Int]
@@ -73,7 +78,85 @@ public struct BrowseSet: Sendable {
         fileItems = files
         ownFiles = own
         spansFolders = places.count > 1
+        tree = nil
     }
+
+    /// The folders of a tree (#120), each an item: `places` in their order (the root first, then depth first), each
+    /// also under the root's other paths, `rootPaths` (its resolved paths: those Finder, `fsgetpath` and FSEvents spell,
+    /// so that `item(of:)` finds a file under them). `spansFolders`: the images come from more than one of the folders.
+    /// Linear in the folders, no file-system access.
+    public init(tree places: [FolderTree.Place], rootPaths: [String], spansFolders: Bool) {
+        items = places.map { .folder($0.url) }
+        refused = []
+        let rootPath = places.first?.url.path ?? ""
+        let others = rootPaths.filter { $0 != rootPath }
+        var folders = [String: Int](minimumCapacity: places.count * (1 + others.count))
+        for (k, place) in places.enumerated() {
+            let path = place.url.path
+            if folders[path] == nil { folders[path] = k }
+            for alias in others {
+                let other = place.relative.isEmpty ? alias : alias + "/" + place.relative
+                if folders[other] == nil { folders[other] = k }
+            }
+        }
+        folderItems = folders
+        fileItems = [:]
+        ownFiles = [:]
+        self.spansFolders = spansFolders
+        tree = Tree(places: places, rootPaths: rootPaths)
+    }
+
+    /// A folder and its subfolders as a set's items (#120).
+    public struct Tree: Sendable {
+        /// Each item's place: its folder, its path under the root, its depth.
+        public let places: [FolderTree.Place]
+        /// The root's resolved paths (`BrowseSet.resolvedPaths`): a set made anew from this one finds its files under
+        /// them too.
+        public let rootPaths: [String]
+        /// Per item, the item after its subfolders' (its subtree is `k..<end[k]`).
+        let end: [Int]
+        /// The root's name: the label of its own images.
+        private let rootName: String
+
+        init(places: [FolderTree.Place], rootPaths: [String]) {
+            self.places = places
+            self.rootPaths = rootPaths
+            rootName = places.first?.url.lastPathComponent ?? ""
+            // An item's subtree ends at the first item after it that is no deeper.
+            var end = [Int](repeating: places.count, count: places.count)
+            var open: [Int] = []
+            for (k, place) in places.enumerated() {
+                while let last = open.last, places[last].depth >= place.depth {
+                    end[last] = k
+                    open.removeLast()
+                }
+                open.append(k)
+            }
+            self.end = end
+        }
+
+        /// The folder opened.
+        public var root: URL { places[0].url }
+
+        /// What the HUD and the image list name the folder of item `k`: the root's name for its own images, else the
+        /// path under the root (`Ceremony/Card A`).
+        public func label(of k: Int) -> String { places[k].relative.isEmpty ? rootName : places[k].relative }
+
+        /// The subfolders of item `k`, in order.
+        func children(of k: Int) -> [Int] {
+            var children: [Int] = []
+            var c = k + 1
+            while c < end[k] {
+                children.append(c)
+                c = end[c]
+            }
+            return children
+        }
+    }
+
+    /// The item of the folder at `path` (as the set spells it, or under one of the other paths the listing met it by);
+    /// nil when it is not a folder of the set.
+    public func folderItem(atPath path: String) -> Int? { folderItems[path] }
 
     /// What `urls` name before anything is listed (no file-system access): a directory path is a folder. Linear in the
     /// URLs: off the main thread.
@@ -149,6 +232,47 @@ public struct BrowseSet: Sendable {
         return low
     }
 
+    /// Where the images of the folder after the one of `files[index]` begin in `files` (a set laid out item after item:
+    /// the browsing set, or the picks-only view): the first image of the next folder that has any. Image files opened on
+    /// their own count as their folder's. Nil at the last folder. A few binary searches (`nav.next_folder`).
+    public func startOfFolder(after index: Int, in files: [ImageFile]) -> Int? {
+        guard files.indices.contains(index), var k = item(of: files[index].url) else { return nil }
+        let folder = self.folder(of: k)
+        while true {
+            let start = first(atOrAfter: k + 1, in: files)
+            guard start < files.count, let next = item(of: files[start].url) else { return nil }
+            if self.folder(of: next) != folder { return start }
+            k = next  // another image file of the same folder, opened on its own
+        }
+    }
+
+    /// Where the images of the folder before the one of `files[index]` begin in `files`: the first image of the
+    /// previous folder that has any (`nav.prev_folder`); nil at the first folder.
+    public func startOfFolder(before index: Int, in files: [ImageFile]) -> Int? {
+        guard files.indices.contains(index), let k = item(of: files[index].url) else { return nil }
+        let start = startOfFolder(containing: k, in: files)
+        guard start > 0, let previous = item(of: files[start - 1].url) else { return nil }
+        return startOfFolder(containing: previous, in: files)
+    }
+
+    /// The first position of item `k`'s folder in `files`: its own, or that of the files of the same folder before it.
+    private func startOfFolder(containing k: Int, in files: [ImageFile]) -> Int {
+        let folder = self.folder(of: k)
+        var start = first(atOrAfter: k, in: files)
+        while start > 0, let previous = item(of: files[start - 1].url), previous != k, self.folder(of: previous) == folder {
+            start = first(atOrAfter: previous, in: files)
+        }
+        return start
+    }
+
+    /// The folder of item `k`: the folder itself, or the one an image file opened on its own is in.
+    private func folder(of k: Int) -> String {
+        switch items[k] {
+        case .folder(let url): return url.path
+        case .file(let url): return Self.parent(url.path)
+        }
+    }
+
     /// List folder item `k` as the set browses it (a rescan): its images, without the files that are items of their
     /// own. File-system access: never on the main thread.
     public func list(_ k: Int) -> Result<[ImageFile], Error> {
@@ -198,6 +322,18 @@ public struct BrowseSet: Sendable {
 // MARK: Listing
 
 extension BrowseSet {
+    /// The paths of folder `url` with its symbolic links resolved (~25 µs): with each name as the disk spells it
+    /// (`realpath`, `/private/tmp/…`: what Finder, `fsgetpath` and FSEvents give), and without `/private` (`/tmp/…`).
+    /// File-system access: never on the main thread.
+    public static func resolvedPaths(_ url: URL) -> [String] {
+        var paths = [url.resolvingSymlinksInPath().path]
+        if let real = realpath(url.path, nil) {
+            paths.append(String(cString: real))
+            free(real)
+        }
+        return paths
+    }
+
     /// What listing several URLs found.
     public struct Listing {
         public let set: BrowseSet
@@ -321,7 +457,7 @@ extension BrowseSet {
             // Each folder under its resolved paths too: the ones Finder and the shell open its files by.
             for (k, item) in items.enumerated() {
                 guard case .folder(let url) = item else { continue }
-                for path in Self.resolvedPaths(url) where aliases[path] == nil { aliases[path] = k }
+                for path in BrowseSet.resolvedPaths(url) where aliases[path] == nil { aliases[path] = k }
             }
             var refused: [Int] = []
             var failures: [Failure] = []
@@ -386,16 +522,6 @@ extension BrowseSet {
             ImageFile(url: url, name: url.lastPathComponent, byteSize: 0, modified: 0, fileID: 0)
         }
 
-        /// The paths of folder `url` with its symbolic links resolved (~25 µs): with each name as the disk spells it
-        /// (`realpath`, `/private/tmp/…`: what Finder and `fsgetpath` give), and without `/private` (`/tmp/…`).
-        private static func resolvedPaths(_ url: URL) -> [String] {
-            var paths = [url.resolvingSymlinksInPath().path]
-            if let real = realpath(url.path, nil) {
-                paths.append(String(cString: real))
-                free(real)
-            }
-            return paths
-        }
 
         /// Identity of the folder the file at `path` is in (one `stat` per folder, cached by its path).
         private static func parentIdentity(of path: String, cache: inout [String: Identity?]) -> Identity? {

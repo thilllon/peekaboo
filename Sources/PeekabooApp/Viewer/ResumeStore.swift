@@ -54,10 +54,12 @@ final class ResumeStore {
     }
 
     /// The folder of `key` was left on `file` (nil: on its first photo, which needs no position). Writes only a change
-    /// (main thread).
-    func remember(_ file: ImageFile?, key: String) {
+    /// (main thread). `root`: the folder was opened with its subfolders (#120), at that path: a photo of a subfolder is
+    /// remembered by its path under it.
+    func remember(_ file: ImageFile?, key: String, under root: String? = nil) {
         if positions == nil { positions = ResumePositions(data: read()) }
-        guard positions!.set(file.map(ResumePosition.init), for: key) else { return }
+        let position = file.map { file in root.map { ResumePosition(file, under: $0) } ?? ResumePosition(file) }
+        guard positions!.set(position, for: key) else { return }
         let snapshot = positions!
         let write = write
         ProcessInfo.processInfo.disableSuddenTermination()

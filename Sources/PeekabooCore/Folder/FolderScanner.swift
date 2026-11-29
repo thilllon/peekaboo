@@ -78,17 +78,47 @@ public enum FolderScanner {
         return (all, index, true)
     }
 
+    /// `scan` for a folder of a tree (#120): its images in Finder order, and what the listing found besides (its visible
+    /// subfolders, its identity), in the same pass.
+    static func scanTree(_ directory: URL) throws -> (files: [ImageFile], entries: FolderEntries) {
+        var entries: FolderEntries? = FolderEntries()
+        let listed = try listBulk(directory, entries: &entries) ?? listWithFileManager(directory, entries: &entries)
+        return (NaturalSort.sort(listed.filter { isSupported(name: $0.name) }, by: \.name), entries ?? FolderEntries())
+    }
+
+    /// What a folder of a tree holds besides its files: the names of its visible subfolders (never a symbolic link,
+    /// which a tree does not follow), unsorted, and the folder's identity (device and inode: a folder reached twice, by
+    /// a hard link or a firmlink, is listed once).
+    struct FolderEntries {
+        var subfolders: [String] = []
+        var device: Int64 = 0
+        var inode: UInt64 = 0
+    }
+
     // MARK: Listing
 
     /// Every visible regular file (or symlink to one) in `directory`, unsorted; nil when the file system does not
     /// support `getattrlistbulk`. Throws a `POSIXError` with the system's reason (`posixCode`).
     public static func listBulk(_ directory: URL) throws -> [ImageFile]? {
+        var entries: FolderEntries?
+        return try listBulk(directory, entries: &entries)
+    }
+
+    /// `listBulk`, and with `entries` the folder's subfolders and identity too (one `fstat` more).
+    static func listBulk(_ directory: URL, entries: inout FolderEntries?) throws -> [ImageFile]? {
         let path = directory.path
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO, userInfo: [NSFilePathErrorKey: path])
         }
         defer { close(fd) }
+        if entries != nil {
+            var info = stat()
+            if fstat(fd, &info) == 0 {
+                entries?.device = Int64(info.st_dev)
+                entries?.inode = UInt64(info.st_ino)
+            }
+        }
         var request = attrlist()
         request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
         request.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_NAME)
@@ -153,6 +183,8 @@ public enum FolderScanner {
                                          byteSize: size, modified: seconds(modified), fileID: fileID))
                 case UInt32(VLNK.rawValue):
                     if let file = resolvedLink(base, name) { out.append(file) }
+                case UInt32(VDIR.rawValue):
+                    entries?.subfolders.append(name)
                 default:
                     continue
                 }
@@ -163,12 +195,24 @@ public enum FolderScanner {
 
     /// FileManager listing with the same rules as `listBulk` (fallback, and the reference in tests).
     public static func listWithFileManager(_ directory: URL) throws -> [ImageFile] {
+        var entries: FolderEntries?
+        return try listWithFileManager(directory, entries: &entries)
+    }
+
+    static func listWithFileManager(_ directory: URL, entries: inout FolderEntries?) throws -> [ImageFile] {
         let urls = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles])
         var out: [ImageFile] = []
         out.reserveCapacity(urls.count)
         let base = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
+        if entries != nil {
+            var info = stat()
+            if stat(directory.path, &info) == 0 {
+                entries?.device = Int64(info.st_dev)
+                entries?.inode = UInt64(info.st_ino)
+            }
+        }
         for url in urls {
             let name = url.lastPathComponent
             var info = stat()
@@ -179,6 +223,8 @@ public enum FolderScanner {
                                      fileID: UInt64(info.st_ino)))
             } else if info.st_mode & S_IFMT == S_IFLNK, let file = resolvedLink(base, name) {
                 out.append(file)
+            } else if info.st_mode & S_IFMT == S_IFDIR {
+                entries?.subfolders.append(name)
             }
         }
         return out

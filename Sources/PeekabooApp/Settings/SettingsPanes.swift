@@ -122,6 +122,8 @@ final class ViewerPane: SettingsForm, SettingsPane {
                                    "hud", "mode", default: "minimal"))
         note("i cycles it while viewing.")
         section("Folders")
+        row("", checkbox("Show the photos of a folder's subfolders too", "general", "recursive", default: true))
+        note("Its own photos first, then each subfolder's; ⌥↓ and ⌥↑ go to the next and previous folder.")
         row("", checkbox("Open a folder at the photo last shown in it", "view", "resume", default: true))
         note("A file opens as itself; ⌘↑ goes to the first image. File › Open Recent lists what you opened lately.")
         section("Full screen")

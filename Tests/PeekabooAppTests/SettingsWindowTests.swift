@@ -500,6 +500,23 @@ final class SettingsWindowTests: ViewerTestCase {
         XCTAssertTrue(line.hasPrefix("resume = false ") && line.contains("# a folder opens at the photo last shown in it"), line)
     }
 
+    /// Viewer › Folders: `[general] recursive` (#120), on by default; turned off it is written in place in the full file,
+    /// and a file of the generation before (no `[general]`) gets the table.
+    func testTheSubfoldersCheckboxWritesItsSetting() throws {
+        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: ConfigFile.generation - 1)] {
+            let controller = try makeController(toml: text)
+            controller.select(.viewer)
+            let recursive = try checkbox("Show the photos of a folder's subfolders too", in: controller.pane(.viewer).view)
+            XCTAssertEqual(recursive.state, .on)
+            recursive.performClick(nil)
+            XCTAssertTrue(spin(3) { !self.store.config.recursive }, "the click was written and applied")
+            let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix("recursive = ") }
+            XCTAssertEqual(lines.count, 1, fileText())
+            XCTAssertTrue(fileText().contains("[general]\nrecursive = false"), fileText())
+            controller.window?.close()
+        }
+    }
+
     /// The window handles text editing shortcuts itself (the app menu has no Edit › Paste), and ⌘W closes it rather
     /// than the viewer.
     func testCommandWClosesTheSettingsWindow() throws {

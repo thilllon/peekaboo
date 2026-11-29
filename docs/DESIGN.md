@@ -208,8 +208,9 @@ viewers score 21–26 dB and alias 10–25× more.
 ## 5. App & UX
 
 - One chrome-less window (transparent title bar, black background). Opening one file browses its folder in Finder
-  order; a folder browses its images; several URLs (dropped or chosen together, or given on the command line) browse
-  the images of every folder and file among them as one set. Folder listing happens after the first pixel.
+  order; a folder browses its images and its subfolders' (`[general] recursive`); several URLs (dropped or chosen
+  together, or given on the command line) browse the images of every folder and file among them as one set. Folder
+  listing happens after the first pixel.
 - Several folders (`BrowseSet`): each folder's images in Finder order, the folders in the order they came, the image
   files among them at their place. Every file has one place: a folder reached again under any path (the same device
   and inode) is listed once, at its first place; a file inside one of the folders is browsed with that folder, in its
@@ -235,6 +236,46 @@ viewers score 21–26 dB and alias 10–25× more.
   such folders says it in its message), is listed again when the window becomes key and joins once allowed; the HUD and
   the title name the folder of the image on screen (`Trip › IMG_0042.jpg`) when the set spans folders. One file or one
   folder never takes this path: their open is the same code as before.
+- A folder with its subfolders (#120, `FolderTree`, `[general] recursive`, on by default): its own images, then each
+  subfolder's, depth first, Finder order at every level. It is a `BrowseSet` whose items are its folders (`tree`: each
+  item's path under the root and its depth), so picks, the picks-only view, copying the picks, file operations with
+  undo, the image list and the HUD's names (the path under the root, `Ceremony/Card 2 › IMG_0042.jpg`) work as for
+  several folders; `nav.next_folder` / `nav.prev_folder` (`opt+down` / `opt+up`) find the next or previous item that has
+  images with a few binary searches. The bulk listing returns a folder's subfolders with its files at no extra call (one
+  `fstat` for its identity, so a folder reached twice by a hard link or a firmlink is listed once); symbolic links to
+  folders are never followed, hidden folders and packages (one UTType lookup per extension, cached) are left out, and so
+  are the folders the file operations move and copy to (`FolderTree.Skips`: the endings of the slots' and bindings'
+  relative destinations, `./_keep` and `../Selects` next to any photo, absolute ones by their path under the root, and
+  the folders a move made this session), so a move to `./_keep` leaves the set as in one folder. A folder whose
+  subfolders hold no images is one folder, the same code as before: its root is listed by the tree lister in the same
+  `getattrlistbulk` pass (7.81–7.88 ms for 5,000 files against 7.82–7.88 ms for `FolderScanner.browse`, medians of 30
+  alternating calls, release build), and a folder without subfolders never lists more.
+  First pixel first: the root is listed as one folder is (at launch in the open's turn) and its first image decodes as
+  soon as it is listed; a root without images lists depth first until the first folder that has any. A tree left on a
+  photo of a subfolder finds that photo by its path (one `stat`: the size and date remembered) and decodes it before
+  the folders up to it are listed (a resume position is the photo's path under the root; the root's own photos keep
+  their names). The rest is listed on the same thread: a batch is handed over once 5,000 images wait or 50 ms after the
+  last one, each with the set of every folder so far, built there; the main thread swaps the set in (O(1), the old one
+  freed off it) and appends the images (`ImagePipeline.appendFiles`: O(batch), one hash per name into a dictionary sized
+  once per batch, the photo on screen and its decodes kept). The HUD counts the images so far (`12/3400…`), the image
+  list counts its rows anew below the others, and the picks' read, the picks-only view and the watcher wait for the
+  whole set. Another open stops the listing between two folders. A tree stops at 100,000 images (the root's own always
+  list) or 10,000 folders, and says so in a toast.
+  One FSEvents stream watches the tree (a vnode watcher per folder would hold a descriptor each), from the event its
+  listing began at, so nothing that changed meanwhile is missed; the folders it names are found among the items (a
+  folder the set does not hold, by its nearest ancestor that it does) and listed with their subfolders off the main
+  thread, compared there as #148 does; a folder whose subfolders changed regrows the tree there (`FolderTree.regrown`:
+  a new folder is listed whole, one gone takes its images along), and the main thread takes the new set in O(1). The
+  app's own move to `./_keep` comes back as events of the photo's folder and of `_keep`, one rescan of that folder,
+  which finds the set already reflects it.
+  Release build, headless, M4 Pro, 24 MP JPEGs (APFS clones), medians of 15 warm opens in 3 processes: a tree of 5,000
+  images in 20 folders shows its first image 31.3 ms after the open (the flat folder of 5,000: 47.4 ms, its listing
+  takes longer), is listed in 28.3 ms, in one batch of 1.0 ms of main thread; 50,000 images in 525 folders: first image
+  29.8 ms, listed in 141.6 ms, 10 batches of at most 1.48 ms (p90 1.67) of main thread (an append of 5,000 images alone:
+  0.58–0.97 ms, 1.3 and 2.1 ms where the name dictionary doubles, at 25,000 and 49,000 images; `setFiles` of 50,000:
+  4.7 ms). A step (→ and its Core Animation commit) while those 50,000 are listed: 0.27 ms, at most 0.52 ms over 88
+  steps. Left on a photo of the 15th of 20 folders, the tree of 5,000 opens on it after 33.0 ms; on the 39,000th photo,
+  the tree of 50,000 after 28.7 ms (162 ms when the folders up to it were listed first).
 - Keys: one `NSEvent` local monitor; chords match the **physical key** through the ASCII-capable layout, so
   bindings work under the Korean input method. Keymap contexts `normal` / `zoomed`, chord sequences ("g g").
 - Navigation never shows a blank frame or spinner: the title/HUD switches to the target in the same frame; the

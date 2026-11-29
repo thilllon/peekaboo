@@ -53,7 +53,9 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 
 ## Features
 
-- Opens one file and browses its whole folder in Finder order; JPEG, HEIC / HEIF (10-bit and HDR PQ / HLG camera files,
+- Opens one file and browses its whole folder in Finder order, or a folder with every photo of its subfolders (camera
+  cards, parts of the day), its own first: the first photo shows as soon as its folder is listed, and ⌥↓ / ⌥↑ go to
+  the next and previous folder; JPEG, HEIC / HEIF (10-bit and HDR PQ / HLG camera files,
   grids, sequences, depth and Live Photo stills, `.hif`), AVIF, PNG, WebP, TIFF, GIF, JPEG XL, PSD, EXR and camera RAW
   (embedded previews first).
 - Plays animated GIF, APNG, animated WebP and HEIC / AVIF sequences with their frame timing and loop counts: `k` pauses,
@@ -113,14 +115,16 @@ Settings › Updates or under [`[updates]`](docs/CONFIG.md#updates).
 ## Usage
 
 Open an image from Finder (Open With → Peekaboo), drop files or folders on the window or Dock icon, or press ⌘O.
-Opening one image browses its whole folder; several folders browse one after another, as one set. A folder opened again
-starts at the photo you left it on (⌘↑ goes to the first; `[view] resume = false` turns it off); File › Open Recent and
-the Dock menu list what you opened lately.
+Opening one image browses its whole folder; a folder browses its own photos, then each subfolder's, depth first
+(`[general] recursive = false` keeps to the folder itself); several folders browse one after another, as one set. A
+folder opened again starts at the photo you left it on (⌘↑ goes to the first; `[view] resume = false` turns it off);
+File › Open Recent and the Dock menu list what you opened lately.
 
 | Keys | Action |
 |---|---|
 | → ↓ Space · ← ↑ ⌫ | next · previous |
 | Home · End · `[` `]` | first · last · jump 10 |
+| ⌥↓ · ⌥↑ | first photo of the next · previous folder |
 | `z` / double-click · ⌘0 · ⌘1 · ⌘2 | fit ↔ 100 % · fit · 100 % · 200 % |
 | `=` `-` · pinch · ⌘-scroll | zoom around the pointer |
 | `f` / Return · Esc | instant full screen · leave |

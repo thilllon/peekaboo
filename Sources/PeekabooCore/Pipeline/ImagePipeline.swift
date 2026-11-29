@@ -334,6 +334,37 @@ public final class ImagePipeline {
         scheduleReplan()
     }
 
+    /// Add `added` at the end of the browsing set: the folders of a tree as they are listed (#120). O(added): the files
+    /// already there keep their places, slots and decodes, the file on screen stays, and nothing is copied when the set
+    /// has no other owner. The plan follows in a main-queue turn (the new files may be the next ones).
+    public func appendFiles(_ added: [ImageFile]) {
+        guard !added.isEmpty else { return }
+        guard !files.isEmpty else { return setFiles(added, index: 0) }
+        let start = files.count
+        files.append(contentsOf: added)
+        filesRevision &+= 1
+        // Their stamps are this listing's: a decode or a `stat` from before it is older.
+        var slot = Slot()
+        slot.stampedAt = Trace.now()
+        slots.append(contentsOf: repeatElement(slot, count: added.count))
+        // A lookup that files left in place (`removeFile`) counts positions, not places: built again. A filtered set is
+        // never appended to, and a tree is appended to before any filter can be on.
+        guard removedPositions.isEmpty else {
+            rebuildPosition()
+            return scheduleReplan()
+        }
+        // Sized once for the batch (a dictionary that grows hashes every name again at each doubling), one hash per
+        // name. As `rebuildPosition`: the first file of a name keeps it, later ones are found by URL.
+        positionByName.reserveCapacity(files.count)
+        for (offset, file) in added.enumerated() {
+            let i = start + offset
+            guard let first = positionByName.updateValue(i, forKey: file.name) else { continue }
+            positionByName[file.name] = first
+            if let earlier = positionByURL.updateValue(i, forKey: file.url) { positionByURL[file.url] = earlier }
+        }
+        scheduleReplan()
+    }
+
     /// The user moved to `index`. `isRepeat` is true for key auto-repeat (skimming); `heading` is the way Home, End or
     /// a jump moves (`NavModel.navigate`).
     public func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil) {

@@ -28,6 +28,9 @@ public struct Rescan: Sendable {
     /// in item order. Empty for one folder.
     public let replaced: [Int]
     public let readable: [Int]
+    /// A tree whose folders changed (#120, `init(tree:)`): its set now, which the viewer takes with the outcome (the
+    /// items it lists by have moved). Nil otherwise.
+    public let set: BrowseSet?
     /// The comparison ran on the main thread, which it must not (#148): the viewer counts it, and tests check.
     public let comparedOnMainThread: Bool
 
@@ -40,6 +43,7 @@ public struct Rescan: Sendable {
         comparedOnMainThread = Thread.isMainThread
         replaced = []
         readable = []
+        set = nil
         func compared(_ files: [ImageFile]) -> Outcome {
             guard always || !Self.sameVersions(files, browsing) else { return .unchanged }
             return .changed(files: files, shown: Self.place(of: shown, in: files))
@@ -86,6 +90,7 @@ public struct Rescan: Sendable {
         self.replaced = replaced
         self.readable = readable
         self.listsUnlisted = listsUnlisted
+        self.set = nil
         let changed = !replaced.isEmpty || readable.contains(where: set.refused.contains)
         outcome = changed ? .changed(files: files, shown: Self.place(of: shown, in: files)) : .unchanged
         // Taking it out is a new set even when nothing else changed, as for one folder.
@@ -102,7 +107,7 @@ public struct Rescan: Sendable {
     public var holdsFiles: Bool {
         if case .changed = outcome { return true }
         if case .changed? = withoutUnlisted { return true }
-        return false
+        return set != nil
     }
 
     /// `a` and `b` list the same files (paths) in the same versions (size and modification time), in the same order:

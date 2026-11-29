@@ -151,6 +151,9 @@ public struct Keymap: Sendable, Equatable {
                 n(.last, "end", "cmd+down"),
                 n(.jump(-10), "["),
                 n(.jump(10), "]"),
+                // The next and previous folder of the set (#120): generation 6, so a full file of 1 to 5 gets them once.
+                n(.nextFolder, "opt+down").since(6),
+                n(.previousFolder, "opt+up").since(6),
             ]),
             DefaultGroup(title: "Zoom", bindings: [
                 n(.zoomToggle, "z"),

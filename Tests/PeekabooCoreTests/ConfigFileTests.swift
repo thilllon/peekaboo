@@ -17,6 +17,14 @@ final class ConfigFileTests: XCTestCase {
 
     private func seq(_ spec: String) -> [KeyChord] { KeyChord.sequence(spec: spec)! }
 
+    /// The lines an upgrade appended to `[keys]` of a full file: those after its last default line
+    /// (`"app.open" = "cmd+o"`), in the order of the default groups, up to the examples.
+    private func appendedKeys(_ upgraded: String) -> [String] {
+        guard let open = upgraded.range(of: "\"app.open\" = \"cmd+o\"\n") else { return [] }
+        return Array(upgraded[open.upperBound...].split(separator: "\n", omittingEmptySubsequences: false)
+            .prefix { !$0.isEmpty && !$0.hasPrefix("#") }.map(String.init))
+    }
+
     /// Every binding of a keymap, one sorted line each (`zoomed shift+left = pan.edge:left`), for readable diffs.
     private func lines(_ keymap: Keymap) -> [String] {
         [KeyContext.normal, .zoomed].flatMap { context in
@@ -420,7 +428,7 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertEqual(reading.added.filter { $0.generation == 2 }.map(\.keys), [["t"]])
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: 1, to: ConfigFile.generation))
-            XCTAssertTrue(upgraded.contains("\"app.open\" = \"cmd+o\"\n\"view.image_list\" = \"t\"\n"), upgraded)
+            XCTAssertTrue(appendedKeys(upgraded).contains("\"view.image_list\" = \"t\""), upgraded)
             XCTAssertTrue(upgraded.contains(ConfigFile.commented("generation = \(ConfigFile.generation)", "the default keys and settings of later versions this file has")))
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(reading.config.keymap, Keymap.written(vim: vim, autoAdvance: false))
@@ -517,7 +525,7 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertEqual(reading.config.cullMinRating, 3)
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
-            XCTAssertTrue(upgraded.contains("\"app.open\" = \"cmd+o\"\n\"meta.auto_advance\" = \"a\"\n"), upgraded)
+            XCTAssertTrue(appendedKeys(upgraded).contains("\"meta.auto_advance\" = \"a\""), upgraded)
             XCTAssertTrue(upgraded.contains(table), upgraded)
             XCTAssertGreaterThan(upgraded.range(of: table)!.lowerBound, upgraded.range(of: "\n[keys.zoomed]")!.lowerBound,
                                  "a table the file lacks goes at its end")
@@ -549,7 +557,7 @@ final class ConfigFileTests: XCTestCase {
     func testAFileOfTheGenerationBeforeGetsTheFilterKey() throws {
         let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.filter("same")] })
         let generation = binding.generation
-        XCTAssertEqual(ConfigFile.generation, generation, "the newest generation")
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
         let line = "\"view.filter:same\" = \"shift+v\"\n"
         XCTAssertTrue(ConfigFile.defaultText.contains("\"file.copy_picks:ask\" = \"shift+c\"\n" + line), "in its group")
         let before = ConfigFile.text(.current, generation: generation - 1)
@@ -564,7 +572,7 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["shift+v"]])
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
-            XCTAssertTrue(upgraded.contains("\"app.open\" = \"cmd+o\"\n" + line), upgraded)
+            XCTAssertTrue(appendedKeys(upgraded).contains(String(line.dropLast())), upgraded)
             XCTAssertEqual(upgraded.components(separatedBy: "\"shift+v\"").count, 2)
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
@@ -589,6 +597,56 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(try AppConfig.read(toml: overrides).config.keymap.resolve(seq("shift+v"), context: .normal),
                        .actions([.picksOnly]))
         XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
+    }
+
+    /// The generation of `[general] recursive` and the folder keys (#120): 6, after the filter's `shift+v`, or the number
+    /// it got when another change took it first (the test reads it from the setting). A full file of the generation
+    /// before, as the version before wrote it, browses subfolders and has `opt+down` / `opt+up` at once, and gets them
+    /// once: `[general]` as a new table at the end of the file, the keys at the end of `[keys]`; nothing changes in
+    /// effect. A value the file sets already is kept, and so is a line of its own on one of the keys.
+    func testAFileOfTheGenerationBeforeGetsRecursiveAndTheFolderKeys() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["general", "recursive"] })
+        let generation = setting.generation
+        XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.nextFolder] || $0.actions == [.previousFolder] }
+            .map(\.generation), [generation, generation])
+        XCTAssertEqual(ConfigFile.generation, generation, "the newest generation")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("[general]"))
+        XCTAssertFalse(before.contains("nav.next_folder"))
+        let line = ConfigFile.commented("recursive = true", setting.comment)
+        XCTAssertTrue(ConfigFile.defaultText.contains("\n[general]\n" + line + "\n"), "the first table of the full file")
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertTrue(reading.config.recursive, "the default, before the file has it")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("opt+down"), context: .normal), .actions([.nextFolder]))
+            XCTAssertEqual(reading.config.keymap.resolve(seq("opt+up"), context: .zoomed), .actions([.previousFolder]))
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["opt+down"], ["opt+up"]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertEqual(Array(appendedKeys(upgraded).prefix(2)),
+                           ["\"nav.next_folder\" = \"opt+down\"", "\"nav.prev_folder\" = \"opt+up\""], upgraded)
+            let table = "\n[general]\n" + line + "\n"
+            XCTAssertTrue(upgraded.contains(table), upgraded)
+            XCTAssertGreaterThan(upgraded.range(of: table)!.lowerBound, upgraded.range(of: "\n[keys.zoomed]")!.lowerBound,
+                                 "a table the file lacks goes at its end")
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // The file's own opt+down, and `recursive = false` it sets already (by hand, a warning then): kept.
+        var editor = ConfigEditor(text: before)
+        try editor.set("recursive", in: "general", to: .bool(false))
+        let mine = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"opt+down\" = \"file.trash\"\n\n[keys.zoomed]")
+        let reading = try AppConfig.read(toml: mine)
+        XCTAssertFalse(reading.config.recursive)
+        XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["opt+up"]])
+        XCTAssertEqual(reading.config.keymap.resolve(seq("opt+down"), context: .normal), .actions([.trash]))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
+        XCTAssertFalse(kept.contains("nav.next_folder"))
+        XCTAssertTrue(kept.contains("\"nav.prev_folder\" = \"opt+up\""))
+        XCTAssertFalse(try AppConfig.read(toml: kept).config.recursive)
+        XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
     }
 
     // MARK: Upgrading the files of earlier versions

@@ -24,6 +24,9 @@ struct FileActionResult: Equatable {
     /// The toast reports work running in the background: `.start` begins a run of progress toasts, and each `.update`
     /// shows only while the one before it is still on screen, so it never covers what the user did meanwhile.
     var progress: ProgressToast?
+    /// The folder a move or a copy made for its file (it was not there): a folder opened with its subfolders leaves it
+    /// out (#120), so that the file moved there leaves the set.
+    var madeFolder: URL?
 
     enum ProgressToast { case start, update }
 }
@@ -342,12 +345,15 @@ final class FileActions {
                 }
             }
             return FileActionResult(outcome: copy ? .unchanged : .removed(file),
-                                    toast: copy ? "Copied to \(folder.lastPathComponent) · ⌘Z" : "Moving to \(folder.lastPathComponent)…")
+                                    toast: copy ? "Copied to \(folder.lastPathComponent) · ⌘Z" : "Moving to \(folder.lastPathComponent)…",
+                                    madeFolder: existed ? nil : folder)
         }
         do {
             let change = try operations.move(file.url, toFolder: folder)
             lastDestination = folder
-            return moved(change, viewerDroppedIt: false)
+            var result = moved(change, viewerDroppedIt: false)
+            if !existed { result.madeFolder = folder }
+            return result
         } catch {
             return FileActionResult(toast: "\(error)")
         }

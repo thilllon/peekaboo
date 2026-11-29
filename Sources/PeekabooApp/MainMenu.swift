@@ -117,7 +117,8 @@ enum MainMenu {
             return nil
         }).sorted()
         main.addItem(submenu("Go", [
-            item(.next), item(.previous), item(.first), item(.last),
+            item(.next), item(.previous), item(.first), item(.last), .separator(),
+            item(.nextFolder), item(.previousFolder),
         ] + (jumps.isEmpty ? [] : [.separator()] + jumps.map { item(.jump($0)) })))
 
         let windowMenu = NSMenu(title: "Window")
