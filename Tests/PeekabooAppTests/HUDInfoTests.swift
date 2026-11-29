@@ -43,6 +43,18 @@ final class HUDInfoTests: ViewerTestCase {
         log.boxes.last == renderer(viewer).overlay.map { ObjectIdentifier($0.text) }
     }
 
+    /// Until the viewer changes the line on its own no more: the folder's tags are read (the counters) and so are the
+    /// photos' own (their stars), and the line shown is the content's. A slow runner reads them late, and their line
+    /// would replace one a test sets.
+    private func waitForTheTags(_ viewer: ViewerWindowController, line: UInt = #line) {
+        let read = spin(10) {
+            (self.property(viewer, "picksListing") as [ImageFile]?)?.isEmpty == false
+                && (self.property(viewer, "tagReadSerials") as [URL: Int]?)?.isEmpty == true
+        }
+        XCTAssertTrue(read, "the tags were not read", line: line)
+        settle(viewer, line: line)
+    }
+
     /// Until the boxes being drawn have landed: the line shown is the content's.
     @discardableResult
     private func settle(_ viewer: ViewerWindowController, line: UInt = #line) -> Bool {
@@ -212,7 +224,7 @@ final class HUDInfoTests: ViewerTestCase {
         let viewer = try makeViewer()
         let urls = writeSequence(3, width: 1600, height: 1067)
         openAndWait(viewer, [urls[0]])
-        settle(viewer)
+        waitForTheTags(viewer)
         let r = renderer(viewer), h = hud(viewer)
         XCTAssertTrue(spin(2) { !r.isWaitingForLevel }, "the photo did not settle")
         let log = frameLog(viewer)
@@ -260,7 +272,7 @@ final class HUDInfoTests: ViewerTestCase {
         let viewer = try makeViewer()
         let urls = writeSequence(3, width: 1600, height: 1067)
         openAndWait(viewer, [urls[0]])
-        settle(viewer)
+        waitForTheTags(viewer)
         let window = try XCTUnwrap(viewer.window)
         // The viewer's frame is saved under its autosave name: these sizes must not become the next tests' windows'.
         window.setFrameAutosaveName("")
@@ -282,7 +294,7 @@ final class HUDInfoTests: ViewerTestCase {
         let viewer = try makeViewer()
         let urls = writeSequence(10, width: 1600, height: 1067)
         openAndWait(viewer, [urls[2]])
-        settle(viewer)
+        waitForTheTags(viewer)
         waitForTheNeighboursLines(viewer)
         let window = try XCTUnwrap(viewer.window)
         window.setFrameAutosaveName("")
@@ -343,7 +355,7 @@ final class HUDInfoTests: ViewerTestCase {
         let viewer = try makeViewer()
         let urls = writeSequence(12, width: 1600, height: 1067)
         openAndWait(viewer, [urls[2]])
-        settle(viewer)
+        waitForTheTags(viewer)
         waitForTheNeighboursLines(viewer)
         let root = try XCTUnwrap(viewer.window?.contentView as? ViewerRootView)
         let view = root.viewerView
@@ -373,6 +385,7 @@ final class HUDInfoTests: ViewerTestCase {
         let viewer = try makeViewer()
         let urls = writeSequence(24, width: 1600, height: 1067)
         openAndWait(viewer, [urls[0]])
+        waitForTheTags(viewer)
         // Every photo decoded: a pass at about 8 Hz, then back to the first.
         for _ in 0..<14 {
             viewer.perform(.next)
@@ -442,7 +455,7 @@ final class HUDInfoTests: ViewerTestCase {
         let viewer = try makeViewer()
         let urls = writeSequence(3, width: 1600, height: 1067)
         openAndWait(viewer, [urls[0]])
-        settle(viewer)
+        waitForTheTags(viewer)
         let log = frameLog(viewer)
         let root = try XCTUnwrap(viewer.window?.contentView as? ViewerRootView)
         let view = root.viewerView
@@ -489,12 +502,13 @@ final class HUDInfoTests: ViewerTestCase {
         if player()?.isPlaying != true { viewer.perform(.playPause) }
         guard let playing = player(), playing.isPlaying, renderer(viewer).isAnimating else { throw XCTSkip("not playing") }
         XCTAssertTrue(spin(2) { playing.deadline != nil }, "the animation's timing was not read")
-        settle(viewer)
+        waitForTheTags(viewer)
         let log = frameLog(viewer)
         let h = hud(viewer)
         let line = content(viewer).line + "  ·  changed"
         h.setContent(HUDContent(line: line))
         XCTAssertTrue(spin(1) { log.last == line }, "the line waited for the animation's next frame")
+        XCTAssertEqual(content(viewer).line, line, "the viewer changed the line meanwhile")
         XCTAssertTrue(playing.isPlaying)
     }
 
