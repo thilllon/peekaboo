@@ -358,7 +358,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         hud.onOverlay = { [weak self] boxes in self?.renderer.overlay = boxes }
         hud.onNeedsFrame = { [weak self] in
             guard let self, !self.renderer.isInteracting, !self.renderer.isAnimating else { return }
-            self.setNeedsRender()
+            self.setNeedsOverlayFrame()
         }
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
@@ -1096,7 +1096,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard file == pipeline.currentFile else {
             prepareIfNeighbour(image, for: file)
             // Its first pixels: the line drawn ahead for it (without a zoom) is not the one a step will show.
-            if neighbourInfo[file.url] == false { neighbourInfoChanged(file) }
+            if neighbourInfo[file.url]?.hadPixels == false { neighbourInfoChanged(file) }
             return
         }
         if hadFailed { hud.setMessage(nil) }
@@ -1271,13 +1271,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setShown(file, image)
         setLoading(false)
         if failureReason(for: file) == nil { hud.setMessage(nil) }
-        // The info overlay is part of the frame: its line first (one prepared ahead is only swapped in).
-        updateInfo()
+        // The info overlay is part of the frame: a neighbour's line drawn ahead is swapped in now (a lookup); the line
+        // is built after the frame, and corrected if it differs (a line not drawn ahead could not be in this frame).
+        let swapped = wasNewFile && swapInPreparedInfo(for: file)
         let t1 = Trace.now()
         renderFrame()
         let t2 = Trace.now()
-        requestFullResolutionIfNeeded()
+        updateInfo()
         let t3 = Trace.now()
+        requestFullResolutionIfNeeded()
         prepareNeighbours()
         let t4 = Trace.now()
         startAnimationIfNeeded(file)
@@ -1288,16 +1290,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let t7 = Trace.now()
         if resumeToast != nil { resumeToastShown(file) }
         if Trace.enabled {
-            // `hud` is everything after the frame (scripts read it); the parentheses split it. The info overlay's update
-            // (the line's content and its box) comes before the frame now, in `setImage`.
+            // `hud` is everything after the frame (scripts read it); the parentheses split it.
             func ms(_ a: UInt64, _ b: UInt64) -> Double { Double(b &- a) / 1e6 }
             let end = Trace.now()
             let split = lastHUDSplit
-            Trace.log(String(format: "show main thread: setImage %.3f  render %.3f  hud %.3f ms (before the frame: "
-                             + "info content %.3f  info box %.3f; after it: fullres %.3f  prepare %.3f  animation %.3f  "
+            Trace.log(String(format: "show main thread: setImage %.3f  render %.3f  hud %.3f ms (line drawn ahead: %@; "
+                             + "after the frame: info %.3f [content %.3f  box %.3f]  fullres+prepare %.3f  animation %.3f  "
                              + "title %.3f  list %.3f  neighbour lines %.3f  rest %.3f)",
-                             ms(t0, t1), ms(t1, t2), ms(t2, end), split.content, split.info, ms(t2, t3), ms(t3, t4),
-                             ms(t4, t5), split.title, split.list, ms(t6, t7), ms(t7, end)))
+                             ms(t0, t1), ms(t1, t2), ms(t2, end), swapped ? "swapped in" : "no", ms(t2, t3), split.content,
+                             split.info, ms(t3, t4), ms(t4, t5), split.title, split.list, ms(t6, t7), ms(t7, end)))
             Trace.log("shown \(file.name) tier=\(image.tier) \(image.pixels.width)x\(image.pixels.height) decode=\(String(format: "%.1f", Double(image.decodeNanos) / 1e6)) ms\(wasNewFile ? String(format: " +%.2f ms after nav", Trace.ms(since: navigationStart)) : "")")
         }
     }
@@ -1540,7 +1541,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// The state the neighbours' lines were drawn ahead for, and the neighbours drawn (by file: whether it had pixels).
     private var neighbourInfoState = HUDState()
-    private var neighbourInfo: [URL: Bool] = [:]
+    /// The neighbours' lines drawn ahead, by file: whether it had pixels then, and the line.
+    private var neighbourInfo: [URL: (hadPixels: Bool, content: HUDContent)] = [:]
 
     /// Draw ahead, off the main thread, the info lines of the neighbours the renderer prepares (±1, +2), as each will
     /// be once a step shows it, so that the step only swaps its line in (#147). A step builds the line of the new
@@ -1566,15 +1568,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The line of neighbour `file` (photo `j`) to draw, nil when the one drawn is still its line.
     private func neighbourContent(_ file: ImageFile, at j: Int) -> HUDContent? {
         let best = pipeline.best(for: file)
-        guard neighbourInfo[file.url] != (best != nil) else { return nil }
-        // Only the last few matter (a long browse would keep every file it passed): forgetting them costs a line built
-        // again, whose box the HUD still has.
-        if neighbourInfo.count >= 32 { neighbourInfo.removeAll(keepingCapacity: true) }
-        neighbourInfo[file.url] = best != nil
+        guard neighbourInfo[file.url]?.hadPixels != (best != nil) else { return nil }
         if tags[file.url] == nil { loadTags(for: file) }
         // A step there shows its best tier at the scale it opens with, heading that way.
         let zoom = best.map(renderer.openingScale(of:)) ?? 1
-        return hudContent(for: file, at: j, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - pipeline.index).content
+        let content = hudContent(for: file, at: j, onScreen: best, tier: best?.tier, zoom: zoom,
+                                 direction: j - pipeline.index).content
+        // Only the last few matter (a long browse would keep every file it passed): forgetting them costs a line built
+        // again, whose box the HUD still has.
+        if neighbourInfo.count >= 32 { neighbourInfo.removeAll(keepingCapacity: true) }
+        neighbourInfo[file.url] = (best != nil, content)
+        return content
     }
 
     /// A neighbour's pixels or tags changed after its line was drawn ahead: draw it again now.
@@ -1586,6 +1590,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard files.indices.contains(j), files[j] == file else { continue }
             if let content = neighbourContent(file, at: j) { hud.prepare([content]) }
         }
+    }
+
+    /// A step shows `file`: its line drawn ahead goes into this frame (a lookup, no line built before the frame), if it
+    /// was drawn with pixels and nothing every line shows changed since. True if it did.
+    private func swapInPreparedInfo(for file: ImageFile) -> Bool {
+        guard let prepared = neighbourInfo[file.url], prepared.hadPixels, hudState == neighbourInfoState else { return false }
+        hud.setContent(prepared.content, frameFollows: true)
+        return true
     }
 
     /// The title is hidden (Window menu and Mission Control only) and costs ~0.5 ms to set, so it
@@ -2010,9 +2022,30 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
+    /// Frames rendered: a frame for the overlay alone is not drawn when another came meanwhile.
+    private var framesRendered = 0
+    private var overlayFrameScheduled = false
+    /// About a display refresh.
+    private static let overlayFrameDelay = 0.008
+
+    /// The HUD's overlay changed outside a frame (a line drawn off the main thread landed): the next frame shows it, so
+    /// one is drawn for it only if none comes within a display refresh. The image of an open or of a navigation to a
+    /// photo still decoding usually comes first: a frame drawn before it would take its drawable.
+    private func setNeedsOverlayFrame() {
+        guard !overlayFrameScheduled else { return }
+        overlayFrameScheduled = true
+        let rendered = framesRendered
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.overlayFrameDelay) { [weak self] in
+            guard let self else { return }
+            self.overlayFrameScheduled = false
+            if self.framesRendered == rendered { self.renderFrame() }
+        }
+    }
+
     /// Encode and present one frame now (every frame of the window goes through here).
     private func renderFrame() {
         renderScheduled = false
+        framesRendered &+= 1
         guard tracksFrames else {
             renderer.render()
             return

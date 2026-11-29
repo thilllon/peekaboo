@@ -207,12 +207,19 @@ final class HUD {
 
     // MARK: Info
 
-    func setContent(_ new: HUDContent) {
+    /// Show `new`. `frameFollows`: the caller renders a frame right after (a navigation), so a box drawn already asks
+    /// for none.
+    func setContent(_ new: HUDContent, frameFollows: Bool = false) {
         guard new != content else { return }
         content = new
+        self.frameFollows = frameFollows
+        defer { self.frameFollows = false }
         Trace.log("hud: \(new.line)\(new.badge.map { " | badge \($0)" } ?? "")\(new.details.isEmpty ? "" : " | " + new.details.map { "\($0.label)=\($0.value)" }.joined(separator: "; "))")
         refreshInfo()
     }
+
+    /// Within `setContent(_:frameFollows:)`: the caller's frame shows the boxes.
+    private var frameFollows = false
 
     /// `relayout`: the size or scale changed, so the badge is measured again even if it did not change.
     private func refreshInfo(relayout: Bool = false) {
@@ -320,7 +327,7 @@ final class HUD {
             }
         }
         onOverlay?(boxes)
-        onNeedsFrame?()
+        if !frameFollows { onNeedsFrame?() }
     }
 
     /// Boxes are being drawn off the main thread (tests).
