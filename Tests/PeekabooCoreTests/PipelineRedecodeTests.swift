@@ -11,6 +11,11 @@ final class PipelineRedecodeTests: PipelineTestCase {
         pipeline.setFiles(files, index: 0)
         XCTAssertTrue(spin { self.has(pipeline, files[0], .screen) && self.has(pipeline, files[1], .screen) })
         spin(for: 0.1)
+        // What the change leaves alone: the previews cached now. A neighbour's preview decodes beside its screen tier,
+        // on another lane; one that lands after it (a busy runner) is dropped as of no use (`keep`), so that file has
+        // none, and once the change has dropped its screen tier it gets one decoded like any file without (#150).
+        let previews = files.filter { has(pipeline, $0, .preview) }
+        XCTAssertTrue(previews.contains(files[0]), "the image on screen keeps its preview")
         let screenCalls = decoder.calls(.screen).filter { $0.url == files[0].url }.count
         let decoded = expectation(description: "decoded again")
         decoded.assertForOverFulfill = false
@@ -19,14 +24,17 @@ final class PipelineRedecodeTests: PipelineTestCase {
 
         pipeline.redecode { _, tier in tier != .preview }
         XCTAssertFalse(has(pipeline, files[0], .screen), "the stale tier is dropped at once")
-        XCTAssertTrue(has(pipeline, files[0], .preview), "previews are not affected")
+        XCTAssertEqual(files.filter { has(pipeline, $0, .preview) }, previews, "previews are not affected")
         wait(for: [decoded], timeout: 3)
         XCTAssertEqual(decoder.calls(.screen).filter { $0.url == files[0].url }.count, screenCalls + 1)
         XCTAssertTrue(decoder.calls(.screen).contains { $0.url == files[0].url && $0.start >= changed })
         XCTAssertTrue(spin { self.has(pipeline, files[1], .screen) }, "neighbours are decoded again too")
-        // Previews still decoding when the setting changed (a slow runner) may land later, but none is decoded twice.
-        let previews = decoder.calls(.preview).map(\.url)
-        XCTAssertEqual(previews.count, Set(previews).count, "no preview was decoded again")
+        // None of those previews is decoded again, and none at all twice. (One still decoding when the setting changed,
+        // on a slow runner, lands later: no preview is stale.)
+        let since = decoder.calls(.preview).filter { $0.start >= changed }.map(\.url)
+        XCTAssertEqual(since.filter { url in previews.contains { $0.url == url } }.map(\.lastPathComponent), [],
+                       "a cached preview was decoded again")
+        XCTAssertEqual(since.count, Set(since).count, "a preview was decoded twice")
     }
 
     func testADecodeRunningAcrossTheChangeIsDropped() {
