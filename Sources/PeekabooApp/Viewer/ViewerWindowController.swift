@@ -97,8 +97,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var pausedWhileHidden = false
     /// Starts the animation on screen once a skim past it is over.
     private var startAnimationWork: DispatchWorkItem?
-    /// When the full HUD last showed a playing frame: it follows playback at most 10 times a second.
-    private var frameHUDUpdated: UInt64 = 0
+    /// The frame of the playing animation whose details full mode shows next (drawn ahead; nil: the next one shown). It
+    /// follows playback at most 10 times a second.
+    private var frameHUDRefresh: Int?
 
     /// Open requests from the window (drag & drop) and the `app.open` action.
     var onOpenURLs: (([URL]) -> Void)?
@@ -1451,8 +1452,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// The HUD of `file`, photo `index` of the browsing set, with `onScreen` of tier `tier` shown at `zoom` (nil: no
     /// pixels of it): the photo on screen's, or a neighbour's as it will be once a step shows it. With the title's parts.
+    /// `frame`: the frame of the animation on screen its details name (nil: the player's).
     private func hudContent(for file: ImageFile, at index: Int, onScreen: DecodedImage?, tier: Tier?, zoom: Double,
-                            direction: Int) -> (content: HUDContent, name: String, position: String) {
+                            direction: Int, frame: Int? = nil) -> (content: HUDContent, name: String, position: String) {
         let position: String
         var counter: String?
         /// What is left of the filtered set while the photo on screen is not in it (the picks-only view: `counter`).
@@ -1521,7 +1523,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let summary = tagSummaries[file.url], !summary.isEmpty { parts.append(summary) }
         if failureReason(for: file) != nil { parts.append("cannot open") }
         var content = HUDContent(line: parts.joined(separator: "  ·  "))
-        if hud.mode == .full { content.details = detailRows(file, info, onScreen, tier: tier) }
+        if hud.mode == .full { content.details = detailRows(file, info, onScreen, tier: tier, frame: frame) }
         // Where marking goes on to while auto-advance is on (#101, #102).
         content.badge = autoAdvanceBadge(direction: direction)
         return (content, name, position)
@@ -1707,8 +1709,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         window.title = title
     }
 
-    /// Full mode's rows of `file`, with `image` of tier `tier` shown (the photo on screen, or a neighbour once shown).
-    private func detailRows(_ file: ImageFile, _ info: ImageInfo?, _ image: DecodedImage?, tier: Tier?) -> [HUDContent.Row] {
+    /// Full mode's rows of `file`, with `image` of tier `tier` shown (the photo on screen, or a neighbour once shown), and
+    /// of an animation on screen frame `frame` (nil: the player's).
+    private func detailRows(_ file: ImageFile, _ info: ImageInfo?, _ image: DecodedImage?, tier: Tier?,
+                            frame: Int? = nil) -> [HUDContent.Row] {
         var rows: [HUDContent.Row] = []
         let exif = info?.exif ?? [:]
         func add(_ label: String, _ value: String?) {
@@ -1726,7 +1730,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let info, info.frameCount > 1 { format = (format ?? "") + " · \(info.frameCount) frames" }
         add("Format", format)
         if let player, player.url == file.url {
-            add("Frame", "\(player.index + 1)/\(player.frameCount)"
+            add("Frame", "\((frame ?? player.index) + 1)/\(player.frameCount)"
                 + (player.isPlaying ? "" : player.isFinished ? " · ended" : " · paused"))
         }
         if let info {
@@ -2642,6 +2646,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard let self, let player, player === self.player else { return }
             if player.isPlaying {
                 self.animationClock.schedule(player.deadline)   // the first frame also brings the timing
+                // With the timing known, full mode's details of the frame it shows next are drawn ahead.
+                if self.frameHUDRefresh == nil, self.hud.mode == .full { self.frameHUDRefresh = self.prepareFrameHUD() }
             } else if i == player.index, self.shownFrame != i, let frame = player.frame(i) {
                 self.showFrame(frame, index: i, playing: false)   // the frame a step asked for
             }
@@ -2669,6 +2675,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             shownApproximate = false
         }
         shownFrame = nil
+        frameHUDRefresh = nil
         pausedWhileHidden = false
         animationClock.schedule(nil)
         renderer.isAnimating = false
@@ -2685,6 +2692,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             setNeedsRender()
         }
         updateHUD()
+        // Playing on: full mode's details of the frame it refreshes next are drawn ahead (nil: the next frame refreshes).
+        frameHUDRefresh = hud.mode == .full ? prepareFrameHUD() : nil
     }
 
     private func animationTick(target: CFTimeInterval, period: CFTimeInterval) {
@@ -2705,14 +2714,35 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         shownTier = .full
         shownApproximate = false
         shownFrame = index
-        // Full mode shows the frame's number: at most 10 times a second while playing, in the frame (once drawn).
-        let refreshesHUD = hud.mode == .full && (!playing || Trace.ms(since: frameHUDUpdated) >= 100)
-        if refreshesHUD {
-            frameHUDUpdated = Trace.now()
-            updateInfo()
-        }
+        // Full mode shows the frame's number in the frame: while playing, at frames about 100 ms apart, whose details are
+        // drawn ahead (a box drawn after its frame would show with the next one).
+        let refreshesHUD = hud.mode == .full && (!playing || frameHUDRefresh.map { $0 == index } ?? true)
+        if refreshesHUD { updateInfo() }
         renderFrame()
-        if refreshesHUD { afterHUD() }
+        guard refreshesHUD else { return }
+        afterHUD()
+        frameHUDRefresh = playing ? prepareFrameHUD() : nil
+    }
+
+    /// Draw ahead the details of the frame of the playing animation that full mode shows next: the first one due 100 ms
+    /// or more from now. Returns its index (nil: its timing is not known yet).
+    private func prepareFrameHUD() -> Int? {
+        guard let player, player.isPlaying, let timing = player.timing, var due = player.deadline,
+              timing.delays.count == player.frameCount, player.frameCount > 1, hud.drawsInfo,
+              let file = pipeline.currentFile, player.url == file.url else { return nil }
+        let now = CACurrentMediaTime()
+        var k = (player.index + 1) % player.frameCount, passed = 0
+        while due - now < 0.1, passed < 64 {
+            due += timing.delays[k]
+            k = (k + 1) % player.frameCount
+            passed += 1
+        }
+        // As that frame will show: one of the player's frames (exact, the full tier), not the pipeline's still of frame 0.
+        guard let shows = player.frame(k) ?? (shownFrame != nil ? renderer.image : nil) else { return nil }
+        let built = hudContent(for: file, at: pipeline.index, onScreen: shows, tier: .full, zoom: renderer.effectiveScale,
+                               direction: pipeline.navigation.direction, frame: k)
+        hud.prepare([built.content], pin: false)
+        return k
     }
 
     /// The player of the image on screen, started now if it is an animation that has not started yet.
