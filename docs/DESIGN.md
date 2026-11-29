@@ -168,6 +168,11 @@ time-to-sharp equal to no-prefetch.
   before the decode is what is compared.
 - **Folder**: `getattrlistbulk` (10k entries with metadata in 8 ms) and a precomputed natural-sort key (7 ms for
   10k names; `localizedStandardCompare` 30 ms). Watch the directory with a `DispatchSource` (0.2–0.6 ms latency).
+  A change lists it again on a utility thread, which also compares the listing with the browsing set as it was when
+  the listing began (`Rescan`, 0.6 ms for 10k files; a set of several compares the folders it listed): the main thread
+  takes nothing when the set already reflects it, as for the app's own moves, trashes and undos, whose folder events
+  cost it ~1 µs (comparing there cost 7 ms for 5k files, 13 ms for 10k), else the new set (1.4 ms for 10k: the
+  pipeline's `setFiles`, the HUD). A file action during the listing makes it stale: it lists again.
 - `F_RDADVISE` read-ahead when a file enters a prefetch window.
 
 ## 4. Renderer — PPR (Peekaboo Progressive Resampler)

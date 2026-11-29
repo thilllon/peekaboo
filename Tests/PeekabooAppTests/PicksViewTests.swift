@@ -345,6 +345,30 @@ final class PicksViewTests: ViewerTestCase {
         XCTAssertFalse(viewer.isPicksOnly)
     }
 
+    /// The folder event of a pick moved away in the picks-only view finds the set as it is (#148): its listing is compared
+    /// off the main thread with every photo of the folder, the view's stamps merged in there, and nothing is set again.
+    func testTheFolderEventOfAMoveInTheViewSetsNothingAgain() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(8)
+        try pick([urls[1], urls[3], urls[5]])
+        openAndWait(viewer, [urls[1]])
+        waitForPicks(viewer, 3)
+        viewer.perform(.picksOnly)
+        let before = viewer.rescanStats
+        viewer.perform(.move("./_keep"))
+        XCTAssertEqual(names(viewer), ["img03.jpg", "img05.jpg"])
+        let revision = viewer.pipeline.filesRevision
+        // The rescan runs on a utility queue: slow to get a core on a loaded CI machine.
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > before.compared }, "no rescan")
+        spin(0.3)
+        XCTAssertEqual(viewer.rescanStats.changed, before.changed, "the move's own folder event replaced the set")
+        XCTAssertEqual(viewer.pipeline.filesRevision, revision)
+        XCTAssertEqual(viewer.rescanStats.comparedOnMainThread, 0, "compared on the main thread")
+        XCTAssertTrue(viewer.isPicksOnly)
+        XCTAssertEqual(names(viewer), ["img03.jpg", "img05.jpg"])
+        hudStarts(viewer, ["img03.jpg", "Picks 1/2"])
+    }
+
     /// Another app deletes the last pick, which is on screen: the view ends there, on the photo after it.
     func testARescanThatTakesTheLastPickEndsTheViewInPlace() throws {
         let viewer = try makeViewer()

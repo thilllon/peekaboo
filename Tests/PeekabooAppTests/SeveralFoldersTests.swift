@@ -253,9 +253,17 @@ final class SeveralFoldersTests: ViewerTestCase {
         XCTAssertEqual(places(viewer), ["Trip/t00.jpg", "Trip/t01.jpg", "Trip/t02.jpg", "Home/h00.jpg", "Home/h01.jpg", "Home/h02.jpg"])
         XCTAssertEqual(viewer.pipeline.currentFile?.url, home[1])
         hudStarts(viewer, ["Home › h01.jpg", "5/6"])
-        // The watchers' rescans of the move and the undo change nothing.
-        spin(1)
+        // The watchers' rescans of the move and the undo change nothing, compared off the main thread (#148): the
+        // pipeline's set is not set again.
+        let stats = viewer.rescanStats
+        let revision = viewer.pipeline.filesRevision
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > stats.compared }, "no rescan (utility queue)")
+        spin(0.5)
         XCTAssertEqual(places(viewer).count, 6)
+        XCTAssertEqual(viewer.lastSetRescan.replaced, [])
+        XCTAssertEqual(viewer.rescanStats.changed, stats.changed)
+        XCTAssertEqual(viewer.pipeline.filesRevision, revision, "a second pass set the pipeline's files")
+        XCTAssertEqual(viewer.rescanStats.comparedOnMainThread, 0, "compared on the main thread")
 
         // The undo stack outlives a set: undoing a move made in another folder leaves this set alone.
         let elsewhere = writeSequence(2, in: directory("Elsewhere"), prefix: "e")
@@ -303,6 +311,7 @@ final class SeveralFoldersTests: ViewerTestCase {
         XCTAssertEqual(viewer.lastSetRescan.listed, [1], "a change in Home listed \(viewer.lastSetRescan.listed)")
         XCTAssertEqual(viewer.lastSetRescan.replaced, [1])
         XCTAssertGreaterThan(viewer.lastSetRescan.serial, before)
+        XCTAssertEqual(viewer.rescanStats.comparedOnMainThread, 0, "compared on the main thread (#148)")
 
         // Something that is no image changes Home: listed again, nothing to replace, the pipeline's set untouched.
         let listedAt: UInt64 = try XCTUnwrap(property(viewer.pipeline, "listedAt"))
