@@ -1396,10 +1396,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The title's parts of the photo on screen, from its last info update (nil: none).
     private var hudTitle: (name: String, position: String)?
 
-    /// The HUD of the photo on screen: its info overlay (drawn in the next frame), then the rest (`afterHUD`).
+    /// The HUD of the photo on screen: its info overlay (drawn in the next frame), then the rest (`afterHUD`). Something
+    /// every line shows may have changed without a step (the folder listed after the photo opened, the picks, a filter,
+    /// the mode): the neighbours' lines are then drawn again at once, not at the next step, which still only swaps its
+    /// line in. A step does not come here (`show` updates the HUD); zoom and resizes neither (they change no neighbour's
+    /// line, or the next step draws them again).
     private func updateHUD() {
         updateInfo()
         afterHUD()
+        if hud.drawsInfo, !pipeline.isSkimming {
+            let state = hudState
+            if state != neighbourInfoState { prepareNeighbourInfo(state) }
+        }
     }
 
     /// The info overlay of the photo on screen, for the next frame: a line drawn ahead (a neighbour's) shows in it, one
@@ -1587,11 +1595,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A step there shows its best tier at the scale it opens with, heading that way.
         let zoom = best.map(renderer.openingScale(of:)) ?? 1
         let built = hudContent(for: file, at: j, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - pipeline.index)
-        // Only the last few matter (a long browse would keep every file it passed): forgetting them costs a line built
-        // again, whose box the HUD still has.
-        if neighbourInfo.count >= 32 { neighbourInfo.removeAll(keepingCapacity: true) }
+        // Only the neighbours' lines matter (a long browse would keep every file it passed): the others go once there are a
+        // few dozen, never the lines the next steps swap in.
+        if neighbourInfo.count >= 32 { keepOnlyNeighboursInfo() }
         neighbourInfo[file.url] = PreparedInfo(pixels: pixels, content: built.content, name: built.name, position: built.position)
         return built.content
+    }
+
+    /// Forget the lines drawn ahead for files that are no neighbours any more (either way: ±1, ±2).
+    private func keepOnlyNeighboursInfo() {
+        let files = pipeline.files
+        var neighbours = Set<URL>()
+        for offset in Self.forwardNeighbours + Self.backwardNeighbours {
+            let j = pipeline.index + offset
+            if files.indices.contains(j) { neighbours.insert(files[j].url) }
+        }
+        neighbourInfo = neighbourInfo.filter { neighbours.contains($0.key) }
     }
 
     /// A neighbour's pixels, tags or decode outcome changed after its line was drawn ahead: draw it again now.

@@ -30,12 +30,18 @@ final class HUDInfoTests: ViewerTestCase {
         _ = spin(2) { !self.hud(viewer).isDrawing }
     }
 
+    /// Until the neighbours' lines are drawn ahead: a while for their decodes to land, then the HUD's drawing.
+    private func waitForTheNeighboursLines(_ viewer: ViewerWindowController) {
+        spin(0.4)
+        _ = spin(2) { !self.hud(viewer).isDrawing }
+    }
+
     func testAStepShowsTheNeighboursLineInItsFrameBothWays() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(12, width: 1600, height: 1067)
         openAndWait(viewer, [urls[3]])
         settle(viewer)
-        spin(0.4)
+        waitForTheNeighboursLines(viewer)
         let r = renderer(viewer)
         for action in [Action.next, .next, .next, .next, .previous, .previous, .previous, .previous, .previous] {
             step(viewer, action) { what in
@@ -54,13 +60,34 @@ final class HUDInfoTests: ViewerTestCase {
         let urls = writeSequence(8, width: 1600, height: 1067)
         openAndWait(viewer, [urls[2]])
         settle(viewer)
-        spin(0.4)
+        waitForTheNeighboursLines(viewer)
         for action in [Action.next, .next, .previous, .previous, .previous] {
             step(viewer, action) { what in
                 XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "\(what): the line drawn ahead is not the photo's")
                 XCTAssertEqual(hud(viewer).shownText.details, content(viewer).details, "\(what): details not drawn ahead")
                 XCTAssertEqual(renderer(viewer).overlay.count, 2, what)
             }
+        }
+    }
+
+    /// Something every line shows changes between two steps (the mode here; the folder listed after the photo opened,
+    /// the picks, a filter): the neighbours' boxes are drawn again then, so the next step still shows its own in its
+    /// frame (full mode's details had never been drawn for them).
+    func testAChangeEveryLineShowsDrawsTheNeighboursLinesAgainBeforeTheNextStep() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(8, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[2]])
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        viewer.perform(.hud)   // minimal → full
+        XCTAssertEqual(hud(viewer).mode, .full)
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        step(viewer, .next) { what in
+            XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "\(what): the line drawn ahead is not the photo's")
+            XCTAssertNotNil(content(viewer).details, what)
+            XCTAssertEqual(hud(viewer).shownText.details, content(viewer).details, "\(what): the details were not drawn ahead")
+            XCTAssertEqual(shown(viewer), content(viewer).line, what)
         }
     }
 
@@ -83,6 +110,10 @@ final class HUDInfoTests: ViewerTestCase {
         XCTAssertTrue(content(viewer).line.contains("Zoom"), content(viewer).line)
         settle(viewer)
         let window = try XCTUnwrap(viewer.window)
+        // The viewer's frame is saved under its autosave name: this size must not become the next tests' windows'.
+        window.setFrameAutosaveName("")
+        let size = try XCTUnwrap(window.contentView?.bounds.size)
+        defer { window.setContentSize(size) }
         window.setContentSize(NSSize(width: 700, height: 500))
         settle(viewer)
         let frame = try XCTUnwrap(hud(viewer).shownFrames.line)
