@@ -125,7 +125,7 @@ final class HUD {
     private static let drawnLimit = 16
     /// The boxes of the lines drawn ahead for the neighbours (the last pinning `prepare`): kept like the ones shown, so
     /// that a zoom gesture's lines (one per zoom %) cannot push them out before the step that shows one.
-    private var pinned: Set<HUDBoxKey> = []
+    private var pinned: [HUDBoxKey] = []
     /// The line of the same photo drawn before something every line shows changed (`setContent(_:frameFollows:interim:)`),
     /// shown while the content's own boxes are drawn.
     private var interim: (line: HUDBoxKey?, details: HUDBoxKey?)?
@@ -266,13 +266,23 @@ final class HUD {
     /// line in). `pin`: these are all the neighbours' lines now; their boxes are kept until the next pinning call.
     func prepare(_ contents: [HUDContent], pin: Bool = true) {
         guard drawsInfo else { return }
-        var slots = Set<HUDBoxKey>()
+        var slots: [HUDBoxKey] = []
+        func want(_ key: HUDBoxKey?) {
+            guard let key else { return }
+            let slot = Self.slot(key)
+            // A pinned box stays whatever its place among the least recently used: a lookup, no reordering.
+            if pin {
+                slots.append(slot)
+                if let box = drawn[slot], box.fits(key) { return }
+            } else if box(for: key) != nil {
+                return
+            }
+            draw(key)
+        }
         for next in contents {
             let keys = keys(for: next, showBadge: next.badge != nil)
-            for key in [keys.line, keys.details].compactMap({ $0 }) {
-                if pin { slots.insert(Self.slot(key)) }
-                if box(for: key) == nil { draw(key) }
-            }
+            want(keys.line)
+            want(keys.details)
         }
         if pin { pinned = slots }
     }

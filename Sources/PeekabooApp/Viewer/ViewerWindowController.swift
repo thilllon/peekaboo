@@ -1652,7 +1652,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let badge = autoAdvanceBadge(direction: pipeline.navigation.direction)
         var content = prepared.content
         content.badge = badge
-        var interim = previousNeighbourInfo[file.url].flatMap { $0.pixels == pixels ? $0.content : nil }
+        var interim = previousNeighbourInfo.isEmpty ? nil
+            : previousNeighbourInfo[file.url].flatMap { $0.pixels == pixels ? $0.content : nil }
         interim?.badge = badge
         hud.setContent(content, frameFollows: true, interim: interim)
         return true
