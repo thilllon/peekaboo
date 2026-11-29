@@ -1,17 +1,47 @@
 import AppKit
+import ImageIO
 import XCTest
 @testable import PeekabooApp
 @testable import PeekabooCore
 @testable import PeekabooRender
 
 /// The info line in the viewer (#147): drawn in the frame, the neighbours' lines ahead of time. A step to the next or
-/// the previous photo shows its line in the same frame; a line not drawn ahead (a jump, a mark, a zoom, a filter, a
-/// resize) keeps the one shown until it is drawn, a frame or two later; the modes show and hide it at once.
+/// the previous photo shows its line in the same frame, also while skimming and after a zoom gesture; a line not drawn
+/// ahead (a jump, a mark, a zoom, a filter, a resize) keeps the one shown until it is drawn, and a frame shows it then;
+/// the modes show and hide it at once.
 final class HUDInfoTests: ViewerTestCase {
     private func content(_ viewer: ViewerWindowController) -> HUDContent { property(hud(viewer), "content") ?? HUDContent() }
 
     /// The line the frame shows and its overlay box on the renderer.
     private func shown(_ viewer: ViewerWindowController) -> String? { hud(viewer).shownText.line }
+
+    /// What each frame committed from now on drew over the image: its line ("" for none) and its boxes.
+    private final class FrameLog {
+        private(set) var lines: [String] = []
+        private(set) var boxes: [[ObjectIdentifier]] = []
+        var last: String? { lines.last }
+
+        init(_ viewer: ViewerWindowController, hud: HUD, renderer: Renderer) {
+            viewer.tracksFrames = true
+            let inner = viewer.onFrameCommitted
+            viewer.onFrameCommitted = { [weak self, weak hud, weak renderer] record in
+                if let self, let hud, let renderer {
+                    self.lines.append(hud.shownText.line ?? "")
+                    self.boxes.append(renderer.overlay.map { ObjectIdentifier($0.text) })
+                }
+                inner?(record)
+            }
+        }
+    }
+
+    private func frameLog(_ viewer: ViewerWindowController) -> FrameLog {
+        FrameLog(viewer, hud: hud(viewer), renderer: renderer(viewer))
+    }
+
+    /// The last frame drew the boxes the renderer holds now: the screen shows the HUD as it is.
+    private func lastFrameIsCurrent(_ log: FrameLog, _ viewer: ViewerWindowController) -> Bool {
+        log.boxes.last == renderer(viewer).overlay.map { ObjectIdentifier($0.text) }
+    }
 
     /// Until the boxes being drawn have landed: the line shown is the content's.
     @discardableResult
@@ -170,5 +200,322 @@ final class HUDInfoTests: ViewerTestCase {
         XCTAssertTrue(r.overlay.isEmpty)
         viewer.perform(.hud)
         XCTAssertEqual(shown(viewer), line)
+    }
+
+    // MARK: A line that changes without a step
+
+    /// Hiding the HUD, its line drawn later, two changes in a row: each reaches the screen, in a frame drawn for it when
+    /// no other comes. A change after a frame drawn for an earlier one is drawn too (it used to wait for a frame that had
+    /// come already). On a sharp still nothing else draws one: the frame comes in the turn the box lands, not a refresh
+    /// later.
+    func testALineThatChangesWithoutAStepReachesAFrame() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[0]])
+        settle(viewer)
+        let r = renderer(viewer), h = hud(viewer)
+        XCTAssertTrue(spin(2) { !r.isWaitingForLevel }, "the photo did not settle")
+        let log = frameLog(viewer)
+        let line = try XCTUnwrap(shown(viewer))
+        viewer.perform(.hudHide)
+        XCTAssertTrue(spin(1) { log.last == "" }, "no frame hid the line: it stays on screen")
+        viewer.perform(.hudHide)
+        XCTAssertTrue(spin(1) { log.last == line }, "no frame showed the line again")
+        for trial in 0..<4 {
+            let first = "img00.jpg  ·  1/3  ·  trial \(trial)", second = "img00.jpg  ·  1/3  ·  trial \(trial) again"
+            h.setContent(HUDContent(line: first))
+            XCTAssertTrue(spin(2) { self.shown(viewer) == first }, "trial \(trial): the first line was not drawn")
+            viewer.redraw()   // a frame between the two (a pyramid level, a decode landing)
+            h.setContent(HUDContent(line: second))
+            XCTAssertTrue(spin(2) { self.shown(viewer) == second }, "trial \(trial): the second line was not drawn")
+            // The frame is drawn in the turn the box landed: once the main queue has run what that turn queued.
+            drainMainQueue()
+            XCTAssertEqual(log.last, second, "trial \(trial): the second line did not reach a frame at once")
+            XCTAssertTrue(lastFrameIsCurrent(log, viewer), "trial \(trial)")
+        }
+        // A line drawn before shows at once and asks for a frame; one that comes first (in the same turn) shows it, and no
+        // frame is drawn for the line alone after it.
+        let frames = log.lines.count
+        h.setContent(HUDContent(line: "img00.jpg  ·  1/3  ·  trial 0"))
+        viewer.redraw()
+        drainMainQueue()
+        spin(0.05)
+        XCTAssertEqual(log.lines.count - frames, 1, "a frame for the line alone came after the one that showed it")
+        XCTAssertEqual(log.last, "img00.jpg  ·  1/3  ·  trial 0")
+    }
+
+    /// A resize that cuts the line elsewhere: the resize's frame shows the box drawn for the old width, and the box drawn
+    /// for the new one reaches a frame once it lands.
+    func testAResizeShowsTheLineCutForTheNewWidth() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[0]])
+        settle(viewer)
+        let window = try XCTUnwrap(viewer.window)
+        // The viewer's frame is saved under its autosave name: these sizes must not become the next tests' windows'.
+        window.setFrameAutosaveName("")
+        let size = try XCTUnwrap(window.contentView?.bounds.size)
+        defer { window.setContentSize(size) }
+        let log = frameLog(viewer)
+        for width in [230.0, 640.0, 250.0, 640.0, 210.0, 640.0] {
+            window.setContentSize(NSSize(width: width, height: 400))
+            settle(viewer)
+            XCTAssertTrue(spin(1) { self.lastFrameIsCurrent(log, viewer) }, "\(width) pt: the frame shows a box drawn for another width")
+            let frame = try XCTUnwrap(hud(viewer).shownFrames.line)
+            XCTAssertLessThanOrEqual(frame.maxX, width - 12 + 0.5, "\(width) pt: the line runs past its room")
+        }
+    }
+
+    /// The steps after a resize show the photos' own lines (their zoom % at the new size): the first one once drawn (the
+    /// resize drew no neighbour's line again), the next ones in their frames, drawn ahead for the new size.
+    func testTheStepsAfterAResizeShowThePhotosZoom() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(10, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[2]])
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        let window = try XCTUnwrap(viewer.window)
+        window.setFrameAutosaveName("")
+        let size = try XCTUnwrap(window.contentView?.bounds.size)
+        defer { window.setContentSize(size) }
+        window.setContentSize(NSSize(width: size.width * 0.6, height: size.height * 0.6))
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        for (k, action) in [Action.next, .next, .previous].enumerated() {
+            step(viewer, action) { what in
+                if k > 0 { XCTAssertEqual(shown(viewer), content(viewer).line, "\(what): the line was not drawn ahead") }
+            }
+            settle(viewer)
+            XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "step \(k): the line shown is not the photo's")
+        }
+    }
+
+    // MARK: The neighbours' lines
+
+    /// A neighbour's rating, read ahead with its line (its tags land after the line was first drawn, and nothing every line
+    /// shows changes then): stepping there shows its line with the stars, the line the photo has.
+    func testANeighboursTagsReadAheadAreInItsLine() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(10, width: 1600, height: 1067)
+        let tags = FileOperations.rating(3, star: "★", in: FileOperations.tags(of: urls[5]))
+        try FileOperations().setTags(tags, of: urls[5])
+        guard !FileOperations.tags(of: urls[5]).names.isEmpty else { throw XCTSkip("the volume keeps no Finder tags") }
+        openAndWait(viewer, [urls[0]])
+        guard spin(10, until: { (self.property(viewer, "picksListing") as [ImageFile]?)?.isEmpty == false }) else {
+            throw XCTSkip("the folder's tags were not read")
+        }
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        // Two steps 400 ms apart: the screen window reaches three photos ahead of img02, so img05 is decoded before it is a
+        // neighbour. Its line is first drawn at the step to img03 (its pixels final, the folder's picks with its rating
+        // read), and its own tags (the stars of its line) land after that: nothing else draws its line again.
+        for _ in 0..<2 {
+            viewer.perform(.next)
+            spin(0.4)
+        }
+        let fifth = viewer.pipeline.files[5]
+        XCTAssertTrue(spin(5) { viewer.pipeline.cachedTiers(for: fifth).contains(.screen) }, "img05 was not prefetched")
+        for _ in 0..<2 {
+            step(viewer, .next) { _ in }
+            waitForTheNeighboursLines(viewer)
+        }
+        step(viewer, .next) { what in
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, "img05.jpg")
+            XCTAssertTrue(content(viewer).line.contains("★★★"), "\(what): no rating in \(content(viewer).line)")
+            XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, what)
+            XCTAssertEqual(shown(viewer), content(viewer).line, "\(what): the line was not drawn ahead")
+        }
+    }
+
+    /// A pinch through many zoom percentages draws a box for each: the neighbours' boxes drawn ahead are kept among them,
+    /// so the steps after it still show their lines in their frames.
+    func testStepsAfterAZoomGestureStillShowTheirLinesDrawnAhead() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(12, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[2]])
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        let root = try XCTUnwrap(viewer.window?.contentView as? ViewerRootView)
+        let view = root.viewerView
+        let centre = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        viewer.viewer(view, magnifyBy: 1.03, at: centre, phase: .began)
+        for _ in 0..<24 {
+            spin(1.0 / 120)
+            viewer.viewer(view, magnifyBy: 1.03, at: centre, phase: .changed)
+        }
+        viewer.viewer(view, magnifyBy: 1, at: centre, phase: .ended)
+        settle(viewer)
+        XCTAssertGreaterThan(hud(viewer).boxesDrawn, 20, "a box per zoom %")
+        viewer.perform(.zoomFit)
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        for action in [Action.next, .next, .next] {
+            step(viewer, action) { what in
+                XCTAssertEqual(shown(viewer), content(viewer).line, "\(what): the neighbour's box was dropped")
+                XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, what)
+            }
+        }
+    }
+
+    /// Key repeat (a skim) over photos already decoded: the renderer prepares nothing while skimming, but the next photo's
+    /// line is drawn ahead, so each step shows its own line in its frame and draws no second frame for it.
+    func testASkimShowsEachPhotosLineInItsStepsFrame() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(24, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[0]])
+        // Every photo decoded: a pass at about 8 Hz, then back to the first.
+        for _ in 0..<14 {
+            viewer.perform(.next)
+            spin(0.12)
+        }
+        viewer.perform(.first)
+        settle(viewer)
+        spin(0.5)
+        let log = frameLog(viewer)
+        var frames: [Int] = []
+        for i in 0..<12 {
+            let started = Date(), before = log.lines.count
+            viewer.perform(.next, isRepeat: i > 0)
+            let target = try XCTUnwrap(viewer.pipeline.currentFile)
+            XCTAssertEqual(viewer.displayedFile, target, "step \(i): the photo was not decoded")
+            // The first steps begin the skim (the first is no repeat; the second still finds nothing drawn ahead).
+            if i >= 2 {
+                XCTAssertTrue(viewer.pipeline.isSkimming, "step \(i)")
+                XCTAssertTrue(log.last?.hasPrefix("\(target.name)  ·  ") == true, "step \(i): its frame shows \(log.last ?? "-")")
+            }
+            spin(max(1.0 / 30 - Date().timeIntervalSince(started), 0.002))
+            frames.append(log.lines.count - before)
+        }
+        XCTAssertEqual(Array(frames.dropFirst(2)), Array(repeating: 1, count: 10), "frames per step")
+    }
+
+    // MARK: A mark and a step in one turn
+
+    /// A key that marks the photo and goes on (`[rating] auto_advance`, #101): the mark changes the counters every line
+    /// shows, so the neighbours' lines are drawn again; the step's frame shows the new photo's line drawn before the mark
+    /// (its counters one mark behind) until the new one lands, never the line of the photo it leaves.
+    func testAMarkThatGoesOnShowsTheNextPhotosLineInTheStepsFrame() throws {
+        let viewer = try makeViewer(toml: "[rating]\nauto_advance = true\n")
+        let urls = writeSequence(10, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[1]])
+        guard spin(10, until: { (self.property(viewer, "picksListing") as [ImageFile]?)?.isEmpty == false }) else {
+            throw XCTSkip("the folder's tags were not read")
+        }
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        let log = frameLog(viewer)
+        // P (a pick), 3 (a rating), X (a reject): kVK_ANSI_P, kVK_ANSI_3, kVK_ANSI_X.
+        for (characters, keyCode) in [("p", 35), ("3", 20), ("x", 7), ("p", 35)] {
+            let started = Date()
+            let from = viewer.pipeline.index
+            XCTAssertTrue(viewer.handleKey(keyDown(viewer, keyCode: keyCode, characters: characters)), characters)
+            let to = try XCTUnwrap(viewer.pipeline.currentFile)
+            XCTAssertEqual(viewer.pipeline.index, from + 1, "\(characters) did not go on")
+            XCTAssertEqual(viewer.displayedFile, to, characters)
+            let position = "\(viewer.pipeline.index + 1)/10"
+            XCTAssertTrue(log.last?.hasPrefix("\(to.name)  ·  \(position)  ·  ") == true,
+                          "\(characters): the step's frame shows \(log.last ?? "-")")
+            settle(viewer)
+            drainMainQueue()
+            XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, characters)
+            XCTAssertEqual(log.last, content(viewer).line, "\(characters): no frame showed the line once drawn")
+            spin(max(0.34 - Date().timeIntervalSince(started), 0.05))
+            _ = spin(2) { !self.hud(viewer).isDrawing }
+        }
+    }
+
+    // MARK: Gestures and animations
+
+    /// One mouse-wheel notch zooms at once; its zoom % is drawn off the main thread and reaches the screen about a
+    /// refresh after it lands, not with the refine 90 ms later or when the wheel's 120 ms gesture ends.
+    func testAWheelNotchsZoomIsDrawnBeforeTheGestureEnds() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[0]])
+        settle(viewer)
+        let log = frameLog(viewer)
+        let root = try XCTUnwrap(viewer.window?.contentView as? ViewerRootView)
+        let view = root.viewerView
+        let before = try XCTUnwrap(shown(viewer))
+        viewer.viewer(view, scrollBy: CGVector(dx: 0, dy: 1), at: CGPoint(x: view.bounds.midX, y: view.bounds.midY),
+                      precise: false, modifiers: [], phase: [])
+        let line = content(viewer).line
+        XCTAssertNotEqual(line, before, "the zoom % changed")
+        let notch = Date()
+        XCTAssertTrue(spin(1) { self.shown(viewer) == line }, "the new zoom % was not drawn")
+        // A wheel notch's frame for its line waits about a refresh, for a next notch that would draw it.
+        spin(0.03)
+        guard Date().timeIntervalSince(notch) < 0.08 else { throw XCTSkip("too slow here: the refine could draw it first") }
+        XCTAssertTrue(renderer(viewer).isInteracting, "the wheel's gesture ended")
+        XCTAssertEqual(log.last, line, "the new zoom % waited for another frame")
+    }
+
+    private func writeGIF(_ url: URL, delay: Double, frames: Int = 4) throws -> URL {
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "com.compuserve.gif" as CFString, frames, nil))
+        CGImageDestinationSetProperties(destination, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        for i in 0..<frames {
+            let context = try XCTUnwrap(CGContext(data: nil, width: 96, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+                                                  space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            let v = CGFloat(i) / CGFloat(frames)
+            context.setFillColor(CGColor(colorSpace: space, components: [v, 1 - v, 0.5, 1])!)
+            context.fill(CGRect(x: 0, y: 0, width: 96, height: 64))
+            CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()),
+                                       [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay,
+                                                                        kCGImagePropertyGIFUnclampedDelayTime: delay]] as CFDictionary)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return url
+    }
+
+    /// While an animation with long frames plays, a line that changes (a rating here) reaches the screen in a frame of
+    /// its own, not with the animation's next frame a second later. (The display link never ticks off screen: no frame
+    /// of the animation comes meanwhile.)
+    func testALineChangeWhileAnAnimationPlaysIsDrawnBeforeItsNextFrame() throws {
+        let gif = try writeGIF(folder.appendingPathComponent("slow.gif"), delay: 1.5)
+        let viewer = try makeViewer()
+        openAndWait(viewer, [gif])
+        let player: () -> AnimationPlayer? = { self.property(viewer, "player") }
+        if player()?.isPlaying != true { viewer.perform(.playPause) }
+        guard let playing = player(), playing.isPlaying, renderer(viewer).isAnimating else { throw XCTSkip("not playing") }
+        XCTAssertTrue(spin(2) { playing.deadline != nil }, "the animation's timing was not read")
+        settle(viewer)
+        let log = frameLog(viewer)
+        let h = hud(viewer)
+        let line = content(viewer).line + "  ·  changed"
+        h.setContent(HUDContent(line: line))
+        XCTAssertTrue(spin(1) { log.last == line }, "the line waited for the animation's next frame")
+        XCTAssertTrue(playing.isPlaying)
+    }
+
+    /// Full mode names the frame on screen of a playing animation: each frame shows its own number in that frame (its
+    /// details are drawn ahead), not the one of the frame before. The display link is emulated: a tick at each deadline.
+    func testFullModeShowsEachPlayingFramesNumberInThatFrame() throws {
+        let gif = try writeGIF(folder.appendingPathComponent("a.gif"), delay: 0.25)
+        let viewer = try makeViewer(toml: "[hud]\nmode = \"full\"\n")
+        openAndWait(viewer, [gif])
+        let player: () -> AnimationPlayer? = { self.property(viewer, "player") }
+        if player()?.isPlaying != true { viewer.perform(.playPause) }
+        guard let playing = player(), playing.isPlaying else { throw XCTSkip("not playing") }
+        let clock: AnimationClock = try XCTUnwrap(property(viewer, "animationClock"))
+        func frameRow(_ rows: [HUDContent.Row]?) -> String? { rows?.first { $0.label == "Frame" }?.value }
+        var last: Int? = property(viewer, "shownFrame") ?? nil
+        var checked = 0
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline, checked < 6 {
+            if let due = playing.deadline, CACurrentMediaTime() >= due - 1.0 / 120 {
+                clock.onTick?(CACurrentMediaTime() + 1.0 / 120, 1.0 / 120)   // as the display link at the deadline
+                let now: Int? = property(viewer, "shownFrame") ?? nil
+                if let now, now != last {
+                    last = now
+                    checked += 1
+                    // That frame was drawn in the tick: the details box on the renderer is the one it showed.
+                    XCTAssertEqual(frameRow(hud(viewer).shownText.details), "\(now + 1)/4",
+                                   "frame \(now + 1) was drawn with another frame's number")
+                }
+            }
+            spin(0.004)
+        }
+        XCTAssertGreaterThanOrEqual(checked, 4, "the animation did not advance")
     }
 }

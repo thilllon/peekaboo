@@ -86,7 +86,9 @@ final class PreparedNeighbourTests: XCTestCase {
         XCTAssertTrue(spin(10) { r.isPyramidComplete(for: first) })
         let g = try XCTUnwrap(r.gpuImageForTests(first))
         XCTAssertGreaterThanOrEqual(g.maxLevel - g.firstLevel, 5, "a pyramid of several levels")
-        XCTAssertLessThanOrEqual(GPUImage.publishTurns - turns, 2, "one turn per level")
+        XCTAssertLessThan(g.wantedLevel(f: 1 / r.effectiveScale), g.maxLevel, "the view waits for a level below the last")
+        // The level the view waits for comes first, in a turn of its own; the rest with the last level.
+        XCTAssertEqual(GPUImage.publishTurns - turns, 2, "one turn per level, or the waited-for level came last")
         r.prepare(second)
         XCTAssertTrue(spin { r.isPrepared(second) })
         let h = try XCTUnwrap(r.gpuImageForTests(second))
