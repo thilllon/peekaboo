@@ -47,6 +47,8 @@ class ViewerTestCase: XCTestCase {
         // Subclasses close their own windows before this runs: one still ordered in would stay for the rest of the run.
         let open = NSApp.windows.filter { $0.isVisible && ($0 is ViewerWindow || $0 is SettingsWindow) }
         XCTAssertEqual(open.map(Self.describe), [], "the test left windows open")
+        // Closed now: the test that left them fails, the ones after it start without them (#82).
+        for window in open { window.close() }
         if let root { try? FileManager.default.removeItem(at: root) }
         for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }
         focusObservers = []
@@ -121,6 +123,25 @@ class ViewerTestCase: XCTestCase {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
         }
         return true
+    }
+
+    /// Runs the main run loop until every block queued on the main queue before this call has run: a marker queued
+    /// now runs after them (the queue is serial). Spinning for a while promises no such thing: on a busy machine one
+    /// turn of the run loop can outlast the whole spin and serve another source (#82).
+    func drainMainQueue(file: StaticString = #filePath, line: UInt = #line) {
+        var drained = false
+        DispatchQueue.main.async { drained = true }
+        XCTAssertTrue(spin(10) { drained }, "the main queue did not drain", file: file, line: line)
+    }
+
+    /// Closes the windows of an app delegate the test made, once the main-queue work it queued has run: a launch
+    /// without documents shows its drop hint in the next turn, which would show the viewer again after the close (#82).
+    func closeWindows(of delegate: AppDelegate?) {
+        guard let delegate else { return }
+        drainMainQueue()
+        delegate.settings?.window?.close()
+        if let viewer: ViewerWindowController = property(delegate, "viewer") { viewer.window?.close() }
+        spin(0.05)
     }
 
     /// Opens `urls` and waits until the folder is listed and the opened file shows a tier.

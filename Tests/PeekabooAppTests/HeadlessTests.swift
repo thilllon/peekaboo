@@ -81,11 +81,7 @@ final class HeadlessTests: ViewerTestCase {
         delegate.presentation = .headless
         delegate.applicationWillFinishLaunching(Notification(name: NSApplication.willFinishLaunchingNotification))
         let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
-        defer {
-            delegate.settings?.window?.close()
-            viewer.window?.close()
-            spin(0.05)
-        }
+        defer { closeWindows(of: delegate) }
         XCTAssertEqual(viewer.presentation, .headless)
         // An open-documents event during launch: the first frame is presented synchronously, in an active app.
         let url = writeImage(folder.appendingPathComponent("a.jpg"), width: 900, height: 600, gray: 0.4)

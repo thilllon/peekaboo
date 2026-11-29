@@ -160,10 +160,7 @@ final class DiskImageUpdateTests: ViewerTestCase {
     }
 
     override func tearDown() {
-        if let viewer: ViewerWindowController = delegate.flatMap({ property($0, "viewer") }) {
-            viewer.window?.close()
-            spin(0.05)
-        }
+        closeWindows(of: delegate)
         delegate = nil
         if let savedConfig { setenv("PEEKABOO_CONFIG", savedConfig, 1) } else { unsetenv("PEEKABOO_CONFIG") }
         super.tearDown()

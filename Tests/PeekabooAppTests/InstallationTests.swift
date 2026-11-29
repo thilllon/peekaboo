@@ -25,10 +25,7 @@ final class InstallationTests: ViewerTestCase {
     }
 
     override func tearDown() {
-        if let viewer: ViewerWindowController = delegate.flatMap({ property($0, "viewer") }) {
-            viewer.window?.close()
-            spin(0.05)
-        }
+        closeWindows(of: delegate)
         delegate = nil
         unanswered = nil
         CommandLine.arguments = savedArguments
