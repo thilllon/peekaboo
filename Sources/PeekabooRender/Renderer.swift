@@ -59,9 +59,8 @@ public final class RenderContext: @unchecked Sendable {
     public let queue: MTLCommandQueue
     let presentSDR: MTLRenderPipelineState
     let presentFloat: MTLRenderPipelineState
-    /// The HUD overlay's boxes over the frame (premultiplied over).
-    let overlaySDR: MTLRenderPipelineState
-    let overlayFloat: MTLRenderPipelineState
+    /// The library the pipelines come from (the HUD overlay's are made from it later, `overlayPipelines`).
+    private let library: MTLLibrary
     let axisWeights: MTLComputePipelineState
     let resampleHLevel: MTLComputePipelineState
     let resampleHFast: MTLComputePipelineState
@@ -95,6 +94,9 @@ public final class RenderContext: @unchecked Sendable {
             let context = RenderContext()
             lock.lock(); instance = context; lock.unlock()
             ready.signal()
+            // Then the HUD overlay's, which no first frame needs (its box lands after it): on a cold shader cache their
+            // compile took 10 ms, which the first photo waited for when made before `ready`.
+            context.prepareOverlay()
         }
         thread.qualityOfService = .userInteractive
         thread.start()
@@ -118,6 +120,7 @@ public final class RenderContext: @unchecked Sendable {
         let start = Trace.now()
         do {
             let library = try device.makeLibrary(source: Shaders.source, options: Self.compileOptions())
+            self.library = library
             func compute(_ name: String) throws -> MTLComputePipelineState {
                 try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
             }
@@ -130,21 +133,6 @@ public final class RenderContext: @unchecked Sendable {
             }
             presentSDR = try present(.bgra8Unorm)
             presentFloat = try present(.rgba16Float)
-            func overlay(_ format: MTLPixelFormat) throws -> MTLRenderPipelineState {
-                let descriptor = MTLRenderPipelineDescriptor()
-                descriptor.vertexFunction = library.makeFunction(name: "overlayVS")
-                descriptor.fragmentFunction = library.makeFunction(name: "overlayFS")
-                let attachment = descriptor.colorAttachments[0]!
-                attachment.pixelFormat = format
-                attachment.isBlendingEnabled = true
-                attachment.sourceRGBBlendFactor = .one
-                attachment.sourceAlphaBlendFactor = .one
-                attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
-                attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-                return try device.makeRenderPipelineState(descriptor: descriptor)
-            }
-            overlaySDR = try overlay(.bgra8Unorm)
-            overlayFloat = try overlay(.rgba16Float)
             axisWeights = try compute("axisWeights")
             resampleHLevel = try compute("resampleH_level")
             resampleHFast = try compute("resampleH_fast")
@@ -180,8 +168,60 @@ public final class RenderContext: @unchecked Sendable {
         format == .rgba16Float ? presentFloat : presentSDR
     }
 
-    func overlayPipeline(for format: MTLPixelFormat) -> MTLRenderPipelineState {
-        format == .rgba16Float ? overlayFloat : overlaySDR
+    /// The HUD overlay's pipelines (blended premultiplied over), one per drawable format: for boxes of white text, whose
+    /// texture holds its coverage, and for boxes with colour glyphs (`OverlayBox.isColor`).
+    struct OverlayPipelines {
+        let sdr: MTLRenderPipelineState
+        let float: MTLRenderPipelineState
+        func callAsFunction(_ format: MTLPixelFormat) -> MTLRenderPipelineState { format == .rgba16Float ? float : sdr }
+    }
+
+    /// Made after the context is ready (`prewarm`'s thread, or the HUD's queue before it draws its first box of each kind:
+    /// `prepareOverlay`), so no first frame waits for them; any thread, once.
+    private let overlayLock = NSLock()
+    private var coverageOverlay: OverlayPipelines?
+    private var colorOverlay: OverlayPipelines?
+
+    /// Make the HUD overlay's pipelines if they are not made yet (`color`: also those of boxes with colour glyphs). The
+    /// HUD calls it before it hands the renderer a box, so the main thread only looks them up.
+    public func prepareOverlay(color: Bool = false) {
+        _ = overlayPipelines(color: false)
+        if color { _ = overlayPipelines(color: true) }
+    }
+
+    /// A context of its own, not the shared one, made as `prewarm` makes it up to `ready` (tests).
+    static func makeForTests() -> RenderContext { RenderContext() }
+
+    /// The overlay's pipelines of that kind are made (tests).
+    func hasOverlayPipelines(color: Bool) -> Bool { overlayLock.withLock { (color ? colorOverlay : coverageOverlay) != nil } }
+
+    func overlayPipelines(color: Bool) -> OverlayPipelines {
+        overlayLock.lock()
+        defer { overlayLock.unlock() }
+        if let made = color ? colorOverlay : coverageOverlay { return made }
+        func make(_ format: MTLPixelFormat, _ fragment: String) -> MTLRenderPipelineState {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "overlayVS")
+            descriptor.fragmentFunction = library.makeFunction(name: fragment)
+            let attachment = descriptor.colorAttachments[0]!
+            attachment.pixelFormat = format
+            attachment.isBlendingEnabled = true
+            attachment.sourceRGBBlendFactor = .one
+            attachment.sourceAlphaBlendFactor = .one
+            attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            do {
+                return try device.makeRenderPipelineState(descriptor: descriptor)
+            } catch {
+                fatalError("shader compilation failed: \(error)")
+            }
+        }
+        let start = Trace.now()
+        let made = color ? OverlayPipelines(sdr: make(.bgra8Unorm, "overlayColorFS"), float: make(.rgba16Float, "overlayColorLinearFS"))
+            : OverlayPipelines(sdr: make(.bgra8Unorm, "overlayFS"), float: make(.rgba16Float, "overlayFS"))
+        if color { colorOverlay = made } else { coverageOverlay = made }
+        Trace.log("overlay pipelines\(color ? " (colour)" : "") ready in \(String(format: "%.2f", Trace.ms(since: start))) ms")
+        return made
     }
 
     /// Bind the level-0 tiles of `image` to compute texture slots 0..<16.
@@ -257,6 +297,7 @@ struct OverlayP {
     var viewport: SIMD2<Float>
     var radius: Float
     var boxAlpha: Float
+    var texScale: Float
 }
 
 struct PresentP {
@@ -335,23 +376,41 @@ public final class Renderer {
 
     /// A box of the HUD overlay, composited over every frame: `text` holds the coverage of its white text (one byte per
     /// pixel, `rect`'s size), over a black box of opacity `boxAlpha` with corners of `cornerRadius` (drawable pixels).
+    /// `isColor`: the text has colour glyphs (emoji), and `text` holds it premultiplied, RGBA in encoded Display P3.
+    /// `textScale`: texels of `text` per drawable pixel (1; a box drawn for the backing scale before a change shows
+    /// scaled until its own lands).
     public struct OverlayBox {
         public let text: MTLTexture
         public let rect: CGRect
         public let cornerRadius: CGFloat
         public let boxAlpha: Float
+        public let isColor: Bool
+        public let textScale: Float
 
-        public init(text: MTLTexture, rect: CGRect, cornerRadius: CGFloat, boxAlpha: Float) {
+        public init(text: MTLTexture, rect: CGRect, cornerRadius: CGFloat, boxAlpha: Float, isColor: Bool = false,
+                    textScale: Float = 1) {
             self.text = text
             self.rect = rect
             self.cornerRadius = cornerRadius
             self.boxAlpha = boxAlpha
+            self.isColor = isColor
+            self.textScale = textScale
         }
     }
 
     /// The HUD's info line and details (`HUD`): drawn in the frame, so they change with the image and no Core
     /// Animation layer is committed when they do (#147). The host renders a frame after changing them.
     public var overlay: [OverlayBox] = []
+    /// The overlay's pipelines, looked up in the context (a lock) at the first frame that needs them, then kept.
+    private var coverageOverlay: RenderContext.OverlayPipelines?
+    private var colorOverlay: RenderContext.OverlayPipelines?
+
+    private func overlayPipelines(color: Bool) -> RenderContext.OverlayPipelines {
+        if let made = color ? colorOverlay : coverageOverlay { return made }
+        let made = context.overlayPipelines(color: color)
+        if color { colorOverlay = made } else { coverageOverlay = made }
+        return made
+    }
     /// EDR headroom (× SDR white) the drawables of HDR images are tagged with (`contentsHeadroom`): 3 stops, above
     /// what current gain-map photos use (≈ 2–3 stops); the compositor clamps to what the display can show.
     public static let hdrHeadroom: CGFloat = 8
@@ -1054,10 +1113,16 @@ public final class Renderer {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         let overlay = self.overlay
         if !overlay.isEmpty {
-            encoder.setRenderPipelineState(context.overlayPipeline(for: target.pixelFormat))
+            var bound: MTLRenderPipelineState?
             for box in overlay {
+                let pipeline = overlayPipelines(color: box.isColor)(target.pixelFormat)
+                if pipeline !== bound {
+                    encoder.setRenderPipelineState(pipeline)
+                    bound = pipeline
+                }
                 var o = OverlayP(rect: SIMD4(Float(box.rect.minX), Float(box.rect.minY), Float(box.rect.maxX), Float(box.rect.maxY)),
-                                 viewport: SIMD2(Float(D.x), Float(D.y)), radius: Float(box.cornerRadius), boxAlpha: box.boxAlpha)
+                                 viewport: SIMD2(Float(D.x), Float(D.y)), radius: Float(box.cornerRadius), boxAlpha: box.boxAlpha,
+                                 texScale: box.textScale)
                 encoder.setVertexBytes(&o, length: MemoryLayout<OverlayP>.stride, index: 0)
                 encoder.setFragmentBytes(&o, length: MemoryLayout<OverlayP>.stride, index: 0)
                 encoder.setFragmentTexture(box.text, index: 0)

@@ -1,5 +1,4 @@
 import AppKit
-import CoreText
 import Metal
 import PeekabooCore
 import PeekabooRender
@@ -46,23 +45,11 @@ final class TextBox {
         box.isHidden = true
     }
 
-    /// Set the text and size the box to fit (at most `maxWidth` wide). Returns the box size.
+    /// Set the text and size the box to fit (at most `maxWidth` wide), measured as the info overlay's boxes are
+    /// (`HUDBox.textSize`). Returns the box size.
     @discardableResult
     func set(_ string: NSAttributedString, maxWidth: CGFloat) -> CGSize {
-        let limit = max(maxWidth - 2 * padding.width, 40)
-        let measured: CGSize
-        let singleLine = !string.string.contains("\n")
-        if singleLine {
-            // One CTLine is ~10x cheaper than a TextKit bounding rect (HUD updates on every navigation).
-            let line = CTLineCreateWithAttributedString(string)
-            var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
-            let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-            measured = CGSize(width: width, height: ascent + descent + leading)
-        } else {
-            measured = string.boundingRect(with: CGSize(width: limit, height: 10_000),
-                                           options: [.usesLineFragmentOrigin, .usesFontLeading]).size
-        }
-        let size = CGSize(width: min(ceil(measured.width) + 2, limit), height: ceil(measured.height) + 1)
+        let (size, _, singleLine) = HUDBox.textSize(string, maxWidth: maxWidth, paddingWidth: padding.width)
         text.isWrapped = !singleLine
         text.string = string
         text.frame = CGRect(x: padding.width, y: padding.height, width: size.width, height: size.height)
@@ -332,6 +319,8 @@ final class HUD {
         let device = self.device
         Self.drawQueue.async { [weak self] in
             let box = HUDBox.draw(key, device: device)
+            // The renderer's pipelines for it are made before it gets the box: the main thread only looks them up.
+            RenderContext.shared.prepareOverlay(color: box?.isColor == true)
             DispatchQueue.main.async { self?.landed(box, slot: slot) }
         }
     }
@@ -362,14 +351,15 @@ final class HUD {
         if wanted.line?.text == box.key.text || wanted.details?.text == box.key.text { applyWanted() }
     }
 
-    /// The shown boxes on the frame: the line at the bottom left, the details above it.
+    /// The shown boxes on the frame: the line at the bottom left, the details above it. Boxes drawn for the backing
+    /// scale before a change show scaled until the ones drawn for the new scale land (a frame or two later).
     private func publishOverlay() {
         var boxes: [Renderer.OverlayBox] = []
-        if let line = shown.line, line.key.scale == scale {
+        if let line = shown.line {
             let y = size.height - Self.margin - line.size.height
-            boxes.append(line.overlay(at: CGPoint(x: Self.margin, y: y)))
-            if let details = shown.details, details.key.scale == scale {
-                boxes.append(details.overlay(at: CGPoint(x: Self.margin, y: y - 6 - details.size.height)))
+            boxes.append(line.overlay(at: CGPoint(x: Self.margin, y: y), scale: scale))
+            if let details = shown.details {
+                boxes.append(details.overlay(at: CGPoint(x: Self.margin, y: y - 6 - details.size.height), scale: scale))
             }
         }
         onOverlay?(boxes)

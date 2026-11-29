@@ -252,6 +252,110 @@ final class HUDOverlayTests: XCTestCase {
         }
     }
 
+    /// Colour glyphs (an emoji in a folder or file name, a star set as ⭐) are drawn in colour, not as white shapes: such
+    /// a box holds the text itself, premultiplied in Display P3, where white text alone holds its coverage. SDR: as Core
+    /// Animation's text box drew it, the emoji within a level; HDR: the same colours in linear light, which the extended
+    /// linear drawable holds (Core Animation's offscreen renderer, the reference in SDR, draws colour glyphs into such a
+    /// target otherwise). At scale 1 and 2.
+    func testColourGlyphsAreDrawnInColour() throws {
+        let line = "🏖 Beach › IMG_0001.jpg  ·  3/12  ·  ⭐⭐⭐"
+        for hdr in [false, true] {
+            for scale in [1.0, 2.0] as [CGFloat] {
+                let range = "\(hdr ? "HDR" : "SDR") @\(Int(scale))x"
+                let (r, plain, size) = try frame(hdr: hdr, scale: scale)
+                let maxWidth = size.width - 24
+                let box = try XCTUnwrap(HUDBox.draw(HUDBoxKey(text: .line(line), maxWidth: maxWidth, scale: scale), device: device))
+                XCTAssertTrue(box.isColor, "\(range): no colour glyphs found")
+                XCTAssertEqual(box.texture.pixelFormat, .rgba8Unorm, range)
+                let origin = CGPoint(x: 12, y: size.height - 12 - box.size.height)
+                r.overlay = [box.overlay(at: origin)]
+                let ours = read(try XCTUnwrap(r.renderOffscreen(format: plain.pixelFormat)))
+                r.overlay = []
+                // The first emoji's cell (after the padding).
+                let cell = CGRect(x: (origin.x + 9) * scale, y: (origin.y + 5) * scale, width: 14 * scale,
+                                  height: (box.size.height - 10) * scale)
+                func coloured(_ f: Frame) -> Int {
+                    var n = 0
+                    for y in Int(cell.minY)..<Int(cell.maxY) {
+                        for x in Int(cell.minX)..<Int(cell.maxX) {
+                            let p = f.px[y * f.width + x]
+                            if Swift.max(Swift.abs(p.x - p.y), Swift.abs(p.y - p.z), Swift.abs(p.x - p.z)) > 0.15 { n += 1 }
+                        }
+                    }
+                    return n
+                }
+                XCTAssertGreaterThan(coloured(ours), Int(cell.width * cell.height) / 3, "\(range): the emoji is not in colour")
+                if hdr {
+                    // Where the emoji covers its pixel wholly, the frame shows its colour in linear light.
+                    var texels = [UInt8](repeating: 0, count: box.texture.width * box.texture.height * 4)
+                    box.texture.getBytes(&texels, bytesPerRow: box.texture.width * 4,
+                                         from: MTLRegionMake2D(0, 0, box.texture.width, box.texture.height), mipmapLevel: 0)
+                    func linear(_ v: UInt8) -> Float {
+                        let e = Float(v) / 255
+                        return e <= 0.04045 ? e / 12.92 : powf((e + 0.055) / 1.055, 2.4)
+                    }
+                    var opaque = 0, off = 0
+                    for y in Int(cell.minY)..<Int(cell.maxY) {
+                        for x in Int(cell.minX)..<Int(cell.maxX) {
+                            let t = ((y - Int(origin.y * scale)) * box.texture.width + x - Int(origin.x * scale)) * 4
+                            guard texels[t + 3] == 255 else { continue }
+                            opaque += 1
+                            let p = ours.px[y * ours.width + x]
+                            let delta = Swift.max(Swift.abs(p.x - linear(texels[t])), Swift.abs(p.y - linear(texels[t + 1])),
+                                                  Swift.abs(p.z - linear(texels[t + 2])))
+                            if delta > 0.004 { off += 1 }
+                        }
+                    }
+                    print("HUD colour glyphs, \(range): \(off) of the emoji's \(opaque) opaque pixels off its colour in linear light")
+                    XCTAssertGreaterThan(opaque, Int(cell.width * cell.height) / 8, range)
+                    XCTAssertEqual(off, 0, "\(range): the emoji's colours in linear light")
+                    continue
+                }
+                let reference = textBox(HUDBox.attributed(.line(line)), maxWidth: maxWidth, at: origin, scale: scale)
+                XCTAssertEqual(reference.bounds.size, box.size, "\(range): the box's size")
+                let theirs = try coreAnimation(over: plain, size: size, scale: scale, layers: [reference])
+                let rect = CGRect(x: origin.x * scale, y: origin.y * scale, width: box.size.width * scale,
+                                  height: box.size.height * scale).insetBy(dx: -2, dy: -2)
+                let all = difference(ours, theirs, in: rect, threshold: 1.01 / 255)
+                let inCell = difference(ours, theirs, in: cell, threshold: 1.01 / 255)
+                print(String(format: "HUD colour glyphs vs Core Animation, %@: coloured pixels in the emoji's cell %d against %d; "
+                             + "%d of %d pixels of the box differ by more than a level, %d of the cell's %d", range,
+                             coloured(ours), coloured(theirs), all.count, all.total, inCell.count, inCell.total))
+                XCTAssertEqual(inCell.count, 0, "\(range): the emoji's pixels")
+                // Elsewhere the rounded corners (as for white text), and at 2x a few edge pixels of the colour glyphs, whose
+                // bitmaps Core Animation places a little differently.
+                XCTAssertLessThan(all.count, all.total / 100, range)
+            }
+        }
+    }
+
+    /// Right after a scale change a box drawn at the old scale shows scaled to the new one (until its own lands): its text
+    /// in its place, nothing drawn outside it.
+    func testABoxOfTheScaleBeforeShowsScaled() throws {
+        let line = "IMG_0042.HEIC  ·  42/120  ·  ★3+ 12  ·  Zoom 18%"
+        let (r, plain, size) = try frame(hdr: false, scale: 1)
+        let old = try XCTUnwrap(HUDBox.draw(HUDBoxKey(text: .line(line), maxWidth: size.width - 24, scale: 2), device: device))
+        let new = try XCTUnwrap(HUDBox.draw(HUDBoxKey(text: .line(line), maxWidth: size.width - 24, scale: 1), device: device))
+        XCTAssertEqual(old.size, new.size, "the same box in points")
+        let origin = CGPoint(x: 12, y: size.height - 12 - old.size.height)
+        let scaled = old.overlay(at: origin, scale: 1)
+        XCTAssertEqual(scaled.rect, new.overlay(at: origin).rect)
+        XCTAssertEqual(scaled.textScale, 2)
+        r.overlay = [scaled]
+        let ours = read(try XCTUnwrap(r.renderOffscreen(format: .bgra8Unorm)))
+        r.overlay = [new.overlay(at: origin)]
+        let own = read(try XCTUnwrap(r.renderOffscreen(format: .bgra8Unorm)))
+        r.overlay = []
+        let base = read(plain)
+        let rect = scaled.rect
+        let inside = CGRect(x: rect.minX + 9, y: rect.minY + 5, width: rect.width - 18, height: rect.height - 10)
+        func text(_ f: Frame) -> Int { difference(f, base, in: inside, threshold: 0.5).count }
+        XCTAssertGreaterThan(text(ours), text(own) / 2, "the text of the box of the scale before")
+        XCTAssertLessThan(difference(ours, own, in: rect, threshold: 0.5).count, text(own), "another text than the line's")
+        let below = CGRect(x: 0, y: rect.maxY + 1, width: CGFloat(base.width), height: CGFloat(base.height) - rect.maxY - 1)
+        XCTAssertEqual(difference(ours, base, in: below, threshold: 0).max, 0, "pixels outside the box")
+    }
+
     /// A line too long for the room it has is cut with an ellipsis: what fits is the uncut line's, pixel for pixel. (The
     /// `CATextLayer` of before drew nothing at all when it had to cut its line: it needs about 8 points more height
     /// than the line's to draw a truncated one, and its box had the line's height.)

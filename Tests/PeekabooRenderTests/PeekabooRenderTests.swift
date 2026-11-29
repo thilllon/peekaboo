@@ -487,6 +487,25 @@ final class PeekabooRenderTests: XCTestCase {
         }
     }
 
+    /// The context is ready without the HUD overlay's pipelines, which no first frame needs (the line's box lands after
+    /// it) and whose compile took a cold-cache launch 10 ms before its first photo: they are made after (`prepareOverlay`,
+    /// which `prewarm`'s thread and the HUD's queue call), those of colour glyphs only when such a box is drawn.
+    func testTheOverlayPipelinesAreMadeAfterTheContextIsReady() {
+        let context = RenderContext.makeForTests()
+        XCTAssertFalse(context.hasOverlayPipelines(color: false), "made before the context was ready")
+        XCTAssertFalse(context.hasOverlayPipelines(color: true))
+        context.prepareOverlay()
+        XCTAssertTrue(context.hasOverlayPipelines(color: false))
+        XCTAssertFalse(context.hasOverlayPipelines(color: true), "the colour glyphs' made with them")
+        context.prepareOverlay(color: true)
+        XCTAssertTrue(context.hasOverlayPipelines(color: true))
+        // Each kind for both drawable formats.
+        for color in [false, true] {
+            let pipelines = context.overlayPipelines(color: color)
+            XCTAssertFalse(pipelines(.bgra8Unorm) === pipelines(.rgba16Float))
+        }
+    }
+
     // MARK: Present latency
 
     /// Discrete updates present immediately (13.6 → 5.9 ms median present latency); gestures and animations keep

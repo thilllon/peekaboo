@@ -79,8 +79,8 @@ final class HUDTests: XCTestCase {
         XCTAssertEqual(hud.shownText.line, "c.jpg  ·  3/3  ·  50 %", "shown again at once (drawn before)")
     }
 
-    /// Another backing scale (the window moved to another screen): the boxes drawn for the old one leave the frame at
-    /// once (they would be the wrong size), and the line shows again drawn at the new scale.
+    /// Another backing scale (the window moved to another screen): the boxes drawn for the old one stay in the frame,
+    /// scaled to the new one, so the line never leaves it, until the boxes drawn at the new scale land.
     func testAScaleChangeDrawsTheBoxesAgain() throws {
         let hud = HUD(parent: CALayer())
         var overlay: [Renderer.OverlayBox] = []
@@ -90,10 +90,15 @@ final class HUDTests: XCTestCase {
         XCTAssertTrue(settle(hud))
         XCTAssertEqual(overlay.first?.text.width, Int((hud.shownFrames.line?.width ?? 0) * 2))
         hud.layout(size: CGSize(width: 800, height: 600), topInset: 0, scale: 1)
-        XCTAssertTrue(overlay.isEmpty, "a box of the old scale was drawn at the new one")
+        // Until the box of the new scale lands, the one of the old scale shows, scaled to where the new one goes.
+        let before = try XCTUnwrap(overlay.first, "the line left the frame")
+        XCTAssertEqual(before.text.width, Int((hud.shownFrames.line?.width ?? 0) * 2), "the box drawn at scale 2")
+        XCTAssertEqual(before.textScale, 2)
+        XCTAssertEqual(before.rect.maxY, 600 - 12, accuracy: 0.01)
         XCTAssertTrue(settle(hud))
         let frame = try XCTUnwrap(hud.shownFrames.line)
         XCTAssertEqual(overlay.first?.text.width, Int(frame.width), "drawn at scale 1")
+        XCTAssertEqual(overlay.first?.textScale, 1)
         XCTAssertEqual(overlay.first?.rect.maxY ?? 0, 600 - 12, accuracy: 0.01)
     }
 
