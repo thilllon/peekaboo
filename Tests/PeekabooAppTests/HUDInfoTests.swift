@@ -644,6 +644,34 @@ final class HUDInfoTests: ViewerTestCase {
 
     // MARK: Gestures and animations
 
+    /// A line that changes while a drag is held still (the button down, the pointer resting) reaches a frame: a drag
+    /// draws a frame at every event, but none comes while it rests.
+    func testALineChangeWhileADragIsHeldStillReachesAFrame() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[0]])
+        waitForTheTags(viewer)
+        let root = try XCTUnwrap(viewer.window?.contentView as? ViewerRootView)
+        let view = root.viewerView
+        let log = frameLog(viewer)
+        let h = hud(viewer)
+        viewer.viewer(view, dragBy: .zero, phase: .began)
+        viewer.viewer(view, dragBy: CGVector(dx: 5, dy: 3), phase: .changed)
+        // The line is the test's own: an update of the viewer's (a late tag read on a slow runner) can replace it, and that
+        // try is made again.
+        var drawn = false
+        for attempt in 0..<3 where !drawn {
+            let line = content(viewer).line + "  ·  held \(attempt)"
+            h.setContent(HUDContent(line: line))
+            let shown = spin(1) { log.last == line || self.content(viewer).line != line }
+            guard content(viewer).line == line else { continue }
+            XCTAssertTrue(shown, "the line waited for the drag to move or end")
+            drawn = true
+        }
+        XCTAssertTrue(drawn, "the test's line kept being replaced")
+        viewer.viewer(view, dragBy: .zero, phase: .ended)
+    }
+
     /// One mouse-wheel notch zooms at once; its zoom % is drawn off the main thread and reaches the screen about a
     /// refresh after it lands, not with the refine 90 ms later or when the wheel's 120 ms gesture ends.
     func testAWheelNotchsZoomIsDrawnBeforeTheGestureEnds() throws {
