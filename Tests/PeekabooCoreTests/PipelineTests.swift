@@ -11,6 +11,8 @@ final class FakeDecoder: ImageDecoder, @unchecked Sendable {
         let url: URL
         let tier: Tier
         let start: UInt64
+        /// When the decode returned (nil while it runs).
+        var end: UInt64?
     }
 
     private let lock = NSLock()
@@ -27,6 +29,9 @@ final class FakeDecoder: ImageDecoder, @unchecked Sendable {
     var failingTiers: Set<Tier> = Set(Tier.allCases)
     /// Time a metadata probe takes (a slow volume, a RAW file).
     var probeDelayMs: Double = 0
+    /// Runs on the decoding thread in place of the latency sleep, for the decodes it returns true for: a test holds
+    /// such a decode there until something else has happened.
+    var hold: (@Sendable (URL, Tier) -> Bool)?
     /// Pixel size per tier (the pool rounds every buffer up to 1 MB, so each cached tier costs 1 MB).
     let fullWidth: Int, fullHeight: Int
 
@@ -57,6 +62,7 @@ final class FakeDecoder: ImageDecoder, @unchecked Sendable {
     func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
         let lane = self.lane(for: url, info: nil, tier: tier)
         lock.lock()
+        let call = _calls.count
         _calls.append(Call(url: url, tier: tier, start: Trace.now()))
         inFlight[lane, default: 0] += 1
         total += 1
@@ -65,10 +71,11 @@ final class FakeDecoder: ImageDecoder, @unchecked Sendable {
         let latency = latencyMs[tier] ?? 1
         let fails = failing.contains(url.lastPathComponent) && failingTiers.contains(tier)
         lock.unlock()
-        usleep(useconds_t(latency * 1000))
+        if hold?(url, tier) != true { usleep(useconds_t(latency * 1000)) }
         lock.lock()
         inFlight[lane, default: 1] -= 1
         total -= 1
+        _calls[call].end = Trace.now()
         lock.unlock()
         if fails { throw DecodeError.unreadable(url.lastPathComponent) }
         let side = tier == .preview ? 64 : tier == .screen ? 128 : 256
