@@ -1403,11 +1403,11 @@ final class ImageListTests: ViewerTestCase {
     /// the list closed and with it open, back to back (the order swaps from move to move and from round to round),
     /// each action from the same settled state (the image on screen sharp, the pipeline idle, the list's own turns
     /// run). An action costs the best of its rounds in each of the two parts of the main thread's wall time that are
-    /// its own: its CPU time, and the time it is blocked (waiting on a lock, a reply, a timer: `BlockedTime`) in the
-    /// navigation, where the list follows the viewer. A thread that a busy runner keeps waiting to run is charged for
-    /// neither (the wall time is printed beside them, and the time blocked in the display pass and the commit). And the
-    /// turn of every action with the list open is counted: the table asks for no cell in it (a reload of any rows, or a
-    /// scroll that tiles rows, would ask for some), or for one in a one-row change.
+    /// its own: its CPU time, and the time it is blocked (waiting on a lock, a reply, a timer: `BlockedTime`), bounded
+    /// where a navigation without the list is hardly ever blocked. A thread that a busy runner keeps waiting to run is
+    /// charged for neither (the wall time is printed beside them). And the turn of every action with the list open is
+    /// counted: the table asks for no cell in it (a reload of any rows, or a scroll that tiles rows, would ask for
+    /// some), or for one in a one-row change.
     func testNavigationCostsTheSameWithTheListOpen() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)
@@ -1467,11 +1467,11 @@ final class ImageListTests: ViewerTestCase {
         display(viewer)
         viewer.perform(.imageList)
         guard !viewer.pipeline.holdsIdleWork else { return XCTFail("the closed list holds idle work") }
-        // cpu[move][open][action], wall[…], blocked[…] (the navigation; blockedDisplay, blockedCommit: the display pass
-        // and the commit): the cost of an action in each round; cells[move][action]: the cells the table asked for in
-        // its turns with the list open, and reloads[move]: the reloads.
+        // cpu[move][open][action], wall[…], blocked[…] (and its parts: the navigation, the display pass, the commit): the
+        // cost of an action in each round; cells[move][action]: the cells the table asked for in its turns with the list
+        // open, and reloads[move]: the reloads.
         var cpu = moves.map { [[[Double]]](repeating: [[Double]](repeating: [], count: $0.actions.count), count: 2) }
-        var wall = cpu, blocked = cpu, blockedDisplay = cpu, blockedCommit = cpu
+        var wall = cpu, blocked = cpu, blockedNavigation = cpu, blockedDisplay = cpu, blockedCommit = cpu
         var cells = moves.map { [Int](repeating: 0, count: $0.actions.count) }
         var reloads = [Int](repeating: 0, count: moves.count)
         let meter = BlockedTime()
@@ -1495,7 +1495,7 @@ final class ImageListTests: ViewerTestCase {
                         }
                         let cellsBefore = list.cellRequests, reloadsBefore = list.reloadCount
                         var cpuMs = 0.0, wallMs = 0.0
-                        // Blocked in the navigation (the list follows the viewer in it), the display pass and the commit.
+                        // Blocked in the navigation (where the list follows the viewer), the display pass and the commit.
                         let blockedMs = meter.measure { split in
                             let started = Trace.now(), startedCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
                             viewer.perform(action)
@@ -1509,7 +1509,8 @@ final class ImageListTests: ViewerTestCase {
                         if round >= 0 {
                             cpu[m][open ? 1 : 0][k].append(cpuMs)
                             wall[m][open ? 1 : 0][k].append(wallMs)
-                            blocked[m][open ? 1 : 0][k].append(blockedMs[0])
+                            blocked[m][open ? 1 : 0][k].append(blockedMs.reduce(0, +))
+                            blockedNavigation[m][open ? 1 : 0][k].append(blockedMs[0])
                             blockedDisplay[m][open ? 1 : 0][k].append(blockedMs[1])
                             blockedCommit[m][open ? 1 : 0][k].append(blockedMs[2])
                         }
@@ -1530,16 +1531,26 @@ final class ImageListTests: ViewerTestCase {
             let best = samples[m][open].map { $0.min() ?? .infinity }.sorted()
             return best[best.count / 2]
         }
+        // The time blocked tells a wait the list adds only where a navigation without the list waits for next to nothing
+        // itself (0.24 ms at most on an M4 Pro). A virtual machine's does (CI: up to 3 ms, in the navigation), and more
+        // with the list closed or with it open from one run to the next, by up to 3 ms either way: there the bound is not
+        // asserted, and the times are printed all the same.
+        let closedWait = moves.indices.map { cost(blocked, $0, 0) }.max() ?? 0
+        let boundsWaits = closedWait < 0.5
+        if !boundsWaits {
+            print(String(format: "navigation main thread: a navigation with the list closed is blocked %.3f ms here: "
+                         + "the time blocked with the list open is not bounded", closedWait))
+        }
         for (m, move) in moves.enumerated() {
             let closed = cost(cpu, m, 0), open = cost(cpu, m, 1)
             let closedBlocked = cost(blocked, m, 0), openBlocked = cost(blocked, m, 1)
             print(String(format: "navigation main thread, %@ (best of %d rounds, median of %d actions): list closed "
-                         + "%.3f ms, open %.3f ms CPU, blocked %.3f, %.3f ms in the navigation (display pass %.3f, "
-                         + "%.3f ms; commit %.3f, %.3f ms; wall %.3f, %.3f ms); with the list open at most %d cells asked "
-                         + "for in a turn, %d reloads", move.name, move.rounds, move.actions.count, closed, open,
-                         closedBlocked, openBlocked, cost(blockedDisplay, m, 0), cost(blockedDisplay, m, 1),
-                         cost(blockedCommit, m, 0), cost(blockedCommit, m, 1), cost(wall, m, 0), cost(wall, m, 1),
-                         cells[m].max() ?? 0, reloads[m]))
+                         + "%.3f ms, open %.3f ms CPU, blocked %.3f, %.3f ms (in the navigation %.3f, %.3f ms; display "
+                         + "pass %.3f, %.3f ms; commit %.3f, %.3f ms; wall %.3f, %.3f ms); with the list open at most %d "
+                         + "cells asked for in a turn, %d reloads", move.name, move.rounds, move.actions.count, closed,
+                         open, closedBlocked, openBlocked, cost(blockedNavigation, m, 0), cost(blockedNavigation, m, 1),
+                         cost(blockedDisplay, m, 0), cost(blockedDisplay, m, 1), cost(blockedCommit, m, 0),
+                         cost(blockedCommit, m, 1), cost(wall, m, 0), cost(wall, m, 1), cells[m].max() ?? 0, reloads[m]))
             // A row moved in or out (`removeRows` / `insertRows`, the rows' layout and the commit) costs about what the
             // navigation itself costs, on a slow machine as on a fast one: 1–2 ms of CPU time on an M4 Pro, 4 ms on its
             // efficiency cores. So a one-row change may cost 4× as much with the list open, or 4 ms more. The reload of
@@ -1547,11 +1558,11 @@ final class ImageListTests: ViewerTestCase {
             let oneRow = move.before != nil || move.actions.contains(.undo)
             let bound = oneRow ? max(4 * closed, closed + 4) : max(2 * closed, closed + 1)
             XCTAssertLessThan(open, bound, "\(move.name) costs more with the list open")
-            // The list waits for nothing in the navigation, where it follows the viewer: a wait it adds there (a lock or
-            // a queue it shares with its thumbnails or the text rasteriser, a sleep) costs no CPU time and holds the frame
-            // back all the same. At most 1 ms more. The display pass and the commit are printed only: they wait for the
-            // window server, which a virtual machine (CI) makes slow and uneven.
-            XCTAssertLessThan(openBlocked, closedBlocked + 1, "\(move.name) waits longer with the list open")
+            // The list waits for nothing in the turn: a wait it adds (a lock or a queue it shares with its thumbnails or
+            // the text rasteriser, a sleep) costs no CPU time and holds the frame back all the same. At most 1 ms more.
+            if boundsWaits {
+                XCTAssertLessThan(openBlocked, closedBlocked + 1, "\(move.name) waits longer with the list open")
+            }
             XCTAssertEqual(reloads[m], 0, "\(move.name): the list reloaded its rows in the turn of a navigation")
             XCTAssertLessThanOrEqual(cells[m].max() ?? 0, oneRow ? 1 : 0,
                                      "\(move.name): the table asked for cells in the navigation's turn")
