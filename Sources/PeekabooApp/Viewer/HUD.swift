@@ -217,6 +217,24 @@ final class HUD {
     /// Within `setContent(_:frameFollows:interim:)`: the caller's frame shows the boxes.
     private var frameFollows = false
 
+    /// The caller's frame (a step's) shows `content`'s boxes if they are drawn (a lookup): the line of the photo it
+    /// steps to as drawn before something every line shows changed in this turn (a move took the photo left out of the
+    /// set), not the line of the photo left. The next `setContent` keeps them on screen until its own boxes are drawn.
+    /// False if they are not drawn.
+    @discardableResult
+    func showMeanwhile(_ content: HUDContent) -> Bool {
+        let keys = keys(for: content, showBadge: content.badge != nil)
+        guard let line = keys.line.flatMap(box(for:)) else { return false }
+        let details = keys.details.flatMap(box(for:))
+        guard keys.details == nil || details != nil else { return false }
+        guard shown.line !== line || shown.details !== details else { return true }
+        shown = (line, details)
+        frameFollows = true
+        defer { frameFollows = false }
+        publishOverlay()
+        return true
+    }
+
     /// `relayout`: the size or scale changed, so the badge is measured again even if it did not change. `interim`: see
     /// `setContent(_:frameFollows:interim:)`.
     private func refreshInfo(relayout: Bool = false, interim interimContent: HUDContent? = nil) {

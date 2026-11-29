@@ -467,6 +467,88 @@ final class HUDInfoTests: ViewerTestCase {
         }
     }
 
+    // MARK: Steps whose turn changes the set
+
+    /// Culling in the picks-only view (#147, review round 2): a photo un-picked leaves the view at the next step. The
+    /// neighbours' lines are drawn as they read once it has left (their places after it one lower, the view one
+    /// smaller), so that step shows the next photo's own line in its frame and draws no second frame. A key that
+    /// un-picks and goes on in one turn (`shift+u`) shows that photo's line from before the mark meanwhile (its place
+    /// one mark behind), never the line of the photo it leaves.
+    func testCullingInThePicksOnlyViewShowsTheNextPhotosLineInTheStepsFrame() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(12, width: 1600, height: 1067)
+        let ops = FileOperations()
+        for url in urls[1...9] { try ops.setTags(FileOperations.flag("pick", in: FileOperations.tags(of: url)), of: url) }
+        guard urls[1...9].allSatisfy({ !FileOperations.tags(of: $0).names.isEmpty }) else {
+            throw XCTSkip("the volume keeps no Finder tags")
+        }
+        openAndWait(viewer, [urls[1]])
+        waitForTheTags(viewer)
+        viewer.perform(.picksOnly)
+        XCTAssertTrue(spin(5) { self.content(viewer).line.contains("Picks 1/9") }, content(viewer).line)
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        let log = frameLog(viewer)
+        // `u` (no flag), then the step in a turn of its own: it takes the photo un-picked out of the view.
+        for k in 0..<3 {
+            viewer.perform(.flag("none"))
+            waitForTheTags(viewer)
+            waitForTheNeighboursLines(viewer)
+            let frames = log.lines.count, built = viewer.linesBuilt
+            step(viewer, .next) { what in
+                // The lines drawn ahead are the view's without the photo left: only the new next-but-one's is built.
+                XCTAssertEqual(viewer.linesBuilt - built, 1, "\(what): lines built")
+                XCTAssertEqual(viewer.pipeline.files.count, 8 - k, "\(what): the photo un-picked is still in the view")
+                XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "\(what): the line swapped in is not the photo's")
+                XCTAssertEqual(log.last, content(viewer).line, "\(what): the step's frame shows another line")
+            }
+            // Every frame since shows that line: none came for another one.
+            XCTAssertEqual(Set(log.lines.dropFirst(frames)), [content(viewer).line], "step \(k): the lines of its frames")
+        }
+        guard case .actions(let unpickAndGoOn) = Keymap.default.resolve(try KeyChord.parseSequence("shift+u"),
+                                                                        context: .normal) else {
+            return XCTFail("shift+u is unbound")
+        }
+        for k in 0..<2 {
+            let started = Date()
+            for action in unpickAndGoOn { viewer.perform(action) }
+            let to = try XCTUnwrap(viewer.pipeline.currentFile)
+            XCTAssertEqual(viewer.displayedFile, to, "shift+u \(k)")
+            XCTAssertTrue(log.last?.hasPrefix("\(to.name)  ·  ") == true, "shift+u \(k): the step's frame shows \(log.last ?? "-")")
+            waitForTheTags(viewer)
+            drainMainQueue()
+            XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "shift+u \(k)")
+            XCTAssertEqual(log.last, content(viewer).line, "shift+u \(k): no frame showed the line once drawn")
+            spin(max(0.34 - Date().timeIntervalSince(started), 0.05))
+            waitForTheNeighboursLines(viewer)
+        }
+    }
+
+    /// A move of the photo on screen shows the next photo in the same turn, in a set one smaller: the step's frame shows
+    /// that photo's line drawn ahead (its place one behind, for a frame), never the line of the photo moved; then its own
+    /// line once drawn.
+    func testMovingThePhotoOnScreenShowsTheNextPhotosLineInItsFrame() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(10, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[2]])
+        waitForTheTags(viewer)
+        waitForTheNeighboursLines(viewer)
+        let log = frameLog(viewer)
+        for k in 0..<3 {
+            let moved = try XCTUnwrap(viewer.pipeline.currentFile)
+            viewer.perform(.move("./_kept"))
+            let to = try XCTUnwrap(viewer.pipeline.currentFile)
+            XCTAssertNotEqual(to, moved, "move \(k): not moved")
+            XCTAssertEqual(viewer.displayedFile, to, "move \(k): the next photo was not shown")
+            XCTAssertTrue(log.last?.hasPrefix("\(to.name)  ·  ") == true, "move \(k): its frame shows \(log.last ?? "-")")
+            waitForTheTags(viewer)
+            drainMainQueue()
+            XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "move \(k)")
+            XCTAssertEqual(log.last, content(viewer).line, "move \(k): no frame showed the line once drawn")
+            waitForTheNeighboursLines(viewer)
+        }
+    }
+
     // MARK: Gestures and animations
 
     /// One mouse-wheel notch zooms at once; its zoom % is drawn off the main thread and reaches the screen about a

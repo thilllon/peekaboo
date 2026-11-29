@@ -1391,6 +1391,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var lastHUDSplit = HUDUpdateSplit()
     /// `updateInfo` calls, so that a navigation whose `show` updated the HUD does not update it again.
     private var hudUpdates = 0
+    /// Lines built (`hudContent`), the photo on screen's and the neighbours' (tests: a step to a neighbour builds one, the
+    /// new next-but-one's).
+    private(set) var linesBuilt = 0
     /// The title's parts of the photo on screen, from its last info update (nil: none).
     private var hudTitle: (name: String, position: String)?
 
@@ -1452,15 +1455,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// The HUD of `file`, photo `index` of the browsing set, with `onScreen` of tier `tier` shown at `zoom` (nil: no
     /// pixels of it): the photo on screen's, or a neighbour's as it will be once a step shows it. With the title's parts.
-    /// `frame`: the frame of the animation on screen its details name (nil: the player's).
+    /// `frame`: the frame of the animation on screen its details name (nil: the player's). `count`: the size of the set
+    /// the step shows it in (nil: the browsing set's).
     private func hudContent(for file: ImageFile, at index: Int, onScreen: DecodedImage?, tier: Tier?, zoom: Double,
-                            direction: Int, frame: Int? = nil) -> (content: HUDContent, name: String, position: String) {
+                            direction: Int, frame: Int? = nil,
+                            count: Int? = nil) -> (content: HUDContent, name: String, position: String) {
+        linesBuilt &+= 1
         let position: String
         var counter: String?
         /// What is left of the filtered set while the photo on screen is not in it (the picks-only view: `counter`).
         var left: String?
         let target = configStore.config.cullTarget
-        let count = pipeline.files.count
+        let count = count ?? pipeline.files.count
         /// `Picks 37`, or against the target: `Picks 37/40`.
         func picksCounter(_ count: Int) -> String { target > 0 ? "Picks \(count)/\(target)" : "Picks \(count)" }
         // Shown once the folder's first tag read has landed: before, it would count only the picks seen so far.
@@ -1539,6 +1545,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var filter = "", picksKnown = false, picks = 0, rated = 0, rejects = 0, target = 0, minRating = 0
         var autoAdvance = false, mode = AppConfig.HUDMode.minimal
         var drawable = CGSize.zero, keepZoom = false, zoom = ZoomMode.fit
+        /// The filter no longer keeps the photo on screen (one un-picked in the picks-only view): the next step takes it
+        /// out of the filtered set (`navigate`), and the neighbours' lines are drawn as they read after that.
+        var leaves = false
+
+        /// The state once a step has taken the photo on screen out of the filtered set (`ImagePipeline.removeFile`: one
+        /// file fewer, one revision more), which the neighbours' lines drawn while it `leaves` are drawn for.
+        var afterLeaving: HUDState {
+            var state = self
+            state.files -= 1
+            state.filesRevision &+= 1
+            state.leaves = false
+            return state
+        }
     }
 
     private var hudState: HUDState {
@@ -1550,7 +1569,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                         rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
                         target: configStore.config.cullTarget, minRating: minRating, autoAdvance: autoAdvance, mode: hud.mode,
                         drawable: viewerView.metalLayer.drawableSize, keepZoom: renderer.keepZoom,
-                        zoom: renderer.keepZoom ? renderer.zoomMode : .fit)
+                        zoom: renderer.keepZoom ? renderer.zoomMode : .fit,
+                        leaves: filter != nil && pipeline.currentFile.map { !matches($0) } == true)
     }
 
     /// The state the neighbours' lines were drawn ahead for.
@@ -1573,7 +1593,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// be once a step shows it, so that the step only swaps its line in (#147). A step builds the line of the new
     /// next-but-one only; the others were drawn at an earlier step, unless something every line shows changed. Their tags
     /// are read now too, so that a rating or a label is in the line drawn. While skimming, only the next photo's in the
-    /// direction of travel: the next key repeat shows it (the renderer prepares nothing then).
+    /// direction of travel: the next key repeat shows it (the renderer prepares nothing then). While the photo on screen
+    /// `leaves` the filtered set, as they read once a step has taken it out (their places after it one lower, the set one
+    /// smaller).
     private func prepareNeighbourInfo(_ state: HUDState? = nil) {
         guard hud.drawsInfo else { return }
         let state = state ?? hudState
@@ -1593,7 +1615,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         for offset in offsets {
             let j = pipeline.index + offset
             guard files.indices.contains(j) else { continue }
-            contents.append(neighbourContent(files[j], at: j))
+            contents.append(neighbourContent(files[j], at: j, leaving: state.leaves))
         }
         // Every neighbour's line, drawn or not: the HUD keeps their boxes (and draws one it had to drop again).
         if !contents.isEmpty { hud.prepare(contents) }
@@ -1603,14 +1625,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private static let skimBackward = [-1]
 
     /// The line of neighbour `file` (photo `j`): the one drawn ahead while it is still its line, else built now.
-    private func neighbourContent(_ file: ImageFile, at j: Int) -> HUDContent {
+    /// `leaving`: as it reads once a step has taken the photo on screen out of the filtered set.
+    private func neighbourContent(_ file: ImageFile, at j: Int, leaving: Bool) -> HUDContent {
         let best = pipeline.best(for: file)
         let pixels = best.map { ObjectIdentifier($0.pixels) }
         if let prepared = neighbourInfo[file.url], prepared.pixels == pixels { return prepared.content }
         if tags[file.url] == nil, tagReadSerials[file.url] == nil { loadTags(for: file) }
         // A step there shows its best tier at the scale it opens with, heading that way.
         let zoom = best.map(renderer.openingScale(of:)) ?? 1
-        let built = hudContent(for: file, at: j, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - pipeline.index)
+        let index = pipeline.index
+        let place = leaving && j > index ? j - 1 : j
+        let built = hudContent(for: file, at: place, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - index,
+                               count: leaving ? pipeline.files.count - 1 : nil)
         // Only the neighbours' lines matter (a long browse would keep every file it passed): the others go once there are a
         // few dozen, never the lines the next steps swap in.
         if neighbourInfo.count >= 32 { keepOnlyNeighboursInfo() }
@@ -1637,24 +1663,42 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// A step shows `image` of `file`: the line drawn ahead for it goes into this frame, if it was drawn for these very
-    /// pixels and nothing every line shows changed since (`state`): a lookup, no line built for the step. Its tags, pixels
-    /// and decode outcome changing since drew it again (`neighbourInfoChanged`), so it is the line `updateInfo` would
-    /// build. True if it went in. Not drawn yet (the state changed in this very turn: a mark, then its step), the line
-    /// drawn for the state before shows meanwhile.
+    /// pixels and nothing every line shows changed since (`state`), or only the photo the step left went out of the
+    /// filtered set, which the lines were drawn for (`HUDState.leaves`): a lookup, no line built for the step. Its tags,
+    /// pixels and decode outcome changing since drew it again (`neighbourInfoChanged`), so it is the line `updateInfo`
+    /// would build. True if it went in. Its box not drawn yet (the state changed in this very turn: a mark, then its
+    /// step), the line drawn for the state before shows meanwhile. Drawn for another state (the step's turn changed
+    /// the set otherwise: the photo on screen moved or trashed, a resize), the line is built after the frame
+    /// (`updateInfo`), and the step's frame shows the one drawn before for the same pixels (its position or zoom one
+    /// change behind, for a frame) rather than the line of the photo left.
     private func swapInPreparedInfo(for file: ImageFile, showing image: DecodedImage, state: HUDState) -> Bool {
         let pixels = ObjectIdentifier(image.pixels)
-        guard let prepared = neighbourInfo[file.url], prepared.pixels == pixels, state == neighbourInfoState else { return false }
-        hudUpdates &+= 1
-        hudTitle = (prepared.name, prepared.position)
-        if Trace.enabled { lastHUDSplit.content = 0; lastHUDSplit.info = 0 }
+        guard let prepared = neighbourInfo[file.url], prepared.pixels == pixels else { return false }
         // The badge follows the direction of travel the step set (Home and End head the way they go on, not the way
         // they move); everything else is the line's.
         let badge = autoAdvanceBadge(direction: pipeline.navigation.direction)
+        func before(_ info: PreparedInfo?) -> HUDContent? {
+            guard let info, info.pixels == pixels else { return nil }
+            var content = info.content
+            content.badge = badge
+            return content
+        }
+        if state != neighbourInfoState {
+            guard neighbourInfoState.leaves, state == neighbourInfoState.afterLeaving else {
+                for meanwhile in [before(prepared), before(previousNeighbourInfo[file.url])] {
+                    if let meanwhile, hud.showMeanwhile(meanwhile) { break }
+                }
+                return false
+            }
+            // Drawn for the set without the photo just left: the lines drawn ahead are this state's.
+            neighbourInfoState = state
+        }
+        hudUpdates &+= 1
+        hudTitle = (prepared.name, prepared.position)
+        if Trace.enabled { lastHUDSplit.content = 0; lastHUDSplit.info = 0 }
         var content = prepared.content
         content.badge = badge
-        var interim = previousNeighbourInfo.isEmpty ? nil
-            : previousNeighbourInfo[file.url].flatMap { $0.pixels == pixels ? $0.content : nil }
-        interim?.badge = badge
+        let interim = previousNeighbourInfo.isEmpty ? nil : before(previousNeighbourInfo[file.url])
         hud.setContent(content, frameFollows: true, interim: interim)
         return true
     }
