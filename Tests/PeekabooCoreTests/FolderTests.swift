@@ -133,6 +133,7 @@ final class FolderTests: XCTestCase {
         let browse = try FolderScanner.browse([directory.appendingPathComponent("dsc_0042.jpg")])
         XCTAssertEqual(browse.files.map(\.name), ["a.jpg", "DSC_0042.JPG", "z.jpg"])
         XCTAssertEqual(browse.files[browse.index].name, "DSC_0042.JPG")
+        XCTAssertFalse(browse.unlisted, "the listed file")
         let decomposed = "Cafe\u{301} 2.jpg"
         try touch("Café 2.jpg")
         let nfd = try FolderScanner.browse([directory.appendingPathComponent(decomposed)])
@@ -152,6 +153,7 @@ final class FolderTests: XCTestCase {
         XCTAssertEqual(browse.files.map(\.name), ["a.jpg", "m.jpg", "m2.jpg", "z.jpg"])
         XCTAssertEqual(browse.index, 2)
         XCTAssertEqual(browse.files[2].byteSize, 3)
+        XCTAssertTrue(browse.unlisted, "the listing leaves it out: so do the folder's next ones")
     }
 
     /// A folder that may not be listed (here: no read permission, EACCES; macOS privacy protection refuses with

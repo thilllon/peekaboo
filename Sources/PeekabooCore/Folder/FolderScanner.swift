@@ -40,40 +40,42 @@ public enum FolderScanner {
     /// What to browse for an opened URL: a folder lists its images; a file lists its siblings
     /// and returns its own index. Several URLs browse the images of every folder and file among them, in their order
     /// (`BrowseSet`); that throws only when nothing is left to browse because a folder could not be listed.
-    public static func browse(_ urls: [URL]) throws -> (files: [ImageFile], index: Int) {
+    /// `unlisted`: the opened file is one its folder's listing leaves out (hidden), browsed at its Finder position: the
+    /// folder's next listings leave it out too.
+    public static func browse(_ urls: [URL]) throws -> (files: [ImageFile], index: Int, unlisted: Bool) {
         if urls.count == 1, let url = urls.first {
             if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                return (try scan(url), 0)
+                return (try scan(url), 0, false)
             }
             return opened(url, in: try scan(url.deletingLastPathComponent()))
         }
         let listing = BrowseSet.list(urls)
         if listing.files.isEmpty, let failure = listing.failures.first { throw failure.error }
-        return (listing.files, 0)
+        return (listing.files, 0, false)
     }
 
     /// The opened file's place in its folder's listing. The path as typed may differ from the name on disk in letter
     /// case or Unicode normalisation (macOS file systems ignore both): it is matched by file identity then. A file the
     /// listing leaves out (hidden) is browsed at its Finder position instead of silently showing the first image.
-    static func opened(_ url: URL, in files: [ImageFile]) -> (files: [ImageFile], index: Int) {
+    static func opened(_ url: URL, in files: [ImageFile]) -> (files: [ImageFile], index: Int, unlisted: Bool) {
         let target = url.standardizedFileURL
-        if let index = files.firstIndex(where: { $0.url.standardizedFileURL == target }) { return (files, index) }
+        if let index = files.firstIndex(where: { $0.url.standardizedFileURL == target }) { return (files, index, false) }
         var info = stat()
-        guard stat(target.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return (files, 0) }
+        guard stat(target.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return (files, 0, false) }
         let id = UInt64(info.st_ino)
         let name = target.lastPathComponent
         let same = files.indices.filter { files[$0].fileID == id }
         if let index = same.first(where: { files[$0].name.compare(name, options: .caseInsensitive) == .orderedSame })
             ?? same.first {
-            return (files, index)
+            return (files, index, false)
         }
-        guard isSupported(target) else { return (files, 0) }
+        guard isSupported(target) else { return (files, 0, false) }
         let file = ImageFile(url: target, name: name, byteSize: Int64(info.st_size), modified: seconds(info.st_mtimespec),
                              fileID: id)
         let index = files.firstIndex { NaturalSort.precedes(name, $0.name) } ?? files.count
         var all = files
         all.insert(file, at: index)
-        return (all, index)
+        return (all, index, true)
     }
 
     // MARK: Listing

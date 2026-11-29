@@ -253,9 +253,17 @@ final class SeveralFoldersTests: ViewerTestCase {
         XCTAssertEqual(places(viewer), ["Trip/t00.jpg", "Trip/t01.jpg", "Trip/t02.jpg", "Home/h00.jpg", "Home/h01.jpg", "Home/h02.jpg"])
         XCTAssertEqual(viewer.pipeline.currentFile?.url, home[1])
         hudStarts(viewer, ["Home › h01.jpg", "5/6"])
-        // The watchers' rescans of the move and the undo change nothing.
-        spin(1)
+        // The watchers' rescans of the move and the undo change nothing, compared off the main thread (#148): the
+        // pipeline's set is not set again.
+        let stats = viewer.rescanStats
+        let revision = viewer.pipeline.filesRevision
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > stats.compared }, "no rescan (utility queue)")
+        spin(0.5)
         XCTAssertEqual(places(viewer).count, 6)
+        XCTAssertEqual(viewer.lastSetRescan.replaced, [])
+        XCTAssertEqual(viewer.rescanStats.changed, stats.changed)
+        XCTAssertEqual(viewer.pipeline.filesRevision, revision, "a second pass set the pipeline's files")
+        XCTAssertEqual(viewer.rescanStats.comparedOnMainThread, 0, "compared on the main thread")
 
         // The undo stack outlives a set: undoing a move made in another folder leaves this set alone.
         let elsewhere = writeSequence(2, in: directory("Elsewhere"), prefix: "e")
@@ -303,6 +311,7 @@ final class SeveralFoldersTests: ViewerTestCase {
         XCTAssertEqual(viewer.lastSetRescan.listed, [1], "a change in Home listed \(viewer.lastSetRescan.listed)")
         XCTAssertEqual(viewer.lastSetRescan.replaced, [1])
         XCTAssertGreaterThan(viewer.lastSetRescan.serial, before)
+        XCTAssertEqual(viewer.rescanStats.comparedOnMainThread, 0, "compared on the main thread (#148)")
 
         // Something that is no image changes Home: listed again, nothing to replace, the pipeline's set untouched.
         let listedAt: UInt64 = try XCTUnwrap(property(viewer.pipeline, "listedAt"))
@@ -382,6 +391,51 @@ final class SeveralFoldersTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.files.count, folders.count + 1, "the set was replaced by the photo's folder")
         XCTAssertTrue(spin(30) { viewer.pipeline.currentFile?.fileID != 0 }, "its folder was not listed again")
         XCTAssertEqual(viewer.pipeline.index, folders.count, "\(places(viewer).suffix(3))")
+    }
+
+    /// A hidden file of the set stays while it is on screen, whichever folder changes: a change in another folder leaves
+    /// it apart from the listed files, so the next listing of its own folder keeps it, and an event there that changes
+    /// no image replaces nothing. Once the user has moved on, the next rescan takes it out, as in one folder.
+    func testAHiddenFileOnScreenStaysWhileTheFoldersOfTheSetChange() throws {
+        let viewer = try makeViewer()
+        writeSequence(3, in: directory("A"), prefix: "a")
+        writeSequence(3, in: directory("B"), prefix: "b")
+        openAndWait(viewer, [directory("A"), directory("B")], file: "a00.jpg")
+        let hidden = writeImage(directory("B").appendingPathComponent(".b01h.jpg"), width: 900, height: 600, gray: 0.6)
+        let serial = viewer.lastSetRescan.serial
+        viewer.open([hidden])
+        XCTAssertTrue(spin(10) { viewer.displayedFile?.url == hidden }, "\(viewer.displayedFile?.name ?? "nothing")")
+        XCTAssertTrue(spin(30) { viewer.lastSetRescan.serial > serial }, "B was not listed again")
+        spin(0.2)  // its watcher's rescan too
+
+        // Another app adds a photo to A, then one to B, the hidden file's own folder.
+        writeImage(directory("A").appendingPathComponent("a01b.jpg"), width: 900, height: 600, gray: 0.2)
+        XCTAssertTrue(spin(30) { self.places(viewer).contains("A/a01b.jpg") }, "A was not listed again")
+        XCTAssertEqual(viewer.pipeline.currentFile?.url, hidden)
+        writeImage(directory("B").appendingPathComponent("b02b.jpg"), width: 900, height: 600, gray: 0.8)
+        XCTAssertTrue(spin(30) { self.places(viewer).contains("B/b02b.jpg") }, "B was not listed again")
+        spin(0.3)  // a later event of the same write
+        XCTAssertEqual(viewer.pipeline.currentFile?.url, hidden, "the hidden photo on screen left the set")
+        XCTAssertEqual(places(viewer), ["A/a00.jpg", "A/a01.jpg", "A/a01b.jpg", "A/a02.jpg",
+                                        "B/.b01h.jpg", "B/b00.jpg", "B/b01.jpg", "B/b02.jpg", "B/b02b.jpg"])
+
+        // Something that is no image changes B: listed again, nothing to replace.
+        let stats = viewer.rescanStats
+        try Data("x".utf8).write(to: directory("B").appendingPathComponent("notes.txt"))
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > stats.compared }, "no rescan (utility queue)")
+        spin(0.2)
+        XCTAssertEqual(viewer.lastSetRescan.replaced, [])
+        XCTAssertEqual(viewer.rescanStats.changed, stats.changed, "an event that changes no image replaced the set")
+        XCTAssertEqual(viewer.pipeline.currentFile?.url, hidden)
+
+        // Moved on: the next rescan, of any folder, takes it out.
+        viewer.perform(.next)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "b00.jpg")
+        let moved = viewer.rescanStats
+        try Data("y".utf8).write(to: directory("A").appendingPathComponent("notes.txt"))
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > moved.compared }, "no rescan (utility queue)")
+        XCTAssertFalse(places(viewer).contains("B/.b01h.jpg"), "\(places(viewer))")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "b00.jpg")
     }
 
     /// A folder opened through a symbolic link, or with a file reached through one: the set finds its files under each
