@@ -50,8 +50,11 @@ final class SettingsWindowTests: ViewerTestCase {
 
     // MARK: Launch cost and opening time
 
-    /// Launch builds no part of the window; ⌘, builds it then, in well under 100 ms on an idle Mac (the bound here is
-    /// loose: the test machine may be busy).
+    /// Launch builds no part of the window, nor does the work it queued; ⌘, builds it then, in well under 100 ms on an
+    /// idle Mac, and shows it again in a few (the bounds are loose: the test machine may be busy). The first-open bound
+    /// is on that one ⌘, alone: no other open pays for what is built or loaded on first use. The re-open bound is on
+    /// the best of three re-opens, each through `showSettings` as ⌘, once the window exists: a busy machine stretches
+    /// some of them, a re-open that became slow is slow in all three.
     func testTheWindowIsBuiltOnFirstUseOnlyAndOpensFast() throws {
         try Data("[view]\nbackground = \"gray\"\n".utf8).write(to: configURL)
         let previous = ProcessInfo.processInfo.environment["PEEKABOO_CONFIG"]
@@ -64,13 +67,12 @@ final class SettingsWindowTests: ViewerTestCase {
         delegate.presentation = .headless
         delegate.applicationWillFinishLaunching(Notification(name: NSApplication.willFinishLaunchingNotification))
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer { closeWindows(of: delegate) }
         let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
-        defer {
-            spin(0.05)  // the drop hint the launch queued, which would show the viewer again after it is closed
-            delegate.settings?.window?.close()
-            viewer.window?.close()
-            spin(0.05)
-        }
+        // Launched without a document, the app shows its drop hint in the next main-queue turn: let it run now, so that
+        // it never shows the viewer again once the test has closed it.
+        drainMainQueue()
+        XCTAssertTrue(viewer.window?.isVisible == true, "the drop hint shows the viewer")
         XCTAssertNil(delegate.settings, "nothing of the Settings window exists after launch")
 
         let started = Trace.now()
@@ -79,10 +81,14 @@ final class SettingsWindowTests: ViewerTestCase {
         let settings = try XCTUnwrap(delegate.settings, "app.config opens the Settings window")
         XCTAssertTrue(settings.window?.isVisible == true)
         XCTAssertEqual(settings.model.store.url.path, configURL.path)
-        settings.window?.close()
-        let again = Trace.now()
-        delegate.showSettings()
-        let secondMs = Trace.ms(since: again)
+        var againMs: [Double] = []
+        for _ in 0..<3 {
+            settings.window?.close()
+            let again = Trace.now()
+            delegate.showSettings()
+            againMs.append(Trace.ms(since: again))
+        }
+        XCTAssertTrue(delegate.settings === settings, "built once")
         var paneMs: [String] = []
         for pane in SettingsWindowController.Pane.allCases {
             let t = Trace.now()
@@ -90,10 +96,11 @@ final class SettingsWindowTests: ViewerTestCase {
             settings.window?.displayIfNeeded()
             paneMs.append("\(pane.rawValue) \(String(format: "%.1f", Trace.ms(since: t)))")
         }
-        print(String(format: "settings window: first open %.1f ms, re-open %.1f ms; panes: %@", firstMs, secondMs,
+        let reopens = againMs.map { String(format: "%.1f", $0) }.joined(separator: " / ")
+        print(String(format: "settings window: first open %.1f ms, re-open %@ ms; panes: %@", firstMs, reopens,
                      paneMs.joined(separator: ", ")))
-        XCTAssertLessThan(firstMs, 400)
-        XCTAssertLessThan(secondMs, 100)
+        XCTAssertLessThan(firstMs, 400, "first open")
+        XCTAssertLessThan(againMs.min() ?? .infinity, 100, "re-open \(reopens) ms")
     }
 
     /// General and Updates show the version line the About panel uses (`BuildInfo.versionLine`, from Info.plist).

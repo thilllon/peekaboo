@@ -8,10 +8,7 @@ final class AppDelegateTests: ViewerTestCase {
     private var delegate: AppDelegate?
 
     override func tearDown() {
-        if let viewer: ViewerWindowController = delegate.flatMap({ property($0, "viewer") }) {
-            viewer.window?.close()
-            spin(0.05)
-        }
+        closeWindows(of: delegate)
         delegate = nil
         super.tearDown()
     }
@@ -34,7 +31,7 @@ final class AppDelegateTests: ViewerTestCase {
         self.delegate = delegate
         delegate.applicationWillFinishLaunching(Notification(name: NSApplication.willFinishLaunchingNotification))
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
-        spin(0.1)  // the drop hint of a launch without documents
+        drainMainQueue()  // the drop hint of a launch without documents
         let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
         let toast = try XCTUnwrap(toastText(viewer), "no toast at launch")
         XCTAssertTrue(toast.contains("view.fit"), toast)

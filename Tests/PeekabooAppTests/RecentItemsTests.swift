@@ -10,10 +10,7 @@ final class RecentItemsTests: ViewerTestCase {
     private var delegate: AppDelegate?
 
     override func tearDown() {
-        if let viewer: ViewerWindowController = delegate.flatMap({ property($0, "viewer") }) {
-            viewer.window?.close()
-            spin(0.05)
-        }
+        closeWindows(of: delegate)
         delegate = nil
         super.tearDown()
     }
