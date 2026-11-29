@@ -1742,6 +1742,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         tagReadSerial &+= 1
         let serial = tagReadSerial
         tagReadSerials[url] = serial
+        // A folder-wide read that begins meanwhile (a copy's, say) is newer, and what lands during it keeps its state.
+        let picksGeneration = picksReadGeneration
         let star = configStore.config.starCharacter.first ?? "★"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // The tag attribute itself, as the folder-wide read does: the tags' colours too, which the filter reads. Its
@@ -1752,6 +1754,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             DispatchQueue.main.async {
                 guard let self, self.tagReadSerials[url] == serial else { return }
                 self.tagReadSerials[url] = nil
+                // Read before it, this read must not undo what the folder's read finds: the file is read again (a tag
+                // read ahead for a neighbour can still be in flight when a copy reads the folder's tags).
+                guard picksGeneration == self.picksReadGeneration else { return self.loadTags(for: file, force: true) }
                 if self.tags.count > 4096 { self.tags.removeAll(); self.tagSummaries.removeAll() }
                 let changed = self.tags[url] != result
                 let summary = result.summary
