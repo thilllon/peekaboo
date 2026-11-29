@@ -1400,15 +1400,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The HUD of the photo on screen: its info overlay (drawn in the next frame), then the rest (`afterHUD`). Something
     /// every line shows may have changed without a step (the folder listed after the photo opened, the picks, a filter,
     /// the mode): the neighbours' lines are then drawn again at once, not at the next step, which still only swaps its
-    /// line in. A step does not come here (`show` updates the HUD); zoom and resizes neither (they change no neighbour's
-    /// line, or the next step draws them again).
+    /// line in. A step does not come here (`show` updates the HUD), nor a zoom or a resize: a zoom changes the
+    /// neighbours' lines only with keep zoom on, and `afterGeometryChange` draws them again then; the step after a resize
+    /// draws them for the new size.
     private func updateHUD() {
         updateInfo()
         afterHUD()
-        if hud.drawsInfo, !pipeline.isSkimming {
-            let state = hudState
-            if state != neighbourInfoState { prepareNeighbourInfo(state) }
-        }
+        redrawNeighbourInfoIfStale()
+    }
+
+    /// Something every line shows may have changed without a step: the neighbours' lines are drawn again at once if so
+    /// (a `hudState` compared, when nothing did).
+    private func redrawNeighbourInfoIfStale() {
+        guard hud.drawsInfo, !pipeline.isSkimming else { return }
+        let state = hudState
+        if state != neighbourInfoState { prepareNeighbourInfo(state) }
     }
 
     /// The info overlay of the photo on screen, for the next frame: a line drawn ahead (a neighbour's) shows in it, one
@@ -2424,6 +2430,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .zoomKeep:
             renderer.keepZoom.toggle()
             hud.showToast(renderer.keepZoom ? "Keep zoom: on" : "Keep zoom: off")
+            redrawNeighbourInfoIfStale()   // the neighbours open at the zoom kept, or at their fit
         case .pan(let direction): motion.tap(direction)
         case .panEdge(let edge): panToEdge(edge)
         case .panCenter: centerImage()
@@ -2455,7 +2462,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let all = AppConfig.HUDMode.allCases
             hud.mode = all[((all.firstIndex(of: hud.mode) ?? 0) + 1) % all.count]
             updateHUD()
-        case .hudHide: hud.hidesAll.toggle()
+        case .hudHide:
+            hud.hidesAll.toggle()
+            // Shown again: the steps made while it was hidden drew no neighbour's line ahead.
+            if hud.drawsInfo { prepareNeighbourInfo() }
         case .help: toggleHelp()
         case .fullscreen:
             if config.fullscreen == .native { toggleNativeFullscreen() } else { toggleInstantFullscreen() }
@@ -2895,12 +2905,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Present the new geometry (with the zoom % of the info line, once drawn), ask for full resolution when the view
-    /// needs it.
+    /// needs it. With keep zoom on, the neighbours open at this zoom: their lines are drawn again (a zoom key, a
+    /// gesture's end; one branch otherwise).
     private func afterGeometryChange() {
         updateInfo()
         renderFrame()
         requestFullResolutionIfNeeded()
         afterHUD()
+        if renderer.keepZoom { redrawNeighbourInfoIfStale() }
     }
 
     /// Ask for `.full` only when the view shows more detail than the tier on screen holds — never when that tier

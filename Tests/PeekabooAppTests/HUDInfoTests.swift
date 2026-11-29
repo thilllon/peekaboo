@@ -549,6 +549,53 @@ final class HUDInfoTests: ViewerTestCase {
         }
     }
 
+    /// The steps made while `hud_hide` hides the HUD draw no line ahead: showing it again draws the neighbours' lines,
+    /// so the next step shows its own in its frame.
+    func testTheFirstStepAfterTheHUDShowsAgainShowsItsLineInItsFrame() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(12, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[1]])
+        waitForTheTags(viewer)
+        waitForTheNeighboursLines(viewer)
+        viewer.perform(.hudHide)
+        for _ in 0..<3 { step(viewer, .next) { _ in } }
+        viewer.perform(.hudHide)
+        settle(viewer)
+        waitForTheNeighboursLines(viewer)
+        let log = frameLog(viewer)
+        step(viewer, .next) { what in
+            XCTAssertEqual(log.last, content(viewer).line, "\(what): the step's frame shows another line")
+            XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, what)
+        }
+    }
+
+    /// With keep zoom on, the neighbours open at the zoom kept, which their lines show: turning it on and every zoom (a
+    /// key here, a gesture's end) draw them again, so the next step shows its own line in its frame.
+    func testStepsAtAKeptZoomShowTheirLinesInTheirFrames() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(12, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[1]])
+        waitForTheTags(viewer)
+        waitForTheNeighboursLines(viewer)
+        viewer.perform(.zoomKeep)
+        XCTAssertTrue(renderer(viewer).keepZoom)
+        waitForTheNeighboursLines(viewer)
+        let log = frameLog(viewer)
+        for action in [Action.none, .zoomIn, .zoomIn, .zoomOut] {
+            viewer.perform(action)
+            settle(viewer)
+            waitForTheNeighboursLines(viewer)
+            let built = viewer.linesBuilt
+            step(viewer, .next) { what in
+                // Swapped in: the lines built are the new neighbours' that were none (the photo left, whose line the
+                // zoom did not draw while it was on screen, and the new next-but-one), not the step's own and all three.
+                XCTAssertEqual(viewer.linesBuilt - built, 2, "\(what) after \(action.id): lines built")
+                XCTAssertEqual(log.last, content(viewer).line, "\(what) after \(action.id): the step's frame shows another line")
+                XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "\(what) after \(action.id)")
+            }
+        }
+    }
+
     // MARK: Gestures and animations
 
     /// One mouse-wheel notch zooms at once; its zoom % is drawn off the main thread and reaches the screen about a
