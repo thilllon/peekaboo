@@ -304,8 +304,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// until the next open (`pipelineConfig(_:base:closed:)`).
     private var isClosed = false
     private var observers: [NSObjectProtocol] = []
-    private var lastTitle = ""
-    private var pendingTitle: String?
 
     /// `uiState`: where window state is kept across launches; by default the app's defaults, in memory when headless.
     /// `resumeStore`: where each folder's position is kept (nil: nowhere). `thumbnailMaker`: how the image list makes its
@@ -1424,7 +1422,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func afterHUD() {
         let tracing = Trace.enabled
         let started = tracing ? Trace.now() : 0
-        setTitle(hudTitle.map { "\($0.name) — \($0.position)" } ?? "Peekaboo")
+        titleMayHaveChanged()
         // Another photo on screen is remembered at the next pause: while one is awaited, this is one branch.
         if resumeStore != nil, !pauseScheduled, !holdsPosition, let file = pipeline.currentFile,
            !Self.sameStamp(file, rememberedFile), configStore.config.resume {
@@ -1600,23 +1598,42 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return true
     }
 
-    /// The title is hidden (Window menu and Mission Control only) and costs ~0.5 ms to set, so it
-    /// follows the HUD after the frame instead of on the navigation's critical path, coalesced
-    /// while skimming.
-    private func setTitle(_ title: String) {
-        guard title != lastTitle else {
-            pendingTitle = nil
+    // MARK: Title
+
+    /// How long browsing must pause before the window's title follows the photo on screen (internal for tests).
+    var titleQuietTime: TimeInterval = 1.5
+    /// A pause is awaited to title the window with the photo on screen (`titleCheck`).
+    private var titleCheckScheduled = false
+
+    /// The window's title names the photo on screen for the Window menu, Mission Control and VoiceOver, which read it
+    /// rarely, while setting it costs the main thread 1–2 ms (the setter and the commit it causes, #147): it follows the
+    /// photo once browsing pauses for `titleQuietTime`, and at once when the Window menu is about to show
+    /// (`updateTitleNow`), never at every step. A step costs this one branch while a pause is awaited.
+    private func titleMayHaveChanged() {
+        guard !titleCheckScheduled else { return }
+        titleCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + titleQuietTime) { [weak self] in self?.titleCheck() }
+    }
+
+    /// The pause, unless the user navigated within `titleQuietTime`: then a little later (as `pauseCheck`).
+    private func titleCheck() {
+        let quietMs = titleQuietTime * 1000
+        let since = pipeline.navigation.msSinceNav(now: Trace.now())
+        if since < quietMs {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (quietMs - since) / 1000 + 0.005) { [weak self] in
+                self?.titleCheck()
+            }
             return
         }
-        let schedule = pendingTitle == nil
-        pendingTitle = title
-        guard schedule else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, let title = self.pendingTitle else { return }
-            self.pendingTitle = nil
-            self.lastTitle = title
-            self.window?.title = title
-        }
+        titleCheckScheduled = false
+        updateTitleNow()
+    }
+
+    /// Title the window with the photo on screen now: at a pause, and when the Window menu is about to show.
+    func updateTitleNow() {
+        let title = hudTitle.map { "\($0.name) — \($0.position)" } ?? "Peekaboo"
+        guard let window, window.title != title else { return }
+        window.title = title
     }
 
     /// Full mode's rows of `file`, with `image` of tier `tier` shown (the photo on screen, or a neighbour once shown).

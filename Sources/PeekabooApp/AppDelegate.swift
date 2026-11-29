@@ -44,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     lazy var openRecentMenu = OpenRecentMenu(urls: { [weak self] in self?.recentItems.urls() ?? [] },
                                              open: { [weak self] url in self?.openRecent(url) },
                                              clear: { [weak self] in self?.recentItems.clear() })
+    /// The Window menu titles the viewer's window with the photo on screen before it shows (internal for tests).
+    lazy var windowMenuTitles = WindowMenuTitles { [weak self] in self?.viewer?.updateTitleNow() }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         let arguments = Array(CommandLine.arguments.dropFirst())
@@ -361,7 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func rebuildMenu(_ keymap: Keymap) {
         guard keymap != lastKeymap else { return }
         lastKeymap = keymap
-        let menu = MainMenu.make(keymap: keymap, target: self, openRecent: openRecentMenu)
+        let menu = MainMenu.make(keymap: keymap, target: self, openRecent: openRecentMenu, windowMenu: windowMenuTitles)
         NSApp.mainMenu = menu
         updates?.refresh(menu.items.first?.submenu)
         if Trace.enabled {

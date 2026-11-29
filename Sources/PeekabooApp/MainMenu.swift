@@ -16,8 +16,10 @@ enum MainMenu {
     static let updateItem = NSUserInterfaceItemIdentifier("update")
 
     /// `target` must implement `performMenuAction(_:)`, `showAbout(_:)`, `checkForUpdates(_:)` and `performUpdate(_:)`;
-    /// `openRecent` makes File › Open Recent (none without it).
-    static func make(keymap: Keymap, target: AnyObject, openRecent: OpenRecentMenu? = nil) -> NSMenu {
+    /// `openRecent` makes File › Open Recent (none without it); `windowMenu` is the Window menu's delegate (the caller
+    /// keeps it: a menu's delegate is weak).
+    static func make(keymap: Keymap, target: AnyObject, openRecent: OpenRecentMenu? = nil,
+                     windowMenu delegate: NSMenuDelegate? = nil) -> NSMenu {
         let selector = #selector(AppDelegate.performMenuAction(_:))
         func item(_ action: Action, _ title: String? = nil) -> NSMenuItem {
             let item = NSMenuItem(title: title ?? KeyLabels.title(action), action: selector, keyEquivalent: "")
@@ -122,6 +124,7 @@ enum MainMenu {
         ] + (jumps.isEmpty ? [] : [.separator()] + jumps.map { item(.jump($0)) })))
 
         let windowMenu = NSMenu(title: "Window")
+        windowMenu.delegate = delegate
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         windowMenu.addItem(.separator())
@@ -139,4 +142,14 @@ enum MainMenu {
         NSApp.helpMenu = helpMenu
         return main
     }
+}
+
+/// The Window menu's delegate: the viewer's title follows the photo on screen only at a pause (#147), so the menu has
+/// the window titled with it before it shows.
+final class WindowMenuTitles: NSObject, NSMenuDelegate {
+    private let beforeShowing: () -> Void
+
+    init(_ beforeShowing: @escaping () -> Void) { self.beforeShowing = beforeShowing }
+
+    func menuNeedsUpdate(_ menu: NSMenu) { beforeShowing() }
 }
