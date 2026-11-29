@@ -454,6 +454,86 @@ final class FilterTests: ViewerTestCase {
         hudStarts(viewer, ["img01.jpg", "Yellow 1/4"])
     }
 
+    /// Another app renames the photo on screen while a filter is on: it stays on screen under its new name, in the
+    /// filtered set; a photo the filter keeps that another app deletes leaves it; when the last one goes, the photo on
+    /// screen among them, the filter ends there, on the photo after it.
+    func testARescanWithAFilterOnKeepsThePhotoOnScreenAndEndsInPlace() throws {
+        let viewer = try makeViewer()
+        let urls = try writeCull()
+        openAndWait(viewer, [urls[1]])
+        waitForTags(viewer)
+        viewer.perform(.filter("label:yellow"))
+        XCTAssertEqual(numbers(viewer), ["01", "04", "07"])
+        let renamed = folder.appendingPathComponent("img01-final.jpg")
+        try FileManager.default.moveItem(at: urls[1], to: renamed)
+        // The rescan runs on a utility queue: slow to get a core on a loaded CI machine.
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.map(\.name) == ["img01-final.jpg", "img04.jpg", "img07.jpg"] },
+                      "\(viewer.pipeline.files.map(\.name))")
+        XCTAssertEqual(current(viewer), "img01-final.jpg")
+        XCTAssertEqual(filter(viewer)?.name, "Yellow")
+        XCTAssertTrue(spin(10) { self.hudLine(viewer).contains("Yellow 1/3") }, hudLine(viewer))
+        try FileManager.default.removeItem(at: urls[4])
+        try FileManager.default.removeItem(at: urls[7])
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.map(\.name) == ["img01-final.jpg"] },
+                      "\(viewer.pipeline.files.map(\.name))")
+        try FileManager.default.removeItem(at: renamed)
+        XCTAssertTrue(spin(30) { self.filter(viewer) == nil }, "the filter did not end")
+        XCTAssertEqual(current(viewer), "img02.jpg")
+        XCTAssertEqual(viewer.pipeline.files.count, 7)
+        XCTAssertEqual(toastText(viewer), "Nothing left in Yellow: all photos")
+    }
+
+    /// With several folders open together, a photo another app adds to one of them joins the filtered set at its place,
+    /// and the photo on screen stays.
+    func testAPhotoAddedToOneOfTheFoldersJoinsTheFilteredSet() throws {
+        let viewer = try makeViewer()
+        let trip = try writeCull(in: root.appendingPathComponent("Trip", isDirectory: true))
+        let homeFolder = root.appendingPathComponent("Home", isDirectory: true)
+        let home = writeSequence(3, in: homeFolder, width: 500, height: 300)
+        try mark(home[2], label: "yellow")
+        openAndWait(viewer, [trip[0].deletingLastPathComponent(), homeFolder], file: "img00.jpg")
+        waitForTags(viewer)
+        viewer.perform(.jump(4))
+        XCTAssertEqual(current(viewer), "img04.jpg")
+        viewer.perform(.filter("label:yellow"))
+        func places() -> [String] {
+            viewer.pipeline.files.map { "\($0.url.deletingLastPathComponent().lastPathComponent)/\($0.name)" }
+        }
+        XCTAssertEqual(places(), ["Trip/img01.jpg", "Trip/img04.jpg", "Trip/img07.jpg", "Home/img02.jpg"])
+        let incoming = writeImage(root.appendingPathComponent("incoming.jpg"), width: 500, height: 300, gray: 0.3)
+        try mark(incoming, label: "yellow")
+        try FileManager.default.moveItem(at: incoming, to: homeFolder.appendingPathComponent("img00b.jpg"))
+        XCTAssertTrue(spin(30) {
+            places() == ["Trip/img01.jpg", "Trip/img04.jpg", "Trip/img07.jpg", "Home/img00b.jpg", "Home/img02.jpg"]
+        }, "\(places())")
+        XCTAssertEqual(current(viewer), "img04.jpg")
+        hudStarts(viewer, ["Trip › img04.jpg", "Yellow 2/5"])
+    }
+
+    /// A colour label set through `NSURLLabelNumberKey` alone (another app's, or one from an older system: Finder's
+    /// label number, no tag attribute), which Finder and the HUD show, is a colour the filter keeps and the quick key
+    /// takes, from both reads.
+    func testALabelNumberAloneIsAColourOfTheFilter() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(5, width: 600, height: 400)
+        for url in [urls[1], urls[3]] { try (url as NSURL).setResourceValue(6, forKey: .labelNumberKey) }
+        guard FileOperations.finderLabel(atPath: urls[1].path) == 6 else {
+            throw XCTSkip("volume does not store Finder info")
+        }
+        openAndWait(viewer, [urls[1]])
+        waitForTags(viewer)
+        let red = "● \(FileTags.labelNames[6])"
+        XCTAssertTrue(spin(10) { self.hudLine(viewer).contains(red) }, hudLine(viewer))
+        viewer.perform(.filter("label:red"))
+        XCTAssertEqual(numbers(viewer), ["01", "03"])
+        XCTAssertEqual(toastText(viewer), "Filter: Red · 2")
+        viewer.perform(.filter("none"))
+        pressSameLabel(viewer)
+        XCTAssertEqual(filter(viewer)?.name, "Red")
+        XCTAssertEqual(numbers(viewer), ["01", "03"])
+        hudStarts(viewer, ["img01.jpg", "Red 1/2"])
+    }
+
     // MARK: Speed
 
     /// Rule #1: on 5,000 photos, starting and ending a filter costs the main thread what the picks-only view does (the
@@ -526,6 +606,68 @@ final class FilterTests: ViewerTestCase {
             XCTAssertLessThan(median(enter[i]), max(3 * bar, bar + 2), "starting \(filters[i].name)")
             XCTAssertLessThan(median(leave[i]), max(3 * picksLeave, picksLeave + 2), "ending \(filters[i].name)")
         }
+    }
+
+    /// Rule #1: moving on from a photo that left a filter that keeps most of the folder (Unflagged, after a pick: a
+    /// pass of a cull) costs the main thread what any other step does. The photo leaves the filtered set in place
+    /// (`ImagePipeline.removeFile`); a new set of 5,000 files on the swept pipeline cost each such step ~1.1 ms more in
+    /// a release build, ~4.7 ms in a debug one. 5,000 photos, the pipeline idle; the step after a pick, interleaved
+    /// with the step without a mark and with the step after a pick in the whole folder; the navigation's part before
+    /// the image swap (the trace's `nav main thread: pipeline`) and the whole action.
+    func testMovingOnFromAPhotoThatLeftTheFilterCostsWhatAnyStepDoes() throws {
+        let viewer = try makeViewer()
+        let photo = writeImage(folder.appendingPathComponent("IMG_00100.jpg"), width: 600, height: 400, gray: 0.4)
+        for i in 0..<5000 where i != 100 {
+            let url = folder.appendingPathComponent(String(format: "IMG_%05d.jpg", i))
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        openAndWait(viewer, [photo])
+        waitForTags(viewer)
+        XCTAssertEqual(viewer.pipeline.files.count, 5000)
+        viewer.perform(.flag("pick"))
+        guard FileOperations.isPicked(photo) else { throw XCTSkip("volume does not store Finder tags") }
+        // Once the pipeline is idle (its sweep has tried the files around), so that every step meets the same pipeline.
+        let idle = Locked(false)
+        viewer.pipeline.runWhenIdle(lane: .cpu) { idle.mutate { $0 = true } }
+        XCTAssertTrue(spin(60) { idle.value }, "the pipeline never became idle")
+        /// The navigation's part before the swap, and the whole `next`.
+        func step(after action: Action?) -> (navigation: Double, action: Double) {
+            if let action { viewer.perform(action) }
+            spin(0.05)
+            let started = Trace.now()
+            viewer.perform(.next)
+            return (viewer.lastNavigationPipelineMs, Trace.ms(since: started))
+        }
+        var whole: [(navigation: Double, action: Double)] = [], stays = whole, leaves = whole
+        for _ in 0..<15 {
+            whole.append(step(after: .flag("pick")))
+            viewer.perform(.filter("unflagged"))
+            XCTAssertEqual(filter(viewer)?.name, "Unflagged")
+            stays.append(step(after: nil))
+            let count = viewer.pipeline.files.count
+            leaves.append(step(after: .flag("pick")))
+            XCTAssertEqual(viewer.pipeline.files.count, count - 1, "the picked photo did not leave the filtered set")
+            let position = "Unflagged \(viewer.pipeline.index + 1)/\(count - 1)"
+            hudStarts(viewer, [viewer.pipeline.currentFile?.name ?? "", position])
+            viewer.perform(.filter("none"))
+        }
+        func median(_ times: [Double]) -> Double { times.sorted()[times.count / 2] }
+        let navigation = (whole: median(whole.map { $0.navigation }), stays: median(stays.map { $0.navigation }),
+                          leaves: median(leaves.map { $0.navigation }))
+        let action = (whole: median(whole.map { $0.action }), stays: median(stays.map { $0.action }),
+                      leaves: median(leaves.map { $0.action }))
+        print(String(format: "next on 5000 photos, main thread (medians), before the swap / the whole action: "
+                     + "%.3f / %.3f ms after a pick in the whole folder, %.3f / %.3f ms in Unflagged without a mark, "
+                     + "%.3f / %.3f ms in Unflagged after a pick (the photo leaves the set)", navigation.whole,
+                     action.whole, navigation.stays, action.stays, navigation.leaves, action.leaves))
+        // Catches ~0.5 ms more before the swap on a quiet machine (the removal costs ~0.05 ms in a debug build), and
+        // ~1 ms more for the whole action, relative on a loaded one.
+        let plain = max(navigation.stays, navigation.whole)
+        XCTAssertLessThan(navigation.leaves, max(2 * plain, plain + 0.5),
+                          "moving on from a photo that left the filter costs the navigation more than another step")
+        let plainAction = max(action.stays, action.whole)
+        XCTAssertLessThan(action.leaves, max(2 * plainAction, plainAction + 1),
+                          "moving on from a photo that left the filter costs more than another step")
     }
 
     /// Rule #1: a navigation costs the main thread the same with a filter on as in the whole folder (one lookup more for

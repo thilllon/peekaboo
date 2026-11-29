@@ -809,6 +809,10 @@ public final class FileOperations {
 
     /// Finder keeps tags in this extended attribute: a binary plist of `"name\n<colour>"` strings.
     static let tagAttribute = "com.apple.metadata:_kMDItemUserTags"
+    /// The Finder info, whose flags hold the label number (`NSURLLabelNumberKey`) in bits 1–3 of byte 9.
+    static let finderInfoAttribute = "com.apple.FinderInfo"
+    private static let tagAttributeName = Array(tagAttribute.utf8)
+    private static let finderInfoAttributeName = Array(finderInfoAttribute.utf8)
 
     /// Tags with their colours (read from the attribute: `URLResourceValues.tagNames` drops colours)
     /// plus the legacy Finder label number.
@@ -845,6 +849,50 @@ public final class FileOperations {
         return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String]
     }
 
+    /// Finder's label number of the item at `path` (1–7; 0: none), from its Finder info: what `NSURLLabelNumberKey`
+    /// reads and writes, and all a label set that way carries (another app's, or one from an older system).
+    static func finderLabel(atPath path: String) -> Int {
+        var info: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+        let size = withUnsafeMutableBytes(of: &info) {
+            getxattr(path, finderInfoAttribute, $0.baseAddress, $0.count, 0, 0)
+        }
+        guard size == MemoryLayout.size(ofValue: info) else { return 0 }
+        return withUnsafeBytes(of: &info) { Int($0[9] >> 1) & 7 }
+    }
+
+    /// What the folder-wide read takes from the attributes of the item at `path`: the tag attribute's entries (nil:
+    /// none) and Finder's label number (0: none). One `listxattr` says which of the two it has, and most files have
+    /// neither. On a file with other attributes (`com.apple.provenance`, which macOS gives most files now) a `getxattr`
+    /// of one it lacks costs five times a `listxattr` (5,000 such files: 23 → 4 ms on APFS, macOS 26); on a file
+    /// without any, the same.
+    static func tagAttributes(atPath path: String) -> (entries: [String]?, label: Int) {
+        // nil: more names than the buffer holds, and both are read.
+        let has: (tags: Bool, info: Bool)? = withUnsafeTemporaryAllocation(byteCount: 1024, alignment: 8) { buffer in
+            let size = listxattr(path, buffer.baseAddress?.assumingMemoryBound(to: CChar.self), buffer.count, 0)
+            guard size >= 0 else { return errno == ERANGE ? nil : (false, false) }  // gone, or a volume without them
+            var has = (tags: false, info: false)
+            var start = 0
+            for end in 0..<size where buffer[end] == 0 {
+                let name = UnsafeRawBufferPointer(rebasing: buffer[start..<end])
+                if same(name, tagAttributeName) {
+                    has.tags = true
+                } else if same(name, finderInfoAttributeName) {
+                    has.info = true
+                }
+                start = end + 1
+            }
+            return has
+        }
+        let (tags, info) = has ?? (true, true)
+        return (tags ? tagEntries(atPath: path) : nil, info ? finderLabel(atPath: path) : 0)
+    }
+
+    /// The attribute name `listxattr` listed is `wanted`.
+    private static func same(_ name: UnsafeRawBufferPointer, _ wanted: [UInt8]) -> Bool {
+        name.count == wanted.count
+            && wanted.withUnsafeBytes { memcmp(name.baseAddress!, $0.baseAddress!, name.count) == 0 }
+    }
+
     /// Whether the item at `url` carries the tag "Pick" (`meta.flag:pick`).
     public static func isPicked(_ url: URL) -> Bool {
         tagEntries(atPath: url.path).map { marks(ofTags: $0, star: "★").pick } ?? false
@@ -872,12 +920,13 @@ public final class FileOperations {
     }
 
     /// `marks(ofTags:star:)` of tags as `tags(of:)` reads them and the actions write them: the names, with the colours
-    /// apart.
+    /// apart, and the label number's colour, as the folder-wide read counts it (`marks(of:star:)`).
     public static func marks(of tags: Tags, star: Character) -> CullMarks {
         var marks = Self.marks(ofTags: tags.names, star: star)
         for name in tags.names {
             if let color = tags.colors[name] { marks.labels.formUnion(ColorLabels(number: color)) }
         }
+        marks.labels.formUnion(ColorLabels(number: tags.label))
         return marks
     }
 
@@ -908,9 +957,10 @@ public final class FileOperations {
         return count
     }
 
-    /// The marks of each of `files` (`marks(ofTags:star:)`): one attribute read per file, four files at a time (more
-    /// lanes only contend in the file system). Thread-safe; slow on a large folder (≈ 10 µs per file), so never call it
-    /// on the main thread.
+    /// The marks of each of `files` (`marks(ofTags:star:)`, with the colour of Finder's label number, which a label set
+    /// through `NSURLLabelNumberKey` alone carries): a list of each file's attributes, and a read of those it has
+    /// (`tagAttributes(atPath:)`), four files at a time (more lanes only contend in the file system). Thread-safe; slow
+    /// on a large folder (≈ 1–4 µs per file), so never call it on the main thread.
     public static func marks(of files: [ImageFile], star: Character) -> [CullMarks] {
         guard !files.isEmpty else { return [] }
         let marks = UnsafeMutableBufferPointer<CullMarks>.allocate(capacity: files.count)
@@ -919,7 +969,9 @@ public final class FileOperations {
         let lanes = min(4, files.count)
         DispatchQueue.concurrentPerform(iterations: lanes) { lane in
             for i in files.count * lane / lanes ..< files.count * (lane + 1) / lanes {
-                if let tags = tagEntries(atPath: files[i].url.path) { marks[i] = self.marks(ofTags: tags, star: star) }
+                let (tags, label) = tagAttributes(atPath: files[i].url.path)
+                if let tags { marks[i] = self.marks(ofTags: tags, star: star) }
+                if label != 0 { marks[i].labels.formUnion(ColorLabels(number: label)) }
             }
         }
         return Array(marks)

@@ -1,6 +1,7 @@
 /// Finder's colour labels of a file, a bit per label number (1 gray, 2 green, 3 purple, 4 blue, 5 yellow, 6 red,
-/// 7 orange): the colours of its tags, read with its flags and rating (`FileOperations.marks(ofTags:star:)`). A colour
-/// means what the user makes it mean.
+/// 7 orange): the colours of its tags and that of its label number (which is all a label set through
+/// `NSURLLabelNumberKey` carries), read with its flags and rating (`FileOperations.marks(of:star:)`). A colour means
+/// what the user makes it mean.
 public struct ColorLabels: OptionSet, Hashable, Sendable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }

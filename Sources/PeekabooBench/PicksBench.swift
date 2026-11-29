@@ -7,7 +7,8 @@ import PeekabooCore
 /// The cost of the picks (#76) on a folder: reading which files carry the Pick tag (off the main thread, at the
 /// utility QoS the viewer reads them at; first and warm reads, and the re-read after a rescan, which reads only new and
 /// changed files), the main-thread cost of entering and leaving the picks-only view (finding the picks, the pipeline's
-/// `setFiles`, putting the view back into the folder) and other filters (#98), and of dropping a replaced listing, and,
+/// `setFiles`, putting the view back into the folder) and other filters (#98), also on a pipeline that has swept as the
+/// viewer's does, of a photo leaving a filtered set as the user moves on, and of dropping a replaced listing, and,
 /// on a folder of photos, how long after the view ends the photo next to the one on screen is sharp again (the view's
 /// browsing set is the picks: the pipeline let the others go), after a short and a long look at the photo. Without a
 /// folder, `--files N` (default 5000) empty files in a temporary directory, one in 50 tagged Pick. A folder is only
@@ -218,6 +219,64 @@ func runPicksBench(_ args: ArraySlice<String>) throws {
     print(String(format: "main thread: a navigation's check of the photo it leaves (PickSet.matches) %.0f ns (median, %d kept)",
                  median(lookups), kept / 7))
     pipeline.setFiles(files, index: k)
+
+    // The viewer's pipeline sweeps: once it is idle, the slots of the files around the photo on screen have state
+    // (tiers, or a decode that failed), which `setFiles` checks against the new set, so the figures above, with the
+    // sweep off, are below what the viewer pays. The same filter on such a pipeline, and what a photo that leaves the
+    // filtered set costs the navigation that moves on from it: a new set without it (`setFiles`, as the viewer did) or
+    // its removal in place (`removeFile`). Each round puts the photo back first.
+    var sweeping = PipelineConfig()
+    sweeping.monitorsMemoryPressure = false
+    let swept = ImagePipeline(decoder: ImageIODecoder(), pool: PixelBufferPool(device: device), config: sweeping)
+    swept.setFiles(files, index: k)
+    let idle = IdleFlag()
+    swept.runWhenIdle(lane: .cpu) { idle.set() }
+    if spin(120, until: { idle.isSet }) == nil { print("swept pipeline: not idle within 120 s") }
+    let unflagged = culled.subset(of: files, by: BrowseFilter(flag: .unflagged), keeping: pick) {
+        swept.index(of: $0, name: $1)
+    }
+    var sweptEnter: [Double] = [], sweptLeave: [Double] = []
+    for _ in 0..<9 {
+        var started = Trace.now()
+        swept.setFiles(unflagged.files, index: unflagged.kept!)
+        sweptEnter.append(Trace.ms(since: started))
+        _ = spin(0.1) { false }
+        var whole = files
+        started = Trace.now()
+        let positions = PickSet.merge(swept.files, into: &whole)
+        swept.setFiles(whole, index: positions[swept.index])
+        sweptLeave.append(Trace.ms(since: started))
+        _ = spin(0.1) { false }
+    }
+    print("main thread, swept pipeline: filter Unflagged: setFiles \(files.count) → \(unflagged.files.count) files "
+          + "\(timing(sweptEnter)) ms (enter); merge + setFiles \(timing(sweptLeave)) ms (leave)")
+    // The user moved on (forwards) from the photo before the one on screen, which left the set, in the middle of the
+    // folder and at its start (the removal moves the files after it). The pipeline alone holds its set, as in the
+    // viewer (another reference would make the removal copy it).
+    let set = unflagged.files.map { $0 }
+    for (place, at) in [("in the middle", unflagged.kept!), ("at the start", 2)] {
+        let left = set[at - 1]
+        var newSet: [Double] = [], inPlace: [Double] = []
+        for _ in 0..<9 {
+            swept.setFiles(set.map { $0 }, index: at, keepingDirection: true)
+            _ = spin(0.1) { false }
+            var started = Trace.now()
+            var without = swept.files
+            if let i = without.firstIndex(of: left) {
+                without.remove(at: i)
+                swept.setFiles(without, index: at - 1, keepingDirection: true)
+            }
+            newSet.append(Trace.ms(since: started))
+            without = []
+            swept.setFiles(set.map { $0 }, index: at, keepingDirection: true)
+            _ = spin(0.1) { false }
+            started = Trace.now()
+            swept.removeFile(at: at - 1)
+            inPlace.append(Trace.ms(since: started))
+        }
+        print("main thread, swept pipeline: a photo leaves the \(set.count) of Unflagged \(place) as the user moves on: "
+              + "setFiles of the set without it \(timing(newSet)) ms, removeFile \(timing(inPlace)) ms")
+    }
     guard decodes else { return }
 
     // After a look of `dwell` at a pick, `v` into the view and, after the same look there, `v` out of it: how long
@@ -258,6 +317,14 @@ func runPicksBench(_ args: ArraySlice<String>) throws {
                          timeouts > 0 ? "; \(timeouts) of \(2 * rounds) not sharp within 4 s" : ""))
         }
     }
+}
+
+/// Set by the pipeline's idle work (another thread), read on the main thread.
+private final class IdleFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.withLock { value = true } }
+    var isSet: Bool { lock.withLock { value } }
 }
 
 /// Keeps a listing until a utility queue drops it (as the viewer's `Retired`).

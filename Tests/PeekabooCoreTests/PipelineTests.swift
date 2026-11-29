@@ -404,6 +404,122 @@ final class PipelineTests: PipelineTestCase {
         XCTAssertNil(pipeline.index(of: URL(fileURLWithPath: "/peekaboo-test/3/IMG_0000.jpg")))
     }
 
+    /// `removeFile(at:)`, as the user moves on from a photo that left a filtered set: the set loses that file in place.
+    /// The others keep their tiers (nothing is decoded again) and their places in the lookup, the file on screen stays
+    /// with the direction of travel, the removed file's pixels go, the byte counts and the cache's eviction follow the
+    /// moved indices, and a decode of the removed file that was running when it left is wasted.
+    func testRemovingAFileInPlaceKeepsEveryOtherFile() {
+        let decoder = FakeDecoder()
+        // A file without pixels (it fails) makes a gap in the cache: the files after it are found only where they
+        // moved.
+        let files = makeFiles(16)
+        decoder.failing = [files[6].name]
+        let gate = DispatchSemaphore(value: 0)
+        decoder.hold = { url, tier in
+            guard url == files[8].url, tier == .screen else { return false }
+            gate.wait()
+            return true
+        }
+        let pipeline = makePipeline(decoder)
+        pipeline.setFiles(files, index: 4)
+        XCTAssertTrue(spin { [3, 4, 5].allSatisfy { self.has(pipeline, files[$0], .screen) } })
+        pipeline.navigate(to: 5, isRepeat: false)
+        XCTAssertTrue(spin { self.has(pipeline, files[7], .screen) })
+        XCTAssertTrue(spin { decoder.calls(.screen).contains { $0.url == files[8].url } },
+                      "the held decode did not start")
+        XCTAssertTrue(pipeline.cachedTiers(for: files[6]).isEmpty)
+        let screenDecodes = decoder.calls(.screen).count
+        let revision = pipeline.filesRevision, direction = pipeline.navigation.direction
+        let history = pipeline.navigation.history
+        XCTAssertFalse(pipeline.cachedTiers(for: files[4]).isEmpty)
+        func assertCache(_ expected: [ImageFile], line: UInt = #line) {
+            XCTAssertEqual(pipeline.stats.cachedBytes, Tier.allCases.reduce(0) { $0 + pipeline.cachedBytes(for: $1) },
+                           line: line)
+            XCTAssertEqual(Set(pipeline.cachedBest.map { ObjectIdentifier($0.pixels) }),
+                           Set(expected.compactMap { pipeline.best(for: $0) }.map { ObjectIdentifier($0.pixels) }),
+                           "the cached indices did not move with the files", line: line)
+        }
+
+        // The photo left behind leaves; the one on screen moves down one place.
+        pipeline.removeFile(at: 4)
+        var expected = files
+        expected.remove(at: 4)
+        XCTAssertEqual(pipeline.files.map(\.url), expected.map(\.url))
+        XCTAssertEqual(pipeline.currentFile, files[5])
+        XCTAssertEqual(pipeline.index, 4)
+        XCTAssertEqual(pipeline.navigation.cursor, 4)
+        XCTAssertEqual(pipeline.navigation.direction, direction)
+        XCTAssertEqual(pipeline.navigation.history, history)
+        XCTAssertNotEqual(pipeline.filesRevision, revision)
+        XCTAssertTrue(pipeline.cachedTiers(for: files[4]).isEmpty, "the removed file's pixels go")
+        XCTAssertNil(pipeline.index(of: files[4].url))
+        for (i, file) in expected.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), i, file.name) }
+        for k in [3, 5, 7] { XCTAssertTrue(has(pipeline, files[k], .screen), files[k].name) }
+        assertCache(expected)
+
+        // A file after the one on screen leaves while it decodes: the decode is wasted, and nothing else.
+        let wasted = pipeline.stats.wasted
+        pipeline.removeFile(at: 7)  // files[8]
+        XCTAssertEqual(pipeline.index, 4)
+        gate.signal()
+        XCTAssertTrue(spin { pipeline.stats.wasted > wasted }, "the removed file's decode was kept")
+        XCTAssertTrue(pipeline.cachedTiers(for: files[8]).isEmpty)
+        expected.remove(at: 7)
+        for (i, file) in expected.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), i, file.name) }
+        spin(for: 0.2)
+        assertCache(expected)
+        let again = decoder.calls(.screen).dropFirst(screenDecodes).filter { call in
+            [3, 5, 7].contains { files[$0].url == call.url }
+        }
+        XCTAssertTrue(again.isEmpty, "decoded again: \(again.map(\.url.lastPathComponent))")
+        // Browsing goes on in the set as it is now; neither the file on screen nor a place outside the set is removed.
+        let hits = pipeline.stats.hits
+        pipeline.navigate(to: 6, isRepeat: false)
+        XCTAssertEqual(pipeline.currentFile, files[7])
+        XCTAssertEqual(pipeline.stats.hits, hits + 1, "its moved screen tier is found at its new place")
+        pipeline.removeFile(at: 6)
+        pipeline.removeFile(at: 99)
+        XCTAssertEqual(pipeline.files.count, expected.count)
+        // Eviction sees the moved indices: a critical trim keeps only the file on screen's sharp tiers.
+        pipeline.handleMemoryPressure(critical: true)
+        for file in expected where file != files[7] { XCTAssertFalse(has(pipeline, file, .screen), file.name) }
+        XCTAssertTrue(has(pipeline, files[7], .screen))
+        assertCache(expected)
+    }
+
+    /// The lookup after removals from a set of folders that share their names: the first file of a name and a later
+    /// one (found by URL) leave, and every other file is found at its new place.
+    func testRemovingFilesOfSharedNamesKeepsTheLookup() {
+        let pipeline = makePipeline(FakeDecoder())
+        let files = (0..<3).flatMap { folder in
+            (0..<5).map { i in
+                let name = String(format: "IMG_%04d.jpg", i)
+                return ImageFile(url: URL(fileURLWithPath: "/peekaboo-test/\(folder)/\(name)"), name: name,
+                                 byteSize: 1000, modified: 1, fileID: UInt64(folder * 100 + i + 1))
+            }
+        }
+        pipeline.setFiles(files, index: 14)
+        var expected = files
+        for i in [1, 6, 0, 10] {  // folder 0's IMG_0001, folder 1's IMG_0002, folder 0's IMG_0000, folder 2's IMG_0003
+            pipeline.removeFile(at: i)
+            expected.remove(at: i)
+            for (k, file) in expected.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), k, file.url.path) }
+        }
+        XCTAssertEqual(pipeline.files.map(\.url), expected.map(\.url))
+        XCTAssertEqual(pipeline.currentFile, files[14])
+        for file in files where !expected.contains(file) { XCTAssertNil(pipeline.index(of: file.url), file.url.path) }
+        // A URL listed twice is found at its first place; its second place, which the lookup does not hold, leaves too.
+        pipeline.setFiles(files + [files[7]], index: 14)
+        pipeline.removeFile(at: 15)
+        XCTAssertEqual(pipeline.files.map(\.url), files.map(\.url))
+        for (k, file) in files.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), k, file.url.path) }
+        pipeline.removeFile(at: 2)
+        pipeline.removeFile(at: 2)
+        XCTAssertEqual(pipeline.index(of: files[4].url), 2)
+        XCTAssertEqual(pipeline.index(of: files[14].url), 12)
+        XCTAssertEqual(pipeline.currentFile, files[14])
+    }
+
     func testOpenedFileSurvivesFolderListing() {
         let decoder = FakeDecoder(latencyMs: [.preview: 5, .screen: 80, .full: 100])
         let pipeline = makePipeline(decoder)

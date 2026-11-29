@@ -533,7 +533,8 @@ They are stored as Finder tags, so they show in Finder, survive copies and are s
   replaces the previous one; 0 removes it.
 - **Label**: Finder's colour label. The tag uses the colour's name in your system language, so it is
   the same tag Finder's own colour menu sets. A colour means what you make it mean (yellow for "decide later",
-  say); the [filter](#filters) counts a file's colours as Finder shows them, those of a tag you gave a colour too.
+  say); the [filter](#filters) counts a file's colours as Finder shows them: those of a tag you gave a colour too, and
+  a label another app or an older Mac set without a tag.
 - **Flag**: the tags `Pick` or `Reject`, never both.
 
 Other tags on the file are kept. Every change can be undone. Lightroom, Bridge and Photo Mechanic read
@@ -622,8 +623,8 @@ picks does: in their order, never replacing a file, reading the tags again first
 
 The filter is evaluated from the marks Peekaboo reads once per listing, off the main thread (no other file access):
 starting or ending it on 5,000 photos costs the main thread about what the picks-only view does, and a navigation adds
-one lookup, for the photo it leaves. It is not remembered: the folder opens again on the photo it was left on, among
-every photo.
+one lookup for the photo it leaves, which, when it no longer matches, leaves the filtered set in place, without a new
+set. It is not remembered: the folder opens again on the photo it was left on, among every photo.
 
 ### exec commands
 

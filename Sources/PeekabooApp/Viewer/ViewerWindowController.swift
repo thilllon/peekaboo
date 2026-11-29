@@ -178,6 +178,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var lastAppliedAutoAdvance: Bool?
     private var loadingWork: DispatchWorkItem?
     private var navigationStart: UInt64 = 0
+    /// The main thread's share of the last navigation before the image swap (internal for tests): the pipeline's
+    /// navigation and the change of a filtered set the photo left (the trace's `nav main thread: pipeline`).
+    private(set) var lastNavigationPipelineMs = 0.0
     private var lastAppliedHUDMode: AppConfig.HUDMode?
     private var lastAppliedBackground: String?
     private var lastAppliedKeepZoom: Bool?
@@ -993,11 +996,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if target != pipeline.index { holdsPosition = false }  // browsing: the folder is left on the photo gone to
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
         let leaving = filter != nil ? pipeline.currentFile : nil
+        let left = pipeline.index
         pipeline.navigate(to: target, isRepeat: isRepeat, heading: heading)
         // Moving on from a photo the filter no longer keeps (one un-picked in the picks-only view) takes it out of the
-        // filtered set: one lookup.
-        if let leaving, leaving != pipeline.currentFile, !matches(leaving) { dropFromFilteredSet(leaving) }
+        // filtered set: one lookup, and the pipeline's removal in place.
+        if let leaving, leaving != pipeline.currentFile, !matches(leaving) { dropFromFilteredSet(leaving, at: left) }
         let t1 = Trace.now()
+        lastNavigationPipelineMs = Double(t1 &- navigationStart) / 1e6
         presentCurrent()
         let t2 = Trace.now()
         // Title and HUD switch to the target in the same run-loop turn (same frame) as the swap.
@@ -1421,13 +1426,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     @discardableResult
     private func mergeViewIntoAllFiles() -> [Int] { PickSet.merge(pipeline.files, into: &allFiles) }
 
-    /// The user moved on from `file`, which the filter no longer keeps (no longer a pick, in the picks-only view): it
-    /// leaves the filtered set.
-    private func dropFromFilteredSet(_ file: ImageFile) {
-        var set = pipeline.files
-        guard let i = set.firstIndex(of: file) else { return }
-        set.remove(at: i)
-        setFiles(set, index: pipeline.index > i ? pipeline.index - 1 : pipeline.index, change: .removed(i))
+    /// The user moved on from `file`, at `i` in the filtered set, which the filter no longer keeps (no longer a pick,
+    /// in the picks-only view): it leaves the filtered set in place (`ImagePipeline.removeFile`), never through a new
+    /// set of thousands of files on the key press. An open image list moves that one row.
+    private func dropFromFilteredSet(_ file: ImageFile, at i: Int) {
+        guard pipeline.files.indices.contains(i), pipeline.files[i] == file else { return }
+        let before = pipeline.filesRevision
+        pipeline.removeFile(at: i)
+        if imageListOpen { imageList?.setChanged(.removed(i), from: before, to: pipeline.filesRevision) }
     }
 
     /// `pipeline.setFiles` for a set that differs from the browsing set by `change` alone (one file gone or come in, or

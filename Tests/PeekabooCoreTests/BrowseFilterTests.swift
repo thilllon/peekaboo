@@ -159,6 +159,71 @@ final class BrowseFilterTests: XCTestCase {
         XCTAssertEqual(FileOperations.marks(of: [files[0]], star: "★"), [CullMarks()])
     }
 
+    /// A label set through `NSURLLabelNumberKey` (another app's, or one from an older system) is Finder's label number
+    /// alone, in the Finder info, with no tag attribute; Finder and the HUD show it. Both reads count its colour, with
+    /// those of the tags, and agree; a file with neither, or with only other attributes, has no marks, and one with
+    /// more attribute names than the list's buffer holds is read whole.
+    func testBothReadsCountTheColourOfFindersLabelNumber() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("peekaboo-labels-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func write(_ name: String, label: Int = 0, tags: [String] = []) throws -> URL {
+            let url = folder.appendingPathComponent(name)
+            try Data("pixels".utf8).write(to: url)
+            if !tags.isEmpty {
+                let data = try PropertyListSerialization.data(fromPropertyList: tags, format: .binary, options: 0)
+                let written = data.withUnsafeBytes {
+                    setxattr(url.path, FileOperations.tagAttribute, $0.baseAddress, data.count, 0, 0)
+                }
+                guard written == 0 else { throw XCTSkip("volume does not store extended attributes") }
+            }
+            if label != 0 { try (url as NSURL).setResourceValue(label, forKey: .labelNumberKey) }
+            return url
+        }
+        let entries: [(url: URL, marks: CullMarks)] = [
+            (try write("a.jpg", label: 6), CullMarks(labels: red)),
+            (try write("b.jpg", label: 5, tags: ["Pick\n0"]), CullMarks(pick: true, labels: yellow)),
+            (try write("c.jpg", label: 6, tags: ["Yellow\n5", "★★★\n0"]), CullMarks(rating: 3, labels: [red, yellow])),
+            (try write("d.jpg", tags: ["Blue\n4"]), CullMarks(labels: blue)),
+            (try write("e.jpg"), CullMarks()),
+        ]
+        guard FileOperations.finderLabel(atPath: entries[0].url.path) == 6 else {
+            throw XCTSkip("volume does not store Finder info")
+        }
+        // Cleared again: no Finder info is left.
+        let cleared = try write("f.jpg", label: 6)
+        try (cleared as NSURL).setResourceValue(0, forKey: .labelNumberKey)
+        // More attribute names than the list's buffer holds (1,024 bytes): both attributes are read anyway.
+        let crowded = try write("g.jpg", label: 4, tags: ["Reject\n0"])
+        for k in 0..<40 {
+            let name = "com.example.peekaboo-test-attribute-\(k)"
+            XCTAssertEqual(setxattr(crowded.path, name, "x", 1, 0, 0), 0)
+        }
+        XCTAssertGreaterThan(listxattr(crowded.path, nil, 0, 0), 1024)
+        let all = entries + [(cleared, CullMarks()), (crowded, CullMarks(reject: true, labels: blue))]
+        let files = all.map { FileOperations.imageFile(at: $0.url) }
+        XCTAssertEqual(FileOperations.marks(of: files, star: "★"), all.map(\.marks), "the folder-wide read")
+        for entry in all {
+            XCTAssertEqual(FileOperations.marks(of: FileOperations.tags(of: entry.url), star: "★"), entry.marks,
+                           "the read of the photo on screen: \(entry.url.lastPathComponent)")
+        }
+        let read = FileOperations.readPicks(of: files)
+        for (i, entry) in all.enumerated() {
+            XCTAssertEqual(read.marks.marks(of: files[i]), entry.marks, entry.url.lastPathComponent)
+        }
+        XCTAssertTrue(FileOperations.tagAttributes(atPath: entries[4].url.path) == (nil, 0))
+        XCTAssertTrue(FileOperations.tagAttributes(atPath: folder.appendingPathComponent("gone.jpg").path) == (nil, 0))
+        // `meta.label` over a label number alone writes the tag and the number: both reads follow.
+        let ops = FileOperations()
+        try ops.setTags(FileOperations.label("green", in: FileOperations.tags(of: entries[0].url)), of: entries[0].url)
+        let green = CullMarks(labels: ColorLabels(color: "green")!)
+        XCTAssertEqual(FileOperations.marks(of: [files[0]], star: "★"), [green])
+        XCTAssertEqual(FileOperations.marks(of: FileOperations.tags(of: entries[0].url), star: "★"), green)
+        try ops.setTags(FileOperations.label("none", in: FileOperations.tags(of: entries[0].url)), of: entries[0].url)
+        XCTAssertEqual(FileOperations.marks(of: [files[0]], star: "★"), [CullMarks()])
+    }
+
     // MARK: The filtered set
 
     /// The set a filter keeps, in folder order, with the photo on screen: through the pipeline's lookup it is what a walk

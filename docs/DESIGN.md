@@ -262,12 +262,18 @@ viewers score 21–26 dB and alias 10–25× more.
   pipeline's navigation clock, so the new neighbours are prefetched however long the photo was looked at. It is the
   filter `Picks` (#98): the filter, an AND of a flag, a rating and colours (`BrowseFilter`), is evaluated from the same
   read, which keeps each marked file's colours with its flags and rating (16 bytes a file), and works the same way.
+  A file's colours are those of its tags and of its Finder label number, the colour bits of its Finder info, which is
+  all a label set through `NSURLLabelNumberKey` (another app's, or an older system's) carries; the HUD shows it, and
+  both reads count it.
   The marks are kept by file name, checked against the URL (a set of several folders keeps a shared name's other files
   by URL), as the pipeline's lookup is: a walk of 5,000 files hashes their names (0.12 ms, against 0.6 ms for their
   URLs), and a lookup through the pipeline takes no name from a URL. Entering a filter looks up the marked files it
   keeps, or for a filter that keeps unmarked photos the marked ones it leaves out and copies the rest in order, and
   walks the folder when more than half of it is marked; it also says where the photo on screen lands, so nothing
-  searches for it. A navigation pays one lookup (~40 ns), for the photo it leaves. Replaced lists are freed on a
+  searches for it. A navigation pays one lookup (~40 ns) for the photo it leaves, and when that photo no longer matches
+  it leaves the pipeline's set in place (`ImagePipeline.removeFile`): the files and slots after it move down one place,
+  the lookup notes the position that left, and nothing is hashed or checked again, where a new set of thousands of files
+  cost the key press ~1 ms. Replaced lists are freed on a
   utility queue (their last release is 0.65 ms per 5,000 files on the main thread). Copying every pick reads the tags
   again, then copies on a utility queue through the same never-overwrite placement as `file.copy`. The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the

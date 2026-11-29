@@ -170,6 +170,10 @@ public final class ImagePipeline {
     /// A name that occurs again (a set opened from several folders) is indexed by URL in `positionByURL`.
     private var positionByName: [String: Int] = [:]
     private var positionByURL: [URL: Int] = [:]
+    /// The positions of files taken out of the set in place since the lookup was built (`removeFile`), in order.
+    /// Positions keep their order, so position `p` is at `p` less the removed positions before it in `files`: a removal
+    /// touches none of the others, where the lookup's dictionaries would be walked or built again.
+    private var removedPositions: [Int] = []
     private var fullRequested: URL?
     private var costs = CostModel()
     private var scheduler: DecodeScheduler!
@@ -286,6 +290,48 @@ public final class ImagePipeline {
         } else {
             navigate(to: target, isRepeat: false)
         }
+    }
+
+    /// Take the file at `i` out of the browsing set in place, as the user moves on from a photo that left a filtered
+    /// set: the other files keep their tiers, metadata and running decodes, and the file on screen stays on screen (one
+    /// place lower when it came after `i`). The files and slots after `i` move down one place (memory moves), and so do
+    /// the cached indices; the lookup notes the position that left (`removedPositions`), and nothing is hashed or
+    /// checked again. `setFiles` of the set without it would rebuild the lookup and check every slot that has state
+    /// against the listing: ~1 ms for 4,401 files on a swept pipeline. The removed file's pixels are freed off the main
+    /// thread, and the plan follows in the next turn. Not for the file on screen.
+    public func removeFile(at i: Int) {
+        guard files.indices.contains(i), i != index else { return }
+        let file = files.remove(at: i)
+        var slot = slots.remove(at: i)
+        filesRevision &+= 1
+        // Its position leaves the lookup; a URL the set lists twice has none there for its second place, and the lookup
+        // is built again.
+        if let p = positionByName[file.name], place(p) == i {
+            positionByName[file.name] = nil
+            removedPositions.insert(p, at: Self.lowerBound(removedPositions, p))
+        } else if let p = positionByURL[file.url], place(p) == i {
+            positionByURL[file.url] = nil
+            removedPositions.insert(p, at: Self.lowerBound(removedPositions, p))
+        } else {
+            rebuildPosition()
+        }
+        if !cachedIndices.isEmpty {
+            var cached = Set<Int>(minimumCapacity: cachedIndices.count)
+            for j in cachedIndices where j != i { cached.insert(j > i ? j - 1 : j) }
+            cachedIndices = cached
+        }
+        for tier in Tier.allCases {
+            if let image = slot[tier] { tierBytes[tier.rawValue] -= image.pixels.allocatedBytes }
+        }
+        release(slot)
+        slot = Slot()  // the releaser holds the last references to its pixels
+        recountBytes()
+        if fullRequested == file.url { fullRequested = nil }
+        rechecks[file.url] = nil
+        if i < index { index -= 1 }
+        navigation.reindex(to: index)
+        flushReleases()
+        scheduleReplan()
     }
 
     /// The user moved to `index`. `isRepeat` is true for key auto-repeat (skimming); `heading` is the way Home, End or
@@ -500,11 +546,29 @@ public final class ImagePipeline {
 
     /// Index of the file at `url` in the browsing set; `name` is its last path component (`ImageFile.name`).
     private func position(of url: URL, name: String) -> Int? {
-        if let i = positionByName[name], files[i].url == url { return i }
-        return positionByURL.isEmpty ? nil : positionByURL[url]
+        if let p = positionByName[name] {
+            let i = place(p)
+            if files[i].url == url { return i }
+        }
+        guard !positionByURL.isEmpty, let p = positionByURL[url] else { return nil }
+        return place(p)
+    }
+
+    /// Where position `p` of the lookup is in `files`: lower by the positions removed before it (`removedPositions`).
+    private func place(_ p: Int) -> Int { removedPositions.isEmpty ? p : p - Self.lowerBound(removedPositions, p) }
+
+    /// The first index of the sorted `values` whose value is `value` or more.
+    private static func lowerBound(_ values: [Int], _ value: Int) -> Int {
+        var low = 0, high = values.count
+        while low < high {
+            let mid = (low + high) / 2
+            if values[mid] < value { low = mid + 1 } else { high = mid }
+        }
+        return low
     }
 
     private func rebuildPosition() {
+        removedPositions = []
         var byName = [String: Int](minimumCapacity: files.count)
         var repeats: [Int] = []
         for (i, file) in files.enumerated() {
