@@ -82,6 +82,8 @@ public struct PipelineStats: Sendable, Equatable {
     public var changedOnDisk = 0
     /// Early, approximate renditions shown while the image's exact tier was still decoding.
     public var partials = 0
+    /// Lookups of the whole browsing set built anew (`setFiles`, linear in the set); `appendFiles` builds none.
+    public var positionRebuilds = 0
     public init() {}
 }
 
@@ -167,12 +169,16 @@ public final class ImagePipeline {
     private var tierBytes = [0, 0, 0]
     /// Index of each file by name, checked against its URL on lookup: names are unique within a folder, and hashing
     /// them costs a fifth of hashing URLs (a trash or an undo rebuilds this for every file: 50k files, 6 → 1.2 ms).
-    /// A name that occurs again (a set opened from several folders) is indexed by URL in `positionByURL`.
+    /// A name that occurs again (several folders, camera cards that each start at IMG_0001.JPG) is the last such file's
+    /// here, and each file of it names the one before in `earlierOfName`: every file costs one hash of its name, never
+    /// one of its URL (50,000 files of ten cards that repeat every name: `setFiles` 12.1 → 4.5 ms).
     private var positionByName: [String: Int] = [:]
-    private var positionByURL: [URL: Int] = [:]
+    /// Per file, by its position in the lookup, the file before it with the same name (−1: none), down from the one
+    /// `positionByName` holds. Empty while no name occurs twice.
+    private var earlierOfName: [Int32] = []
     /// The positions of files taken out of the set in place since the lookup was built (`removeFile`), in order.
     /// Positions keep their order, so position `p` is at `p` less the removed positions before it in `files`: a removal
-    /// touches none of the others, where the lookup's dictionaries would be walked or built again.
+    /// touches none of the others, where the lookup's dictionary would be walked or built again.
     private var removedPositions: [Int] = []
     private var fullRequested: URL?
     private var costs = CostModel()
@@ -232,8 +238,10 @@ public final class ImagePipeline {
     /// Cached tiers, metadata and running decodes of files that survive are kept. Another file on screen than before
     /// is a navigation to it (a jump: the velocity starts over), unless `keepingDirection`: the set changed around the
     /// user (the file on screen left it, or an undo brought one back), which is no step of theirs, so the direction of
-    /// travel and the rhythm stay (`NavModel.reposition`).
-    public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false) {
+    /// travel and the rhythm stay (`NavModel.reposition`). `heading`: the way browsing goes on from such a jump
+    /// (`NavModel.navigate`), where the set alone would not tell: the first images of a tree whose subfolders are still
+    /// listing go on forwards from their last one, which is no end of the set.
+    public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil) {
         let previous = currentFile
         var oldFiles = self.files
         var oldSlots = self.slots
@@ -288,15 +296,15 @@ public final class ImagePipeline {
             navigation.reposition(to: target, now: Trace.now())
             arrive(at: target)
         } else {
-            navigate(to: target, isRepeat: false)
+            navigate(to: target, isRepeat: false, heading: heading)
         }
     }
 
     /// Take the file at `i` out of the browsing set in place, as the user moves on from a photo that left a filtered
     /// set: the other files keep their tiers, metadata and running decodes, and the file on screen stays on screen (one
     /// place lower when it came after `i`). The files and slots after `i` move down one place (memory moves), and so do
-    /// the cached indices; the lookup notes the position that left (`removedPositions`), and nothing is hashed or
-    /// checked again. `setFiles` of the set without it would rebuild the lookup and check every slot that has state
+    /// the cached indices; the lookup notes the position that left (`removedPositions`) and takes it out of its name's
+    /// chain, and nothing else is hashed or checked again. `setFiles` of the set without it would rebuild the lookup and check every slot that has state
     /// against the listing: ~1 ms for 4,401 files on a swept pipeline. The removed file's pixels are freed off the main
     /// thread, and the plan follows in the next turn. Not for the file on screen.
     public func removeFile(at i: Int) {
@@ -304,17 +312,8 @@ public final class ImagePipeline {
         let file = files.remove(at: i)
         var slot = slots.remove(at: i)
         filesRevision &+= 1
-        // Its position leaves the lookup; a URL the set lists twice has none there for its second place, and the lookup
-        // is built again.
-        if let p = positionByName[file.name], place(p) == i {
-            positionByName[file.name] = nil
-            removedPositions.insert(p, at: Self.lowerBound(removedPositions, p))
-        } else if let p = positionByURL[file.url], place(p) == i {
-            positionByURL[file.url] = nil
-            removedPositions.insert(p, at: Self.lowerBound(removedPositions, p))
-        } else {
-            rebuildPosition()
-        }
+        // Its position leaves the lookup and its name's chain (a name other folders share: a few positions compared).
+        if !unlink(file, at: i) { rebuildPosition() }
         if !cachedIndices.isEmpty {
             var cached = Set<Int>(minimumCapacity: cachedIndices.count)
             for j in cachedIndices where j != i { cached.insert(j > i ? j - 1 : j) }
@@ -354,13 +353,12 @@ public final class ImagePipeline {
             return scheduleReplan()
         }
         // Sized once for the batch (a dictionary that grows hashes every name again at each doubling), one hash per
-        // name. As `rebuildPosition`: the first file of a name keeps it, later ones are found by URL.
-        positionByName.reserveCapacity(files.count)
+        // name, as `rebuildPosition`.
+        positionByName.reserveCapacity(positionByName.count + added.count)
+        if !earlierOfName.isEmpty { earlierOfName.append(contentsOf: repeatElement(-1, count: added.count)) }
         for (offset, file) in added.enumerated() {
             let i = start + offset
-            guard let first = positionByName.updateValue(i, forKey: file.name) else { continue }
-            positionByName[file.name] = first
-            if let earlier = positionByURL.updateValue(i, forKey: file.url) { positionByURL[file.url] = earlier }
+            if let earlier = positionByName.updateValue(i, forKey: file.name) { chain(i, to: earlier) }
         }
         scheduleReplan()
     }
@@ -575,14 +573,17 @@ public final class ImagePipeline {
         return position(of: file.url, name: file.name)
     }
 
-    /// Index of the file at `url` in the browsing set; `name` is its last path component (`ImageFile.name`).
+    /// Index of the file at `url` in the browsing set; `name` is its last path component (`ImageFile.name`). A name
+    /// several folders share is followed through the files of that name (as many as the folders that have it).
     private func position(of url: URL, name: String) -> Int? {
-        if let p = positionByName[name] {
+        guard var p = positionByName[name] else { return nil }
+        while true {
             let i = place(p)
             if files[i].url == url { return i }
+            guard !earlierOfName.isEmpty else { return nil }
+            p = Int(earlierOfName[p])
+            guard p >= 0 else { return nil }
         }
-        guard !positionByURL.isEmpty, let p = positionByURL[url] else { return nil }
-        return place(p)
     }
 
     /// Where position `p` of the lookup is in `files`: lower by the positions removed before it (`removedPositions`).
@@ -598,23 +599,45 @@ public final class ImagePipeline {
         return low
     }
 
-    private func rebuildPosition() {
-        removedPositions = []
-        var byName = [String: Int](minimumCapacity: files.count)
-        var repeats: [Int] = []
-        for (i, file) in files.enumerated() {
-            guard let first = byName.updateValue(i, forKey: file.name) else { continue }
-            byName[file.name] = first  // the first file of that name keeps it; later ones are found by URL
-            repeats.append(i)
+    /// Take the position of `file`, which was at `i` in `files`, out of the lookup (`removeFile`): out of its name's
+    /// chain, into `removedPositions`. False when the lookup does not hold it there.
+    private func unlink(_ file: ImageFile, at i: Int) -> Bool {
+        guard let head = positionByName[file.name] else { return false }
+        var later = -1  // the position that leads to `p`
+        var p = head
+        while place(p) != i {
+            guard !earlierOfName.isEmpty else { return false }
+            later = p
+            p = Int(earlierOfName[p])
+            guard p >= 0 else { return false }
         }
-        // Sized once, one hash per URL: a dictionary that grows hashes every URL again at each doubling (3 folders of
-        // 2,000 files sharing their names 1.96 → 0.86 ms; 25 such folders 30 → 15 ms). The first file of a URL keeps it.
-        var byURL = [URL: Int](minimumCapacity: repeats.count)
-        for i in repeats {
-            if let earlier = byURL.updateValue(i, forKey: files[i].url) { byURL[files[i].url] = earlier }
+        let earlier = earlierOfName.isEmpty ? -1 : Int(earlierOfName[p])
+        if later < 0 {
+            positionByName[file.name] = earlier < 0 ? nil : earlier
+        } else {
+            earlierOfName[later] = Int32(earlier)
+        }
+        removedPositions.insert(p, at: Self.lowerBound(removedPositions, p))
+        return true
+    }
+
+    private func rebuildPosition() {
+        stats.positionRebuilds += 1
+        removedPositions = []
+        // Sized once: a dictionary that grows hashes every name again at each doubling.
+        var byName = [String: Int](minimumCapacity: files.count)
+        earlierOfName = []
+        for (i, file) in files.enumerated() {
+            if let earlier = byName.updateValue(i, forKey: file.name) { chain(i, to: earlier) }
         }
         positionByName = byName
-        positionByURL = byURL
+    }
+
+    /// File `i` took its name's place in `positionByName` from `earlier`, a file of the same name before it (another
+    /// folder's): it leads to that one now.
+    private func chain(_ i: Int, to earlier: Int) {
+        if earlierOfName.isEmpty { earlierOfName = [Int32](repeating: -1, count: files.count) }
+        earlierOfName[i] = Int32(earlier)
     }
 
     private func scheduleReplan() {

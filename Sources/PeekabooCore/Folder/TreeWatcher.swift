@@ -6,6 +6,14 @@ import Foundation
 /// folder must be listed again (FSEvents dropped events, or the folder itself moved or went). The stream coalesces a
 /// burst over its `latency` (50 ms, as `FolderWatcher` debounces). One stream for the whole tree, however many folders:
 /// a vnode watcher holds a descriptor per folder.
+///
+/// The stream reports files (`kFSEventStreamCreateFlagFileEvents`): a folder-level stream also names a folder when only
+/// the extended attributes of a file in it changed, which is every pick, reject and rating Peekaboo writes (a Finder
+/// tag), and each would list the photo's folder again. An item whose metadata alone changed (extended attributes,
+/// Finder info, owner, inode metadata such as its dates) is dropped on the stream's queue, as is a hidden one (the
+/// listing never shows it: `.DS_Store`, an editor's temporary file); the rest name the folder they are in. FSEvents
+/// gathers an item's flags for some 30 s after it changed: a tag written on a photo made in that time (an import still
+/// running) still names its folder, one on a photo made before (what a cull marks) does not.
 public final class TreeWatcher {
     public let root: URL
     private var stream: FSEventStreamRef?
@@ -48,22 +56,24 @@ public final class TreeWatcher {
             guard let info else { return }
             let box = Unmanaged<Box>.fromOpaque(info).takeUnretainedValue()
             let list = unsafeBitCast(paths, to: NSArray.self)
-            let dropped = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
-                | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagUserDropped)
             var changed = Set<String>()
             var all = false
             for i in 0..<count {
                 let flag = flags[i]
-                if flag & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
-                if flag & dropped != 0 { all = true }
-                guard var path = list[i] as? String else { continue }
-                if path.count > 1, path.hasSuffix("/") { path.removeLast() }
-                changed.insert(path)
+                if flag & TreeWatcher.historyDone != 0 { continue }
+                if flag & TreeWatcher.dropped != 0 {
+                    all = true
+                    continue
+                }
+                guard let path = list[i] as? String,
+                      let folder = TreeWatcher.folder(changedBy: path, flags: flag) else { continue }
+                changed.insert(folder)
             }
             guard all || !changed.isEmpty else { return }
             box.received(changed, all: all)
         }
-        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot)
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot
+            | kFSEventStreamCreateFlagFileEvents)
         guard let stream = FSEventStreamCreate(kCFAllocatorDefault, callback, &context, [root.path] as CFArray, since,
                                                latency, flags) else { return nil }
         FSEventStreamSetDispatchQueue(stream, Self.queue)
@@ -88,5 +98,32 @@ public final class TreeWatcher {
     }
 
     /// The newest event of the system: a tree's watcher started later with it as `since` misses nothing from now on.
+    /// About 10 µs (a message to fseventsd; the first of a process ~0.1–0.2 ms): never on the main thread.
     public static var currentEvent: FSEventStreamEventId { FSEventsGetCurrentEventId() }
+
+    private static let historyDone = FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)
+    /// Events were lost, or the folder itself moved or went: every folder is listed again.
+    private static let dropped = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs
+        | kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagUserDropped)
+    /// What a file event says about its item.
+    private static let itemKinds = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile
+        | kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemIsSymlink | kFSEventStreamEventFlagItemIsHardlink
+        | kFSEventStreamEventFlagItemIsLastHardlink)
+    /// A change a listing can see: an item made, removed, renamed (both its names), cloned, or its contents written.
+    private static let entryChanges = FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated
+        | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemModified
+        | kFSEventStreamEventFlagItemCloned)
+
+    /// The folder to list again for an event of `path` with `flags`: the folder the item is in (whose listing shows it
+    /// made, gone, renamed or rewritten, and a new subfolder, which regrows the tree), or the path itself for an event
+    /// that names no item (a folder-level one). Nil for an item whose metadata alone changed (a Finder tag written,
+    /// extended attributes, its dates) or a hidden one, which no listing shows.
+    static func folder(changedBy path: String, flags: FSEventStreamEventFlags) -> String? {
+        var path = path
+        if path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        guard flags & itemKinds != 0 else { return path }
+        guard flags & entryChanges != 0, let slash = path.lastIndex(of: "/") else { return nil }
+        guard path[path.index(after: slash)...].first != "." else { return nil }
+        return slash == path.startIndex ? "/" : String(path[..<slash])
+    }
 }

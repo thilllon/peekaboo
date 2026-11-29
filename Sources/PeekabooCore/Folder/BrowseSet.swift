@@ -34,7 +34,7 @@ public struct BrowseSet: Sendable {
     /// lists them again when they may have been allowed.
     public var refused: [Int]
     /// The images come from more than one folder: the viewer names the folder of the image on screen.
-    public let spansFolders: Bool
+    public private(set) var spansFolders: Bool
     /// A folder and its subfolders (#120): nil for a set opened from several URLs.
     public let tree: Tree?
     /// The item of each folder and of each file item, by path (`URL.path`, as the URLs of the set spell it). A folder is
@@ -138,6 +138,9 @@ public struct BrowseSet: Sendable {
         /// The folder opened.
         public var root: URL { places[0].url }
 
+        /// The folder opened and its other paths (`rootPaths`): a folder inside the tree is under one of them.
+        public var allRootPaths: [String] { [root.path] + rootPaths }
+
         /// What the HUD and the image list name the folder of item `k`: the root's name for its own images, else the
         /// path under the root (`Ceremony/Card A`).
         public func label(of k: Int) -> String { places[k].relative.isEmpty ? rootName : places[k].relative }
@@ -157,6 +160,21 @@ public struct BrowseSet: Sendable {
     /// The item of the folder at `path` (as the set spells it, or under one of the other paths the listing met it by);
     /// nil when it is not a folder of the set.
     public func folderItem(atPath path: String) -> Int? { folderItems[path] }
+
+    /// This set, naming the folder of each image (`spansFolders`) or not: a tree whose images come from more folders,
+    /// or from one, since a rescan. O(1).
+    public func spanning(_ spans: Bool) -> BrowseSet {
+        var set = self
+        set.spansFolders = spans
+        return set
+    }
+
+    /// The images of `files` (a tree's, laid out item after item) come from more than one of its folders: its first and
+    /// last do. Two lookups.
+    public func treeSpans(_ files: [ImageFile]) -> Bool {
+        guard tree != nil, let first = files.first, let last = files.last, files.count > 1 else { return false }
+        return item(of: first.url) != item(of: last.url)
+    }
 
     /// What `urls` name before anything is listed (no file-system access): a directory path is a folder. Linear in the
     /// URLs: off the main thread.
@@ -196,6 +214,13 @@ public struct BrowseSet: Sendable {
     /// the viewer keeps it): two binary searches, ~25 lookups for 6,000 files.
     public func range(of k: Int, in files: [ImageFile]) -> Range<Int> {
         first(atOrAfter: k, in: files)..<first(atOrAfter: k + 1, in: files)
+    }
+
+    /// Where the files of tree item `k` and of all its subfolders are in `files` (#120): two binary searches. Item `k`'s
+    /// own for a set that is no tree.
+    public func subtreeRange(of k: Int, in files: [ImageFile]) -> Range<Int> {
+        guard let tree else { return range(of: k, in: files) }
+        return first(atOrAfter: k, in: files)..<first(atOrAfter: tree.end[k], in: files)
     }
 
     /// The first position of `files` whose item is `k` or a later one (items never decrease along the set).

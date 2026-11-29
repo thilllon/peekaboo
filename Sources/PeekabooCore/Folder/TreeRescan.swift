@@ -26,19 +26,26 @@ extension FolderTree {
     /// The tree of `set` after new listings of some of its folders (`listed`, by item), when the subfolders of any of
     /// them changed: its folders depth first again, each new one listed whole (within what is left of the bounds),
     /// those that stay with their own subfolders, and its images (the listed folders' new ones, the others' from
-    /// `browsing`, the set's files when the listing began). The unlisted file (one the listing leaves out, which the set
-    /// keeps while it is on screen) stays among its folder's files until that folder's listing has it, as in
-    /// `Rescan(set:)`. Nil when no listed folder's subfolders changed: the set stays, and `Rescan(set:)` compares the
-    /// files. File-system access for the new folders: off the main thread.
+    /// `browsing`, the set's files when the listing began). A listed folder the tree leaves out now (`skips` gained it:
+    /// photos were moved or copied into it, which held none of the set's) goes, with its subfolders. The unlisted file
+    /// (one the listing leaves out, which the set keeps while it is on screen) stays among its folder's files until that
+    /// folder's listing has it, as in `Rescan(set:)`. Nil when no listed folder's subfolders changed: the set stays, and
+    /// `Rescan(set:)` compares the files. File-system access for the new folders: off the main thread.
     public static func regrown(_ set: BrowseSet, listed: [(item: Int, result: Result<Listing, Error>)],
                                browsing: [ImageFile], skips: Skips, unlisted: ImageFile? = nil) -> Regrown? {
         guard let tree = set.tree else { return nil }
         var packages: [String: Bool] = [:]
         var changes: [Int: (files: [ImageFile], children: [String])] = [:]
         var regrows = false
+        var leftOut = Set<Int>()
         let rules = Rules(skips, rootPaths: [tree.root.path] + tree.rootPaths)
-        for (k, result) in listed {
-            guard case .success(let listing) = result, tree.places.indices.contains(k) else { continue }
+        for (k, result) in listed where tree.places.indices.contains(k) {
+            if k > 0, !rules.isEmpty, rules.contains(tree.places[k].relative.lowercased()) {
+                leftOut.insert(k)
+                regrows = true
+                continue
+            }
+            guard case .success(let listing) = result else { continue }
             let children = FolderTree.children(listing.subfolders, of: tree.places[k], rules: rules, packages: &packages)
             if children != tree.children(of: k).map({ name(of: tree.places[$0]) }) { regrows = true }
             changes[k] = (listing.files, children)
@@ -59,6 +66,7 @@ extension FolderTree {
             if !own.isEmpty { withImages += 1 }
         }
         func grow(_ k: Int) {
+            guard !leftOut.contains(k) else { return }  // with its subfolders, its images out of the set
             let place = tree.places[k]
             let change = changes[k]
             if var listing = change?.files {
@@ -95,6 +103,28 @@ extension FolderTree {
         grow(0)
         let regrownSet = BrowseSet(tree: places, rootPaths: tree.rootPaths, spansFolders: withImages > 1)
         return Regrown(set: regrownSet, files: files, listsUnlisted: listsUnlisted)
+    }
+
+    /// A folder opened with its subfolders that browses as one folder (it has none the tree lists), listed again: its
+    /// images, as `FolderScanner.scan` lists them, whether it has subfolders the tree lists now (an import made one), and
+    /// with `growing`, the tree they make (`Regrown`: its images, then theirs, each subfolder listed whole). File-system
+    /// access: off the main thread.
+    public static func relisted(_ root: URL, browsing: [ImageFile], skips: Skips, unlisted: ImageFile?,
+                                growing: Bool = true) throws -> (files: [ImageFile], hasSubfolders: Bool, tree: Regrown?) {
+        let (files, entries) = try FolderScanner.scanTree(root)
+        guard !entries.subfolders.isEmpty else { return (files, false, nil) }
+        let place = Place(url: root, relative: "", depth: 0)
+        let rootPaths = BrowseSet.resolvedPaths(root)
+        var packages: [String: Bool] = [:]
+        let rules = Rules(skips, rootPaths: [root.path] + rootPaths)
+        guard !children(entries.subfolders, of: place, rules: rules, packages: &packages).isEmpty else {
+            return (files, false, nil)
+        }
+        guard growing else { return (files, true, nil) }
+        let alone = BrowseSet(tree: [place], rootPaths: rootPaths, spansFolders: false)
+        let grown = regrown(alone, listed: [(0, .success(Listing(files: files, subfolders: entries.subfolders)))],
+                            browsing: browsing, skips: skips, unlisted: unlisted)
+        return (files, true, grown)
     }
 
     /// The last component of a folder's path under the root.

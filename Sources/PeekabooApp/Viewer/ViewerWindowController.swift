@@ -198,6 +198,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
     /// Stops the listing of the tree opened last: another open cancels it.
     private var treeCancellation: ListingCancellation?
+    /// The folder opened alone with its subfolders (`[general] recursive`), as opened: while it browses as one folder (it
+    /// has no subfolder the tree lists), its rescans look for new ones; refused, it opens again once it may be read.
+    private var openedTree: URL?
     /// Watches every folder of a tree, with one FSEvents stream (a vnode watcher per folder would hold a descriptor each).
     private var treeWatcher: TreeWatcher?
     /// The folders of the tree whose entries changed, by path (as FSEvents spells them; nil: every folder), found
@@ -465,7 +468,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let opened = Trace.now()
         openGeneration += 1
         let generation = openGeneration
-        endTree()  // another open stops the listing of the tree opened before
+        endTree()  // another open stops the listing of the tree opened before, and the watchers of the set before
         failures.removeAll()
         unlistedFile = nil
         refusedListing = nil
@@ -492,11 +495,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             browseSource = .folder(first)
         }
         let folder = currentFolder
+        // The watcher of another folder browsed before would only ask for a rescan meanwhile.
+        if folderWatcher?.directory != folder { folderWatcher = nil }
         // A folder opened alone with `[general] recursive` (#120): its own images are listed first, as one folder's,
         // then its subfolders' (`listTree`). The lister is a value: building it touches nothing.
         let tree = singleFile || !config.recursive ? nil
             : FolderTree.Lister(root: first, config: config, skipping: madeFolders, maximumImages: treeBounds.images,
                                 maximumFolders: treeBounds.folders)
+        openedTree = tree == nil ? nil : first
         if tree != nil { treeCancellation = ListingCancellation() }
         let cancellation = treeCancellation
         showWindow(nil)
@@ -508,14 +514,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // finishes launching.
             CATransaction.flush()
         }
-        /// On the listing's thread, once the first images are handed over (`first`), or the photo a tree was left on
-        /// (`pending`, whose folders up to it are listed now and applied as the listing): the tree's other folders, in
-        /// batches.
-        let rest = { [weak self] (first: Listing?, pending: PendingPrefix?, lister: FolderTree.Lister?) in
+        /// On the listing's thread, once the first images are handed over (`first`), or what is still to list before
+        /// them (`pending`: the folders up to the photo a tree was left on, which shows meanwhile; at launch, the rest of
+        /// the search for the first images), applied as the listing: the tree's other folders, in batches.
+        let rest = { [weak self] (first: Listing?, pending: PendingStart?, lister: FolderTree.Lister?) in
             var lister = lister
             var listing = first
+            // The event the tree's watcher starts from, taken before its subfolders are listed (`list`); at launch here,
+            // after the first frame: it asks fseventsd (~10 µs, the first time in a process 0.1–0.2 ms).
+            let since = (pending?.since ?? first?.tree?.since) ?? TreeWatcher.currentEvent
             if let pending, let folder {
-                let prefix = Self.listPrefix(pending, folder: folder, tree: &lister)
+                let prefix = Self.listPending(pending, folder: folder, since: since, tree: &lister,
+                                              cancellation: cancellation)
                 DispatchQueue.main.async {
                     guard let self, generation == self.openGeneration else { return }
                     self.applyListing(prefix, urls: urls, singleFile: false, opened: opened)
@@ -523,7 +533,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 listing = prefix
             }
             guard var lister, let start = listing?.tree, start.continues, let cancellation else { return }
-            Self.listTree(&lister, after: start, cancellation: cancellation) { message in
+            Self.listTree(&lister, after: start, since: since, cancellation: cancellation) { message in
                 DispatchQueue.main.async { self?.treeListed(message, generation: generation) }
             }
         }
@@ -532,12 +542,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if synchronous { presentFirstFrameNow() }
         } else if synchronous {
             // Launched with a folder: list it in this turn (getattrlistbulk, ≈ 0.2 ms per 100 files) instead of
-            // in a main-queue turn that AppKit's launch delays by ~70 ms. Its subfolders follow off the main thread.
+            // in a main-queue turn that AppKit's launch delays by ~70 ms. Its subfolders follow off the main thread,
+            // and so does a long search for the first images of a folder that has none (`launchSearch`).
             var lister = tree
-            var pending: PendingPrefix?
-            let listing = Self.list(urls, folder: folder, resume: resume, tree: &lister, pending: &pending)
+            var pending: PendingStart?
+            let listing = Self.list(urls, folder: folder, resume: resume, tree: &lister, pending: &pending,
+                                    cancellation: cancellation, launch: true)
             if let pending {
-                showResumed(pending.photo)
+                if let photo = pending.photo { showResumed(photo) } else { updateHUD() }
             } else {
                 applyListing(listing, urls: urls, singleFile: false, opened: opened)
             }
@@ -551,12 +563,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         updateHUD()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var lister = tree
-            var pending: PendingPrefix?
-            let listing = Self.list(urls, folder: folder, resume: resume, tree: &lister, pending: &pending)
+            var pending: PendingStart?
+            let listing = Self.list(urls, folder: folder, resume: resume, tree: &lister, pending: &pending,
+                                    cancellation: cancellation)
             DispatchQueue.main.async {
                 guard let self, generation == self.openGeneration else { return }
                 if let pending {
-                    self.showResumed(pending.photo)
+                    if let photo = pending.photo { self.showResumed(photo) }
                 } else {
                     self.applyListing(listing, urls: urls, singleFile: singleFile, opened: opened)
                 }
@@ -566,18 +579,28 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// The photo a folder with subfolders was left on in one of them (#120), found by its path with its size and date
-    /// (one `stat`) before the folders up to it are listed: the root's images and the folder's position, for the rest of
-    /// the listing (`listPrefix`).
-    private struct PendingPrefix: Sendable {
-        let photo: ImageFile
+    /// What the listing thread lists before a tree's first images are applied (#120, `listPending`): the folders up to
+    /// the photo the tree was left on in a subfolder (`photo`, found by its path or in its folder before they are
+    /// listed, which decodes meanwhile), or at launch the rest of the search for the first images of a folder without
+    /// any, past the folders without images the launch's turn listed (`places`). With the root's images, the folder's
+    /// position, and the event the tree's watcher starts from (nil at launch: `rest` takes it).
+    private struct PendingStart: Sendable {
+        let photo: ImageFile?
         let root: [ImageFile]
-        let key: String
-        let position: ResumePosition
+        let places: [FolderTree.Place]
+        let key: String?
+        let position: ResumePosition?
         let lookupMs: Double
+        let since: FSEventStreamEventId?
     }
 
-    /// The photo a tree was left on in a subfolder, before its folders are listed (`PendingPrefix`): it decodes first, on
+    /// At launch the search for the first images of a folder without any lists this many folders at most in the
+    /// launch's turn, for this long at most; the listing thread goes on from there. A camera card's `DCIM/100CANON`
+    /// shows in the launch's turn; a folder of folders without photos does not freeze it.
+    static let launchSearchFolders = 32
+    static let launchSearchMs: Double = 5
+
+    /// The photo a tree was left on in a subfolder, before its folders are listed (`PendingStart`): it decodes first, on
     /// its own, as an opened file does before its folder is listed (the listing is still pending: `applyListing` brings
     /// the set it is in, which keeps it on screen).
     private func showResumed(_ photo: ImageFile) {
@@ -585,7 +608,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         replaceFiles([photo], index: 0)
         presentCurrent()
         updateHUD()
-        Trace.log("resume: \(photo.name) found by its path, decoded before its folders are listed")
+        Trace.log("resume: \(photo.name) found before its folders are listed, decoded first")
     }
 
     /// What `open` lists: the browsing set or the error (`FolderScanner.browse`); when access to the folder was refused,
@@ -596,12 +619,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// The first images of a folder opened with its subfolders (#120): the folders listed for them (the root, and when
     /// it has no images or the folder was left on a photo of a subfolder, the folders depth first up to that one), the
-    /// set they make when they reach past the root, and whether more folders follow (`listTree`).
+    /// set they make when they reach past the root, whether more folders follow (`listTree`), and the event the tree's
+    /// watcher starts from, taken before its subfolders were listed (nil at launch, in the open's turn: none taken).
     struct TreeStart: Sendable {
         let places: [FolderTree.Place]
         let withImages: Int
         let set: BrowseSet?
         let continues: Bool
+        var since: FSEventStreamEventId?
     }
 
     /// The photo the folder was left on, in its listing: none (or none asked for), there (the set starts at it), or
@@ -631,9 +656,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// listing). With `tree` (a folder opened with its subfolders, #120), the folder is listed by it: a folder without
     /// subfolders is one folder as before (`tree` becomes nil), else the first images are the tree's (`treeStart`), and
     /// `tree` goes on from there. A tree left on a photo of a subfolder that is still there as it was sets `pending`
-    /// instead (its folders up to the photo follow: `listPrefix`), and the listing holds that photo alone.
+    /// instead (its folders up to the photo follow: `listPending`), and the listing holds that photo alone; so does a
+    /// search for the first images that outlasts its share of the launch's turn (`launch`), and the listing holds none.
+    /// The search stops between two folders once `cancellation` is set (another open).
     private static func list(_ urls: [URL], folder: URL?, resume: ResumeQuery? = nil, tree: inout FolderTree.Lister?,
-                             pending: inout PendingPrefix?) -> Listing {
+                             pending: inout PendingStart?, cancellation: ListingCancellation? = nil,
+                             launch: Bool = false) -> Listing {
         var lister = tree
         tree = nil
         var result: Result<(files: [ImageFile], index: Int, unlisted: Bool), Error>
@@ -666,16 +694,28 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             var start: TreeStart?
             if var subfolders = lister, subfolders.hasSubfolders, let folder {
+                // What changes in the subfolders from now on, as they are listed, reaches the tree's watcher, which starts
+                // from this event. At launch it is taken after the first frame, off the main thread (`open`).
+                let since = launch ? nil : TreeWatcher.currentEvent
                 // Left on a photo of a subfolder that is still there as it was: it decodes before the folders up to it
-                // are listed.
+                // are listed. One that is not (edited, removed, moved away) lists nothing for it: the set starts at the
+                // tree's first images.
                 if let key, let position, position.isInSubfolder, let photo = Self.photo(position, under: folder) {
-                    pending = PendingPrefix(photo: photo, root: browsed.files, key: key, position: position,
-                                            lookupMs: lookupMs)
+                    pending = PendingStart(photo: photo, root: browsed.files, places: [], key: key, position: position,
+                                           lookupMs: lookupMs, since: since)
                     tree = subfolders
                     return (.success(([photo], 0, false)), nil, key, .none, nil)
                 }
-                let first = treeStart(&subfolders, root: browsed.files, folder: folder,
-                                      through: position.flatMap { $0.isInSubfolder ? $0.name : nil })
+                let deadline = launch ? Trace.now() + UInt64(launchSearchMs * 1e6) : nil
+                let first = treeStart(&subfolders, root: browsed.files, folder: folder, through: nil, since: since,
+                                      cancellation: cancellation, deadline: deadline)
+                if first.searching {
+                    // The rest of the search is the listing thread's: nothing shows until it finds the first images.
+                    pending = PendingStart(photo: nil, root: [], places: first.start.places, key: key, position: position,
+                                           lookupMs: lookupMs, since: nil)
+                    tree = subfolders
+                    return (.success(([], 0, false)), nil, key, .none, nil)
+                }
                 browsed.files = first.files
                 start = first.start
                 if first.start.continues { tree = subfolders }
@@ -702,38 +742,56 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return (.success((files, index, false)), nil, key, .resumed, start)
     }
 
-    /// The photo of `position` (its path under `folder`) as it is on disk, if it is still that photo: the size and date
-    /// remembered, as `ResumePosition.index(in:)` asks of a listing. One `stat`.
+    /// The photo of `position` (its path under `folder`) as it is on disk, if it is still that photo: at its path with
+    /// the size and date remembered (one `stat`), else renamed in its own folder (one listing of that folder: its file
+    /// ID, size and date), as `ResumePosition.index(in:)` finds it in a listing. Nil when its folder no longer holds it
+    /// as it was (edited, removed, moved away): the folders up to it are not listed for it then.
     private static func photo(_ position: ResumePosition, under folder: URL) -> ImageFile? {
         let url = URL(fileURLWithPath: folder.path + "/" + position.name, isDirectory: false)
         guard FolderScanner.isSupported(url) else { return nil }
         let file = FileOperations.imageFile(at: url)
-        guard file.byteSize == position.byteSize, file.modified == position.modified, file.fileID != 0 else { return nil }
-        return file
+        if file.byteSize == position.byteSize, file.modified == position.modified, file.fileID != 0 { return file }
+        guard position.fileID != 0, let files = try? FolderScanner.scan(url.deletingLastPathComponent()) else { return nil }
+        return files.first {
+            $0.fileID == position.fileID && $0.byteSize == position.byteSize && $0.modified == position.modified
+        }
     }
 
-    /// A tree's folders up to the photo it was left on (`pending`, which shows meanwhile), and the listing they make,
-    /// which starts at that photo; `tree` goes on from there.
-    private static func listPrefix(_ pending: PendingPrefix, folder: URL, tree: inout FolderTree.Lister?) -> Listing {
+    /// What is still to list before a tree's first images (`pending`, #120), and the listing they make: the folders up to
+    /// the photo the tree was left on, which shows meanwhile (the set starts at it), or the rest of the search for the
+    /// first images that the launch's turn began. `tree` goes on from there; the listing's watcher starts from `since`.
+    private static func listPending(_ pending: PendingStart, folder: URL, since: FSEventStreamEventId,
+                                    tree: inout FolderTree.Lister?, cancellation: ListingCancellation?) -> Listing {
         guard var lister = tree else {
-            return (.success(([pending.photo], 0, false)), nil, pending.key, .none, nil)
+            return (.success((pending.photo.map { [$0] } ?? [], 0, false)), nil, pending.key, .none, nil)
         }
         tree = nil
-        let first = treeStart(&lister, root: pending.root, folder: folder, through: pending.position.name)
+        let first = treeStart(&lister, root: pending.root, folder: folder,
+                              through: pending.photo == nil ? nil : pending.position?.name, after: pending.places,
+                              since: since, cancellation: cancellation)
         if first.start.continues { tree = lister }
-        return resumed(first.files, start: first.start, key: pending.key, position: pending.position, under: folder.path,
+        guard let key = pending.key, let position = pending.position else {
+            return (.success((first.files, 0, false)), nil, pending.key, .none, first.start)
+        }
+        return resumed(first.files, start: first.start, key: key, position: position, under: folder.path,
                        lookupMs: pending.lookupMs)
     }
 
     /// The first images of a folder with subfolders (#120): the root's own, or when it has none, the folders depth first
     /// up to the first that has images; and when the folder was left on a photo of a subfolder (`photo`, its path under
-    /// the root), up to that photo's folder too, so that the set starts at it (the folder is looked for by its path: one
-    /// `stat` tells whether it is still there). The lister goes on from there.
-    private static func treeStart(_ lister: inout FolderTree.Lister, root files: [ImageFile], folder: URL,
-                                  through photo: String?) -> (files: [ImageFile], start: TreeStart) {
+    /// the root, found there), up to that photo's folder too, so that the set starts at it (the folder is looked for by
+    /// its path: one `stat` tells whether it is still there). `after`: the folders the search listed before, none with
+    /// images. The walk stops between two folders once `cancellation` is set (another open), and while it finds no
+    /// image, after `launchSearchFolders` folders or at `deadline` (`searching`: the launch's turn hands the rest of
+    /// the search to the listing thread). The lister goes on from there. Internal for tests.
+    static func treeStart(_ lister: inout FolderTree.Lister, root files: [ImageFile], folder: URL,
+                          through photo: String?, after listed: [FolderTree.Place] = [],
+                          since: FSEventStreamEventId?, cancellation: ListingCancellation?,
+                          deadline: UInt64? = nil) -> (files: [ImageFile], start: TreeStart, searching: Bool) {
         var files = files
-        var places = [lister.root]
+        var places = listed.isEmpty ? [lister.root] : listed
         var withImages = files.isEmpty ? 0 : 1
+        var searching = false
         var target = photo.map(FolderTree.folder(ofRelative:))
         if let path = target {
             var info = stat()
@@ -741,12 +799,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if !found || info.st_mode & S_IFMT != S_IFDIR { target = nil }  // gone: nothing to list it for
         }
         if files.isEmpty || target != nil {
-            while let next = lister.next() {
+            var searched = 0
+            while cancellation?.isCancelled != true, let next = lister.next() {
                 places.append(next.place)
                 files += next.files
                 if !next.files.isEmpty { withImages += 1 }
                 guard let path = target else {
                     if !next.files.isEmpty { break }
+                    searched += 1
+                    if let deadline, searched >= launchSearchFolders || Trace.now() >= deadline {
+                        searching = !lister.isDone
+                        break
+                    }
                     continue
                 }
                 // Its folder listed (or passed: renamed in letter case, say), and an image to show.
@@ -754,10 +818,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
         }
         // Reaching past the root, the first images are a set's already: its folders, found under the root's resolved
-        // paths too (Finder's, FSEvents').
-        let set = places.count > 1
+        // paths too (Finder's, FSEvents'). Not while the search goes on elsewhere.
+        let set = places.count > 1 && !searching
             ? BrowseSet(tree: places, rootPaths: BrowseSet.resolvedPaths(folder), spansFolders: withImages > 1) : nil
-        return (files, TreeStart(places: places, withImages: withImages, set: set, continues: !lister.isDone))
+        let start = TreeStart(places: places, withImages: withImages, set: set, continues: !lister.isDone, since: since)
+        return (files, start, searching)
     }
 
     private func applyListing(_ listing: Listing, urls: [URL], singleFile: Bool, opened: UInt64) {
@@ -776,6 +841,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 updateHUD()
                 readPicks()
             } else {
+                // A tree without images (#120): its folders are watched, so the photos an import brings show.
+                if let start = listing.tree, let set = start.set, !start.continues { takeTree(set, since: start.since) }
                 showEmpty(urls.count == 1 ? urls.first : nil)
             }
             watchFolder()
@@ -797,15 +864,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             unlistedFile = file
         }
         let previous = pipeline.currentFile
-        replaceFiles(files, index: index)
+        // A tree whose subfolders are still listing goes on forwards from the last of its first images, which is no end
+        // of the set (#120).
+        replaceFiles(files, index: index, heading: listing.tree?.continues == true ? 1 : nil)
         if let start = listing.tree {
             // A folder with subfolders (#120): the first images reach past the root (it has none, or the folder was left
             // in a subfolder), and their set is a tree's already; more folders follow in batches.
-            if let set = start.set {
-                Retired.release(browseSource)
-                browseSource = .set(set)
+            if start.continues {
+                if let set = start.set {
+                    Retired.release(browseSource)
+                    browseSource = .set(set)
+                }
+                treeListing = TreeListing(started: opened)
+            } else if let set = start.set {
+                takeTree(set, since: start.since)
             }
-            if start.continues { treeListing = TreeListing(started: opened) }
         }
         switch listing.resume {
         case .resumed: announceResume(at: index, of: files.count)
@@ -917,10 +990,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Replace the whole browsing set. The pixels it drops are freed off the main thread, 250 ms later (after the new
-    /// set's first frames); an open image list makes its rows anew once the image on screen is sharp.
-    private func replaceFiles(_ files: [ImageFile], index: Int) {
+    /// set's first frames); an open image list makes its rows anew once the image on screen is sharp. `heading`: the way
+    /// browsing goes on from `index` (`ImagePipeline.setFiles`).
+    private func replaceFiles(_ files: [ImageFile], index: Int, heading: Int? = nil) {
         let dropped = DeferredRelease(cachedImages())
-        pipeline.setFiles(files, index: index)
+        pipeline.setFiles(files, index: index, heading: heading)
         if imageListOpen { imageList?.setReplaced(revision: pipeline.filesRevision) }
         dropped.release(after: 0.25)
     }
@@ -1728,14 +1802,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
         let folder: URL
+        let made: Bool
         switch fileActions.copyDestination(target, count: count, of: photos, context: context) {
-        case .folder(let url): folder = url
+        case .folder(let url, let chosenNew):
+            folder = url
+            made = chosenNew || !FileManager.default.fileExists(atPath: url.path)
         case .none(let result):
             handle(result)
             return
         }
-        // A folder the copy makes is the copy's, not the tree's (#120).
-        if !FileManager.default.fileExists(atPath: folder.path) { madeFolders.add(folder.path) }
+        // The copies are the copy's, not photos of the tree to cull (#120): before they are written.
+        noteDestination(folder, made: made)
         // The copy's read is the folder's newest: it replaces a read in flight, and what changes while it runs keeps
         // its newer state.
         picksReadGeneration &+= 1
@@ -2029,10 +2106,31 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if hud.isHelpVisible { hud.setHelp(nil) } else { hud.setHelp(KeyLabels.helpSections(config.keymap)) }
     }
 
+    /// A move or a copy puts photos into `folder` (`made`: it made the folder, or the folder panel did): the folders of
+    /// such destinations are left out of a tree from now on (#120), so that a photo moved there leaves the set, as it
+    /// leaves one folder, and copies never join it (copying the picks would double them). That is a folder made for
+    /// them, anywhere (a folder opened later this session leaves it out too), and one inside the tree browsed that holds
+    /// none of its photos, nor do its subfolders (an empty `Selects`, a folder made in the panel); one that holds some is
+    /// a folder of the set, where a moved photo stays. While the tree is still listing (copying the picks waits for it),
+    /// only a folder made is: the listing may bring photos of any other. A lookup and two binary searches.
+    private func noteDestination(_ folder: URL, made: Bool) {
+        guard !made else { return madeFolders.add(folder.path) }
+        guard case .set(let set) = browseSource, let tree = set.tree, treeListing == nil else { return }
+        let path = folder.standardizedFileURL.path
+        let inside = tree.allRootPaths.contains { root in
+            path.range(of: (root.hasSuffix("/") ? root : root + "/"), options: [.anchored, .caseInsensitive]) != nil
+        }
+        guard inside else { return }
+        if let k = set.folderItem(atPath: path) ?? set.folderItem(atPath: folder.path),
+           !set.subtreeRange(of: k, in: browsingSet).isEmpty { return }
+        madeFolders.add(path)
+        Trace.log("tree: \(folder.lastPathComponent) holds none of its photos, left out as a destination")
+    }
+
     /// Update the browsing set after a file action.
     private func handle(_ result: FileActionResult) {
-        // A folder a move or a copy made: a tree leaves it out from now on (#120), so the file there leaves the set.
-        if let made = result.madeFolder { madeFolders.add(made.path) }
+        // The folder a move or a copy put its file into (#120): left out of a tree when it is a destination.
+        if let destination = result.destination { noteDestination(destination.folder, made: destination.made) }
         var toast = result.toast
         let picksBefore = picks.count
         switch result.outcome {
@@ -2840,19 +2938,50 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let base = rescanBase()
         let snapshot = browsingSnapshot
         let always = refusedListing != nil  // a folder that was refused lists now: its set, whatever it holds
+        let config = self.config
+        let made = madeFolders
+        // A folder opened with its subfolders that browses as one folder (#120): it becomes a tree once it has a
+        // subfolder the tree lists (an import made one). One refused until now that has such subfolders opens again
+        // once it lists: its subfolders are listed as at any open (first images first, its position).
+        let asTree = openedTree == folder && config.recursive
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = RescanHandover((try? FolderScanner.scan(folder)).map {
-                Rescan(folder: $0, browsing: Self.merged(snapshot), unlisted: base.unlisted, shown: base.shown,
-                       always: always)
-            })
+            let browsing = Self.merged(snapshot)
+            var since: FSEventStreamEventId?
+            var reopens = false
+            let rescan: Rescan?
+            if asTree {
+                var skips = FolderTree.Skips(config)
+                skips.formUnion(made)
+                since = TreeWatcher.currentEvent  // before the subfolders are listed: what changes in them meanwhile shows
+                let relisted = try? FolderTree.relisted(folder, browsing: browsing, skips: skips, unlisted: base.unlisted,
+                                                        growing: !always)
+                reopens = always && relisted?.hasSubfolders == true
+                rescan = reopens ? nil : relisted.map { relisted in
+                    relisted.tree.map { Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: base.shown) }
+                        ?? Rescan(folder: relisted.files, browsing: browsing, unlisted: base.unlisted, shown: base.shown,
+                                  always: always)
+                }
+            } else {
+                rescan = (try? FolderScanner.scan(folder)).map {
+                    Rescan(folder: $0, browsing: browsing, unlisted: base.unlisted, shown: base.shown, always: always)
+                }
+            }
+            let result = RescanHandover(rescan)
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()
                 self.rescanInFlight = false
+                if reopens, base.generation == self.openGeneration, self.refusedListing != nil, !self.listingPending {
+                    self.rescanQueued = false
+                    Trace.log("folder readable now: \(folder.lastPathComponent), opened again with its subfolders")
+                    return self.open([folder])
+                }
                 let session = base.generation == self.openGeneration && !self.listingPending
                 // A file action during the scan: the listing may still hold a file just moved away.
                 let current = session && base.epoch == self.listingEpoch
-                self.take(result, since: started) { current ? self.applyRescan($0, of: folder, shown: base.shown) : nil }
+                self.take(result, since: started) {
+                    current ? self.applyFolderRescan($0, of: folder, since: since, shown: base.shown) : nil
+                }
                 // Stale, or changes arrived meanwhile: list again.
                 if self.rescanQueued || (session && !current) {
                     self.rescanQueued = false
@@ -2860,6 +2989,23 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 }
             }
         }
+    }
+
+    /// The main thread's part of a rescan of the folder browsed alone (`applyRescan`). A folder opened with its
+    /// subfolders whose rescan found subfolders the tree lists (#120) browses as a tree from now on, watched by one
+    /// stream from `since`, the event taken before they were listed.
+    private func applyFolderRescan(_ rescan: Rescan, of folder: URL, since: FSEventStreamEventId?,
+                                   shown: ImageFile?) -> Bool {
+        guard let set = rescan.set else { return applyRescan(rescan, of: folder, shown: shown) }
+        Retired.release(browseSource)
+        browseSource = .set(set)
+        treeEvent = since ?? Self.sinceNow
+        watchFolder()
+        if set.spansFolders, imageListOpen { imageList?.refreshNames() }
+        Trace.log("tree: \(folder.lastPathComponent) has subfolders now, \(set.items.count) folders")
+        let replaced = applyRescan(rescan, of: nil, shown: shown)
+        if !replaced { updateHUD() }
+        return replaced
     }
 
     /// The main thread's part of a rescan's result, from `started`, when its turn began: `apply` takes the result when
@@ -3175,10 +3321,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// merge what changed into the set there (`Rescan(set:)`), compared with the set as it was when the listing began:
     /// the main thread takes the result (`applySetRescan`).
     private func rescanSet(_ folders: [Int]? = nil) {
-        // A tree's subfolders are still listing: its set is not whole yet. The folders named are listed again once it
-        // is (their items stay), every folder when none is named.
+        // A tree's subfolders are still listing: its set is not whole yet. The folders of it that are named are listed
+        // again once it is (their items stay), every folder when none is named. Items of any other set (a watcher of the
+        // set opened before) are not its folders.
         guard treeListing == nil else {
-            if let folders { setRescans.formUnion(folders) } else { rescanQueued = true }
+            guard let folders, !folders.isEmpty else {
+                rescanQueued = true
+                return
+            }
+            if case .set(let set) = browseSource, set.tree != nil {
+                setRescans.formUnion(folders.lazy.filter(set.items.indices.contains))
+            }
             return
         }
         guard case .set(let set) = browseSource, !listingPending else { return }
@@ -3189,9 +3342,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // A tree's changes are kept by path until now: a rescan in flight may have changed its folders.
         if set.tree != nil { setRescans.formUnion(takeTreeChanges(in: set)) }
-        guard !setRescans.isEmpty else { return }
-        let batch = setRescans.sorted()
+        // Only the set's own folders are listed (`set.list(k)` reads `items[k]`).
+        let batch = setRescans.filter(set.items.indices.contains).sorted()
         setRescans.removeAll()
+        guard !batch.isEmpty else { return }
         rescanInFlight = true
         let base = rescanBase()
         let snapshot = browsingSnapshot
@@ -3284,7 +3438,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // Unchanged, it takes nothing (O(1)), unless the user has moved on from the unlisted file: it leaves the set
         // with this listing, as in one folder.
-        return applyRescan(rescan, of: nil, shown: shown)
+        let replaced = applyRescan(rescan, of: nil, shown: shown)
+        if replaced { respanTree() }
+        return replaced
+    }
+
+    /// A tree names each photo's folder once its photos come from more than one (#120): a rescan brought the first
+    /// photos of a subfolder (an import), or took the last ones of every other away. Two lookups.
+    private func respanTree() {
+        guard case .set(let set) = browseSource, set.tree != nil else { return }
+        let spans = set.treeSpans(browsingSet)
+        guard spans != set.spansFolders else { return }
+        browseSource = .set(set.spanning(spans))
+        if imageListOpen { imageList?.refreshNames() }
+        updateHUD()
     }
 
     // MARK: A folder and its subfolders (#120)
@@ -3294,8 +3461,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         /// More images, and the set of every folder listed so far, which they belong to (built on the listing's thread).
         case batch(set: BrowseSet, files: [ImageFile])
         /// Every folder is listed: the last images and the tree's whole set (its folders without images too, which its
-        /// watcher's rescans must know), nil when no subfolder has images (one folder, as before); whether a bound
-        /// stopped the listing, the counts, and the event the tree's watcher starts from.
+        /// watcher's rescans must know, so that the photos an import brings into one show), nil when the tree lists no
+        /// subfolder (one folder, as before); whether a bound stopped the listing, the counts, and the event the tree's
+        /// watcher starts from.
         case end(set: BrowseSet?, files: [ImageFile], capped: Bool, images: Int, folders: Int, since: FSEventStreamEventId)
     }
 
@@ -3305,24 +3473,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     static let treeBatchInterval: Double = 50  // ms
 
     /// List the rest of a tree depth first after its first images (`start`), on the calling thread (never the main
-    /// one), and `deliver` its images in batches, each with the set of every folder so far; then the end. Stops between
-    /// two folders once `cancellation` is set (another open).
-    static func listTree(_ lister: inout FolderTree.Lister, after start: TreeStart,
+    /// one), and `deliver` its images in batches, each with the set of every folder so far; then the end, with `since`,
+    /// the event the tree's watcher starts from (taken before the subfolders were listed). Stops between two folders
+    /// once `cancellation` is set (another open).
+    static func listTree(_ lister: inout FolderTree.Lister, after start: TreeStart, since: FSEventStreamEventId,
                          cancellation: ListingCancellation, deliver: (TreeMessage) -> Void) {
-        // What changes from now on reaches the tree's watcher, which starts from this event once the tree is listed.
-        let since = TreeWatcher.currentEvent
         let rootPaths = start.set?.tree?.rootPaths ?? BrowseSet.resolvedPaths(lister.root.url)
         var places = start.places
         var withImages = start.withImages
-        // A subfolder with images makes the folder a tree (the first images may come from one already).
-        var reachesPast = start.set != nil
         var pending: [ImageFile] = []
         var last = Trace.now()
         while !cancellation.isCancelled, let folder = lister.next() {
             places.append(folder.place)
             guard !folder.files.isEmpty else { continue }
             withImages += 1
-            reachesPast = true
             pending += folder.files
             guard pending.count >= treeBatchImages || Trace.ms(since: last) >= treeBatchInterval else { continue }
             deliver(.batch(set: BrowseSet(tree: places, rootPaths: rootPaths, spansFolders: withImages > 1), files: pending))
@@ -3330,7 +3494,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             last = Trace.now()
         }
         guard !cancellation.isCancelled else { return }
-        let set = reachesPast ? BrowseSet(tree: places, rootPaths: rootPaths, spansFolders: withImages > 1) : nil
+        // A folder with subfolders is a tree even while they hold no images: they are watched with it.
+        let set = places.count > 1 ? BrowseSet(tree: places, rootPaths: rootPaths, spansFolders: withImages > 1) : nil
         deliver(.end(set: set, files: pending, capped: lister.capped, images: lister.images, folders: lister.folders,
                      since: since))
     }
@@ -3380,16 +3545,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// The tree is listed: its whole set (`set`: every folder, those without images too; nil when no subfolder has
-    /// images, which leaves one folder, as before), then what waited for it: the watcher (from the event its listing
-    /// began at, so nothing that changed meanwhile is missed), the picks' read, the rescans asked for meanwhile. A tree
-    /// past a bound says so.
+    /// The tree is listed: its whole set (`set`: every folder, those without images too, which leaves the photos of
+    /// one folder named as before while no other has any; nil when the tree lists no subfolder: one folder, as
+    /// before), then what waited for it: the watcher (from the event its listing began at, so nothing that changed
+    /// meanwhile is missed), the picks' read, the rescans asked for meanwhile. A tree past a bound says so.
     private func finishTree(_ set: BrowseSet?, capped: Bool, images: Int, folders: Int, since: FSEventStreamEventId) {
         let started = treeListing?.started ?? Trace.now()
         let batches = treeStats.batches
         treeListing = nil
         treeCancellation = nil
-        if let set, case .set = browseSource {
+        if let set {
             Retired.release(browseSource)
             browseSource = .set(set)
         }
@@ -3432,19 +3597,31 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return "“\(name)” holds more than Peekaboo lists at once: showing \(shown)\nOpen a subfolder for the rest"
     }
 
-    /// Stop listing and watching the tree opened before (another open).
+    /// Stop listing and watching the tree opened before, and watching the folders of the set before (another open):
+    /// what they would ask for meanwhile is about another set, whose items are not this one's.
     private func endTree() {
         treeCancellation?.cancel()
         treeCancellation = nil
         treeListing = nil
         treeWatcher = nil
         treeChanges = []
+        treeEvent = Self.sinceNow
         treeStats = TreeStats()
+        folderWatchers = [:]
         setRescans = []  // folders of the set before, by item
     }
 
     /// The event a tree's watcher starts from: the one its listing began at.
     private var treeEvent = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+    private static let sinceNow = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+
+    /// A tree listed whole with the open's first listing (#120): its set, and the event its watcher starts from (`since`;
+    /// nil at launch, where none was taken: from now).
+    private func takeTree(_ set: BrowseSet, since: FSEventStreamEventId?) {
+        Retired.release(browseSource)
+        browseSource = .set(set)
+        treeEvent = since ?? Self.sinceNow
+    }
 
     /// Watch every folder of a tree with one FSEvents stream: a change lists the folders it names again (`rescanSet`).
     private func watchTree(_ tree: BrowseSet.Tree) {
@@ -3487,11 +3664,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `nav.next_folder` / `nav.prev_folder`: the first image of the next or previous folder of the set (with a filter
     /// on, the first photo it keeps there: in the picks-only view, its first pick), as a jump that way. At an end the
-    /// toast says so.
+    /// toast says so; going on while the folders are still listing, that more come.
     private func goToFolder(forward: Bool, isRepeat: Bool) {
         guard pipeline.currentFile != nil else { return }
         guard case .set(let set) = browseSource else {
-            if !isRepeat { hud.showToast(listingPending ? "Still listing the folder" : "No other folder") }
+            guard !isRepeat else { return }
+            // A tree's first images are its root's while its subfolders list (#120): it is the first folder.
+            if treeListing != nil {
+                hud.showToast(forward ? "Still listing the folders" : "First folder")
+            } else {
+                hud.showToast(listingPending ? "Still listing the folder" : "No other folder")
+            }
             return
         }
         let files = pipeline.files
@@ -3499,7 +3682,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             : set.startOfFolder(before: pipeline.index, in: files)
         guard let target else {
             guard !isRepeat else { return }
-            if forward, treeListing != nil {
+            if forward, treeListing != nil || listingPending {
                 hud.showToast("Still listing the folders")
             } else {
                 let kept = filter == nil ? "" : filter == .picks ? " with picks" : " in \(filterName)"

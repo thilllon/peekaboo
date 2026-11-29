@@ -2,7 +2,8 @@ import XCTest
 @testable import PeekabooCore
 
 /// `ImagePipeline.appendFiles` (#120): a tree's next folders join the end of the set in O(batch); the file on screen,
-/// its place and its decodes stay, and the new files are found by name or, when a name repeats, by URL.
+/// its place and its decodes stay, and the new files are found by name, and when a name repeats, among the files of
+/// that name by their URL.
 final class PipelineAppendTests: PipelineTestCase {
     private func files(_ folder: String, _ names: [String]) -> [ImageFile] {
         names.enumerated().map { i, name in
@@ -41,5 +42,39 @@ final class PipelineAppendTests: PipelineTestCase {
         empty.appendFiles(first)
         XCTAssertEqual(empty.files, first)
         XCTAssertEqual(empty.currentFile, first[0])
+    }
+
+    /// Camera cards that each start at IMG_0001.JPG: every file of a name that repeats is found by its URL, whether the
+    /// set was set whole or appended to, and a new set keeps each one's decodes. Appending builds no lookup of the whole
+    /// set (`positionRebuilds`); `setFiles` builds one.
+    func testNamesThatRepeatInEveryFolderAreEachFoundByTheirURL() {
+        let decoder = FakeDecoder()
+        let pipeline = makePipeline(decoder)
+        let names = (1...4).map { String(format: "IMG_%04d.JPG", $0) }
+        let cards = (1...3).map { files("Card \($0)", names) }
+        let all = cards.joined().map { $0 }
+        pipeline.setFiles(cards[0], index: 0)
+        let rebuilds = pipeline.stats.positionRebuilds
+        pipeline.appendFiles(cards[1])
+        pipeline.appendFiles(cards[2])
+        XCTAssertEqual(pipeline.stats.positionRebuilds, rebuilds, "an append built the whole set's lookup again")
+        XCTAssertEqual(pipeline.files, all)
+        for (i, file) in all.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), i, file.url.path) }
+        XCTAssertNil(pipeline.index(of: URL(fileURLWithPath: "/peekaboo-test/Card 4/IMG_0001.JPG")))
+        // On the second card's second photo: its decodes stay when a photo of the first card leaves the set.
+        pipeline.navigate(to: 5, isRepeat: false)
+        XCTAssertTrue(spin(timeout: 5) { self.has(pipeline, all[5], .screen) })
+        var less = all
+        less.remove(at: 1)
+        pipeline.setFiles(less, index: 4)
+        XCTAssertEqual(pipeline.stats.positionRebuilds, rebuilds + 1)
+        XCTAssertEqual(pipeline.currentFile, all[5])
+        XCTAssertTrue(has(pipeline, all[5], .screen), "the photo on screen lost its decodes")
+        for (i, file) in less.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), i, file.url.path) }
+        XCTAssertNil(pipeline.index(of: all[1].url))
+        // Set whole, the same.
+        let whole = makePipeline(FakeDecoder())
+        whole.setFiles(all.reversed(), index: 0)
+        for (i, file) in all.reversed().enumerated() { XCTAssertEqual(whole.index(of: file.url), i, file.url.path) }
     }
 }

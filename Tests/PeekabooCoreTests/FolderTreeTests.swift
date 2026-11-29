@@ -1,3 +1,4 @@
+import CoreServices
 import Darwin
 import XCTest
 @testable import PeekabooCore
@@ -268,6 +269,85 @@ final class FolderTreeTests: XCTestCase {
         XCTAssertTrue(same.holdsFiles)
     }
 
+    /// A folder of the tree that the tree leaves out now (a move or copy put photos into it, which held none of the
+    /// set's: `Skips` gained it) goes when its own listing comes, with its subfolders and whatever was copied there; the
+    /// other folders keep their images.
+    func testARescanDropsAFolderTheTreeLeavesOutNow() throws {
+        try folder("", ["a.jpg"])
+        try folder("B", ["b.jpg"])
+        let selects = try folder("Selects")
+        try folder("Selects/Inner")
+        var lister = FolderTree.Lister(root: root)
+        var places = [lister.root]
+        var files = try lister.listRoot()
+        while let next = lister.next() {
+            places.append(next.place)
+            files += next.files
+        }
+        let set = BrowseSet(tree: places, rootPaths: BrowseSet.resolvedPaths(root), spansFolders: true)
+        XCTAssertEqual(set.tree?.places.map(\.relative), ["", "B", "Selects", "Selects/Inner"])
+        let k = try XCTUnwrap(set.folderItem(atPath: selects.path))
+        // The images of a folder and its subfolders: all of them for the root, none for `Selects` and its subfolder.
+        XCTAssertEqual(set.subtreeRange(of: 0, in: files), 0..<2)
+        XCTAssertEqual(set.range(of: 0, in: files), 0..<1)
+        XCTAssertTrue(set.subtreeRange(of: k, in: files).isEmpty)
+        // The copies land there: without the skip they join the set.
+        try folder("Selects", ["a.jpg", "b.jpg"])
+        let copies = try set.listTree(k).get().files
+        let joined = Rescan(set: [(k, .success(copies))], browsing: files, in: set, unlisted: nil, shown: nil)
+        XCTAssertEqual(joined.outcome, .changed(files: files + copies, shown: nil))
+        var skips = FolderTree.Skips()
+        skips.add(BrowseSet.resolvedPaths(selects).last ?? selects.path)
+        let dropped = try XCTUnwrap(FolderTree.regrown(set, listed: [(k, set.listTree(k))], browsing: files, skips: skips))
+        XCTAssertEqual(dropped.set.tree?.places.map(\.relative), ["", "B"])
+        XCTAssertEqual(dropped.files.map(\.name), ["a.jpg", "b.jpg"])
+        let rescan = Rescan(tree: dropped, browsing: files, unlisted: nil, shown: nil)
+        XCTAssertEqual(rescan.outcome, .unchanged, "its photos never joined")
+        XCTAssertNotNil(rescan.set)
+        // Listed with the folder it is in, the same.
+        let fromRoot = try XCTUnwrap(FolderTree.regrown(set, listed: [(0, set.listTree(0))], browsing: files, skips: skips))
+        XCTAssertEqual(fromRoot.set.tree?.places.map(\.relative), ["", "B"])
+    }
+
+    /// A folder opened with its subfolders that browses as one folder (none it has holds anything the tree lists, or it
+    /// has none), listed again: its images alone while it has no subfolder the tree lists, else the tree they make, which
+    /// names the photos' folders once they come from more than one.
+    func testAFolderBrowsedAloneBecomesATreeOnceItHasASubfolder() throws {
+        try folder("", ["a.jpg", "b.jpg"])
+        let browsing = try FolderScanner.scan(root)
+        var skips = FolderTree.Skips()
+        skips.add("./_keep")
+        let flat = try FolderTree.relisted(root, browsing: browsing, skips: skips, unlisted: nil)
+        XCTAssertEqual(flat.files, browsing)
+        XCTAssertFalse(flat.hasSubfolders)
+        XCTAssertNil(flat.tree)
+        try folder("_keep", ["kept.jpg"])
+        try folder(".thumbnails", ["t.jpg"])
+        let leftOut = try FolderTree.relisted(root, browsing: browsing, skips: skips, unlisted: nil)
+        XCTAssertFalse(leftOut.hasSubfolders, "only folders the tree leaves out")
+        XCTAssertNil(leftOut.tree)
+        try folder("Card 1")
+        let looked = try FolderTree.relisted(root, browsing: browsing, skips: skips, unlisted: nil, growing: false)
+        XCTAssertTrue(looked.hasSubfolders)
+        XCTAssertNil(looked.tree, "listed past the folder without growing")
+        let empty = try XCTUnwrap(try FolderTree.relisted(root, browsing: browsing, skips: skips, unlisted: nil).tree)
+        XCTAssertEqual(empty.set.tree?.places.map(\.relative), ["", "Card 1"])
+        XCTAssertEqual(empty.files, browsing)
+        XCTAssertFalse(empty.set.spansFolders)
+        XCTAssertEqual(Rescan(tree: empty, browsing: browsing, unlisted: nil, shown: nil).outcome, .unchanged)
+        try folder("Card 1", ["c1.jpg"])
+        try folder("Card 2/Burst", ["c2.jpg"])
+        let grown = try XCTUnwrap(try FolderTree.relisted(root, browsing: browsing, skips: skips, unlisted: nil).tree)
+        XCTAssertEqual(grown.set.tree?.places.map(\.relative), ["", "Card 1", "Card 2", "Card 2/Burst"])
+        XCTAssertEqual(grown.files.map(\.name), ["a.jpg", "b.jpg", "c1.jpg", "c2.jpg"])
+        XCTAssertTrue(grown.set.spansFolders)
+        // A tree's set names the folders once its images come from more than one: its first and last tell.
+        XCTAssertTrue(empty.set.treeSpans(grown.files))
+        XCTAssertFalse(empty.set.treeSpans(browsing))
+        XCTAssertTrue(empty.set.spanning(true).spansFolders)
+        XCTAssertEqual(empty.set.spanning(true).tree?.places, empty.set.tree?.places)
+    }
+
     // MARK: Positions
 
     /// A photo of a subfolder is remembered by its path under the folder opened; the folder's own photos by their name,
@@ -314,5 +394,31 @@ final class FolderTreeTests: XCTestCase {
         try Data([0xFF, 0xD8, 0xFF]).write(to: deep.appendingPathComponent("after.jpg"))
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         XCTAssertEqual(changed.count, 0, "nothing after cancel")
+    }
+
+    /// What an event says the tree must list again: the folder of an item made, removed, renamed or written (a new
+    /// subfolder's parent, which regrows there), nothing for an item whose metadata alone changed (a Finder tag: every
+    /// pick, reject and rating) or a hidden one, and the path itself for a folder-level event.
+    func testAnEventNamesTheFolderOfTheItemThatChanged() {
+        func flags(_ values: Int...) -> FSEventStreamEventFlags { FSEventStreamEventFlags(values.reduce(0, |)) }
+        let file = kFSEventStreamEventFlagItemIsFile
+        let dir = kFSEventStreamEventFlagItemIsDir
+        let photo = "/w/Ceremony/IMG_0001.JPG"
+        XCTAssertEqual(TreeWatcher.folder(changedBy: photo, flags: flags(file, kFSEventStreamEventFlagItemCreated)),
+                       "/w/Ceremony")
+        XCTAssertEqual(TreeWatcher.folder(changedBy: photo, flags: flags(file, kFSEventStreamEventFlagItemRenamed)),
+                       "/w/Ceremony")
+        XCTAssertEqual(TreeWatcher.folder(changedBy: photo, flags: flags(file, kFSEventStreamEventFlagItemModified,
+                                                                         kFSEventStreamEventFlagItemXattrMod)),
+                       "/w/Ceremony", "written, and its tags")
+        XCTAssertEqual(TreeWatcher.folder(changedBy: "/w/Card 2/", flags: flags(dir, kFSEventStreamEventFlagItemRemoved)),
+                       "/w", "a folder gone: the one it was in")
+        XCTAssertNil(TreeWatcher.folder(changedBy: photo, flags: flags(file, kFSEventStreamEventFlagItemXattrMod)),
+                     "a tag written")
+        XCTAssertNil(TreeWatcher.folder(changedBy: photo, flags: flags(file, kFSEventStreamEventFlagItemFinderInfoMod,
+                                                                       kFSEventStreamEventFlagItemInodeMetaMod)))
+        XCTAssertNil(TreeWatcher.folder(changedBy: "/w/Ceremony/.DS_Store",
+                                        flags: flags(file, kFSEventStreamEventFlagItemModified)), "hidden")
+        XCTAssertEqual(TreeWatcher.folder(changedBy: "/w/Ceremony/", flags: 0), "/w/Ceremony", "a folder-level event")
     }
 }

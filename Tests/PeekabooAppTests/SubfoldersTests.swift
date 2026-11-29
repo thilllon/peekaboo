@@ -113,16 +113,15 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertNotNil(property(viewer, "folderWatcher") as FolderWatcher?, "one folder's watcher")
     }
 
-    /// Subfolders without images (empty, hidden, packages, links, the folder a slot moves photos to) leave one folder,
-    /// as before: plain names, one folder's watcher.
+    /// Subfolders the tree leaves out (hidden, packages, links, the folder a slot moves photos to) leave one folder, as
+    /// before: plain names, one folder's watcher. A subfolder without photos makes a tree, watched as one, whose photos
+    /// keep their plain names while they all come from one folder.
     func testSubfoldersWithoutImagesLeaveOneFolder() throws {
         let viewer = try makeViewer(toml: "[slots]\nkeep = \"./_keep\"\n")
         photos(3, in: folder, prefix: "r")
         photos(1, in: sub("_keep"), prefix: "k")
         photos(1, in: sub(".thumbnails"), prefix: "h")
         photos(1, in: sub("Library.photoslibrary/originals"), prefix: "p")
-        try FileManager.default.createDirectory(at: sub("Empty/Deeper"), withIntermediateDirectories: true)
-        try Data("x".utf8).write(to: sub("Empty").appendingPathComponent("notes.txt"))
         try FileManager.default.createSymbolicLink(at: sub("Loop"), withDestinationURL: folder)
         openTree(viewer, at: "r00.jpg")
         XCTAssertEqual(places(viewer), ["r00.jpg", "r01.jpg", "r02.jpg"])
@@ -131,34 +130,50 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertEqual(viewer.treeStats.batches, 0)
         XCTAssertNotNil(property(viewer, "folderWatcher") as FolderWatcher?, "one folder's watcher")
         XCTAssertNil(property(viewer, "treeWatcher") as TreeWatcher?)
+        // An empty subfolder, and one with a text file only: a tree, whose photos keep their names.
+        try FileManager.default.createDirectory(at: sub("Empty/Deeper"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: sub("Empty").appendingPathComponent("notes.txt"))
+        openTree(viewer, at: "r00.jpg")
+        XCTAssertEqual(places(viewer), ["r00.jpg", "r01.jpg", "r02.jpg"])
+        hudStarts(viewer, ["r00.jpg", "1/3"])
+        XCTAssertNil(property(viewer, "folderWatcher") as FolderWatcher?)
+        XCTAssertNotNil(property(viewer, "treeWatcher") as TreeWatcher?, "the subfolders are not watched")
     }
 
-    /// First pixel first: the folder's first image is on its way as soon as the folder is listed, the subfolders follow
-    /// off the main thread in batches, and the HUD counts the images so far (`1/2…`).
+    /// First pixel first: the folder's first image is on screen while the subfolders are still listing (its frame is
+    /// committed before their listing ends), they follow off the main thread in batches, each appended without building
+    /// the whole set's lookup again (O(batch)), and the HUD counts the images so far (`1/2…`).
     func testTheFolderShowsFirstAndItsSubfoldersFollowInBatches() throws {
         let viewer = try makeViewer()
         let first = photos(2, in: folder, prefix: "r")
-        for k in 0..<3 { try emptyFiles(6_000, in: sub("Card \(k)")) }
+        for k in 0..<30 { try emptyFiles(600, in: sub(String(format: "Card %02d", k))) }
+        var committedWhileListing = false
+        viewer.tracksFrames = true
+        viewer.onFrameCommitted = { [unowned viewer] record in
+            if record.file?.url == first[0], viewer.isListingTree { committedWhileListing = true }
+        }
         viewer.open([folder])
-        var firstWhileListing = false
+        var rebuilds: Int?
         var counted = false
         let done = spin(60) {
             if viewer.isListingTree, viewer.pipeline.currentFile?.url == first[0] {
-                firstWhileListing = true
+                if rebuilds == nil { rebuilds = viewer.pipeline.stats.positionRebuilds }
                 if self.hudLine(viewer).contains("/\(viewer.pipeline.files.count)…") { counted = true }
             }
             return !viewer.isListingTree && !viewer.isListingPendingForTests && viewer.displayedFile?.url == first[0]
         }
+        viewer.onFrameCommitted = nil
         XCTAssertTrue(done, "\(viewer.displayedFile?.name ?? "nothing") on screen")
-        XCTAssertTrue(firstWhileListing, "the first image waited for the subfolders")
+        XCTAssertNotNil(rebuilds, "the first image waited for the subfolders")
+        XCTAssertTrue(committedWhileListing, "the first image's frame waited for the subfolders")
         XCTAssertTrue(counted, "no count while listing")
         XCTAssertEqual(viewer.pipeline.files.count, 18_002)
         XCTAssertEqual(viewer.pipeline.index, 0)
         XCTAssertGreaterThanOrEqual(viewer.treeStats.batches, 3, "a batch once \(ViewerWindowController.treeBatchImages) images wait")
         XCTAssertEqual(viewer.treeStats.images, 18_002)
-        XCTAssertEqual(viewer.treeStats.folders, 4)
-        // A batch costs the main thread its own images (O(batch)), not the set's: 1.0 ms for 5,000 in a release build,
-        // 6.5 ms for 6,000 in a debug one.
+        XCTAssertEqual(viewer.treeStats.folders, 31)
+        XCTAssertEqual(viewer.pipeline.stats.positionRebuilds, rebuilds, "a batch built the whole set's lookup again")
+        // A batch costs the main thread its own images, not the set's: 1.0 ms for 5,000 in a release build.
         XCTAssertGreaterThan(viewer.treeStats.longestBatchMs, 0)
         XCTAssertLessThan(viewer.treeStats.longestBatchMs, 50, "a batch took \(viewer.treeStats.longestBatchMs) ms")
         hudStarts(viewer, ["images › r00.jpg", "1/18002"])
@@ -218,7 +233,8 @@ final class SubfoldersTests: ViewerTestCase {
         let cancellation = ListingCancellation()
         var batches = 0
         var ended = false
-        ViewerWindowController.listTree(&lister, after: start, cancellation: cancellation) { message in
+        ViewerWindowController.listTree(&lister, after: start, since: TreeWatcher.currentEvent,
+                                        cancellation: cancellation) { message in
             switch message {
             case .batch: batches += 1
             case .end: ended = true
@@ -228,6 +244,47 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertEqual(batches, 1)
         XCTAssertFalse(ended, "a cancelled listing hands over its end")
         XCTAssertEqual(lister.folders, 2, "listed on past the cancellation")
+    }
+
+    /// The search for the first images of a folder without any (and the folders listed up to a resumed photo) stops
+    /// between two folders once another open cancels it.
+    func testACancelledSearchForTheFirstImagesStops() throws {
+        for k in 0..<5 { try FileManager.default.createDirectory(at: sub("A\(k)"), withIntermediateDirectories: true) }
+        photos(1, in: sub("B"), prefix: "b")
+        var lister = FolderTree.Lister(root: folder)
+        XCTAssertEqual(try lister.listRoot(), [])
+        let cancellation = ListingCancellation()
+        cancellation.cancel()
+        let stopped = ViewerWindowController.treeStart(&lister, root: [], folder: folder, through: nil, since: nil,
+                                                       cancellation: cancellation)
+        XCTAssertEqual(lister.folders, 1, "listed on past the cancellation")
+        XCTAssertEqual(stopped.files, [])
+        let found = ViewerWindowController.treeStart(&lister, root: [], folder: folder, through: nil, since: nil,
+                                                     cancellation: ListingCancellation())
+        XCTAssertEqual(found.files.map(\.name), ["b00.jpg"])
+        XCTAssertEqual(lister.folders, 7)
+    }
+
+    /// At launch the search for the first images of a folder whose first subfolders hold none lists a few dozen folders
+    /// at most in the open's turn (it never freezes the launch); the listing thread finds them, and they show.
+    func testAtLaunchALongSearchForTheFirstImagesGoesOnOffTheMainThread() throws {
+        for k in 0..<(ViewerWindowController.launchSearchFolders + 8) {
+            try FileManager.default.createDirectory(at: sub(String(format: "A%03d", k)), withIntermediateDirectories: true)
+        }
+        let b = photos(2, in: sub("B"), prefix: "b")
+        let viewer = try makeViewer()
+        viewer.presentsSynchronously = true
+        viewer.open([folder])
+        viewer.presentsSynchronously = false
+        XCTAssertNil(viewer.displayedFile, "the whole search ran in the launch's turn")
+        XCTAssertTrue(viewer.isListingPendingForTests)
+        XCTAssertTrue(spin(10) {
+            viewer.displayedFile?.url == b[0] && viewer.shownTierForTests != nil && !viewer.isListingPendingForTests
+                && !viewer.isListingTree
+        }, "\(viewer.displayedFile?.name ?? "nothing") on screen")
+        XCTAssertEqual(places(viewer), ["B/b00.jpg", "B/b01.jpg"])
+        hudStarts(viewer, ["b00.jpg", "1/2"])
+        XCTAssertNotNil(property(viewer, "treeWatcher") as TreeWatcher?)
     }
 
     /// A huge tree stops at its bounds, and a toast says what it shows and how to see the rest.
@@ -286,6 +343,38 @@ final class SubfoldersTests: ViewerTestCase {
         openAndWait(viewer, [trip, sub("Reception")], file: "t00.jpg")
         viewer.perform(.nextFolder)
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "e00.jpg")
+    }
+
+    /// While the folders are still listing, going on to the next folder says that more come (not that this is the last
+    /// or the only folder); the folder's own photos are its first folder.
+    func testTheFolderKeysSayTheFoldersAreStillListing() throws {
+        let viewer = try makeViewer()
+        photos(2, in: folder, prefix: "r")
+        photos(1, in: sub("A"), prefix: "a")
+        // At launch the root is listed in the open's turn, and nothing of its subfolders' listing has reached the main
+        // thread before the test turns the run loop.
+        viewer.presentsSynchronously = true
+        viewer.open([folder])
+        viewer.presentsSynchronously = false
+        XCTAssertTrue(viewer.isListingTree)
+        viewer.perform(.nextFolder)
+        XCTAssertEqual(toastText(viewer), "Still listing the folders")
+        viewer.perform(.previousFolder)
+        XCTAssertEqual(toastText(viewer), "First folder")
+        XCTAssertTrue(spin(10) { !viewer.isListingTree })
+        viewer.perform(.nextFolder)
+        XCTAssertEqual(places(viewer)[viewer.pipeline.index], "A/a00.jpg")
+        // Several folders opened together, the first one shown while the others list.
+        let trip = root.appendingPathComponent("Trip", isDirectory: true)
+        photos(1, in: trip, prefix: "t")
+        viewer.presentsSynchronously = true
+        viewer.open([trip, sub("A")])
+        viewer.presentsSynchronously = false
+        XCTAssertTrue(viewer.isListingPendingForTests)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "t00.jpg")
+        viewer.perform(.nextFolder)
+        XCTAssertEqual(toastText(viewer), "Still listing the folders")
+        XCTAssertTrue(spin(10) { !viewer.isListingPendingForTests })
     }
 
     // MARK: Everything that works for one folder
@@ -349,6 +438,148 @@ final class SubfoldersTests: ViewerTestCase {
             XCTAssertEqual(viewer.pipeline.currentFile?.url, c[1], target)
             hudStarts(viewer, ["Ceremony › c01.jpg", "4/7"])
         }
+    }
+
+    /// Copies and moves into a folder of the tree that holds none of its photos (an empty `Selects`, one made meanwhile
+    /// as the folder panel's New Folder makes it) never join the set: copying the picks there leaves the set and its
+    /// picks as they were, and a photo moved there leaves the set, as it leaves one folder. A move into a folder whose
+    /// subfolders have photos of the set (none of its own) keeps the photo, at its new place, and theirs.
+    func testCopiesAndMovesIntoAFolderWithoutPhotosOfTheTreeStayOut() throws {
+        let viewer = try makeViewer()
+        let r = photos(2, in: folder, prefix: "r")
+        let c = photos(2, in: sub("Ceremony/Card A"), prefix: "c")
+        try FileManager.default.createDirectory(at: sub("Selects"), withIntermediateDirectories: true)
+        try tag([r[0], c[1]]) { FileOperations.flag("pick", in: $0) }
+        openTree(viewer, at: "r00.jpg")
+        waitForPicks(viewer, 2)
+        let all = places(viewer)
+        // Copying the picks into the empty folder of the tree (as Other Folder… chooses it).
+        var stats = viewer.rescanStats
+        viewer.perform(.copyPicks(sub("Selects").path))
+        XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied 2 picks") == true }, toastText(viewer) ?? "no toast")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sub("Selects").appendingPathComponent(c[1].lastPathComponent).path))
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > stats.compared }, "no rescan (FSEvents)")
+        spin(0.5)
+        XCTAssertEqual(places(viewer), all, "the copies joined the set")
+        waitForPicks(viewer, 2)
+        // A folder made in the panel, then a photo moved into it: it leaves the set, and stays out.
+        try FileManager.default.createDirectory(at: sub("Album"), withIntermediateDirectories: true)
+        viewer.perform(.next)
+        XCTAssertEqual(viewer.pipeline.currentFile?.url, r[1])
+        stats = viewer.rescanStats
+        viewer.perform(.move(sub("Album").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sub("Album/r01.jpg").path))
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > stats.compared }, "no rescan (FSEvents)")
+        spin(0.5)
+        XCTAssertEqual(places(viewer), all.filter { $0 != "r01.jpg" }, "the moved photo came back")
+        // Into a folder of the set whose photos are its subfolder's: the photo stays, in its new folder, and so do they.
+        viewer.perform(.first)
+        viewer.perform(.move(sub("Ceremony").path))
+        XCTAssertTrue(spin(30) { self.places(viewer).contains("Ceremony/r00.jpg") }, "\(places(viewer))")
+        spin(0.5)
+        XCTAssertEqual(places(viewer), ["Ceremony/r00.jpg", "Ceremony/Card A/c00.jpg", "Ceremony/Card A/c01.jpg"])
+    }
+
+    /// An open stops watching the folders of the set opened before: one of them changing while the tree lists would
+    /// name an item of that set, which is no folder of the tree (listing it once the tree was listed crashed the app).
+    func testAnOpenStopsWatchingTheSetBeforeIt() throws {
+        let viewer = try makeViewer()
+        let cards = (0..<10).map { root.appendingPathComponent("card \($0)", isDirectory: true) }
+        for card in cards { photos(1, in: card, prefix: "k") }
+        openAndWait(viewer, cards, file: "k00.jpg")
+        let watched: [Int: FolderWatcher] = property(viewer, "folderWatchers") ?? [:]
+        XCTAssertEqual(watched.count, 10)
+        photos(1, in: folder, prefix: "r")
+        for k in 0..<10 { try emptyFiles(1_000, in: sub(String(format: "Card %02d", k))) }
+        viewer.open([folder])
+        let left: [Int: FolderWatcher] = property(viewer, "folderWatchers") ?? [:]
+        XCTAssertEqual(left.count, 0, "the watchers of the set before still watch")
+        XCTAssertTrue(spin(10) { viewer.isListingTree || viewer.treeStats.ended })
+        photos(1, in: cards[9], prefix: "late")  // into the set before's tenth folder, while the tree lists
+        XCTAssertTrue(spin(30) { viewer.treeStats.ended })
+        spin(0.5)
+        XCTAssertEqual(viewer.pipeline.files.count, 10_001)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "r00.jpg")
+    }
+
+    /// A folder Peekaboo could not read, whose photos are all in subfolders (a card's DCIM): once allowed and the window
+    /// is key again, it opens with its subfolders, not as the folder alone.
+    func testARefusedFolderListsItsSubfoldersOnceAllowed() throws {
+        let viewer = try makeViewer()
+        let c = photos(2, in: sub("100CANON"), prefix: "c")
+        photos(1, in: sub("101CANON"), prefix: "d")
+        XCTAssertEqual(chmod(folder.path, 0o311), 0)  // -wx--x--x: it cannot be listed (EACCES)
+        addTeardownBlock { [folder] in _ = chmod(folder!.path, 0o755) }
+        let fd = open(folder.path, O_RDONLY | O_DIRECTORY)
+        if fd >= 0 { close(fd) }
+        guard fd < 0 else { throw XCTSkip("permissions are not enforced for this user") }
+        let refusal = try XCTUnwrap(ViewerWindowController.accessDeniedToast(POSIXError(.EACCES), folder: folder))
+        viewer.open([folder])
+        XCTAssertTrue(spin(5) { !viewer.isListingPendingForTests && self.hudMessage(viewer) != nil })
+        XCTAssertEqual(hudMessage(viewer), refusal)
+        let becomeKey = Notification(name: NSWindow.didBecomeKeyNotification, object: viewer.window)
+        viewer.windowDidBecomeKey(becomeKey)  // still refused: nothing changes
+        spin(0.3)
+        XCTAssertEqual(hudMessage(viewer), refusal)
+        XCTAssertEqual(chmod(folder.path, 0o755), 0)
+        viewer.windowDidBecomeKey(becomeKey)
+        XCTAssertTrue(spin(10) {
+            viewer.displayedFile?.url == c[0] && !viewer.isListingPendingForTests && !viewer.isListingTree
+        }, "\(viewer.displayedFile?.name ?? "nothing") on screen: \(hudMessage(viewer) ?? "")")
+        XCTAssertEqual(places(viewer), ["100CANON/c00.jpg", "100CANON/c01.jpg", "101CANON/d00.jpg"])
+        XCTAssertNil(hudMessage(viewer))
+    }
+
+    /// Subfolders without photos when the folder opens (cards to be imported into), and ones made later, also in a folder
+    /// that had none: the photos that reach them join the set, named by their folder once they come from more than one.
+    func testPhotosThatReachTheSubfoldersLaterJoin() throws {
+        let viewer = try makeViewer()
+        photos(2, in: folder, prefix: "r")
+        try FileManager.default.createDirectory(at: sub("Card 1"), withIntermediateDirectories: true)
+        openTree(viewer, at: "r00.jpg")
+        hudStarts(viewer, ["r00.jpg", "1/2"])
+        photos(2, in: sub("Card 1"), prefix: "a")
+        XCTAssertTrue(spin(30) { self.places(viewer).count == 4 }, "\(places(viewer))")
+        hudStarts(viewer, ["images › r00.jpg", "1/4"])
+        photos(2, in: sub("Card 2"), prefix: "b")
+        XCTAssertTrue(spin(30) { self.places(viewer).count == 6 }, "\(places(viewer))")
+        XCTAssertEqual(places(viewer), ["r00.jpg", "r01.jpg", "Card 1/a00.jpg", "Card 1/a01.jpg", "Card 2/b00.jpg",
+                                        "Card 2/b01.jpg"])
+        // A folder without any subfolder, which an import gives one, and photos copied there later.
+        let flat = root.appendingPathComponent("flat", isDirectory: true)
+        photos(1, in: flat, prefix: "f")
+        openAndWait(viewer, [flat], file: "f00.jpg")
+        XCTAssertNotNil(property(viewer, "folderWatcher") as FolderWatcher?, "one folder's watcher")
+        let card = flat.appendingPathComponent("Card 1", isDirectory: true)
+        photos(2, in: card, prefix: "g")
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 3 }, "\(viewer.pipeline.files.map(\.name))")
+        photos(1, in: card, prefix: "h")
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 4 }, "\(viewer.pipeline.files.map(\.name))")
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), ["f00.jpg", "g00.jpg", "g01.jpg", "h00.jpg"])
+        hudStarts(viewer, ["flat › f00.jpg", "1/4"])
+        XCTAssertNotNil(property(viewer, "treeWatcher") as TreeWatcher?)
+        XCTAssertEqual(viewer.rescanStats.comparedOnMainThread, 0)
+    }
+
+    /// The tree's watcher starts from the event its own listing began at: a tree listed whole with its first images (a
+    /// folder without photos of its own, whose one subfolder has them), opened after another tree, replays nothing of
+    /// what changed before it was opened.
+    func testATreesWatcherStartsFromItsOwnListing() throws {
+        let viewer = try makeViewer()
+        photos(1, in: folder, prefix: "r")
+        photos(1, in: sub("A"), prefix: "a")
+        openTree(viewer, at: "r00.jpg")
+        let other = root.appendingPathComponent("other", isDirectory: true)
+        photos(2, in: other.appendingPathComponent("Only", isDirectory: true), prefix: "o")
+        spin(0.3)
+        let compared = viewer.rescanStats.compared
+        viewer.open([other])
+        XCTAssertTrue(spin(10) {
+            viewer.displayedFile?.name == "o00.jpg" && !viewer.isListingPendingForTests && !viewer.isListingTree
+        })
+        XCTAssertNotNil(property(viewer, "treeWatcher") as TreeWatcher?)
+        spin(1)
+        XCTAssertEqual(viewer.rescanStats.compared, compared, "the watcher replayed what changed before the open")
     }
 
     /// The tree's watcher (one stream): a photo added to a subfolder joins at its place, a new subfolder joins with its
@@ -456,6 +687,80 @@ final class SubfoldersTests: ViewerTestCase {
         again.window?.close()
         store.flush()
         XCTAssertEqual(memory.position(of: folder)?.name, "r01.jpg")
+    }
+
+    /// A tree left on a photo of a subfolder that has changed since (edited) lists none of its folders past the root
+    /// before the first frame, which is the tree's first photo; one renamed in its folder is found there, and shows first.
+    func testAResumedPhotoNoLongerThereListsNothingPastTheRootFirst() throws {
+        let memory = ResumeMemory()
+        var store = memory.store()
+        let viewer = try makeViewer(resumeStore: store)
+        photos(2, in: folder, prefix: "r")
+        for k in 0..<12 { try emptyFiles(500, in: sub(String(format: "A%02d", k))) }
+        let z = photos(2, in: sub("Z"), prefix: "z")
+        openTree(viewer, at: "r00.jpg")
+        viewer.perform(.last)
+        XCTAssertTrue(spin(5) { viewer.displayedFile?.url == z[1] })
+        viewer.window?.close()
+        store.flush()
+        XCTAssertEqual(memory.position(of: folder)?.name, "Z/z01.jpg")
+        /// At launch: the first frame is in the open's turn, with the images listed then.
+        func launch() throws -> (viewer: ViewerWindowController, shown: String?, listed: Int) {
+            store = memory.store()
+            let next = try makeViewer(resumeStore: store)
+            next.presentsSynchronously = true
+            next.open([folder])
+            next.presentsSynchronously = false
+            return (next, next.displayedFile?.name, next.pipeline.files.count)
+        }
+        // Renamed in its folder: found there by its file ID, and on screen before the folders up to it are listed.
+        let renamed = sub("Z").appendingPathComponent("z01 renamed.jpg")
+        try FileManager.default.moveItem(at: z[1], to: renamed)
+        let found = try launch()
+        XCTAssertEqual(found.shown, "z01 renamed.jpg")
+        XCTAssertEqual(found.listed, 1, "listed before its photo showed")
+        XCTAssertTrue(spin(10) { !found.viewer.isListingPendingForTests && !found.viewer.isListingTree })
+        XCTAssertEqual(found.viewer.pipeline.currentFile?.url, renamed)
+        XCTAssertEqual(found.viewer.pipeline.index, 6_003)
+        found.viewer.window?.close()
+        // Edited since: the first frame is the root's first photo, and none of the 6,000 files before it waited.
+        try FileManager.default.moveItem(at: renamed, to: z[1])
+        writeImage(z[1], width: 300, height: 200, gray: 0.9)
+        let edited = try launch()
+        XCTAssertEqual(edited.shown, "r00.jpg")
+        XCTAssertEqual(edited.listed, 2, "the folders up to the photo were listed before the first frame")
+        XCTAssertTrue(spin(10) { !edited.viewer.isListingTree })
+        XCTAssertEqual(edited.viewer.pipeline.files.count, 6_004)
+        XCTAssertEqual(edited.viewer.pipeline.index, 0)
+        edited.viewer.window?.close()
+        store.flush()
+        XCTAssertEqual(memory.position(of: folder)?.name, "Z/z01.jpg", "the position stays until the user moves on")
+    }
+
+    /// A tree left on the last of its own photos opens again heading forwards (its subfolders follow): marking and going
+    /// on goes into them, not back through the folder's photos.
+    func testATreeResumedOnTheLastOfItsOwnPhotosGoesOnForwards() throws {
+        let memory = ResumeMemory()
+        var store = memory.store()
+        let viewer = try makeViewer(toml: "[rating]\nauto_advance = true\n", resumeStore: store)
+        let r = photos(3, in: folder, prefix: "r")
+        let c = photos(2, in: sub("Ceremony"), prefix: "c")
+        openTree(viewer, at: "r00.jpg")
+        viewer.perform(.jump(2))
+        XCTAssertTrue(spin(5) { viewer.displayedFile?.url == r[2] })
+        viewer.window?.close()
+        store.flush()
+        XCTAssertEqual(memory.position(of: folder)?.name, "r02.jpg")
+        store = memory.store()
+        let next = try makeViewer(toml: "[rating]\nauto_advance = true\n", resumeStore: store)
+        next.open([folder])
+        XCTAssertTrue(spin(10) { next.displayedFile?.url == r[2] && !next.isListingPendingForTests })
+        XCTAssertEqual(next.pipeline.navigation.direction, 1, "heading back from the last of the first images")
+        XCTAssertTrue(spin(30) { !next.isListingTree })
+        XCTAssertEqual(next.pipeline.index, 2)
+        XCTAssertTrue(next.handleKey(keyDown(next, keyCode: kVK_ANSI_P, characters: "p")))
+        XCTAssertEqual(next.pipeline.currentFile?.url, c[0], "auto-advance went back")
+        XCTAssertEqual(next.pipeline.navigation.direction, 1)
     }
 
     /// Recent items list the folder opened (not its subfolders), and opening it from there browses its tree again.

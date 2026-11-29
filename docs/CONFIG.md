@@ -191,29 +191,38 @@ A folder opened alone (dropped on the window or the Dock icon, chosen with ⌘O,
 Folders): its own photos first, then each subfolder's, depth first, every level in Finder order (`Wedding`,
 `Wedding/Ceremony`, `Wedding/Ceremony/Card 2`, `Wedding/Ceremony/Card 10`, `Wedding/Reception`). Once the photos come
 from more than one folder, the HUD, the title and the image list name each photo's folder by its path under the folder
-opened (`Ceremony/Card 2 › IMG_0042.jpg`; the folder's own photos after its name). A folder whose subfolders hold no
-photos browses as one folder, as before.
+opened (`Ceremony/Card 2 › IMG_0042.jpg`; the folder's own photos after its name). While they come from one folder they
+keep their plain names, as in a folder opened alone.
 
 Left out are hidden folders, packages (an app, a Photos library, …), symbolic links to folders (never followed, so no
 folder comes back through one; a folder reached twice by a hard link is listed once), and the folders the file
 operations move and copy photos to: a slot's or a binding's relative path (`./_keep`, `../Selects`: that folder next to
-any photo of the tree), one inside the tree by its full path, and a folder a move or copy made this session. A photo
-moved to `./_keep` leaves the set, as it leaves one folder, and stays out when the folder is opened again.
+any photo of the tree), one inside the tree by its full path, a folder a move or copy made this session (also with the
+folder panel's New Folder), and a folder of the tree that held none of its photos when a move or copy put photos there
+(an empty `Selects`). A photo moved to `./_keep` leaves the set, as it leaves one folder, and stays out when the folder
+is opened again; copying the picks into a folder of the tree never brings the copies into the set. A move into a folder
+that has photos of the set keeps the photo in the set, at its new place.
 
 The first photo shows as soon as its folder is listed: the folder's own, or when it has none, the first one of the first
-subfolder that has any. The other folders are listed in the background and join the end of the set in batches;
-meanwhile the HUD counts the photos so far (`12/3400…`), and the picks-only view, the cull counter and copying the picks
-wait for the whole set (`Still listing the folders`). Opening something else stops the listing. A tree of more than
-100,000 photos or 10,000 folders shows the first ones and says so in a toast: open a subfolder for the rest.
+subfolder that has any (at launch, a search of more than a few dozen folders without photos goes on in the background,
+so the launch never waits for it). The other folders are listed in the background and join the end of the set in
+batches; meanwhile the HUD counts the photos so far (`12/3400…`), and the [filters](#filters) (the picks-only view's
+included), the cull counter and copying the picks wait for the whole set (`Still listing the folders`, as `opt+down`
+says when the next folder is still to come). Opening something else stops the listing. A tree of more than 100,000
+photos or 10,000 folders shows the first ones and says so in a toast: open a subfolder for the rest. A folder Peekaboo
+may not read says how to allow it, and once allowed opens with its subfolders.
 
 `opt+down` (`nav.next_folder`) and `opt+up` (`nav.prev_folder`) go to the first photo of the next and previous folder
-that has any (in the picks-only view, its first pick); they also go through several folders opened together.
+that has any (with a [filter](#filters) on, the first photo it keeps there: in the picks-only view, its first pick);
+they also go through several folders opened together.
 
-The rest works across the tree as in one folder: picks and the cull counter, the picks-only view and copying the picks,
+The rest works across the tree as in one folder: picks and the cull counter, the filters and copying the picks,
 file operations and their undo (which puts a photo back at its place in its folder), the image list, [resume](#resume)
 (the folder opened is the one remembered; a photo of a subfolder by its path under it) and Open Recent (which lists the
-folder opened). One FSEvents stream watches every folder of the tree: a photo added, removed or renamed in any of them,
-and a subfolder made, removed or renamed (in Finder, by an import), update the set; the photo on screen stays.
+folder opened). One FSEvents stream watches every folder of the tree, also while its subfolders hold no photos yet: a
+photo added, removed, renamed or rewritten in any of them, and a subfolder made, removed or renamed (in Finder, by an
+import, also in a folder that had none), update the set; the photo on screen stays. A pick, a reject or a rating (a
+Finder tag) lists nothing again.
 
 ### Resume
 
@@ -222,8 +231,10 @@ For a cull over several sittings: a folder opened again starts at the photo you 
 (`Resumed at 2341/5000`), and ⌘↑ (`nav.first`) goes to the first image. Opening a file shows that file, as ever, and
 leaves its folder's position alone (from Finder to send it to someone, say); browsing on from it is browsing its
 folder, so the folder opens later at the photo you left it on. A folder opened with its [subfolders](#subfolders)
-remembers a photo of one of them by its path under it (`Ceremony/IMG_0042.jpg`), its own photos by their name. Several
-folders opened together start at their first image and remember nothing.
+remembers a photo of one of them by its path under it (`Ceremony/IMG_0042.jpg`), its own photos by their name; it
+finds that photo at its path, or renamed in its folder, and shows it before the folders up to it are listed, and one
+that is not there as it was lists nothing for it (the tree's first photo shows at once). Several folders opened
+together start at their first image and remember nothing.
 
 The photo on screen is remembered about two seconds after you move to it, at a moment half a second after your last
 key (so never during a run of steps), and when the window closes, when you open something else and when you quit.
