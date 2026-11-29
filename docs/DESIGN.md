@@ -192,7 +192,9 @@ viewers score 21–26 dB and alias 10–25× more.
   anti-ringing 0.6; exactly 100 % with integer offset = exact copy; ≥ 400 % sharp-bilinear (+ pixel grid ≥ 800 %).
 - **Interaction**: during pinch/zoom animation draw trilinear over the HQ pyramid (0.3–1.2 ms); **90 ms after the
   gesture settles re-rasterise once** with the HQ kernel into a canvas; panning at fixed zoom reuses the canvas.
-  Neighbours get pre-rendered fit canvases, so next/prev is a ~0.4 ms present.
+  Neighbours get pre-rendered fit canvases (all three prepared ones, ±1 and +2), so next/prev is a ~0.4 ms present,
+  a step back too; each is the drawable's size in `rgba16Float` (7 MB at 1280×730, 155 MB at 6016×3384), released
+  under memory pressure and when the window closes.
 - **Colour**: working space linear Display P3; source → working conversion on the GPU (3×3 matrix + transfer function),
   never on the CPU. SDR: `bgra8Unorm` drawable tagged Display P3, sRGB-curve encode + TPDF ±1 LSB dither in the present
   pass. HDR/EDR: `rgba16Float` + `extendedLinearDisplayP3`, macOS 26 `preferredDynamicRange` + `contentsHeadroom`
@@ -300,8 +302,9 @@ viewers score 21–26 dB and alias 10–25× more.
   50,001 after a move 4.5 ms (12.1), of 100,001 9.0 ms (29.4), unique names unchanged (5.1 and 11.7 ms).
 - Keys: one `NSEvent` local monitor; chords match the **physical key** through the ASCII-capable layout, so
   bindings work under the Korean input method. Keymap contexts `normal` / `zoomed`, chord sequences ("g g").
-- Navigation never shows a blank frame or spinner: the title/HUD switches to the target in the same frame; the
-  previous image stays until the target's first tier is ready; swaps are instant and geometry-identical.
+- Navigation never shows a blank frame or spinner: the HUD's info line switches to the target in the same frame (drawn
+  ahead for the neighbours, below); the previous image stays until the target's first tier is ready; swaps are instant
+  and geometry-identical. The window's title follows at a pause.
 - Config: TOML at `~/.config/peekaboo/config.toml` (`$XDG_CONFIG_HOME`, `$PEEKABOO_CONFIG`), hot reload, errors
   as a toast; actions `namespace.verb[:arg]` (see `Sources/PeekabooCore/Model/Action.swift`), move/copy and
   open-with slots. The Settings window (⌘,, built on first use) writes the same file through minimal text edits
@@ -443,13 +446,27 @@ viewers score 21–26 dB and alias 10–25× more.
   cost every click on an undecoded row 0.24 ms of main thread (up to 0.6 ms); now 0.01 ms. Decoded beside the
   prefetch, they had made the next HEIC's screen tier 26 % later on the corpus (44 against 35 ms); now it is 36 against
   34 ms. Cached by file version (`NSCache`, 32 MB); 8-bit BGRA Display P3, which Core Animation composites as it is.
-- HUD as `CATextLayer`s above the Metal layer (no blur views), updated only on state changes; toasts. A badge (a
-  state that holds, such as auto-advance) has a box of its own at the other end of the info line's row, measured only
-  when its text is new to it: a second box keeps the text before, so a badge that turns at every step of an A/B
-  comparison (`Auto-advance →` / `←`) swaps two boxes instead of measuring and drawing its text (93 against 129 µs per
-  HUD update with its commit). A symbol the line's font lacks (✕ falls back to Zapf Dingbats, ⚑ to Menlo) makes Core
-  Text lay out a second font run at every update, ~0.1 ms more per HUD update (0.08 against 0.18 ms, `setContent` with
-  its commit, release build): rejects show ✗, a glyph of the font (picks still show the fallback ⚑).
+- HUD: the info line and full mode's details are drawn in the Metal frame (`Renderer.overlay`, #147), so they change
+  in the image's frame and a step commits no Core Animation layer (a `CATextLayer`'s new text cost 0.7–0.9 ms to commit
+  on an efficiency core). Each box is drawn on a queue of its own as a text layer drew it (CoreText into a bitmap: its
+  coverage in an R8 texture, or with colour glyphs such as an emoji the text itself, RGBA in Display P3) and
+  composited over a black box of 0.55 opacity with rounded corners (a signed distance), pixel for pixel as Core
+  Animation did but at the corners (`HUDOverlayTests`). The lines of the neighbours the renderer prepares (±1, +2) are
+  drawn ahead, each as a step will show it (its best tier at the scale it opens with, its tags read ahead; while the
+  filter no longer keeps the photo on screen, as they read once a step has taken it out), for those pixels and for
+  what every line shows (`HUDState`): a step swaps its line in, a lookup. The HUD keeps the last 16 boxes, and the
+  neighbours' on top of them. A line not drawn ahead (a jump, a mark, a zoom %) keeps the one shown until its box
+  lands, then gets a frame of its own unless another frame shows it first; a step whose turn changed the set (the
+  photo on screen moved or trashed) shows the target's line drawn before meanwhile. The badge, toasts, the message,
+  the progress line and help are `CATextLayer`s above the Metal layer (no blur views), updated only on state changes.
+  A badge (a state that holds, such as auto-advance) has a box of its own at the other end of the info line's row,
+  measured only when its text is new to it: a second box keeps the text before, so a badge that turns at every step of
+  an A/B comparison (`Auto-advance →` / `←`) swaps two boxes instead of measuring and drawing its text (93 against
+  129 µs per HUD update with its commit). A symbol the line's font lacks (✕ falls back to Zapf Dingbats, ⚑ to Menlo)
+  makes Core Text lay out a second font run (measured as 0.08 against 0.18 ms per update when the line was a text
+  layer; drawn off the main thread now): rejects show ✗, a glyph of the font (picks still show the fallback ⚑). The
+  window's title follows the photo once browsing pauses for 1.5 s, and at once when the Window menu opens: setting it
+  cost a step 2 ms in a later turn.
 - Full screen: instant borderless (notch-aware) by default; native as an option.
 - Updates (no Sparkle): `latest.json` of the latest GitHub release, read 11 s after launch (the updater is set up 1 s
   after launch, behind the first frame and its sharp tier), every 6 h and when the network returns (≥ 1 h apart), on a

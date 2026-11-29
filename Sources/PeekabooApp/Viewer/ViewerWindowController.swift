@@ -1280,7 +1280,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setLoading(false)
         if failureReason(for: file) == nil { hud.setMessage(nil) }
         // The info overlay is part of the frame: a neighbour's line drawn ahead is swapped in now (a lookup). Any other
-        // line is built after the frame (it could not be drawn in time for it anyway) and shows once drawn.
+        // line (a jump's) is built after the frame, which it would otherwise delay, and shows once drawn, in a frame of
+        // its own: a box still kept from an earlier visit lands right after the step's frame.
         let state = wasNewFile && hud.drawsInfo ? hudState : nil
         let swapped = state.map { swapInPreparedInfo(for: file, showing: image, state: $0) } ?? false
         let t1 = Trace.now()
@@ -1751,7 +1752,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var titleCheckScheduled = false
 
     /// The window's title names the photo on screen for the Window menu, Mission Control and VoiceOver, which read it
-    /// rarely, while setting it costs the main thread 1–2 ms (the setter and the commit it causes, #147): it follows the
+    /// rarely, while setting it costs the main thread 2–4 ms in one turn (the setter and the commit it causes: 1.9 ms
+    /// 0.1 s after a step, 3.7–3.9 ms after a pause, on an efficiency core slowed down meanwhile; #147): it follows the
     /// photo once browsing pauses for `titleQuietTime`, and at once when the Window menu is about to show
     /// (`updateTitleNow`), never at every step. A step costs this one branch while a pause is awaited.
     private func titleMayHaveChanged() {

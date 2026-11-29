@@ -4,7 +4,7 @@ import XCTest
 @testable import PeekabooCore
 
 /// The window's title names the photo on screen for the Window menu, Mission Control and VoiceOver, but setting it
-/// costs the main thread 1–2 ms (#147): it follows the photo once browsing pauses, and whenever the Window menu is
+/// costs the main thread 2–4 ms (#147): it follows the photo once browsing pauses, and whenever the Window menu is
 /// about to show, never at every step.
 final class WindowTitleTests: ViewerTestCase {
     private var delegate: AppDelegate?
