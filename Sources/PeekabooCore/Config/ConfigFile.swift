@@ -35,6 +35,10 @@ public enum ConfigFile {
     /// with the keymap). A setting added later gets the next generation, so that full files written before get it
     /// appended; `ConfigFileTests.testGenerationOneIsFrozen` fails for one that does not.
     static let settings: [Setting] = [
+        // Generation 6 (#120): full files written before get it appended once, in a [general] table of its own.
+        Setting("general", "recursive", "a folder opened alone shows the photos of its subfolders too", generation: 6) {
+            .bool($0.recursive)
+        },
         Setting("view", "background", "black | gray | checker   (cycle with b)") { .string($0.background) },
         Setting("view", "keep_zoom", "keep zoom and pan when moving to another image (toggle: shift+z)") { .bool($0.keepZoom) },
         Setting("view", "zoom_step", "factor of one zoom.in / zoom.out step") { .float($0.zoomStep) },
@@ -89,8 +93,9 @@ public enum ConfigFile {
     /// reading a file of this generation (at launch) never builds the tables; `ConfigFileTests` checks it. Raise it
     /// with the generation of a new setting or default binding. 2: the image list's `t` (`view.image_list`, #93). 3:
     /// `view.resume` (#100). 4: the cull counter's `[cull]` (#99) and auto-advance's `a` (`meta.auto_advance`, #101). 5:
-    /// the filter's `shift+v` (`view.filter:same`, #98).
-    public static let generation = 5
+    /// the filter's `shift+v` (`view.filter:same`, #98). 6: `general.recursive` and the next and previous folder's
+    /// `opt+down` / `opt+up` (#120).
+    public static let generation = 6
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
@@ -144,7 +149,8 @@ public enum ConfigFile {
     }
 
     /// The tables of settings, in file order (`[keymap]` comes with the keys).
-    private static let settingTables = ["view", "fullscreen", "hud", "cache", "rating", "cull", "decode", "debug", "updates"]
+    private static let settingTables = ["general", "view", "fullscreen", "hud", "cache", "rating", "cull", "decode", "debug",
+                                        "updates"]
 
     private static let header = [
         "# Peekaboo configuration: every setting at its built-in default, and the whole keymap.",
@@ -154,10 +160,11 @@ public enum ConfigFile {
         "# A setting you delete keeps its built-in default; a key you delete from [keys] is unbound.",
         "# Settings and default keys that later versions add are appended once, with their defaults.",
         "#",
-        "# Planned, not read yet (skipped with a warning if set): the [general] table (sort, wrap,",
-        "# include_hidden, recursive, open_multiple, keep_running, escape), the [loading] table, view.fit,",
-        "# view.actual, view.upscale_filter, fullscreen.hide_cursor_ms, hud.position, hud.autohide_ms,",
-        "# hud.font_size, hud.toast_ms, cache.prefetch_ahead, cache.prefetch_behind and cache.preview_count.",
+        "# Planned, not read yet (skipped with a warning if set): general.sort, general.wrap,",
+        "# general.include_hidden, general.open_multiple, general.keep_running, general.escape,",
+        "# the [loading] table, view.fit, view.actual, view.upscale_filter, fullscreen.hide_cursor_ms,",
+        "# hud.position, hud.autohide_ms, hud.font_size, hud.toast_ms, cache.prefetch_ahead,",
+        "# cache.prefetch_behind and cache.preview_count.",
     ]
 
     private static let slotExamples = [

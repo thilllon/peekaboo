@@ -24,8 +24,18 @@ struct FileActionResult: Equatable {
     /// The toast reports work running in the background: `.start` begins a run of progress toasts, and each `.update`
     /// shows only while the one before it is still on screen, so it never covers what the user did meanwhile.
     var progress: ProgressToast?
+    /// The folder a move or a copy put its file into: a folder opened with its subfolders leaves it out (#120) when the
+    /// move or the folder panel made it, or when it held none of the tree's photos, so that the file moved there
+    /// leaves the set and a copy never joins it.
+    var destination: Destination?
 
     enum ProgressToast { case start, update }
+
+    struct Destination: Equatable {
+        let folder: URL
+        /// The move or copy made the folder (it was not there), or the folder panel's New Folder did.
+        let made: Bool
+    }
 }
 
 struct FileActionContext {
@@ -262,7 +272,8 @@ final class FileActions {
     }
 
     enum Destination {
-        case folder(URL)
+        /// `made`: the folder panel's New Folder made it while the panel was open.
+        case folder(URL, made: Bool = false)
         /// No folder: the picker was dismissed (an empty result), or why there is none.
         case none(FileActionResult)
     }
@@ -275,7 +286,7 @@ final class FileActions {
             guard let chosen = askDestination(title: title, prompt: prompt, context: context) else {
                 return .none(FileActionResult())
             }
-            return .folder(chosen)
+            return .folder(chosen.url, made: chosen.made)
         case "last":
             guard let last = lastDestination else { return .none(FileActionResult(toast: "No previous destination yet")) }
             return .folder(last)
@@ -289,12 +300,16 @@ final class FileActions {
 
     private func transfer(_ target: String, copy: Bool, context: FileActionContext) -> FileActionResult {
         let folder: URL
+        let chosenNew: Bool
         switch destination(target, title: copy ? "Copy to…" : "Move to…", prompt: copy ? "Copy Here" : "Move Here",
                            context: context) {
-        case .folder(let url): folder = url
+        case .folder(let url, let made):
+            folder = url
+            chosenNew = made
         case .none(let result): return result
         }
         let existed = FileManager.default.fileExists(atPath: folder.path)
+        let placed = FileActionResult.Destination(folder: folder, made: chosenNew || !existed)
         let file = context.file
         func toast(for change: FileOperations.Change) -> String {
             var renamed = ""
@@ -342,12 +357,15 @@ final class FileActions {
                 }
             }
             return FileActionResult(outcome: copy ? .unchanged : .removed(file),
-                                    toast: copy ? "Copied to \(folder.lastPathComponent) · ⌘Z" : "Moving to \(folder.lastPathComponent)…")
+                                    toast: copy ? "Copied to \(folder.lastPathComponent) · ⌘Z" : "Moving to \(folder.lastPathComponent)…",
+                                    destination: placed)
         }
         do {
             let change = try operations.move(file.url, toFolder: folder)
             lastDestination = folder
-            return moved(change, viewerDroppedIt: false)
+            var result = moved(change, viewerDroppedIt: false)
+            result.destination = placed
+            return result
         } catch {
             return FileActionResult(toast: "\(error)")
         }
@@ -509,8 +527,9 @@ final class FileActions {
         return FileActionResult(toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6)
     }
 
-    /// Slot picker: 1–9 (or the slot's key) choose, Return repeats the last destination.
-    private func askDestination(title: String, prompt: String, context: FileActionContext) -> URL? {
+    /// Slot picker: 1–9 (or the slot's key) choose, Return repeats the last destination. `made`: the folder panel made
+    /// the folder chosen.
+    private func askDestination(title: String, prompt: String, context: FileActionContext) -> (url: URL, made: Bool)? {
         let slots = config().slots
         let names = slots.keys.sorted { a, b in
             switch (Int(a), Int(b)) {
@@ -547,17 +566,23 @@ final class FileActions {
         other.tag = -1
         guard let view = context.window?.contentView else { return chooseFolder(prompt: prompt) }
         guard let tag = picker.run(menu, in: view) else { return nil }
-        return tag >= 0 ? choices[tag] : chooseFolder(prompt: prompt)
+        return tag >= 0 ? (choices[tag], false) : chooseFolder(prompt: prompt)
     }
 
-    private func chooseFolder(prompt: String) -> URL? {
+    /// The folder panel; `made`: the folder chosen was made while it was open (its New Folder), so it is the move's or
+    /// the copy's, as one a move makes (#120).
+    private func chooseFolder(prompt: String) -> (url: URL, made: Bool)? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = prompt
         if let last = lastDestination { panel.directoryURL = last }
-        return panel.runModal() == .OK ? panel.url : nil
+        // A second earlier: a volume that keeps whole seconds rounds the folder's creation down.
+        let opened = Date().addingTimeInterval(-1)
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        let created = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+        return (url, created.map { $0 >= opened } ?? false)
     }
 
     // MARK: Tags

@@ -16,7 +16,8 @@ final class KeymapTests: XCTestCase {
             ("right", [.next]), ("down", [.next]), ("space", [.next]), ("pagedown", [.next]),
             ("left", [.previous]), ("up", [.previous]), ("shift+space", [.previous]), ("backspace", [.previous]),
             ("pageup", [.previous]), ("home", [.first]), ("cmd+up", [.first]), ("end", [.last]), ("cmd+down", [.last]),
-            ("[", [.jump(-10)]), ("]", [.jump(10)]), ("z", [.zoomToggle]), ("cmd+0", [.zoomFit]), ("cmd+9", [.zoomFit]),
+            ("[", [.jump(-10)]), ("]", [.jump(10)]), ("opt+down", [.nextFolder]), ("opt+up", [.previousFolder]),
+            ("z", [.zoomToggle]), ("cmd+0", [.zoomFit]), ("cmd+9", [.zoomFit]),
             ("cmd+1", [.zoomActual]), ("cmd+2", [.zoomSet(2)]), ("cmd+4", [.zoomSet(4)]), ("cmd+shift+0", [.zoomFill]),
             ("=", [.zoomIn]), ("+", [.zoomIn]), ("cmd+=", [.zoomIn]), ("-", [.zoomOut]), ("cmd+-", [.zoomOut]),
             ("shift+z", [.zoomKeep]), ("f", [.fullscreen]), ("return", [.fullscreen]), ("ctrl+cmd+f", [.fullscreen]),
@@ -206,7 +207,7 @@ final class KeymapTests: XCTestCase {
 
     /// `shift+v` (the filter by the photo on screen's label, #98) is bound once, in the default layer: no other layer or
     /// context uses it, alone or to start a sequence, it is no culling key that auto-advance steps on from, and the
-    /// keymaps of the generations before it leave it free, so a full file of those gets it. It is the newest generation
+    /// keymaps of the generations before it leave it free, so a full file of those gets it. It came with generation 5
     /// (read from the binding: a renumbering is a change of it and of `ConfigFile.generation` alone). The full file
     /// lists it once, and none of its examples uses it.
     func testTheFilterKeyIsFreeInEveryLayer() throws {
@@ -214,7 +215,7 @@ final class KeymapTests: XCTestCase {
         let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.filter("same")] })
         XCTAssertEqual(binding.keys, ["shift+v"])
         XCTAssertEqual(binding.context, .normal)
-        XCTAssertEqual(binding.generation, ConfigFile.generation)
+        XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
         XCTAssertGreaterThan(binding.generation, 4)
         let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
         for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -243,6 +244,42 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(full.components(separatedBy: "\"shift+v\"").count, 2, "the full file names shift+v once")
         XCTAssertTrue(full.contains("\n\"view.filter:same\" = \"shift+v\"\n"))
         XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([.filter("same")]))
+    }
+
+    /// `opt+down` and `opt+up` (the next and previous folder of the set, #120) are bound once each, in the default layer:
+    /// no other layer or context uses them (vim, auto-advance, the zoomed table, where the arrows pan and fall back to
+    /// these), and the keymaps of the generations before leave them free, so a full file of those gets them. They are
+    /// the newest generation, after the filter's `shift+v`. The full file lists each once, in the Navigate group.
+    func testTheFolderKeysAreFreeInEveryLayer() throws {
+        for (spec, action) in [("opt+down", Action.nextFolder), ("opt+up", .previousFolder)] {
+            let key = seq(spec)
+            let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [action] })
+            XCTAssertEqual(binding.keys, [spec])
+            XCTAssertEqual(binding.generation, ConfigFile.generation)
+            XCTAssertGreaterThan(binding.generation, 5)
+            let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+            for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+                let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+                let layer = "\(spec), vim \(vim), auto-advance \(autoAdvance)"
+                XCTAssertEqual(map.resolve(key, context: .normal), .actions([action]), layer)
+                XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([action]), layer)
+                XCTAssertNil(map.bindings[.zoomed]?[key], layer)
+                let others = map.bindings.values.flatMap { $0 }.filter { $0.value != [action] && $0.key.contains(key[0]) }
+                XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
+                XCTAssertEqual(map.sequences(for: action), [key], layer)
+                XCTAssertTrue(map.conflicts().isEmpty, layer)
+                XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key), layer)
+                XCTAssertEqual(Keymap.written(vim: vim, autoAdvance: autoAdvance).resolve(key, context: .normal),
+                               .actions([action]), layer)
+            }
+            XCTAssertEqual(ConfigFile.defaultText.components(separatedBy: "\"\(spec)\"").count, 2, "the full file names \(spec) once")
+            XCTAssertTrue(ConfigFile.defaultText.contains("\n\"\(action.id)\" = \"\(spec)\"\n"))
+        }
+        XCTAssertEqual(Action(id: "nav.next_folder"), .nextFolder)
+        XCTAssertEqual(Action(id: "nav.prev_folder"), .previousFolder)
+        // The plain arrows keep navigating, and panning when zoomed in.
+        XCTAssertEqual(resolve(Keymap.default, "down"), .actions([.next]))
+        XCTAssertEqual(resolve(Keymap.default, "up", .zoomed), .actions([.pan(.up)]))
     }
 
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;

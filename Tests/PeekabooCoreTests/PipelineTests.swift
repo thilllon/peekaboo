@@ -389,7 +389,9 @@ final class PipelineTests: PipelineTestCase {
     }
 
     /// Folders that share their names (camera folders opened together): every file is found at its own place, by name
-    /// or, for a name that repeats, by URL; a URL listed twice is found at its first place.
+    /// and, for a name that repeats, among the files of that name by its URL. A URL listed twice, which no set does
+    /// (`BrowseSet` gives every file one place), is found at one of its places: the last, so that a repeat costs one
+    /// hash of its name.
     func testEveryFileOfFoldersSharingTheirNamesIsFoundAtItsPlace() {
         let pipeline = makePipeline(FakeDecoder())
         let files = (0..<3).flatMap { folder in
@@ -399,9 +401,12 @@ final class PipelineTests: PipelineTestCase {
                                  modified: 1, fileID: UInt64(folder * 100 + i + 1))
             }
         }
-        pipeline.setFiles(files + [files[120]], index: 0)
+        pipeline.setFiles(files, index: 0)
         for (i, file) in files.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), i, file.url.path) }
         XCTAssertNil(pipeline.index(of: URL(fileURLWithPath: "/peekaboo-test/3/IMG_0000.jpg")))
+        pipeline.setFiles(files + [files[120]], index: 0)
+        XCTAssertEqual(pipeline.index(of: files[120].url), 150)
+        for (i, file) in files.enumerated() where i != 120 { XCTAssertEqual(pipeline.index(of: file.url), i, file.url.path) }
     }
 
     /// `removeFile(at:)`, as the user moves on from a photo that left a filtered set: the set loses that file in place.
@@ -488,7 +493,7 @@ final class PipelineTests: PipelineTestCase {
     }
 
     /// The lookup after removals from a set of folders that share their names: the first file of a name and a later
-    /// one (found by URL) leave, and every other file is found at its new place.
+    /// one (each found among the files of its name by its URL) leave, and every other file is found at its new place.
     func testRemovingFilesOfSharedNamesKeepsTheLookup() {
         let pipeline = makePipeline(FakeDecoder())
         let files = (0..<3).flatMap { folder in
@@ -508,7 +513,7 @@ final class PipelineTests: PipelineTestCase {
         XCTAssertEqual(pipeline.files.map(\.url), expected.map(\.url))
         XCTAssertEqual(pipeline.currentFile, files[14])
         for file in files where !expected.contains(file) { XCTAssertNil(pipeline.index(of: file.url), file.url.path) }
-        // A URL listed twice is found at its first place; its second place, which the lookup does not hold, leaves too.
+        // A URL listed twice is found at its last place; that place leaves, and the first one is found again.
         pipeline.setFiles(files + [files[7]], index: 14)
         pipeline.removeFile(at: 15)
         XCTAssertEqual(pipeline.files.map(\.url), files.map(\.url))

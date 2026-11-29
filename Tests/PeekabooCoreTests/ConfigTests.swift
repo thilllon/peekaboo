@@ -102,7 +102,7 @@ final class ConfigTests: XCTestCase {
         background = "pink"
         fit = "fill"
         keep_zoom = "yes"
-        [general]
+        [loading]
         [keys]
         "right" = "nav.nxt"
         "hyper+k" = "nav.next"
@@ -118,7 +118,7 @@ final class ConfigTests: XCTestCase {
             "config.toml:2: view.background must be one of \"black\", \"gray\", \"checker\"",
             "config.toml:3: unknown key \"view.fit\"",
             "config.toml:4: view.keep_zoom must be true or false, got string",
-            "config.toml:5: unknown table [general]",
+            "config.toml:5: unknown table [loading]",
             "config.toml:7: unknown action \"nav.nxt\" (did you mean \"nav.next\"?)",
             "config.toml:8: \"hyper+k\": unknown modifier \"hyper\" (use cmd, opt, ctrl or shift)",
             "config.toml:9: unknown slot \"nowhere\" (add it under [slots])",
@@ -158,7 +158,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(config.hud, .full)
         XCTAssertEqual(config.keymap.resolve([KeyChord(key: "k")], context: .normal), .actions([.next]))
         XCTAssertEqual(warnings, [
-            "config.toml:1: ignored unknown table [general]",
+            // [general] is read (`recursive`); its planned keys are not yet.
             "config.toml:2: ignored unknown key \"general.sort\"",
             "config.toml:5: ignored unknown key \"view.fit\"",
             "config.toml:8: ignored unknown key \"hud.position\"",

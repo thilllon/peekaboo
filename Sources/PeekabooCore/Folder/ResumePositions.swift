@@ -19,19 +19,38 @@ public struct ResumePosition: Sendable, Equatable {
         self.init(name: file.name, fileID: file.fileID, byteSize: file.byteSize, modified: file.modified)
     }
 
+    /// The photo `file` of a folder opened with its subfolders (#120; `root`: that folder's path): its name is its path
+    /// under the folder (`Ceremony/IMG_0042.jpg`), and the folder's own photos keep theirs, as when it was opened alone.
+    public init(_ file: ImageFile, under root: String) {
+        self.init(name: Self.name(of: file, under: root), fileID: file.fileID, byteSize: file.byteSize,
+                  modified: file.modified)
+    }
+
     /// Where the photo is in `files`, a listing of its folder: the file of its name with its size and modification
     /// time, else (renamed since) the file with its file ID, size and modification time. nil when the photo is gone or
     /// is not the same photo any more: another file under its name (the folder emptied and filled with another shoot, a
     /// card of another camera at the same mount point), an edit. Such a folder opens at its first photo, as before.
     /// One pass over the listing, no file-system access: two numbers per file (the files are read in place, never
-    /// copied), a name only for a file of the photo's size and time.
-    public func index(in files: [ImageFile]) -> Int? {
+    /// copied), a name only for a file of the photo's size and time. `root`: the listing is a folder's with its
+    /// subfolders (#120), whose photos are named by their path under it.
+    public func index(in files: [ImageFile], under root: String? = nil) -> Int? {
         var renamed: Int?
         for i in files.indices where files[i].byteSize == byteSize && files[i].modified == modified {
-            if files[i].name == name { return i }
+            if (root.map { Self.name(of: files[i], under: $0) } ?? files[i].name) == name { return i }
             if renamed == nil, fileID != 0, files[i].fileID == fileID { renamed = i }
         }
         return renamed
+    }
+
+    /// The photo is in a subfolder of the folder whose position it is (#120): its name is a path (`Ceremony/IMG.jpg`).
+    public var isInSubfolder: Bool { name.contains("/") }
+
+    /// The name of `file` under the folder at `root`: its path under it (`Ceremony/IMG_0042.jpg`), or its name.
+    static func name(of file: ImageFile, under root: String) -> String {
+        let path = file.url.path
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        guard path.hasPrefix(prefix) else { return file.name }
+        return String(path.dropFirst(prefix.count))
     }
 }
 

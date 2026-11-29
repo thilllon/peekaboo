@@ -10,6 +10,9 @@ public enum Action: Hashable, Sendable {
     case next, previous, first, last
     /// Relative jump, e.g. +10 / -10.
     case jump(Int)
+    /// The first image of the next / previous folder of the browsing set: a subfolder of the folder opened (#120), or
+    /// another folder opened with it.
+    case nextFolder, previousFolder
     // zoom
     case zoomFit, zoomFill, zoomActual, zoomIn, zoomOut, zoomToggle, zoomKeep
     /// Absolute magnification (1 = one image pixel per device pixel).
@@ -60,6 +63,7 @@ public enum Action: Hashable, Sendable {
 
     private static let simple: [String: Action] = [
         "nav.next": .next, "nav.prev": .previous, "nav.first": .first, "nav.last": .last,
+        "nav.next_folder": .nextFolder, "nav.prev_folder": .previousFolder,
         "zoom.fit": .zoomFit, "zoom.fill": .zoomFill, "zoom.actual": .zoomActual, "zoom.in": .zoomIn,
         "zoom.out": .zoomOut, "zoom.toggle": .zoomToggle, "zoom.keep": .zoomKeep,
         "pan.left": .pan(.left), "pan.right": .pan(.right), "pan.up": .pan(.up), "pan.down": .pan(.down),

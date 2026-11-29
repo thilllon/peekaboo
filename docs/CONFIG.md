@@ -59,6 +59,7 @@ value it lists is the one in effect.
 | 3 | `[view] resume = true` ([resume](#resume)) |
 | 4 | `[cull]` `target` and `min_rating`, the [cull counter](#picks)'s; `"meta.auto_advance" = "a"`, the key that turns [auto-advance](#picks) on and off |
 | 5 | `"view.filter:same" = "shift+v"`, the [filter](#filters)'s key: the photos with the label of the photo on screen |
+| 6 | `[general] recursive = true` ([subfolders](#subfolders)); `"nav.next_folder" = "opt+down"` and `"nav.prev_folder" = "opt+up"` |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -153,6 +154,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 
 | Key | Default | Values |
 |---|---|---|
+| `[general]` `recursive` | `true` | a folder opened alone browses the photos of its subfolders too, its own first (see [subfolders](#subfolders)); `false`: the folder's own photos only |
 | `[view]` `background` | `"black"` | `"black"`, `"gray"`, `"checker"` (cycle with `b`) |
 | `[view]` `keep_zoom` | `false` | keep zoom and pan when moving to another image (toggle with `shift+z`) |
 | `[view]` `zoom_step` | `1.25` | factor of one `zoom.in` / `zoom.out` step, 1.01–8 |
@@ -169,7 +171,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`5` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`6` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[debug]` `trace` | `false` | timestamped trace lines on stderr (decode paths and times, scheduling, frames). `PEEKABOO_TRACE=1` turns it on regardless, from the first line of the launch |
@@ -182,14 +184,57 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 a binding may name them whether they are set or not (unset, using one says so). `[apps] editor` is
 what `e` opens.
 
+### Subfolders
+
+A folder opened alone (dropped on the window or the Dock icon, chosen with ⌘O, opened from Finder, Open Recent or with
+`peekaboo <folder>`) browses the photos of its subfolders too (`[general] recursive`, on by default; Settings › Viewer ›
+Folders): its own photos first, then each subfolder's, depth first, every level in Finder order (`Wedding`,
+`Wedding/Ceremony`, `Wedding/Ceremony/Card 2`, `Wedding/Ceremony/Card 10`, `Wedding/Reception`). Once the photos come
+from more than one folder, the HUD, the title and the image list name each photo's folder by its path under the folder
+opened (`Ceremony/Card 2 › IMG_0042.jpg`; the folder's own photos after its name). While they come from one folder they
+keep their plain names, as in a folder opened alone.
+
+Left out are hidden folders, packages (an app, a Photos library, …), symbolic links to folders (never followed, so no
+folder comes back through one; a folder reached twice by a hard link is listed once), and the folders the file
+operations move and copy photos to: a slot's or a binding's relative path (`./_keep`, `../Selects`: that folder next to
+any photo of the tree), one inside the tree by its full path, a folder a move or copy made this session (also with the
+folder panel's New Folder), and a folder of the tree that held none of its photos when a move or copy put photos there
+(an empty `Selects`). A photo moved to `./_keep` leaves the set, as it leaves one folder, and stays out when the folder
+is opened again; copying the picks into a folder of the tree never brings the copies into the set. A move into a folder
+that has photos of the set keeps the photo in the set, at its new place.
+
+The first photo shows as soon as its folder is listed: the folder's own, or when it has none, the first one of the first
+subfolder that has any (at launch, a search of more than a few dozen folders without photos goes on in the background,
+so the launch never waits for it). The other folders are listed in the background and join the end of the set in
+batches; meanwhile the HUD counts the photos so far (`12/3400…`), and the [filters](#filters) (the picks-only view's
+included), the cull counter and copying the picks wait for the whole set (`Still listing the folders`, as `opt+down`
+says when the next folder is still to come). Opening something else stops the listing. A tree of more than 100,000
+photos or 10,000 folders shows the first ones and says so in a toast: open a subfolder for the rest. A folder Peekaboo
+may not read says how to allow it, and once allowed opens with its subfolders.
+
+`opt+down` (`nav.next_folder`) and `opt+up` (`nav.prev_folder`) go to the first photo of the next and previous folder
+that has any (with a [filter](#filters) on, the first photo it keeps there: in the picks-only view, its first pick);
+they also go through several folders opened together.
+
+The rest works across the tree as in one folder: picks and the cull counter, the filters and copying the picks,
+file operations and their undo (which puts a photo back at its place in its folder), the image list, [resume](#resume)
+(the folder opened is the one remembered; a photo of a subfolder by its path under it) and Open Recent (which lists the
+folder opened). One FSEvents stream watches every folder of the tree, also while its subfolders hold no photos yet: a
+photo added, removed, renamed or rewritten in any of them, and a subfolder made, removed or renamed (in Finder, by an
+import, also in a folder that had none), update the set; the photo on screen stays. A pick, a reject or a rating (a
+Finder tag) lists nothing again.
+
 ### Resume
 
 For a cull over several sittings: a folder opened again starts at the photo you last looked at in it
 (`[view] resume`, on by default; Settings › Viewer › Folders). Once that photo is on screen, a toast says where
 (`Resumed at 2341/5000`), and ⌘↑ (`nav.first`) goes to the first image. Opening a file shows that file, as ever, and
 leaves its folder's position alone (from Finder to send it to someone, say); browsing on from it is browsing its
-folder, so the folder opens later at the photo you left it on. Several folders opened together start at their first
-image and remember nothing.
+folder, so the folder opens later at the photo you left it on. A folder opened with its [subfolders](#subfolders)
+remembers a photo of one of them by its path under it (`Ceremony/IMG_0042.jpg`), its own photos by their name; it
+finds that photo at its path, or renamed in its folder, and shows it before the folders up to it are listed, and one
+that is not there as it was lists nothing for it (the tree's first photo shows at once). Several folders opened
+together start at their first image and remember nothing.
 
 The photo on screen is remembered about two seconds after you move to it, at a moment half a second after your last
 key (so never during a run of steps), and when the window closes, when you open something else and when you quit.
@@ -316,6 +361,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `nav.next`, `nav.prev` | next / previous image |
 | `nav.first`, `nav.last` | first / last image |
 | `nav.jump:±N` | jump N images, e.g. `nav.jump:+10`, `nav.jump:-10` |
+| `nav.next_folder`, `nav.prev_folder` | the first image of the next / previous folder: a [subfolder](#subfolders), or another folder opened with it |
 | `zoom.fit`, `zoom.fill` | fit the window / fill it |
 | `zoom.actual` | 100 %: one image pixel per device pixel |
 | `zoom.set:<factor>` | absolute zoom, e.g. `zoom.set:2` |
@@ -337,10 +383,11 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.help` | the key cheat sheet |
 
 The **image list** (`view.image_list`, `t`, View › Show Image List) shows every image being browsed at the right edge
-of the window, with its thumbnail and name (and its folder's, when several folders are open together); picks carry a
-⚑, and with a [filter](#filters) on (the picks-only view, say) it lists the photos the filter keeps. The image on
-screen is the selected row and stays in view (after a jump past the rows in view, such as Home or End, the list
-follows once the image is sharp); a click on a row shows that image. The list scrolls only when the image on screen changes: files another app adds, removes or renames leave
+of the window, with its thumbnail and name (and its folder's, when several folders are open together or a folder with
+its subfolders); picks carry a ⚑, and with a [filter](#filters) on (the picks-only view, say) it lists the photos the
+filter keeps. The image on screen is the selected row and stays in view (after a jump past the rows in view, such as
+Home or End, the list follows once the image is sharp); a click on a row shows that image. The list scrolls only when
+the image on screen changes: files another app adds, removes or renames leave
 the rows you scrolled to where they are. Opening it narrows the image area and the image refits (nothing is
 decoded again). It is built the first time you open it, and whether it is open is remembered across launches, in
 Peekaboo's defaults (`PeekabooImageListOpen`), not in this file. Thumbnails are made in the background, for the rows
@@ -398,6 +445,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `nav.prev` | `left` `up` `shift+space` `backspace` `pageup` |
 | `nav.first` / `nav.last` | `home` `cmd+up` / `end` `cmd+down` |
 | `nav.jump:-10` / `nav.jump:+10` | `[` / `]` |
+| `nav.next_folder` / `nav.prev_folder` | `opt+down` / `opt+up` |
 | `zoom.toggle` | `z` (also double-click) |
 | `zoom.fit` | `cmd+0` `cmd+9` |
 | `zoom.actual` | `cmd+1` |
@@ -489,6 +537,7 @@ the next ⌘Z goes on to the change before it.
 A target is either a slot name from `[slots]` or a path. Paths may start with `~`; a relative path
 (`./_keep`, `../Selects`, or a slot such as `3 = "./_rejects"`) is resolved against **the folder of the
 current image**, so it means "a subfolder next to this photo". `.` and `..` are resolved before use.
+A folder opened with its [subfolders](#subfolders) leaves these folders out, so a photo moved there leaves the set.
 Missing folders are created. A file never overwrites another one: a name that is taken (even by a
 broken symbolic link) becomes `name 2.jpg`, `name 3.jpg`, … (like Finder's Keep Both), decided by an
 exclusive rename, so a file that appears at the last moment is not replaced either. Undo moves the file
@@ -547,8 +596,9 @@ alone. There is no database: a pick is the Finder tag `Pick` on the file. Peekab
 in the background after the first image is on screen (about 40 ms for 5,000 photos), and keeps them current as
 you mark. When the folder changes, it reads only the files that are new, changed (another app saved them anew,
 which can drop their tags) or back (moved out and put back). With several folders open together (dropped or chosen
-together), the picks are those of every folder: the counter, the picks-only view and copying the picks work across
-them, in the order they browse, and a name two folders share is copied under a number.
+together), or a folder with its [subfolders](#subfolders), the picks are those of every folder: the counter, the
+picks-only view and copying the picks work across them, in the order they browse, and a name two folders share is
+copied under a number.
 
 - **Counter.** The HUD counts the photos rated `[cull] min_rating` stars or more (3 by default), the rejects and the
   picks: `IMG_0042.jpg · 42/5000 · ★3+ 112 · ✗ 4210 · Picks 37 · …`, each count while there is one. With a `[cull]

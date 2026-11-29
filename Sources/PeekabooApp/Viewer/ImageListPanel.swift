@@ -210,6 +210,12 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             if selectedRow >= row { selectedRow += 1 }
             table.insertRows(at: IndexSet(integer: row), withAnimation: [])
             if above { scrollBy(rows: 1) }
+        case .appended(let count):
+            // Below every row (a tree's next folders, #120): the table counts them, the rows in view stay as they are.
+            guard count > 0 else { return }
+            shownRevision = to
+            shownCount += count
+            table.noteNumberOfRowsChanged()
         case .same:
             shownRevision = to
         }
@@ -223,6 +229,8 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     enum SetChange: Equatable {
         case removed(Int)
         case inserted(Int)
+        /// This many files came at the end of the set.
+        case appended(Int)
         /// The same files.
         case same
     }
@@ -422,6 +430,15 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     private func cell(at row: Int) -> ImageListCell? {
         table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageListCell
+    }
+
+    /// The names of the rows changed (a folder's images joined by its subfolders' now name their folder, #120): every row
+    /// the table holds shows its name anew, without making the rows again (a few dozen strings).
+    func refreshNames() {
+        table.enumerateAvailableRowViews { rowView, _ in
+            guard let cell = rowView.view(atColumn: 0) as? ImageListCell, let file = cell.file else { return }
+            cell.setName(displayName(file))
+        }
     }
 
     /// Picks change without another set (P, X, U, an undo, a tag read): every row the table holds shows them, those it
@@ -627,6 +644,15 @@ final class ImageListCell: NSView {
         name.string = shown
         applyPick(pick)
         applyThumbnail(entry)
+        CATransaction.commit()
+        setAccessibilityLabel(shown)
+    }
+
+    func setName(_ shown: String) {
+        guard name.string as? String != shown else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        name.string = shown
         CATransaction.commit()
         setAccessibilityLabel(shown)
     }

@@ -33,6 +33,8 @@ public struct AppConfig: Sendable, Equatable {
     public var zoomStep = 1.25
     /// `view.resume`: opening a folder starts at the photo last shown in it (#100); a file opens as itself.
     public var resume = true
+    /// `general.recursive`: a folder opened alone browses the images of its subfolders too, depth first (#120).
+    public var recursive = true
     /// `rating.storage`.
     public var ratingStorage: RatingStorage = .finderTags
     /// `rating.star`: a rating of 3 is the Finder tag of three of these.
