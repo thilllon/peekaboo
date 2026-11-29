@@ -1450,11 +1450,16 @@ public final class Renderer {
     }
 }
 
-/// The GPU time of the last completed frame, written on Metal's completion thread and read on the main thread.
+/// The GPU time of the last completed frame, written on Metal's completion thread and read on the main thread. The
+/// lock is every renderer's (a static, made once) and the first value is written under it: the completion thread
+/// reads nothing written without it, so the Thread Sanitizer sees the order, which a commit and its completion carry
+/// through Metal unseen.
 private final class GPUTime: @unchecked Sendable {
-    private let lock = NSLock()
+    private static let lock = NSLock()
     private var ms = 0.0
 
-    func store(_ value: Double) { lock.withLock { ms = value } }
-    func load() -> Double { lock.withLock { ms } }
+    init() { Self.lock.withLock { ms = 0 } }
+
+    func store(_ value: Double) { Self.lock.withLock { ms = value } }
+    func load() -> Double { Self.lock.withLock { ms } }
 }
