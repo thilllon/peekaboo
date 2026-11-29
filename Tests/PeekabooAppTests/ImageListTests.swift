@@ -172,14 +172,18 @@ final class Locked<Value>: @unchecked Sendable {
 /// counts: a reader that a load keeps off the CPU misses part of a wait rather than counting the thread's work.
 final class BlockedTime: @unchecked Sendable {
     private enum Phase { case idle, start, sampling, stop, done, quit }
+    private struct Reading {
+        var time: UInt64
+        var waiting: Bool
+    }
 
     private let thread: mach_port_t
     private let condition = NSCondition()
     private var phase = Phase.idle
-    /// The measured work started (0: not yet) and ended, in `CLOCK_UPTIME_RAW` nanoseconds.
-    private var from: UInt64 = 0
-    private var until: UInt64 = 0
-    private var blockedNanos: UInt64 = 0
+    /// The readings of the measurement under way, in `CLOCK_UPTIME_RAW` nanoseconds: 2.6 s of them at most (later ones
+    /// are left out, so a wait is missed, never made up). Written by the reading thread, read once it stopped.
+    private let readings = UnsafeMutableBufferPointer<Reading>.allocate(capacity: 1 << 16)
+    private var count = 0
 
     /// Measures `thread` (the calling one by default) until `stop()`.
     init(of thread: pthread_t = pthread_self()) {
@@ -189,25 +193,35 @@ final class BlockedTime: @unchecked Sendable {
         reader.start()
     }
 
-    /// Runs `body` on the thread measured and returns how long that thread was blocked meanwhile, in ms.
-    func measure(_ body: () -> Void) -> Double {
+    deinit { readings.deallocate() }
+
+    /// Runs `body` on the thread measured and returns how long that thread was blocked in each part of it, in ms:
+    /// `body` ends a part when it calls the closure it is given, and the last one when it returns.
+    func measure(_ body: (_ split: () -> Void) -> Void) -> [Double] {
         condition.lock()
         phase = .start
         condition.broadcast()
         while phase != .sampling { condition.wait() }
-        from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         condition.unlock()
-        body()
-        let end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        var marks: [UInt64] = []
+        marks.reserveCapacity(8)
+        marks.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+        body { marks.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
+        marks.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         condition.lock()
-        until = end
         phase = .stop
         while phase != .done { condition.wait() }
-        let ms = Double(blockedNanos) / 1e6
-        from = 0
         phase = .idle
+        let read = count
         condition.unlock()
-        return ms
+        var blocked = [UInt64](repeating: 0, count: marks.count - 1)
+        for i in 1..<max(read, 1) where readings[i - 1].waiting && readings[i].waiting {
+            for part in blocked.indices {
+                let start = max(readings[i - 1].time, marks[part]), end = min(readings[i].time, marks[part + 1])
+                if end > start { blocked[part] += end - start }
+            }
+        }
+        return blocked.map { Double($0) / 1e6 }
     }
 
     /// Ends the reading thread.
@@ -224,24 +238,21 @@ final class BlockedTime: @unchecked Sendable {
         while true {
             while phase != .start, phase != .quit { condition.wait() }
             guard phase == .start else { return }
+            count = 0
             phase = .sampling
             condition.broadcast()
-            var before: (time: UInt64, waiting: Bool)?
-            var total: UInt64 = 0
             var stopping = false
             while !stopping {
                 condition.unlock()
-                if before != nil { usleep(20) }
+                if count > 0 { usleep(20) }
                 let waiting = isWaiting(), time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 condition.lock()
-                stopping = phase == .stop
-                if let before, before.waiting, waiting, from > 0 {
-                    let start = max(before.time, from), end = stopping ? min(time, until) : time
-                    if end > start { total += end - start }
+                if count < readings.count {
+                    readings[count] = Reading(time: time, waiting: waiting)
+                    count += 1
                 }
-                before = (time, waiting)
+                stopping = phase == .stop
             }
-            blockedNanos = total
             phase = .done
             condition.broadcast()
         }
@@ -1392,8 +1403,9 @@ final class ImageListTests: ViewerTestCase {
     /// the list closed and with it open, back to back (the order swaps from move to move and from round to round),
     /// each action from the same settled state (the image on screen sharp, the pipeline idle, the list's own turns
     /// run). An action costs the best of its rounds in each of the two parts of the main thread's wall time that are
-    /// its own: its CPU time, and the time it is blocked (waiting on a lock, a reply, a timer: `BlockedTime`). A thread
-    /// that a busy runner keeps waiting to run is charged for neither (the wall time is printed beside them). And the
+    /// its own: its CPU time, and the time it is blocked (waiting on a lock, a reply, a timer: `BlockedTime`) in the
+    /// navigation, where the list follows the viewer. A thread that a busy runner keeps waiting to run is charged for
+    /// neither (the wall time is printed beside them, and the time blocked in the display pass and the commit). And the
     /// turn of every action with the list open is counted: the table asks for no cell in it (a reload of any rows, or a
     /// scroll that tiles rows, would ask for some), or for one in a one-row change.
     func testNavigationCostsTheSameWithTheListOpen() throws {
@@ -1455,10 +1467,11 @@ final class ImageListTests: ViewerTestCase {
         display(viewer)
         viewer.perform(.imageList)
         guard !viewer.pipeline.holdsIdleWork else { return XCTFail("the closed list holds idle work") }
-        // cpu[move][open][action], wall[…], blocked[…]: the cost of an action in each round; cells[move][action]: the
-        // cells the table asked for in its turns with the list open, and reloads[move]: the reloads.
+        // cpu[move][open][action], wall[…], blocked[…] (the navigation; blockedDisplay, blockedCommit: the display pass
+        // and the commit): the cost of an action in each round; cells[move][action]: the cells the table asked for in
+        // its turns with the list open, and reloads[move]: the reloads.
         var cpu = moves.map { [[[Double]]](repeating: [[Double]](repeating: [], count: $0.actions.count), count: 2) }
-        var wall = cpu, blocked = cpu
+        var wall = cpu, blocked = cpu, blockedDisplay = cpu, blockedCommit = cpu
         var cells = moves.map { [Int](repeating: 0, count: $0.actions.count) }
         var reloads = [Int](repeating: 0, count: moves.count)
         let meter = BlockedTime()
@@ -1482,10 +1495,13 @@ final class ImageListTests: ViewerTestCase {
                         }
                         let cellsBefore = list.cellRequests, reloadsBefore = list.reloadCount
                         var cpuMs = 0.0, wallMs = 0.0
-                        let blockedMs = meter.measure {
+                        // Blocked in the navigation (the list follows the viewer in it), the display pass and the commit.
+                        let blockedMs = meter.measure { split in
                             let started = Trace.now(), startedCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
                             viewer.perform(action)
+                            split()
                             window.displayIfNeeded()
+                            split()
                             CATransaction.flush()
                             cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startedCPU) / 1e6
                             wallMs = Trace.ms(since: started)
@@ -1493,7 +1509,9 @@ final class ImageListTests: ViewerTestCase {
                         if round >= 0 {
                             cpu[m][open ? 1 : 0][k].append(cpuMs)
                             wall[m][open ? 1 : 0][k].append(wallMs)
-                            blocked[m][open ? 1 : 0][k].append(blockedMs)
+                            blocked[m][open ? 1 : 0][k].append(blockedMs[0])
+                            blockedDisplay[m][open ? 1 : 0][k].append(blockedMs[1])
+                            blockedCommit[m][open ? 1 : 0][k].append(blockedMs[2])
                         }
                         if open {
                             cells[m][k] = max(cells[m][k], list.cellRequests - cellsBefore)
@@ -1516,9 +1534,11 @@ final class ImageListTests: ViewerTestCase {
             let closed = cost(cpu, m, 0), open = cost(cpu, m, 1)
             let closedBlocked = cost(blocked, m, 0), openBlocked = cost(blocked, m, 1)
             print(String(format: "navigation main thread, %@ (best of %d rounds, median of %d actions): list closed "
-                         + "%.3f ms, open %.3f ms CPU, blocked %.3f, %.3f ms (wall %.3f, %.3f ms); with the list open "
-                         + "at most %d cells asked for in a turn, %d reloads", move.name, move.rounds, move.actions.count,
-                         closed, open, closedBlocked, openBlocked, cost(wall, m, 0), cost(wall, m, 1),
+                         + "%.3f ms, open %.3f ms CPU, blocked %.3f, %.3f ms in the navigation (display pass %.3f, "
+                         + "%.3f ms; commit %.3f, %.3f ms; wall %.3f, %.3f ms); with the list open at most %d cells asked "
+                         + "for in a turn, %d reloads", move.name, move.rounds, move.actions.count, closed, open,
+                         closedBlocked, openBlocked, cost(blockedDisplay, m, 0), cost(blockedDisplay, m, 1),
+                         cost(blockedCommit, m, 0), cost(blockedCommit, m, 1), cost(wall, m, 0), cost(wall, m, 1),
                          cells[m].max() ?? 0, reloads[m]))
             // A row moved in or out (`removeRows` / `insertRows`, the rows' layout and the commit) costs about what the
             // navigation itself costs, on a slow machine as on a fast one: 1–2 ms of CPU time on an M4 Pro, 4 ms on its
@@ -1527,8 +1547,10 @@ final class ImageListTests: ViewerTestCase {
             let oneRow = move.before != nil || move.actions.contains(.undo)
             let bound = oneRow ? max(4 * closed, closed + 4) : max(2 * closed, closed + 1)
             XCTAssertLessThan(open, bound, "\(move.name) costs more with the list open")
-            // The list waits for nothing in the turn: a wait it adds (a lock or a queue it shares with its thumbnails or
-            // the text rasteriser, a sleep) costs no CPU time and holds the frame back all the same. At most 1 ms more.
+            // The list waits for nothing in the navigation, where it follows the viewer: a wait it adds there (a lock or
+            // a queue it shares with its thumbnails or the text rasteriser, a sleep) costs no CPU time and holds the frame
+            // back all the same. At most 1 ms more. The display pass and the commit are printed only: they wait for the
+            // window server, which a virtual machine (CI) makes slow and uneven.
             XCTAssertLessThan(openBlocked, closedBlocked + 1, "\(move.name) waits longer with the list open")
             XCTAssertEqual(reloads[m], 0, "\(move.name): the list reloaded its rows in the turn of a navigation")
             XCTAssertLessThanOrEqual(cells[m].max() ?? 0, oneRow ? 1 : 0,
