@@ -118,8 +118,8 @@ final class HUD {
     var onOverlay: (([Renderer.OverlayBox]) -> Void)?
     /// The overlay changed: a frame should show it (a navigation renders one right after anyway).
     var onNeedsFrame: (() -> Void)?
-    /// The boxes drawn, by text and scale (at most `drawnLimit`, the least recently used dropped first; never those shown
-    /// or `pinned`).
+    /// The boxes drawn, by text and scale: `drawnLimit` and the `pinned` ones, the least recently used dropped first, never
+    /// those shown or pinned (so a pinch's zoom percentages keep as many as before the neighbours' were pinned).
     private var drawn: [HUDBoxKey: HUDBox] = [:]
     private var drawnOrder: [HUDBoxKey] = []
     private static let drawnLimit = 16
@@ -342,9 +342,10 @@ final class HUD {
         boxesDrawn += 1
         if drawn.updateValue(box, forKey: slot) == nil {
             drawnOrder.append(slot)
-            // The least recently used go, never a box shown or pinned (at most 8 of the 16), each looked at once.
+            // The least recently used go, never a box shown or pinned (the pinned ones are on top of the limit), each looked
+            // at once.
             var looked = 0
-            while drawnOrder.count > Self.drawnLimit, looked < drawnOrder.count {
+            while drawnOrder.count > Self.drawnLimit + pinned.count, looked < drawnOrder.count {
                 looked += 1
                 let old = drawnOrder.removeFirst()
                 if drawn[old] !== shown.line, drawn[old] !== shown.details, !pinned.contains(old) {
