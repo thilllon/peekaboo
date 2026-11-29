@@ -789,6 +789,9 @@ public final class Renderer {
     /// A gesture is in progress (between `beginInteraction()` and `endInteraction()`): its events draw the frames.
     public var isInteracting: Bool { interacting }
 
+    /// The last frame drew a lower pyramid level than its view wants: another frame follows once that level is built.
+    public var isWaitingForLevel: Bool { waitingForLevel }
+
     public func endInteraction() {
         interacting = false
         updatePresentMode()

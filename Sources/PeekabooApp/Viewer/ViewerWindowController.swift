@@ -352,12 +352,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         viewerView.delegate = self
         renderer.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
         // The info overlay is drawn in the frame. A box drawn later (a line not prepared ahead) asks for a frame, unless
-        // a gesture or an animation draws the next one anyway.
+        // another one comes first (`overlayChanged`).
         hud.onOverlay = { [weak self] boxes in self?.renderer.overlay = boxes }
-        hud.onNeedsFrame = { [weak self] in
-            guard let self, !self.renderer.isInteracting, !self.renderer.isAnimating else { return }
-            self.setNeedsOverlayFrame()
-        }
+        hud.onNeedsFrame = { [weak self] in self?.overlayChanged() }
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
         motion.viewport = { [weak self] in self?.viewerView.bounds.size ?? CGSize(width: 1000, height: 700) }
@@ -2103,30 +2100,59 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// Frames rendered: a frame for the overlay alone is not drawn when another came meanwhile.
+    /// Frames rendered (tests).
     private var framesRendered = 0
-    private var overlayFrameScheduled = false
-    /// About a display refresh.
-    private static let overlayFrameDelay = 0.008
+    /// The HUD's overlay changed since the last frame, which did not show it (every frame clears this).
+    private var overlayNeedsFrame = false
 
-    /// The HUD's overlay changed outside a frame (a line drawn off the main thread landed): the next frame shows it, so
-    /// one is drawn for it only if none comes within a display refresh. The image of an open or of a navigation to a
-    /// photo still decoding usually comes first: a frame drawn before it would take its drawable.
-    private func setNeedsOverlayFrame() {
-        guard !overlayFrameScheduled else { return }
-        overlayFrameScheduled = true
-        let rendered = framesRendered
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.overlayFrameDelay) { [weak self] in
-            guard let self else { return }
-            self.overlayFrameScheduled = false
-            if self.framesRendered == rendered { self.renderFrame() }
+    /// The HUD's overlay changed outside a frame (a line drawn off the main thread landed, a mark, `hud_hide`): a frame
+    /// must show it, the next one whatever draws it. Each change asks for one at its own time, and every frame drawn by
+    /// then makes that request moot, so a change is never lost behind an earlier one, nor drawn twice.
+    private func overlayChanged() {
+        overlayNeedsFrame = true
+        let delay = overlayFrameDelay
+        let draw: () -> Void = { [weak self] in
+            guard let self, self.overlayNeedsFrame else { return }
+            self.renderFrame()
         }
+        if delay == 0 {
+            DispatchQueue.main.async(execute: draw)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: draw)
+        }
+    }
+
+    /// How long a frame for the overlay alone waits for another frame to show it instead (seconds):
+    /// - a gesture that draws a frame at every event (a pinch, a drag, momentum, held pan keys): its next event's, unless
+    ///   the gesture holds still for 50 ms;
+    /// - a playing animation whose next frame is due within two refreshes: that frame's, if it comes;
+    /// - an image frame on its way (the pixels of an open or of a navigation to a photo still decoding, the pyramid level
+    ///   the frame on screen waits for) or a mouse-wheel zoom's next notch: about a display refresh;
+    /// - nothing else coming (a mark, a tag read or a key zoom on a sharp still): none, the frame is drawn in this turn.
+    private var overlayFrameDelay: TimeInterval {
+        if magnifying || dragging || motion.isActive { return 0.05 }
+        if renderer.isAnimating, let player, let deadline = player.deadline {
+            let lead = deadline - CACurrentMediaTime()
+            if lead < 0.02 { return max(lead, 0) + 0.008 }
+            return 0
+        }
+        return renderer.isInteracting || imageFrameExpected ? 0.008 : 0
+    }
+
+    /// A frame of the image on screen is on its way: its pixels (an open, a navigation to a photo still decoding, the
+    /// exact or sharp tier after an early rendition or a preview), or the pyramid level its last frame waits for.
+    private var imageFrameExpected: Bool {
+        guard let file = pipeline.currentFile else { return false }
+        guard isShowing(file) else { return true }
+        guard let tier = shownTier else { return false }   // its error is shown
+        return tier == .preview || shownApproximate || renderer.isWaitingForLevel
     }
 
     /// Encode and present one frame now (every frame of the window goes through here).
     private func renderFrame() {
         renderScheduled = false
         framesRendered &+= 1
+        overlayNeedsFrame = false
         guard tracksFrames else {
             renderer.render()
             return
