@@ -20,9 +20,37 @@ struct DP {
     var dstH: Int32 = 0, rowStart: Int32 = 0, dstRow0: Int32 = 0, tmpRows: Int32 = 0, fromLevel0: Int32 = 0, pad: Int32 = 0
 }
 
+/// Frees what the main thread lets go of on a utility queue: the last reference to an evicted image's pyramid and
+/// fit canvas (tens of MB of textures) or a dropped canvas costs the main thread up to milliseconds to free (#147).
+/// Held 100 ms, so that the main thread's own references (locals of the turn that let go) are gone first and the
+/// last release happens on the queue. Command buffers in flight keep what they read alive by themselves.
+enum Retire {
+    private static let queue = DispatchQueue(label: "com.thilllon.peekaboo.retire", qos: .utility)
+
+    static func later(_ object: AnyObject?) {
+        guard let object else { return }
+        let box = RetiredObject(object)
+        queue.asyncAfter(deadline: .now() + 0.1) { box.drop() }
+    }
+
+    static func later(_ objects: [AnyObject]) {
+        guard !objects.isEmpty else { return }
+        let box = RetiredObject(objects as AnyObject)
+        queue.asyncAfter(deadline: .now() + 0.1) { box.drop() }
+    }
+}
+
+/// The one reference `Retire` keeps, dropped on its queue.
+private final class RetiredObject: @unchecked Sendable {
+    private var object: AnyObject?
+    init(_ object: AnyObject) { self.object = object }
+    func drop() { object = nil }
+}
+
 /// One decoded tier on the GPU: zero-copy level-0 tiles over the decoder's buffer, the colour transform,
 /// and a linear-light Lanczos-3 pyramid (levels ≥ 1, `rgba16Float`) built asynchronously in ≤ 2 ms chunks.
 ///
+/// Made on any thread (a neighbour's off the main thread, `Renderer.prepare`), then used on the main thread only.
 /// Main-thread state: `levels`, `readyLevel`, `linearPreview`. The builder works on its own queue and
 /// publishes finished levels to the main queue.
 final class GPUImage {
@@ -31,7 +59,11 @@ final class GPUImage {
 
     let image: DecodedImage
     let width: Int, height: Int
-    private(set) var tiles: [MTLTexture]
+    private(set) var tiles: [MTLTexture] { didSet { tileArray = Self.slots(tiles, dummy: dummy) } }
+    /// `tiles` in the 16 texture slots the shaders read, the unused ones bound to the 1×1 dummy (made once, not per
+    /// frame).
+    private(set) var tileArray: [MTLTexture?]
+    private let dummy: MTLTexture
     var src: SrcInfo
     private(set) var lut: MTLBuffer
     /// False while an uncommon ICC profile is probed off the main thread: frames use the sRGB / Display P3
@@ -40,7 +72,10 @@ final class GPUImage {
     /// Main thread: the real colour transform replaced the fallback (redraw anything drawn with it).
     var onColorReady: (() -> Void)?
     /// Pre-rendered HQ canvas of the fit view a new file opens with (see `Renderer.prepare`), and whether one is wanted.
-    var fitCanvas: HQCanvas?
+    /// One dropped is freed off the main thread.
+    var fitCanvas: HQCanvas? {
+        didSet { if let old = oldValue?.texture, old !== fitCanvas?.texture { Retire.later(old) } }
+    }
     var wantsFitCanvas = false
     /// Full-resolution stored (pre-orientation) size.
     let storedWidth: Double, storedHeight: Double
@@ -61,6 +96,9 @@ final class GPUImage {
     var pyramidStats: (wallMs: Double, gpuMs: Double)?
     private let cancelLock = NSLock()
     private var cancelledFlag = false
+    /// The level a view or a fit canvas waits for (`requestLevel`, under `cancelLock`): the pyramid job hands its
+    /// levels to the main thread in one turn once that one is built, and the rest in one more at the end.
+    private var requestedLevel = 0
     private var buildStarted = false
     private var pendingPyramid: RenderContext?
     /// A frame of a playing animation: no pyramid until playback pauses on it (`Renderer.setFrame`).
@@ -71,8 +109,17 @@ final class GPUImage {
     var isUsable: Bool { !tiles.isEmpty }
     var isFullResolution: Bool { abs(scaleX - 1) < 1e-9 && abs(scaleY - 1) < 1e-9 }
 
-    init(image: DecodedImage, device: MTLDevice) {
+    /// GPU images freed on the main thread (tests): none should be, `Retire` frees them.
+    nonisolated(unsafe) static var freedOnMainThread = 0
+    /// Main-queue turns that published pyramid levels (tests; main thread only).
+    nonisolated(unsafe) static var publishTurns = 0
+
+    deinit { if Thread.isMainThread { Self.freedOnMainThread += 1 } }
+
+    init(image: DecodedImage, context: RenderContext) {
+        let device = context.device
         self.image = image
+        dummy = context.dummy
         let px = image.pixels
         width = px.width
         height = px.height
@@ -96,9 +143,8 @@ final class GPUImage {
         info.width = Int32(width); info.height = Int32(height)
         info.trc = srgbFormat ? 0 : transform.curve.rawValue
         info.alpha = px.alpha == .opaque ? 0 : (px.alpha == .premultiplied ? 1 : 2)
-        let table = transform.lut.isEmpty ? [Float](repeating: 0, count: 2) : transform.lut
-        info.lutSize = Int32(table.count)
-        lut = device.makeBuffer(bytes: table, length: table.count * 4, options: .storageModeShared)!
+        // Without a table the shaders read none: every such image shares one two-entry buffer.
+        (lut, info.lutSize) = Self.lut(transform, context: context)
 
         // Level-0 tiles: views into the decoder's memory, no copies.
         let cols = (width + Self.maxTextureSide - 1) / Self.maxTextureSide
@@ -107,6 +153,7 @@ final class GPUImage {
         info.tileCount = Int32(cols * rows)
         info.tileShift = Int32(Self.tileShift)
         (tiles, surfaceBuffer) = Self.makeTiles(px, srgbViews: srgbFormat, device: device)
+        tileArray = Self.slots(tiles, dummy: context.dummy)
         src = info
 
         // Pyramid geometry. Levels whose size would exceed the texture limit are skipped: the first built level is
@@ -123,9 +170,21 @@ final class GPUImage {
         if !colorReady {
             ColorTransform.probeQueue.async { [weak self] in
                 let resolved = ColorTransform.forSpace(space)
-                DispatchQueue.main.async { self?.applyColor(resolved, device: device) }
+                DispatchQueue.main.async { self?.applyColor(resolved, context: context) }
             }
         }
+    }
+
+    /// The transform's table, or the shared empty one, and its length.
+    private static func lut(_ t: ColorTransform, context: RenderContext) -> (MTLBuffer, Int32) {
+        guard !t.lut.isEmpty else { return (context.emptyLUT, 2) }
+        return (context.device.makeBuffer(bytes: t.lut, length: t.lut.count * 4, options: .storageModeShared)!, Int32(t.lut.count))
+    }
+
+    private static func slots(_ tiles: [MTLTexture], dummy: MTLTexture) -> [MTLTexture?] {
+        var list: [MTLTexture?] = Array(repeating: dummy, count: 16)
+        for (i, t) in tiles.prefix(16).enumerated() { list[i] = t }
+        return list
     }
 
     private static func usesSRGBViews(_ t: ColorTransform, _ px: PixelBuffer) -> Bool {
@@ -174,23 +233,22 @@ final class GPUImage {
     }
 
     /// Main thread: install the probed colour transform.
-    private func applyColor(_ t: ColorTransform, device: MTLDevice) {
+    private func applyColor(_ t: ColorTransform, context: RenderContext) {
         guard !colorReady else { return }
         src.m0 = SIMD4(t.rows.0, 0); src.m1 = SIMD4(t.rows.1, 0); src.m2 = SIMD4(t.rows.2, 0)
         src.trc = t.curve.rawValue
         // An embedded sRGB / Display P3 profile: swap in `_srgb` views so the HQ pass and the pyramid take their
         // fast paths (texture views only; frames in flight keep the old ones alive).
         if Self.usesSRGBViews(t, image.pixels) {
-            let (views, wrapper) = Self.makeTiles(image.pixels, srgbViews: true, device: device)
+            let (views, wrapper) = Self.makeTiles(image.pixels, srgbViews: true, device: context.device)
             if views.count == tiles.count {
                 tiles = views
                 surfaceBuffer = wrapper
                 src.trc = 0
             }
         }
-        let table = t.lut.isEmpty ? [Float](repeating: 0, count: 2) : t.lut
-        src.lutSize = Int32(table.count)
-        if let buffer = device.makeBuffer(bytes: table, length: table.count * 4, options: .storageModeShared) { lut = buffer }
+        (lut, src.lutSize) = Self.lut(t, context: context)
+        if let preview = linearPreview { Retire.later(preview) }
         linearPreview = nil
         fitCanvas = nil
         colorReady = true
@@ -206,17 +264,27 @@ final class GPUImage {
     func cancel() { cancelLock.lock(); cancelledFlag = true; cancelLock.unlock() }
     var isCancelled: Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return cancelledFlag }
 
-    /// Main thread: record a finished level.
-    fileprivate func publish(level L: Int, texture: MTLTexture) {
-        levels[L] = texture
+    /// A view or a fit canvas waits for level `L` (main thread): the pyramid job publishes once it is built.
+    func requestLevel(_ L: Int) {
+        cancelLock.lock(); requestedLevel = L; cancelLock.unlock()
+    }
+
+    fileprivate var levelRequested: Int { cancelLock.lock(); defer { cancelLock.unlock() }; return requestedLevel }
+
+    /// Main thread: record finished levels (one turn for all of them, the stats of a finished build with the last).
+    fileprivate func publish(_ built: [(level: Int, texture: MTLTexture)], stats: (wallMs: Double, gpuMs: Double)?) {
+        guard let last = built.last?.level else { return }
+        Self.publishTurns += 1
+        for (L, texture) in built { levels[L] = texture }
         var r = 0
-        if L >= firstLevel {
+        if last >= firstLevel {
             r = firstLevel - 1
             while r + 1 <= maxLevel, levels[r + 1] != nil { r += 1 }
             if r < firstLevel { r = 0 }
         }
         readyLevel = max(readyLevel, r)
-        onLevelReady?(L)
+        if let stats { pyramidStats = stats }
+        onLevelReady?(last)
     }
 
     /// Highest built level ≤ `wanted` (0 = level 0).
@@ -242,11 +310,12 @@ final class GPUImage {
         PyramidJob.queue.async { job.run() }
     }
 
-    /// Main thread: free the levels above `keep` (memory pressure); `startPyramid` rebuilds them. Only a finished
-    /// build is trimmed, so no running job publishes into the gap.
+    /// Main thread: free the levels above `keep` (memory pressure, off the main thread); `startPyramid` rebuilds them.
+    /// Only a finished build is trimmed, so no running job publishes into the gap.
     func dropLevels(above keep: Int) {
         guard maxLevel >= firstLevel, readyLevel >= maxLevel, keep < maxLevel else { return }
         let kept = keep >= firstLevel ? keep : 0
+        Retire.later(levels[(kept + 1)...].compactMap { $0 })
         for L in (kept + 1)...maxLevel { levels[L] = nil }
         readyLevel = kept
         buildStarted = false
@@ -311,8 +380,19 @@ private final class PyramidJob: @unchecked Sendable {
         guard let tmp = device.makeTexture(descriptor: tmpDesc) else { return }
         // Level 0 is read in place (zero copy): a private, GPU-tiled copy measured no faster (5.17 vs 5.25 ms
         // per 3456×2234 settle frame) and would cost 4 bytes per pixel.
-        var levelZero: [MTLTexture?] = img.tiles
-        while levelZero.count < 16 { levelZero.append(context.dummy) }
+        let levelZero = img.tileArray
+        // Built levels not handed to the main thread yet: one main-queue turn when the level a view or a fit canvas
+        // waits for is built, one at the end (not one per level, #147). The image is held weakly there, so its last
+        // release never happens on the main thread; levels it no longer takes are freed off it.
+        var unpublished: [(level: Int, texture: MTLTexture)] = []
+        var publishedUpTo = first - 1
+        func hand(stats: (wallMs: Double, gpuMs: Double)?) {
+            let built = unpublished
+            unpublished = []
+            DispatchQueue.main.async { [weak img] in
+                if let img { img.publish(built, stats: stats) } else { Retire.later(built.map(\.texture)) }
+            }
+        }
         var cb: MTLCommandBuffer?
         var encoder: MTLComputeCommandEncoder?
         var pending = 0
@@ -327,15 +407,20 @@ private final class PyramidJob: @unchecked Sendable {
             }
             cb = nil; pending = 0
         }
+        /// Stopped early: what is built still goes to the image, as each level did when it was built.
+        func stop() {
+            flush()
+            if !unpublished.isEmpty { hand(stats: nil) }
+        }
         for L in first...img.maxLevel {
-            if img.isCancelled { flush(); return }
+            if img.isCancelled { return stop() }
             let factor = L == img.firstLevel ? (1 << img.firstLevel) : 2
             let (sw, sh) = L == img.firstLevel ? (img.width, img.height) : img.levelSize(L - 1)
             let (dw, dh) = img.levelSize(L)
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: dw, height: dh, mipmapped: false)
             desc.usage = [.shaderRead, .shaderWrite]
             desc.storageMode = .private
-            guard let dst = device.makeTexture(descriptor: desc) else { flush(); return }
+            guard let dst = device.makeTexture(descriptor: desc) else { return stop() }
             let (weights, baseOff) = decimationWeights(factor: factor)
             let taps = weights.count
             // Band height so that the H-pass rows fit the tmp texture.
@@ -351,7 +436,7 @@ private final class PyramidJob: @unchecked Sendable {
                     cb?.label = "pyramid"
                     encoder = cb?.makeComputeCommandEncoder()
                 }
-                guard let e = encoder else { return }
+                guard let e = encoder else { return stop() }
                 var d = DP(taps: Int32(taps), baseOff: Int32(baseOff), factor: Int32(factor), srcW: Int32(sw), srcH: Int32(sh),
                            dstW: Int32(dw), dstH: Int32(dh), rowStart: Int32(hr0), dstRow0: Int32(r0), tmpRows: Int32(tmpRows),
                            fromLevel0: L == img.firstLevel ? 1 : 0, pad: 0)
@@ -379,12 +464,16 @@ private final class PyramidJob: @unchecked Sendable {
             }
             flush()
             previous = dst
-            let level = L
-            DispatchQueue.main.async { img.publish(level: level, texture: dst) }
+            unpublished.append((L, dst))
+            let wanted = img.levelRequested
+            if L < img.maxLevel, wanted >= img.firstLevel, L >= wanted, publishedUpTo < wanted {
+                publishedUpTo = L
+                hand(stats: nil)
+            }
         }
         let ms = Trace.ms(since: start)
         let gpuMs = gpuSeconds * 1000
-        DispatchQueue.main.async { img.pyramidStats = (ms, gpuMs) }
+        hand(stats: (ms, gpuMs))
         Trace.log("pyramid \(img.width)x\(img.height) levels \(first)...\(img.maxLevel): \(chunks) chunks, "
                   + "GPU \(String(format: "%.2f", gpuMs)) ms, wall \(String(format: "%.2f", ms)) ms")
     }

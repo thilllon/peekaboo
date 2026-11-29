@@ -1161,7 +1161,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// After the current image is shown: prepare the sharp tiers of the neighbours that are already decoded (the
-    /// farthest first, so the next image is the most recently used entry of the renderer's LRU).
+    /// farthest first, so the next image is the most recently used entry of the renderer's LRU). The renderer makes
+    /// the ones already prepared its most recent entries before it makes the missing ones (off the main thread), so a
+    /// step makes and evicts one GPU image, not three (#147).
     private func prepareNeighbours() {
         guard currentIsSharp else { return }
         guard !pipeline.isSkimming else {
@@ -1169,11 +1171,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         let files = pipeline.files
+        var images: [DecodedImage] = []
+        images.reserveCapacity(3)
         for offset in neighbourOffsets().reversed() {
             let j = pipeline.index + offset
             guard files.indices.contains(j), let best = pipeline.best(for: files[j]), best.tier != .preview else { continue }
-            renderer.prepare(best)
+            images.append(best)
         }
+        if !images.isEmpty { renderer.prepare(images) }
     }
 
     /// While skimming nothing is prepared (the cursor moves on before it would pay off), and no decode may land
