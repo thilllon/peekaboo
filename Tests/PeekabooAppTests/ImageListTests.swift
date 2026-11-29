@@ -1290,6 +1290,13 @@ final class ImageListTests: ViewerTestCase {
     /// image is sharp, in a turn of its own. A file operation on the photo on screen, its undo, and a step on from an
     /// un-picked photo in the picks-only view move one row. Measured with the window's layout and display pass and the
     /// Core Animation commit.
+    ///
+    /// Measured so that a busy machine slows both sides alike (#153): in rounds, each of which makes every move with
+    /// the list closed and with it open, back to back (the order swaps from move to move and from round to round),
+    /// each action from the same settled state (the image on screen sharp, the pipeline idle, the list's own turns
+    /// run). An action costs the best of its rounds, in the main thread's CPU time: a thread that a busy runner keeps
+    /// waiting is not charged for the wait (the wall time is printed beside it). And the turn of every action with the
+    /// list open is counted: it makes no row (a reload, a scroll that tiles rows), or one row for a one-row change.
     func testNavigationCostsTheSameWithTheListOpen() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)
@@ -1310,50 +1317,107 @@ final class ImageListTests: ViewerTestCase {
         // at their edge. `before` runs ahead of each measured action, unmeasured.
         var moves: [(name: String, start: Int, picksOnly: Bool, before: Action?, actions: [Action], rounds: Int)] = [
             ("next / previous", 0, false, nil, [.next, .previous], 10),
-            ("End / Home", 0, false, nil, [.last, .first], 5),
-            ("] / [ at the edge", 15, false, nil, Array(repeating: .jump(10), count: 4) + Array(repeating: .jump(-10), count: 4), 2),
-            ("40 × next from the first photo", 0, false, nil, Array(repeating: .next, count: 40), 1),
-            ("move to a folder and undo", 20, false, nil, [.move("./_out"), .undo], 5),
+            ("End / Home", 0, false, nil, [.last, .first], 10),
+            ("] / [ at the edge", 15, false, nil,
+             Array(repeating: .jump(10), count: 4) + Array(repeating: .jump(-10), count: 4), 10),
+            ("40 × next from the first photo", 0, false, nil, Array(repeating: .next, count: 40), 4),
+            ("move to a folder and undo", 20, false, nil, [.move("./_out"), .undo], 10),
         ]
-        if tags { moves.append(("next from an un-picked photo, picks only", 0, true, .flag("none"), [.next], 6)) }
-        func measure() -> [Double] {
-            moves.map { move in
-                if move.picksOnly { viewer.perform(.picksOnly) }
-                viewer.perform(.jump(move.start - viewer.pipeline.index))
-                spin(1)
-                var times: [Double] = []
-                for _ in 0..<move.rounds {
-                    for action in move.actions {
+        if tags { moves.append(("next from an un-picked photo, picks only", 0, true, .flag("none"), [.next], 10)) }
+        // Built and laid out before the first round, so that no round pays for that.
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        viewer.perform(.imageList)
+        /// Until the image on screen is sharp, the pipeline has nothing more to decode (its neighbours are cached), and
+        /// the main-queue turns queued meanwhile (the list's scroll or reload, its thumbnails) have run; then a few
+        /// frames' time, for the drawables of the frames before to come back, as after a pause between two key presses.
+        /// Only the wall times printed need that: waiting for a drawable costs no CPU time.
+        func settle() {
+            XCTAssertTrue(spin(10) {
+                viewer.displayedFile == viewer.pipeline.currentFile
+                    && viewer.shownTierForTests.map { $0 >= .screen } == true
+            }, "the image on screen is not sharp")
+            let idle = Locked(false)
+            viewer.pipeline.runWhenIdle(lane: .cpu) { idle.mutate { $0 = true } }
+            XCTAssertTrue(spin(10) { idle.value }, "the pipeline did not get idle")
+            drainMainQueue()
+            spin(0.03)
+        }
+        /// The row views the table holds, with the file each shows.
+        func rowViews() -> [ObjectIdentifier: String] {
+            var views: [ObjectIdentifier: String] = [:]
+            list.table.enumerateAvailableRowViews { rowView, _ in
+                views[ObjectIdentifier(rowView)] = (rowView.view(atColumn: 0) as? ImageListCell)?.file?.name ?? ""
+            }
+            return views
+        }
+        // cpu[move][open][action], wall[…]: the cost of an action in each round; rows[move][action]: the rows the list
+        // made in its turns, and reloads[move]: the reloads.
+        var cpu = moves.map { [[[Double]]](repeating: [[Double]](repeating: [], count: $0.actions.count), count: 2) }
+        var wall = cpu
+        var rows = moves.map { [Int](repeating: 0, count: $0.actions.count) }
+        var reloads = [Int](repeating: 0, count: moves.count)
+        // Every round makes each move in turn, so that the rounds of a move spread over the whole test. Round -1 is not
+        // measured: the images the moves go to are decoded then, so that the first measured round starts as every round
+        // after it does (a jump to an image not decoded yet presents nothing, and costs less).
+        for round in -1..<(moves.map { $0.rounds }.max() ?? 0) {
+            for (m, move) in moves.enumerated() where round < move.rounds {
+                // Closed then open, or open then closed: swapped from one round, and one move, to the next.
+                for open in round < 0 ? [false] : (round + m) % 2 == 0 ? [false, true] : [true, false] {
+                    if viewer.isImageListOpen != open { viewer.perform(.imageList) }
+                    if move.picksOnly { viewer.perform(.picksOnly) }
+                    viewer.perform(.jump(move.start - viewer.pipeline.index))
+                    settle()
+                    for (k, action) in move.actions.enumerated() {
                         if let before = move.before {
                             viewer.perform(before)
-                            spin(0.15)
+                            settle()
                         }
-                        let started = Trace.now()
+                        let views = open ? rowViews() : [:], reloadsBefore = list.reloadCount
+                        let started = Trace.now(), startedCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
                         viewer.perform(action)
                         window.displayIfNeeded()
                         CATransaction.flush()
-                        times.append(Trace.ms(since: started))
-                        spin(0.15)
+                        let cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startedCPU) / 1e6
+                        let wallMs = Trace.ms(since: started)
+                        if round >= 0 {
+                            cpu[m][open ? 1 : 0][k].append(cpuMs)
+                            wall[m][open ? 1 : 0][k].append(wallMs)
+                        }
+                        if open {
+                            rows[m][k] = max(rows[m][k], rowViews().filter { views[$0.key] != $0.value }.count)
+                            reloads[m] += list.reloadCount - reloadsBefore
+                        }
+                        settle()
                     }
+                    if move.picksOnly { viewer.perform(.picksOnly) }
                 }
-                if move.picksOnly { viewer.perform(.picksOnly) }
-                return times.sorted()[times.count / 2]
             }
         }
-        let closed = measure()
-        viewer.perform(.imageList)
-        let open = measure()
-        viewer.perform(.imageList)
-        let closedAgain = measure()
-        for (i, move) in moves.enumerated() {
-            print(String(format: "navigation main thread, %@ (median of %d): list closed %.3f ms, open %.3f ms, closed again %.3f ms",
-                         move.name, move.rounds * move.actions.count, closed[i], open[i], closedAgain[i]))
-            // Against the slower closed phase: the two differ by a few tenths of a millisecond on a busy Mac. A row moved
-            // in or out costs NSTableView 2–3 ms (`removeRows` / `insertRows`, the rows' layout and the commit), against
-            // 12–13 ms for the reload of every row in view that it replaces.
-            let reference = max(closed[i], closedAgain[i])
-            let allowance: Double = move.before != nil || move.actions.contains(.undo) ? 4 : 1
-            XCTAssertLessThan(open[i], max(2 * reference, reference + allowance), "\(move.name) costs more with the list open")
+        if viewer.isImageListOpen { viewer.perform(.imageList) }
+        /// The cost of a move with the list closed (0) or open (1): the median over its actions of each one's best
+        /// round.
+        func cost(_ samples: [[[[Double]]]], _ m: Int, _ open: Int) -> Double {
+            let best = samples[m][open].map { $0.min() ?? .infinity }.sorted()
+            return best[best.count / 2]
+        }
+        for (m, move) in moves.enumerated() {
+            let closed = cost(cpu, m, 0), open = cost(cpu, m, 1)
+            print(String(format: "navigation main thread, %@ (best of %d rounds, median of %d actions): list closed "
+                         + "%.3f ms, open %.3f ms CPU (wall %.3f, %.3f ms); with the list open at most %d rows made "
+                         + "in a turn, %d reloads", move.name, move.rounds, move.actions.count, closed, open,
+                         cost(wall, m, 0), cost(wall, m, 1), rows[m].max() ?? 0, reloads[m]))
+            // A row moved in or out (`removeRows` / `insertRows`, the rows' layout and the commit) costs about what the
+            // navigation itself costs, on a slow machine as on a fast one: 1–2 ms of CPU time on an M4 Pro, 4 ms on its
+            // efficiency cores. So a one-row change may cost 4× as much with the list open, or 4 ms more. The reload of
+            // every row in view that it replaces costs 4–5× as much: the counts below catch that one.
+            let oneRow = move.before != nil || move.actions.contains(.undo)
+            let bound = oneRow ? max(4 * closed, closed + 4) : max(2 * closed, closed + 1)
+            XCTAssertLessThan(open, bound, "\(move.name) costs more with the list open")
+            XCTAssertEqual(reloads[m], 0, "\(move.name): the list reloaded its rows in the turn of a navigation")
+            XCTAssertLessThanOrEqual(rows[m].max() ?? 0, oneRow ? 1 : 0,
+                                     "\(move.name): rows made in the navigation's turn")
         }
     }
 
