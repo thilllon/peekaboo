@@ -596,6 +596,52 @@ final class HUDInfoTests: ViewerTestCase {
         }
     }
 
+    /// A label given to the photo on screen changes no count every line shows: its line drawn ahead when it was a
+    /// neighbour is forgotten once the label is read, so a step back to it shows the label.
+    func testAStepBackShowsALabelGivenOnScreen() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(10, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[2]])
+        waitForTheTags(viewer)
+        waitForTheNeighboursLines(viewer)
+        step(viewer, .next) { _ in }   // onto img03, whose line was drawn ahead
+        waitForTheNeighboursLines(viewer)
+        viewer.perform(.label("red"))
+        guard spin(5, until: { self.content(viewer).line.contains("Red") }) else { throw XCTSkip("no Finder tags here") }
+        waitForTheTags(viewer)
+        step(viewer, .next) { _ in }
+        waitForTheNeighboursLines(viewer)
+        step(viewer, .previous) { what in
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, "img03.jpg", what)
+            XCTAssertTrue(content(viewer).line.contains("Red"), "\(what): \(content(viewer).line)")
+            XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, what)
+        }
+    }
+
+    /// The tags read are forgotten past a limit, but the photo on screen's and its neighbours': a neighbour's read ahead
+    /// past it leaves the stars of the photo on screen in its line.
+    func testForgettingTagsKeepsThePhotoOnScreensStars() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(10, width: 1600, height: 1067)
+        let ops = FileOperations()
+        for url in urls { try ops.setTags(FileOperations.rating(3, star: "★", in: FileOperations.tags(of: url)), of: url) }
+        guard urls.allSatisfy({ !FileOperations.tags(of: $0).names.isEmpty }) else {
+            throw XCTSkip("the volume keeps no Finder tags")
+        }
+        viewer.tagCacheLimit = 2
+        openAndWait(viewer, [urls[0]])
+        waitForTheTags(viewer)
+        for _ in 0..<5 {
+            step(viewer, .next) { _ in }
+            waitForTheTags(viewer)
+            waitForTheNeighboursLines(viewer)
+        }
+        // Its line built again: the stars are still known.
+        viewer.perform(.zoomIn)
+        settle(viewer)
+        XCTAssertTrue(content(viewer).line.contains("★★★"), content(viewer).line)
+    }
+
     // MARK: Gestures and animations
 
     /// One mouse-wheel notch zooms at once; its zoom % is drawn off the main thread and reaches the screen about a

@@ -1826,7 +1826,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 // Read before it, this read must not undo what the folder's read finds: the file is read again (a tag
                 // read ahead for a neighbour can still be in flight when a copy reads the folder's tags).
                 guard picksGeneration == self.picksReadGeneration else { return self.loadTags(for: file, force: true) }
-                if self.tags.count > 4096 { self.tags.removeAll(); self.tagSummaries.removeAll() }
+                if self.tags.count > self.tagCacheLimit { self.trimTagCache() }
                 let changed = self.tags[url] != result
                 let summary = result.summary
                 let summaryChanged = (self.tagSummaries[url] ?? "") != summary
@@ -1835,11 +1835,35 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 // The read also says whether the file is a pick or a reject and how it is rated (e.g. one an undo
                 // brought back).
                 let marksChanged = self.configStore.config.ratingStorage == .finderTags && self.setMarks(file, marks)
-                if changed || marksChanged, self.pipeline.currentFile?.url == url { self.updateHUD() }
+                if changed || marksChanged, self.pipeline.currentFile?.url == url {
+                    // Its line drawn ahead when it was a neighbour (a label or the stars changed on screen, which no
+                    // count every line shows may follow) is not the one a step back to it must show.
+                    if summaryChanged { self.neighbourInfo[url] = nil }
+                    self.updateHUD()
+                }
                 // A neighbour's tags, read ahead: its line drawn without them is drawn again with them.
                 else if summaryChanged { self.neighbourInfoChanged(file) }
             }
         }
+    }
+
+    /// How many files' tags are kept (internal for tests): past it, `trimTagCache`.
+    var tagCacheLimit = 4096
+
+    /// Forget the tags read, but the photo on screen's and its neighbours' (±2): their lines show them, and a neighbour's
+    /// read ahead, now the most frequent, would otherwise drop the stars of the photo on screen until it is read again at
+    /// the next visit. The tables let go are freed off the main thread.
+    private func trimTagCache() {
+        let files = pipeline.files
+        var kept: [URL: FileTags] = [:], keptSummaries: [URL: String] = [:]
+        for j in max(pipeline.index - 2, 0)..<min(pipeline.index + 3, files.count) {
+            let url = files[j].url
+            if let t = tags[url] { kept[url] = t }
+            if let s = tagSummaries[url] { keptSummaries[url] = s }
+        }
+        Retired.release(tags, tagSummaries)
+        tags = kept
+        tagSummaries = keptSummaries
     }
 
     // MARK: Picks and the filter
