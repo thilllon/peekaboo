@@ -754,9 +754,9 @@ public final class FileOperations {
         target.contains("/") || target.hasPrefix("~") || target.hasPrefix(".")
     }
 
-    /// A `file.move:` / `file.copy:` / `file.copy_picks:` target a binding may name: a path, `ask`, `last`, a slot of
-    /// `slots`, or one of the slots 1…9, which the default keys (opt+N, opt+shift+N) name whether set or not (unset,
-    /// using one says so). Any other name is a typo of a slot.
+    /// A `file.move:` / `file.copy:` / `file.copy_picks:` / `file.copy_filtered:` target a binding may name: a path,
+    /// `ask`, `last`, a slot of `slots`, or one of the slots 1…9, which the default keys (opt+N, opt+shift+N) name whether
+    /// set or not (unset, using one says so). Any other name is a typo of a slot.
     public static func isKnownTarget(_ target: String, slots: [String: String]) -> Bool {
         isPathLike(target) || target == "ask" || target == "last" || slots[target] != nil || numberedSlots.contains(target)
     }
@@ -809,6 +809,10 @@ public final class FileOperations {
 
     /// Finder keeps tags in this extended attribute: a binary plist of `"name\n<colour>"` strings.
     static let tagAttribute = "com.apple.metadata:_kMDItemUserTags"
+    /// The Finder info, whose flags hold the label number (`NSURLLabelNumberKey`) in bits 1–3 of byte 9.
+    static let finderInfoAttribute = "com.apple.FinderInfo"
+    private static let tagAttributeName = Array(tagAttribute.utf8)
+    private static let finderInfoAttributeName = Array(finderInfoAttribute.utf8)
 
     /// Tags with their colours (read from the attribute: `URLResourceValues.tagNames` drops colours)
     /// plus the legacy Finder label number.
@@ -845,15 +849,60 @@ public final class FileOperations {
         return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String]
     }
 
+    /// Finder's label number of the item at `path` (1–7; 0: none), from its Finder info: what `NSURLLabelNumberKey`
+    /// reads and writes, and all a label set that way carries (another app's, or one from an older system).
+    static func finderLabel(atPath path: String) -> Int {
+        var info: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+        let size = withUnsafeMutableBytes(of: &info) {
+            getxattr(path, finderInfoAttribute, $0.baseAddress, $0.count, 0, 0)
+        }
+        guard size == MemoryLayout.size(ofValue: info) else { return 0 }
+        return withUnsafeBytes(of: &info) { Int($0[9] >> 1) & 7 }
+    }
+
+    /// What the folder-wide read takes from the attributes of the item at `path`: the tag attribute's entries (nil:
+    /// none) and Finder's label number (0: none). One `listxattr` says which of the two it has, and most files have
+    /// neither. On a file with other attributes (`com.apple.provenance`, which macOS gives most files now) a `getxattr`
+    /// of one it lacks costs five times a `listxattr` (5,000 such files: 23 → 4 ms on APFS, macOS 26); on a file
+    /// without any, the same.
+    static func tagAttributes(atPath path: String) -> (entries: [String]?, label: Int) {
+        // nil: more names than the buffer holds, and both are read.
+        let has: (tags: Bool, info: Bool)? = withUnsafeTemporaryAllocation(byteCount: 1024, alignment: 8) { buffer in
+            let size = listxattr(path, buffer.baseAddress?.assumingMemoryBound(to: CChar.self), buffer.count, 0)
+            guard size >= 0 else { return errno == ERANGE ? nil : (false, false) }  // gone, or a volume without them
+            var has = (tags: false, info: false)
+            var start = 0
+            for end in 0..<size where buffer[end] == 0 {
+                let name = UnsafeRawBufferPointer(rebasing: buffer[start..<end])
+                if same(name, tagAttributeName) {
+                    has.tags = true
+                } else if same(name, finderInfoAttributeName) {
+                    has.info = true
+                }
+                start = end + 1
+            }
+            return has
+        }
+        let (tags, info) = has ?? (true, true)
+        return (tags ? tagEntries(atPath: path) : nil, info ? finderLabel(atPath: path) : 0)
+    }
+
+    /// The attribute name `listxattr` listed is `wanted`.
+    private static func same(_ name: UnsafeRawBufferPointer, _ wanted: [UInt8]) -> Bool {
+        name.count == wanted.count
+            && wanted.withUnsafeBytes { memcmp(name.baseAddress!, $0.baseAddress!, name.count) == 0 }
+    }
+
     /// Whether the item at `url` carries the tag "Pick" (`meta.flag:pick`).
     public static func isPicked(_ url: URL) -> Bool {
         tagEntries(atPath: url.path).map { marks(ofTags: $0, star: "★").pick } ?? false
     }
 
-    /// What the cull counter reads in tag names (`"name"`, or an attribute entry `"name\n<colour>"`): the tags "Pick"
-    /// and "Reject", and a rating of 1–5 stars spelled with `star` (or ★, the default star). The attribute's entries
-    /// decode to bridged strings, on which the first UTF-16 unit, equality and prefix tests are cheap and splitting at
-    /// the newline is not.
+    /// What the cull counter and the filter read in tag names (`"name"`, or an attribute entry `"name\n<colour>"`): the
+    /// tags "Pick" and "Reject", a rating of 1–5 stars spelled with `star` (or ★, the default star), and the colours of
+    /// the entries (a name alone has none: `marks(of:star:)` reads the colours of `tags(of:)`). The attribute's entries
+    /// decode to bridged strings, on which the first and last UTF-16 units, equality and prefix tests are cheap and
+    /// splitting at the newline is not.
     public static func marks(ofTags tags: [String], star: Character) -> CullMarks {
         var marks = CullMarks()
         for entry in tags {
@@ -865,8 +914,30 @@ public final class FileOperations {
             default:
                 if marks.rating == 0 { marks.rating = rating(ofTag: entry, star: star) }
             }
+            marks.labels.formUnion(color(ofEntry: entry))
         }
         return marks
+    }
+
+    /// `marks(ofTags:star:)` of tags as `tags(of:)` reads them and the actions write them: the names, with the colours
+    /// apart, and the label number's colour, as the folder-wide read counts it (`marks(of:star:)`).
+    public static func marks(of tags: Tags, star: Character) -> CullMarks {
+        var marks = Self.marks(ofTags: tags.names, star: star)
+        for name in tags.names {
+            if let color = tags.colors[name] { marks.labels.formUnion(ColorLabels(number: color)) }
+        }
+        marks.labels.formUnion(ColorLabels(number: tags.label))
+        return marks
+    }
+
+    /// The colour of an attribute entry `"name\n<colour>"` (Finder's label numbers 1–7): none for a bare name, a tag
+    /// without one (`"Pick\n0"`) or an entry without a name (which `tags(of:)` skips). The last two UTF-16 units.
+    static func color(ofEntry entry: String) -> ColorLabels {
+        let units = entry.utf16
+        guard let last = units.last, last >= 0x31, last <= 0x37,
+              let newline = units.index(units.endIndex, offsetBy: -2, limitedBy: units.startIndex),
+              newline > units.startIndex, units[newline] == 0x0A else { return [] }
+        return ColorLabels(number: Int(last) - 0x30)
     }
 
     private static let pickEntryPrefix = pickTag + "\n"
@@ -886,9 +957,10 @@ public final class FileOperations {
         return count
     }
 
-    /// The marks of each of `files` (`marks(ofTags:star:)`): one attribute read per file, four files at a time (more
-    /// lanes only contend in the file system). Thread-safe; slow on a large folder (≈ 10 µs per file), so never call it
-    /// on the main thread.
+    /// The marks of each of `files` (`marks(ofTags:star:)`, with the colour of Finder's label number, which a label set
+    /// through `NSURLLabelNumberKey` alone carries): a list of each file's attributes, and a read of those it has
+    /// (`tagAttributes(atPath:)`), four files at a time (more lanes only contend in the file system). Thread-safe; slow
+    /// on a large folder (≈ 1–4 µs per file), so never call it on the main thread.
     public static func marks(of files: [ImageFile], star: Character) -> [CullMarks] {
         guard !files.isEmpty else { return [] }
         let marks = UnsafeMutableBufferPointer<CullMarks>.allocate(capacity: files.count)
@@ -897,21 +969,23 @@ public final class FileOperations {
         let lanes = min(4, files.count)
         DispatchQueue.concurrentPerform(iterations: lanes) { lane in
             for i in files.count * lane / lanes ..< files.count * (lane + 1) / lanes {
-                if let tags = tagEntries(atPath: files[i].url.path) { marks[i] = self.marks(ofTags: tags, star: star) }
+                let (tags, label) = tagAttributes(atPath: files[i].url.path)
+                if let tags { marks[i] = self.marks(ofTags: tags, star: star) }
+                if label != 0 { marks[i].labels.formUnion(ColorLabels(number: label)) }
             }
         }
         return Array(marks)
     }
 
-    /// The picks of `listing`, with its rejects and ratings (`star`: `[rating] star`) for the cull counter. A file of the
-    /// folder's previous read (`previous`, as listed then; `known`: what is known of those files now) keeps what is known
-    /// of it while its size, modification time and inode are the same (writing a tag changes none of them). The others
-    /// are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can drop the tags) and the
-    /// `unknown` ones (a file moved out of the folder may come back), so a new listing of the folder reads only what
-    /// changed. Thread-safe; call it off the main thread.
+    /// The picks of `listing`, with its rejects, ratings and colours (`star`: `[rating] star`) for the cull counter and
+    /// the filter. A file of the folder's previous read (`previous`, as listed then; `known`: what is known of those files
+    /// now) keeps what is known of it while its size, modification time and inode are the same (writing a tag changes
+    /// none of them). The others are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can
+    /// drop the tags) and the `unknown` ones (a file moved out of the folder may come back), so a new listing of the
+    /// folder reads only what changed. Thread-safe; call it off the main thread.
     public static func readPicks(of listing: [ImageFile], previous: [ImageFile] = [], known: PickSet = PickSet(),
                                  unknown: Set<URL> = [], star: String = "★") -> PicksRead {
-        var found: [(url: URL, marks: CullMarks)] = []
+        var found: [(file: ImageFile, marks: CullMarks)] = []
         var unread: [ImageFile] = []
         if previous.isEmpty {
             unread = listing
@@ -921,15 +995,15 @@ public final class FileOperations {
             for file in listing {
                 if let old = before[file.url], old.byteSize == file.byteSize, old.modified == file.modified,
                    old.fileID == file.fileID, !unknown.contains(file.url) {
-                    let marks = known.marks(of: file.url)
-                    if !marks.isEmpty { found.append((file.url, marks)) }
+                    let marks = known.marks(of: file)
+                    if !marks.isEmpty { found.append((file, marks)) }
                 } else {
                     unread.append(file)
                 }
             }
         }
         for (file, marks) in zip(unread, Self.marks(of: unread, star: star.first ?? "★")) where !marks.isEmpty {
-            found.append((file.url, marks))
+            found.append((file, marks))
         }
         return PicksRead(marks: PickSet(read: found), listing: listing, read: unread.count)
     }

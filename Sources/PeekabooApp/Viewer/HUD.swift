@@ -6,7 +6,7 @@ import QuartzCore
 /// What the info overlay shows for the current image.
 struct HUDContent: Equatable {
     /// `name · index/count · ★3+ N · ✗ N · Picks N/T · dims · zoom % · rating/label` (`name · Picks index/count · …` in
-    /// the picks-only view)
+    /// the picks-only view, `name · Yellow index/count · …` with another filter on)
     var line = ""
     /// Full-mode rows (label, value).
     var details: [Row] = []

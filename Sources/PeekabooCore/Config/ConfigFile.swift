@@ -88,8 +88,9 @@ public enum ConfigFile {
     /// The generation a file written now records: the newest of the settings' and default bindings'. A literal, so that
     /// reading a file of this generation (at launch) never builds the tables; `ConfigFileTests` checks it. Raise it
     /// with the generation of a new setting or default binding. 2: the image list's `t` (`view.image_list`, #93). 3:
-    /// `view.resume` (#100). 4: the cull counter's `[cull]` (#99) and auto-advance's `a` (`meta.auto_advance`, #101).
-    public static let generation = 4
+    /// `view.resume` (#100). 4: the cull counter's `[cull]` (#99) and auto-advance's `a` (`meta.auto_advance`, #101). 5:
+    /// the filter's `shift+v` (`view.filter:same`, #98).
+    public static let generation = 5
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

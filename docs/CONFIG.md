@@ -58,6 +58,7 @@ value it lists is the one in effect.
 | 2 | `"view.image_list" = "t"`, the [image list](#navigation-and-view)'s key |
 | 3 | `[view] resume = true` ([resume](#resume)) |
 | 4 | `[cull]` `target` and `min_rating`, the [cull counter](#picks)'s; `"meta.auto_advance" = "a"`, the key that turns [auto-advance](#picks) on and off |
+| 5 | `"view.filter:same" = "shift+v"`, the [filter](#filters)'s key: the photos with the label of the photo on screen |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -161,14 +162,14 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |
 | `[cache]` `memory_mb` | `"auto"` | decoded-image memory budget in MB (64–1048576), or `"auto"` to derive it from installed memory |
-| `[rating]` `storage` | `"finder-tags"` | `"finder-tags"` or `"none"` (turns ratings, labels and flags off, and with them [picks](#picks) and the cull counter) |
+| `[rating]` `storage` | `"finder-tags"` | `"finder-tags"` or `"none"` (turns ratings, labels and flags off, and with them [picks](#picks), the cull counter and the [filter](#filters)) |
 | `[rating]` `star` | `"★"` | the character a rating is spelled with: 3 stars is the Finder tag `★★★` |
 | `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does), in the [direction of travel](#picks); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag. `a` (`meta.auto_advance`) turns it on and off for the session, on the same keys, without writing this file |
 | `[cull]` `target` | `0` | the number of picks to cull down to, 0–100000: the HUD counts the picks against it (`Picks 37/40`) and the action that reaches it says so (see [picks](#picks)); `0`: no target |
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`3` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`5` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[debug]` `trace` | `false` | timestamped trace lines on stderr (decode paths and times, scheduling, frames). `PEEKABOO_TRACE=1` turns it on regardless, from the first line of the launch |
@@ -330,15 +331,16 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.rotate_cw`, `view.rotate_ccw`, `view.flip_h`, `view.flip_v` | rotate / flip the view (the file is not changed) |
 | `view.play_pause` | play or pause an animation (GIF, APNG, WebP, HEIC / AVIF sequence); after its last loop, play again |
 | `view.frame_next`, `view.frame_prev` | pause the animation and step one frame (wraps around; hold to keep stepping) |
-| `view.picks_only` | browse only the photos flagged Pick, or every photo again (see [picks](#picks)) |
+| `view.picks_only` | browse only the photos flagged Pick, or every photo again (see [picks](#picks)); the [filter](#filters)'s criterion `Picks` |
+| `view.filter:<criterion>` | turn a criterion of the [filter](#filters) on or off: `unflagged`, `rejects`, `no_rejects`, `rating:1`…`rating:5` (that many stars or more), `unrated`, `label:<colour>`; `same` filters by the label of the photo on screen (its flag when it has none), and again shows every photo; `none` clears the filter |
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
 | `view.help` | the key cheat sheet |
 
 The **image list** (`view.image_list`, `t`, View › Show Image List) shows every image being browsed at the right edge
 of the window, with its thumbnail and name (and its folder's, when several folders are open together); picks carry a
-⚑, and in the picks-only view it lists the picks. The image on screen is the selected row and stays in view (after a
-jump past the rows in view, such as Home or End, the list follows once the image is sharp); a click on a row shows
-that image. The list scrolls only when the image on screen changes: files another app adds, removes or renames leave
+⚑, and with a [filter](#filters) on (the picks-only view, say) it lists the photos the filter keeps. The image on
+screen is the selected row and stays in view (after a jump past the rows in view, such as Home or End, the list
+follows once the image is sharp); a click on a row shows that image. The list scrolls only when the image on screen changes: files another app adds, removes or renames leave
 the rows you scrolled to where they are. Opening it narrows the image area and the image refits (nothing is
 decoded again). It is built the first time you open it, and whether it is open is remembered across launches, in
 Peekaboo's defaults (`PeekabooImageListOpen`), not in this file. Thumbnails are made in the background, for the rows
@@ -354,6 +356,7 @@ viewer has nothing else to decode.
 | `file.delete` | delete permanently, after a confirmation; cannot be undone |
 | `file.move:<target>`, `file.copy:<target>` | move / copy to a slot, a path, `ask` (picker) or `last` (previous destination); undoable |
 | `file.copy_picks:<target>` | copy every photo of the folder flagged Pick to a slot, a path, `ask` or `last` (see [picks](#picks)) |
+| `file.copy_filtered:<target>` | copy every photo the [filter](#filters) keeps, in the same way |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -423,6 +426,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | the same, then `nav.next` | `shift+` the key: `shift+3` rates 3 and advances, `shift+p` picks and advances (in the [direction of travel](#picks)) |
 | `meta.auto_advance` | `a` |
 | `view.picks_only` / `file.copy_picks:ask` | `v` / `shift+c` |
+| `view.filter:same` | `shift+v` |
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
 | `app.close` | `cmd+w` `q` |
@@ -528,7 +532,9 @@ They are stored as Finder tags, so they show in Finder, survive copies and are s
 - **Rating**: one tag spelled with N `[rating] star` characters (`★★★` for 3). Setting a rating
   replaces the previous one; 0 removes it.
 - **Label**: Finder's colour label. The tag uses the colour's name in your system language, so it is
-  the same tag Finder's own colour menu sets.
+  the same tag Finder's own colour menu sets. A colour means what you make it mean (yellow for "decide later",
+  say); the [filter](#filters) counts a file's colours as Finder shows them: those of a tag you gave a colour too, and
+  a label another app or an older Mac set without a tag.
 - **Flag**: the tags `Pick` or `Reject`, never both.
 
 Other tags on the file are kept. Every change can be undone. Lightroom, Bridge and Photo Mechanic read
@@ -550,7 +556,7 @@ them, in the order they browse, and a name two folders share is copied under a n
   brings the picks to the target says so: `Pick · Target reached: 40 picks` for the 40th pick, and the same when you
   un-pick, reject or move picks down to 40. The counts show once the folder's tags are read (the same read as the
   picks: no other file access), and follow every mark, undo and move at once.
-- **Picks-only view** (`view.picks_only`, `v`, View › Show Picks Only). Only the picks, in the folder's
+- **Picks-only view** (`view.picks_only`, `v`, View › Filter › Picks). Only the picks, in the folder's
   order: next, previous, first, last, jumps and prefetching work within them, and the HUD counts within them
   (`Picks 12/37`, then the target on its own: `Target 40`). The photo on screen never changes when you switch the
   view on or off. A photo on screen that is not a pick (you un-picked it, or the view began on it) stays until you
@@ -587,6 +593,38 @@ stores local times, so after a change of time zone or daylight saving time its d
 again there makes numbered copies.
 
 `[rating] storage = "none"` turns picks and the cull counter off with the ratings, labels and flags: no tags are read.
+
+### Filters
+
+A pass of a cull walks only the photos still in play. The filter keeps the photos that meet each of its criteria
+(an AND), from the same tag read as the picks:
+
+- **Flag**: the picks (`v`, the picks-only view), the unflagged photos, the rejects, or every photo but the rejects
+  (Hide Rejects); one at a time.
+- **Rating**: that many stars or more (`★3+`), or unrated; one at a time.
+- **Label**: one colour or more (a photo with any of them): Red, Orange, Yellow, Green, Blue, Purple, Gray.
+
+View › Filter lists every criterion, the ones that are on checked, and Clear Filter; each item turns its criterion on
+or off (`view.filter:<criterion>`, see [actions](#navigation-and-view)). **`shift+v`** (`view.filter:same`) shows the
+photos with the label of the photo on screen, or with its flag when it has no label (on a pick: the picks-only view),
+and pressed again, every photo. Nothing about a colour or a flag is special: the filter is the same for all of them.
+
+It works as the picks-only view does, which is the filter `Picks`: next, previous, first, last, jumps and prefetching
+go through the photos it keeps, in the folder's order (across every folder open together), and the HUD names it and
+counts within it: `IMG_0042.jpg · Yellow 12/120 · …` (the picks-only view: `Picks 12/37`), and a toast when it starts,
+`Filter: Yellow · 120`. The image list lists only those photos. The photo on screen never changes when the filter
+starts, changes or ends: one it does not keep (its marks changed there, or the filter began on it) stays, shown as
+`Filtered out · … · Yellow 119`, until you move on, and then leaves the filtered set; undo brings it back. A filter that
+keeps no photo does not start (`No photos match Blue`), and when the last photo it kept goes, the next move goes on
+among every photo.
+
+File › Copy Filtered Photos to… (`file.copy_filtered:<target>`) copies the photos the filter keeps, as copying the
+picks does: in their order, never replacing a file, reading the tags again first.
+
+The filter is evaluated from the marks Peekaboo reads once per listing, off the main thread (no other file access):
+starting or ending it on 5,000 photos costs the main thread about what the picks-only view does, and a navigation adds
+one lookup for the photo it leaves, which, when it no longer matches, leaves the filtered set in place, without a new
+set. It is not remembered: the folder opens again on the photo it was left on, among every photo.
 
 ### exec commands
 

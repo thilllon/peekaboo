@@ -28,9 +28,27 @@ final class ActionTests: XCTestCase {
         XCTAssertEqual(Action(id: "meta.flag:pick"), .flag("pick"))
         XCTAssertEqual(Action(id: "exec:open -R {path}"), .exec("open -R {path}"))
         for action in [Action.jump(10), .jump(-3), .zoomSet(2), .zoomSet(0.5), .move("1"), .copyPicks("last"), .rate(0),
-                       .exec("x {path}")] {
+                       .exec("x {path}"), .copyFiltered("ask"), .filter("label:red")] {
             XCTAssertEqual(Action(id: action.id), action, action.id)
         }
+    }
+
+    /// The filter's ids (#98): each criterion of View › Filter, the photo on screen's label, clearing it, and copying what
+    /// it keeps. The picks are `view.picks_only`'s.
+    func testFilterIDs() {
+        XCTAssertEqual(Action.filters, ["unflagged", "rejects", "no_rejects", "rating:1", "rating:2", "rating:3", "rating:4",
+                                        "rating:5", "unrated", "label:red", "label:orange", "label:yellow", "label:green",
+                                        "label:blue", "label:purple", "label:gray", "same", "none"])
+        for criterion in Action.filters {
+            let action = Action.filter(criterion)
+            XCTAssertEqual(Action(id: "view.filter:\(criterion)"), action, criterion)
+            XCTAssertEqual(action.id, "view.filter:\(criterion)")
+            XCTAssertEqual(action.namespace, "view")
+            XCTAssertFalse(action.marks)
+        }
+        XCTAssertEqual(Action(id: "file.copy_filtered:ask"), .copyFiltered("ask"))
+        XCTAssertEqual(Action(id: "file.copy_filtered:~/Selects"), .copyFiltered("~/Selects"))
+        XCTAssertEqual(Action.copyFiltered("last").namespace, "file")
     }
 
     /// Auto-advance's toggle is a meta action, and marking then going on goes on in the direction of travel (#102):
@@ -53,7 +71,9 @@ final class ActionTests: XCTestCase {
 
     func testRejectsInvalidIDs() {
         for bad in ["bogus", "nav.jump:0", "nav.jump:x", "zoom.set:-1", "zoom.set:0", "file.move:", "file.copy_picks:",
-                    "view.picks_only:all", "view.image_list:open", "meta.rate:6",
+                    "view.picks_only:all", "view.image_list:open", "meta.rate:6", "view.filter", "view.filter:",
+                    "view.filter:picks", "view.filter:rating:0", "view.filter:rating:6", "view.filter:label:none",
+                    "view.filter:label:pink", "view.filter:maybe", "view.filter:hold", "file.copy_filtered:",
                     "meta.label:pink", "meta.flag:maybe", "pan.edge:middle", "exec:", "exec:   "] {
             XCTAssertNil(Action(id: bad), bad)
         }

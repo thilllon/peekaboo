@@ -201,10 +201,12 @@ public struct Keymap: Sendable, Equatable {
                          bindings: culling.map { n($0.action, $0.key) } + [n(.autoAdvance, "a").since(4)]),
             DefaultGroup(title: "The same, then go to the next image",
                          bindings: culling.map { DefaultBinding(.normal, [$0.action, .next], ["shift+" + $0.key]) }),
-            // Then the picks alone: browse only them, copy them all to a folder.
-            DefaultGroup(title: "Picks", bindings: [
+            // Then the picks alone: browse only them, copy them all to a folder. shift+v filters by the photo on screen's
+            // colours (else its flag): generation 5 (#98), so a full file of 1 to 4 gets it once.
+            DefaultGroup(title: "Picks and filters", bindings: [
                 n(.picksOnly, "v"),
                 n(.copyPicks("ask"), "shift+c"),
+                n(.filter("same"), "shift+v").since(5),
             ]),
             DefaultGroup(title: "App", bindings: [
                 n(.config, "cmd+,"),

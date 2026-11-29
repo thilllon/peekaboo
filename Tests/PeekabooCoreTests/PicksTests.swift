@@ -89,7 +89,7 @@ final class PicksTests: XCTestCase {
         let entries: [(String, [String], CullMarks)] = [
             ("a.jpg", [], CullMarks()),
             ("b.jpg", ["Reject\n0"], CullMarks(reject: true)),
-            ("c.jpg", ["★★★\n0", "Green\n2"], CullMarks(rating: 3)),
+            ("c.jpg", ["★★★\n0", "Green\n2"], CullMarks(rating: 3, labels: ColorLabels(number: 2))),
             ("d.jpg", ["Pick\n0", "★★★★★\n0"], CullMarks(pick: true, rating: 5)),
             ("e.jpg", ["**"], CullMarks(rating: 2)),              // the configured star, bare
             ("f.jpg", ["★★★★★★\n0"], CullMarks()),                // six stars: no rating
@@ -257,14 +257,18 @@ final class PicksTests: XCTestCase {
         XCTAssertTrue(picks.contains(files[4]))
         XCTAssertFalse(picks.contains(files[2]))
 
-        // Through a lookup of each pick's position (the pipeline's), the same view; one the lookup misses (a pick the
-        // listing no longer has, a lookup of another list) falls back to filtering.
-        let index = { (url: URL) in files.firstIndex { $0.url == url } }
-        XCTAssertEqual(picks.view(of: files, keeping: files[2], index: index), picks.filter(files, keeping: files[2]))
-        XCTAssertEqual(picks.view(of: files, keeping: files[4], index: index).map(\.name), ["1.jpg", "4.jpg"])
-        XCTAssertEqual(picks.view(of: files, keeping: nil, index: { _ in 0 }).map(\.name), ["1.jpg", "4.jpg"])
+        // Through a lookup of each pick's position (the pipeline's), the same view, with the photo on screen's place in
+        // it; one the lookup misses (a pick the listing no longer has, a lookup of another list) falls back to the walk.
+        let index = { (url: URL, name: String) in files.firstIndex { $0.url == url && $0.name == name } }
+        XCTAssertEqual(picks.subset(of: files, keeping: files[2], index: index).files, picks.filter(files, keeping: files[2]))
+        XCTAssertEqual(picks.subset(of: files, keeping: files[2], index: index).kept, 1)
+        XCTAssertEqual(picks.subset(of: files, keeping: files[2]).kept, 1)
+        XCTAssertEqual(picks.subset(of: files, keeping: files[4], index: index),
+                       PickSet.Subset(files: [files[1], files[4]], kept: 1))
+        XCTAssertEqual(picks.subset(of: files, keeping: nil, index: { _, _ in 0 }).files.map(\.name), ["1.jpg", "4.jpg"])
         picks.set(URL(fileURLWithPath: "/shoot/gone.jpg"), marks: pick)
-        XCTAssertEqual(picks.view(of: files, keeping: files[0], index: index).map(\.name), ["0.jpg", "1.jpg", "4.jpg"])
+        XCTAssertEqual(picks.subset(of: files, keeping: files[0], index: index),
+                       PickSet.Subset(files: [files[0], files[1], files[4]], kept: 0))
     }
 
     /// The pipeline restamps a file of the view that changed on disk: leaving the view puts the newer stamp back.

@@ -386,6 +386,34 @@ final class ResumeFolderTests: ViewerTestCase {
         XCTAssertEqual(next.pipeline.files.count, 20)
     }
 
+    /// Any filter (#98) the same: the folder opens again on the photo it was left on, among every photo; a photo the
+    /// filter left out (moved on from after its label changed) is not where the cull stopped.
+    func testAFilterIsLeftOnItsPhoto() throws {
+        let viewer = try resumingViewer()
+        let urls = writeSequence(20, width: 400, height: 300)
+        let ops = FileOperations()
+        for url in [urls[4], urls[9], urls[13]] {
+            try ops.setTags(FileOperations.label("yellow", in: FileOperations.tags(of: url)), of: url)
+        }
+        guard !FileOperations.tags(of: urls[4]).names.isEmpty else { throw XCTSkip("volume does not store Finder tags") }
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        XCTAssertTrue(spin(10) {
+            let listing: [ImageFile]? = self.property(viewer, "picksListing")
+            return listing?.isEmpty == false
+        }, "the tags were not read")
+        viewer.perform(.filter("label:yellow"))
+        viewer.perform(.next)
+        viewer.perform(.label("none"))
+        viewer.perform(.next)
+        XCTAssertTrue(spin(5) { viewer.displayedFile?.name == "img09.jpg" })
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), ["img09.jpg", "img13.jpg"])
+        let next = try relaunch(viewer)
+        openAndWait(next, [folder], file: "img09.jpg")
+        XCTAssertFalse(next.isPicksOnly)
+        XCTAssertEqual(next.pipeline.files.count, 20)
+        XCTAssertEqual(next.menuState(for: .filter("label:yellow")), .off)
+    }
+
     // MARK: Not resumed
 
     func testSeveralFoldersOpenedTogetherNeitherResumeNorRemember() throws {

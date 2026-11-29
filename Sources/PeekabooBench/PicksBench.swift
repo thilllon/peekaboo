@@ -7,11 +7,12 @@ import PeekabooCore
 /// The cost of the picks (#76) on a folder: reading which files carry the Pick tag (off the main thread, at the
 /// utility QoS the viewer reads them at; first and warm reads, and the re-read after a rescan, which reads only new and
 /// changed files), the main-thread cost of entering and leaving the picks-only view (finding the picks, the pipeline's
-/// `setFiles`, putting the view back into the folder) and of dropping a replaced listing, and, on a folder of photos,
-/// how long after the view ends the photo next to the one on screen is sharp again (the view's browsing set is the
-/// picks: the pipeline let the others go), after a short and a long look at the photo. Without a folder, `--files N`
-/// (default 5000) empty files in a temporary directory, one in 50 tagged Pick. A folder is only read: its tags are
-/// never written.
+/// `setFiles`, putting the view back into the folder) and other filters (#98), also on a pipeline that has swept as the
+/// viewer's does, of a photo leaving a filtered set as the user moves on, and of dropping a replaced listing, and,
+/// on a folder of photos, how long after the view ends the photo next to the one on screen is sharp again (the view's
+/// browsing set is the picks: the pipeline let the others go), after a short and a long look at the photo. Without a
+/// folder, `--files N` (default 5000) empty files in a temporary directory, one in 50 tagged Pick. A folder is only
+/// read: its tags are never written.
 func runPicksBench(_ args: ArraySlice<String>) throws {
     var folder: URL?
     var count = 5000
@@ -80,8 +81,8 @@ func runPicksBench(_ args: ArraySlice<String>) throws {
     let k = files.firstIndex(of: pick)!
     pipeline.setFiles(files, index: k)
 
-    // Entering the view: the picks found by hashing every file (`filter`, what a refresh of the view does) or through
-    // the pipeline's lookup by name (`view(of:)`, what the toggle does).
+    // Entering the view: the picks found by a walk of every file (`filter`, what a refresh of the view does) or through
+    // the pipeline's lookup by name (`subset(of:)`, what the toggle does).
     var filterTimes: [Double] = [], lookupTimes: [Double] = []
     var view: [ImageFile] = []
     for _ in 0..<7 {
@@ -89,13 +90,13 @@ func runPicksBench(_ args: ArraySlice<String>) throws {
         view = picks.filter(files, keeping: files.first)
         filterTimes.append(Trace.ms(since: started))
         started = Trace.now()
-        view = picks.view(of: files, keeping: files.first) { pipeline.index(of: $0) }
+        view = picks.subset(of: files, keeping: files.first) { pipeline.index(of: $0, name: $1) }.files
         lookupTimes.append(Trace.ms(since: started))
     }
-    print(String(format: "main thread: the picks of %d files, hashing every file (PickSet.filter) %.2f ms, through the "
-                 + "pipeline's lookup (PickSet.view) %.3f ms (medians)",
+    print(String(format: "main thread: the picks of %d files, walking every file (PickSet.filter) %.2f ms, through the "
+                 + "pipeline's lookup (PickSet.subset) %.3f ms (medians)",
                  files.count, median(filterTimes), median(lookupTimes)))
-    view = picks.view(of: files, keeping: nil) { pipeline.index(of: $0) }
+    view = picks.subset(of: files, keeping: nil) { pipeline.index(of: $0, name: $1) }.files
 
     // A replaced listing dropped on the main thread (its last reference: what an open or a rescan did before the
     // lists moved off it), vs. handing it to a utility queue.
@@ -144,6 +145,138 @@ func runPicksBench(_ args: ArraySlice<String>) throws {
     print(String(format: "main thread: pipeline.setFiles %d → %d files (enter the view) %.2f ms; merge + setFiles "
                  + "%d → %d (leave it) %.2f ms (medians)",
                  files.count, view.count, median(enter), view.count, files.count, median(leave)))
+
+    // The filter (#98), entered from the whole folder as the picks-only view is: the set found through the pipeline's
+    // lookup (and the photo on screen in it), then `setFiles`, then leaving it. On the read's picks plus, in memory (no
+    // tag is written), a colour on 1 in 20 photos, a reject on 1 in 10 and a rating on 1 in 4: a label keeps a few marked
+    // photos (looked up), the unflagged photos most of the folder (the marked ones it leaves out are looked up, the rest
+    // copied); with every photo marked the folder is walked. Then changing one filter for another (a walk of the
+    // folder), and the lookup a navigation adds for the photo it leaves.
+    let yellow = ColorLabels(color: "yellow")!
+    var culled = picks
+    for (i, file) in files.enumerated() where i % 20 == 7 || i % 10 == 3 || i % 4 == 1 {
+        var marks = culled.marks(of: file)
+        if i % 20 == 7 { marks.labels = yellow }
+        if i % 10 == 3 { marks.reject = true }
+        if i % 4 == 1 { marks.rating = 3 }
+        culled.set(file, marks: marks)
+    }
+    var everyPhoto = culled
+    for file in files { everyPhoto.set(file, marks: CullMarks(rating: 1, labels: everyPhoto.marks(of: file).labels)) }
+    // Medians, with the best of 9 after each: a loaded machine slows some rounds down several times over.
+    func timing(_ times: [Double]) -> String { String(format: "%.3f (%.3f)", median(times), times.min() ?? .nan) }
+    func measure(_ filter: BrowseFilter, _ marks: PickSet, _ note: String) {
+        var find: [Double] = [], enter: [Double] = [], leave: [Double] = []
+        var count = 0
+        for _ in 0..<9 {
+            var started = Trace.now()
+            let set = marks.subset(of: files, by: filter, keeping: pick) { pipeline.index(of: $0, name: $1) }
+            find.append(Trace.ms(since: started))
+            count = set.files.count
+            started = Trace.now()
+            pipeline.setFiles(set.files, index: set.kept!)
+            enter.append(Trace.ms(since: started))
+            _ = spin(0.1) { false }
+            var whole = files
+            started = Trace.now()
+            let positions = PickSet.merge(pipeline.files, into: &whole)
+            pipeline.setFiles(whole, index: positions[pipeline.index])
+            leave.append(Trace.ms(since: started))
+            _ = spin(0.1) { false }
+        }
+        print("main thread: filter \(filter.name) (\(note)): \(count) of \(files.count) files found in \(timing(find)) ms + "
+              + "setFiles \(timing(enter)) ms (enter); merge + setFiles \(timing(leave)) ms (leave)")
+    }
+    let marked = "\(files.filter { !culled.marks(of: $0).isEmpty }.count) marked"
+    measure(BrowseFilter(labels: yellow), culled, marked)
+    measure(BrowseFilter(flag: .unflagged), culled, marked)
+    measure(BrowseFilter(rating: .atLeast(3)), culled, marked)
+    measure(BrowseFilter(labels: yellow), everyPhoto, "every photo marked: a walk")
+    // From one filter to another: the set from the whole folder by a walk (what `setFilter` does while one is on).
+    var change: [Double] = []
+    let from = culled.subset(of: files, by: BrowseFilter(labels: yellow), keeping: pick) { pipeline.index(of: $0, name: $1) }
+    for _ in 0..<9 {
+        pipeline.setFiles(from.files, index: from.kept!)
+        _ = spin(0.1) { false }
+        var whole = files
+        let started = Trace.now()
+        PickSet.merge(pipeline.files, into: &whole)
+        let set = culled.subset(of: whole, by: BrowseFilter(flag: .noRejects, labels: yellow), keeping: pick)
+        pipeline.setFiles(set.files, index: set.kept!)
+        change.append(Trace.ms(since: started))
+        pipeline.setFiles(files, index: k)
+        _ = spin(0.1) { false }
+    }
+    print("main thread: Yellow → Not rejected, Yellow (merge, walk, setFiles) \(timing(change)) ms")
+    var lookups: [Double] = []
+    let rejectsHidden = BrowseFilter(flag: .noRejects)
+    var kept = 0
+    for _ in 0..<7 {
+        let started = Trace.now()
+        for file in files where culled.matches(file, rejectsHidden) { kept += 1 }
+        lookups.append(Trace.ms(since: started) * 1e6 / Double(files.count))
+    }
+    print(String(format: "main thread: a navigation's check of the photo it leaves (PickSet.matches) %.0f ns (median, %d kept)",
+                 median(lookups), kept / 7))
+    pipeline.setFiles(files, index: k)
+
+    // The viewer's pipeline sweeps: once it is idle, the slots of the files around the photo on screen have state
+    // (tiers, or a decode that failed), which `setFiles` checks against the new set, so the figures above, with the
+    // sweep off, are below what the viewer pays. The same filter on such a pipeline, and what a photo that leaves the
+    // filtered set costs the navigation that moves on from it: a new set without it (`setFiles`, as the viewer did) or
+    // its removal in place (`removeFile`). Each round puts the photo back first.
+    var sweeping = PipelineConfig()
+    sweeping.monitorsMemoryPressure = false
+    let swept = ImagePipeline(decoder: ImageIODecoder(), pool: PixelBufferPool(device: device), config: sweeping)
+    swept.setFiles(files, index: k)
+    let idle = IdleFlag()
+    swept.runWhenIdle(lane: .cpu) { idle.set() }
+    if spin(120, until: { idle.isSet }) == nil { print("swept pipeline: not idle within 120 s") }
+    let unflagged = culled.subset(of: files, by: BrowseFilter(flag: .unflagged), keeping: pick) {
+        swept.index(of: $0, name: $1)
+    }
+    var sweptEnter: [Double] = [], sweptLeave: [Double] = []
+    for _ in 0..<9 {
+        var started = Trace.now()
+        swept.setFiles(unflagged.files, index: unflagged.kept!)
+        sweptEnter.append(Trace.ms(since: started))
+        _ = spin(0.1) { false }
+        var whole = files
+        started = Trace.now()
+        let positions = PickSet.merge(swept.files, into: &whole)
+        swept.setFiles(whole, index: positions[swept.index])
+        sweptLeave.append(Trace.ms(since: started))
+        _ = spin(0.1) { false }
+    }
+    print("main thread, swept pipeline: filter Unflagged: setFiles \(files.count) → \(unflagged.files.count) files "
+          + "\(timing(sweptEnter)) ms (enter); merge + setFiles \(timing(sweptLeave)) ms (leave)")
+    // The user moved on (forwards) from the photo before the one on screen, which left the set, in the middle of the
+    // folder and at its start (the removal moves the files after it). The pipeline alone holds its set, as in the
+    // viewer (another reference would make the removal copy it).
+    let set = unflagged.files.map { $0 }
+    for (place, at) in [("in the middle", unflagged.kept!), ("at the start", 2)] {
+        let left = set[at - 1]
+        var newSet: [Double] = [], inPlace: [Double] = []
+        for _ in 0..<9 {
+            swept.setFiles(set.map { $0 }, index: at, keepingDirection: true)
+            _ = spin(0.1) { false }
+            var started = Trace.now()
+            var without = swept.files
+            if let i = without.firstIndex(of: left) {
+                without.remove(at: i)
+                swept.setFiles(without, index: at - 1, keepingDirection: true)
+            }
+            newSet.append(Trace.ms(since: started))
+            without = []
+            swept.setFiles(set.map { $0 }, index: at, keepingDirection: true)
+            _ = spin(0.1) { false }
+            started = Trace.now()
+            swept.removeFile(at: at - 1)
+            inPlace.append(Trace.ms(since: started))
+        }
+        print("main thread, swept pipeline: a photo leaves the \(set.count) of Unflagged \(place) as the user moves on: "
+              + "setFiles of the set without it \(timing(newSet)) ms, removeFile \(timing(inPlace)) ms")
+    }
     guard decodes else { return }
 
     // After a look of `dwell` at a pick, `v` into the view and, after the same look there, `v` out of it: how long
@@ -184,6 +317,14 @@ func runPicksBench(_ args: ArraySlice<String>) throws {
                          timeouts > 0 ? "; \(timeouts) of \(2 * rounds) not sharp within 4 s" : ""))
         }
     }
+}
+
+/// Set by the pipeline's idle work (another thread), read on the main thread.
+private final class IdleFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.withLock { value = true } }
+    var isSet: Bool { lock.withLock { value } }
 }
 
 /// Keeps a listing until a utility queue drops it (as the viewer's `Retired`).

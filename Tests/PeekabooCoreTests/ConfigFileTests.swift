@@ -542,6 +542,55 @@ final class ConfigFileTests: XCTestCase {
         }
     }
 
+    /// The generation of the filter's `shift+v` (`view.filter:same`, #98), read from the binding: a full file of the
+    /// generation before, as the version before wrote it, loads with `shift+v` at once and gets it once, at the end of
+    /// `[keys]`, with the vim layer on or off; nothing changes in effect. A file whose own line uses `shift+v` (or starts a
+    /// sequence with it) keeps it, also with the built-in keymap under it; and so does a file of overrides.
+    func testAFileOfTheGenerationBeforeGetsTheFilterKey() throws {
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.filter("same")] })
+        let generation = binding.generation
+        XCTAssertEqual(ConfigFile.generation, generation, "the newest generation")
+        let line = "\"view.filter:same\" = \"shift+v\"\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"file.copy_picks:ask\" = \"shift+c\"\n" + line), "in its group")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("view.filter"))
+        XCTAssertTrue(before.contains(ConfigFile.commented("generation = \(generation - 1)", "the default keys and settings of later versions this file has")))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.generation, generation - 1)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("shift+v"), context: .normal), .actions([.filter("same")]),
+                           "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["shift+v"]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(upgraded.contains("\"app.open\" = \"cmd+o\"\n" + line), upgraded)
+            XCTAssertEqual(upgraded.components(separatedBy: "\"shift+v\"").count, 2)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        for defaults in [false, true] {
+            var editor = ConfigEditor(text: before)
+            try editor.set("defaults", in: "keymap", to: .bool(defaults))
+            for mine in ["\"shift+v\" = \"file.trash\"", "\"shift+v\" = \"none\"", "\"shift+v v\" = \"file.trash\""] {
+                let label = "\(mine), defaults = \(defaults)"
+                let text = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(mine)\n\n[keys.zoomed]")
+                let reading = try AppConfig.read(toml: text)
+                XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [], label)
+                XCTAssertNotEqual(reading.config.keymap.resolve(seq("shift+v"), context: .normal), .actions([.filter("same")]),
+                                  label)
+                let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(text), label)
+                XCTAssertFalse(kept.contains("view.filter"), label)
+                XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config, label)
+            }
+        }
+        let overrides = "[keys]\n\"shift+v\" = \"view.picks_only\"\n"
+        XCTAssertEqual(try AppConfig.read(toml: overrides).config.keymap.resolve(seq("shift+v"), context: .normal),
+                       .actions([.picksOnly]))
+        XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
+    }
+
     // MARK: Upgrading the files of earlier versions
 
     /// Every starter file a version wrote, untouched, becomes the full file; a byte order mark, CRLF line ends and the

@@ -353,18 +353,48 @@ final class FileActions {
         }
     }
 
-    // MARK: Copy all picks
+    // MARK: Copy all picks, or the photos the filter keeps
 
-    /// The copy of every pick in progress: how many of how many files are done (set on the copying thread), and the
-    /// timer that shows it.
-    private final class PicksCopy: @unchecked Sendable {
+    /// What a copy of several photos copies: the picks (`file.copy_picks`) or the photos the filter keeps
+    /// (`file.copy_filtered`), and what its toasts call them.
+    struct CopiedPhotos {
+        let filter: BrowseFilter
+        /// `pick` / `photo`, and the plural.
+        let one: String
+        let many: String
+        /// The toast when the viewer knows of none to copy.
+        let noneYet: String
+        /// The summary's reason when the copy's own read of the tags finds none.
+        let noneNow: String
+
+        static let picks = CopiedPhotos(filter: .picks, one: "pick", many: "picks",
+                                        noneYet: "No picks to copy yet: P picks the photo on screen",
+                                        noneNow: "no photo of the folder is flagged Pick now")
+
+        /// The photos `filter` keeps (the picks-only view's are the picks).
+        static func filtered(_ filter: BrowseFilter) -> CopiedPhotos {
+            guard filter != .picks else { return .picks }
+            return CopiedPhotos(filter: filter, one: "photo", many: "photos",
+                                noneYet: "Nothing to copy: no photo matches \(filter.name)",
+                                noneNow: "no photo of the folder matches \(filter.name) now")
+        }
+    }
+
+    /// The copy of the picks (or of the photos the filter keeps) in progress: how many of how many files are done (set on
+    /// the copying thread), and the timer that shows it.
+    private final class PhotosCopy: @unchecked Sendable {
         let folderName: String
+        /// What the toasts call the photos copied (`picks`, `photos`).
+        let many: String
         var timer: Timer?
         private let lock = NSLock()
         private var doneCount = 0
         private var totalCount: Int?
 
-        init(folderName: String) { self.folderName = folderName }
+        init(folderName: String, many: String) {
+            self.folderName = folderName
+            self.many = many
+        }
 
         /// Files copied so far, of `total` (nil while the tags are being read).
         var progress: (done: Int, total: Int?) {
@@ -386,38 +416,38 @@ final class FileActions {
         }
     }
 
-    private var picksCopy: PicksCopy?
+    private var photosCopy: PhotosCopy?
     /// Seconds between progress toasts while picks are copied (they also keep the toast on screen).
     private static let picksProgressInterval = 0.5
 
-    /// `file.copy_picks:<target>`: the folder to copy the browsing set's `count` picks to (`ask`: the picker, headed
-    /// "Copy 37 Picks to…"), or why there is none.
-    func picksDestination(_ target: String, count: Int, context: FileActionContext) -> Destination {
-        guard picksCopy == nil else {
-            return .none(FileActionResult(toast: "Still copying the picks: wait for it to finish"))
+    /// `file.copy_picks:<target>` / `file.copy_filtered:<target>`: the folder to copy the browsing set's `count` picks
+    /// (or `photos`) to (`ask`: the picker, headed "Copy 37 Picks to…"), or why there is none.
+    func copyDestination(_ target: String, count: Int, of photos: CopiedPhotos, context: FileActionContext) -> Destination {
+        if let running = photosCopy {
+            return .none(FileActionResult(toast: "Still copying the \(running.many): wait for it to finish"))
         }
-        guard count > 0 else { return .none(FileActionResult(toast: "No picks to copy yet: P picks the photo on screen")) }
-        let noun = count == 1 ? "Pick" : "Picks"
+        guard count > 0 else { return .none(FileActionResult(toast: photos.noneYet)) }
+        let noun = (count == 1 ? photos.one : photos.many).capitalized
         return destination(target, title: "Copy \(count) \(noun) to…", prompt: "Copy \(noun) Here", context: context)
     }
 
-    /// Copy every pick of `listing` (the browsing set, whose `count` picks the viewer knows) into `folder`, in its
-    /// order, with `FileOperations.copyAll`: nothing is replaced (a taken name gets a number) and a pick the folder
+    /// Copy every one of `photos` in `listing` (the browsing set, of which the viewer knows `count`) into `folder`, in its
+    /// order, with `FileOperations.copyAll`: nothing is replaced (a taken name gets a number) and a photo the folder
     /// already holds is skipped. It runs on a utility queue, so on a slow disk its reads yield to the viewer's decodes.
     /// The tags are read again first (≈ 40 ms for 5,000 files): another app may have changed them since the viewer
     /// read them, and what is copied is what the files say; `onRead` gets that read on the main thread. A toast shows
     /// the progress, then a summary. Not undoable: it only adds copies (the summary says so).
-    func copyPicks(of listing: [ImageFile], count: Int, to folder: URL, onRead: @escaping (PicksRead) -> Void)
-        -> FileActionResult {
+    func copy(_ photos: CopiedPhotos, of listing: [ImageFile], count: Int, to folder: URL,
+              onRead: @escaping (PicksRead) -> Void) -> FileActionResult {
         lastDestination = folder
-        let job = PicksCopy(folderName: folder.lastPathComponent)
-        picksCopy = job
+        let job = PhotosCopy(folderName: folder.lastPathComponent, many: photos.many)
+        photosCopy = job
         began()
         let timer = Timer(timeInterval: Self.picksProgressInterval, repeats: true) { [weak self] _ in
-            guard let self, let job = self.picksCopy else { return }
+            guard let self, let job = self.photosCopy else { return }
             let progress = job.progress
             guard let total = progress.total else { return }
-            let text = "Copying picks to \(job.folderName): \(progress.done) of \(total)…"
+            let text = "Copying \(job.many) to \(job.folderName): \(progress.done) of \(total)…"
             self.onLateResult?(FileActionResult(toast: text, progress: .update))
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -426,40 +456,43 @@ final class FileActions {
         let onRead = MainThreadCallback(call: onRead)
         let started = Trace.now()
         let star = config().starCharacter
+        let filter = photos.filter
         DispatchQueue.global(qos: .utility).async {
             let read = FileOperations.readPicks(of: listing, star: star)
-            let chosen = listing.filter { read.picks.contains($0.url) }
+            let chosen = read.marks.filter(listing, by: filter)
             job.setTotal(chosen.count)
             DispatchQueue.main.async { onRead.call(read) }
             let result = FileOperations.copyAll(chosen.map(\.url), toFolder: folder) { job.setDone($0) }
             DispatchQueue.main.async {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
-                actions.picksCopy = nil
+                actions.photosCopy = nil
                 defer { actions.ended() }
-                Trace.log(String(format: "copy picks: %d to %@ in %.1f ms: %d copied, %d renamed, %d already there, %d failed",
-                                 chosen.count, job.folderName, Trace.ms(since: started), result.copied, result.renamed,
-                                 result.alreadyThere, result.failures.count))
-                for failure in result.failures { Trace.log("copy picks: \(failure)") }
-                actions.onLateResult?(Self.summary(of: result, total: chosen.count, folder: job.folderName))
+                Trace.log(String(format: "copy %@: %d to %@ in %.1f ms: %d copied, %d renamed, %d already there, %d failed",
+                                 photos.many, chosen.count, job.folderName, Trace.ms(since: started), result.copied,
+                                 result.renamed, result.alreadyThere, result.failures.count))
+                for failure in result.failures { Trace.log("copy \(photos.many): \(failure)") }
+                actions.onLateResult?(Self.summary(of: result, total: chosen.count, folder: job.folderName, photos: photos))
             }
         }
-        return FileActionResult(toast: "Copying \(count) \(count == 1 ? "pick" : "picks") to \(job.folderName)…",
+        return FileActionResult(toast: "Copying \(count) \(count == 1 ? photos.one : photos.many) to \(job.folderName)…",
                                 progress: .start)
     }
 
-    /// The toast after copying the picks, e.g. `Copied 37 picks to Selects · 1 saved under a new name (IMG_0042 2.jpg)
-    /// · ⌘Z won't remove the copies`.
-    static func summary(of result: FileOperations.BatchCopy, total: Int, folder: String) -> FileActionResult {
+    /// The toast after copying the picks (or the photos the filter keeps), e.g. `Copied 37 picks to Selects · 1 saved
+    /// under a new name (IMG_0042 2.jpg) · ⌘Z won't remove the copies`.
+    static func summary(of result: FileOperations.BatchCopy, total: Int, folder: String,
+                        photos: CopiedPhotos = .picks) -> FileActionResult {
         let copied = result.copied + result.renamed
         var text: String
         if total == 0 {
-            text = "Nothing to copy: no photo of the folder is flagged Pick now"
+            text = "Nothing to copy: \(photos.noneNow)"
         } else if copied == 0, result.failures.isEmpty {
-            text = total == 1 ? "The pick is already in \(folder)" : "All \(total) picks are already in \(folder)"
+            text = total == 1 ? "The \(photos.one) is already in \(folder)"
+                : "All \(total) \(photos.many) are already in \(folder)"
         } else {
-            text = copied == total ? "Copied \(total) \(total == 1 ? "pick" : "picks") to \(folder)"
-                : "Copied \(copied) of \(total) picks to \(folder)"
+            text = copied == total ? "Copied \(total) \(total == 1 ? photos.one : photos.many) to \(folder)"
+                : "Copied \(copied) of \(total) \(photos.many) to \(folder)"
             if let name = result.firstRenamed {
                 // A file of that name was there already (it is left as it is).
                 text += result.renamed == 1 ? " · 1 saved under a new name (\(name))"
@@ -544,9 +577,9 @@ final class FileActions {
         }
     }
 
-    /// What the picks and the cull counter know of a file with `tags`.
+    /// What the picks, the cull counter and the filter know of a file with `tags`.
     private func marks(of tags: FileOperations.Tags) -> CullMarks {
-        FileOperations.marks(ofTags: tags.names, star: config().starCharacter.first ?? "★")
+        FileOperations.marks(of: tags, star: config().starCharacter.first ?? "★")
     }
 
     // MARK: Pasteboard

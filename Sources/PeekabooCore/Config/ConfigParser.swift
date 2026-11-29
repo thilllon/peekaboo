@@ -338,7 +338,7 @@ private struct ConfigReader {
     /// default keys name (`FileOperations.isKnownTarget`).
     private mutating func validate(_ action: Action, _ entry: TOMLEntry) -> Bool {
         switch action {
-        case .move(let target), .copy(let target), .copyPicks(let target):
+        case .move(let target), .copy(let target), .copyPicks(let target), .copyFiltered(let target):
             if !FileOperations.isKnownTarget(target, slots: config.slots) {
                 fail(entry, "unknown slot \"\(target)\" (add it under [slots])")
                 return false
@@ -369,7 +369,8 @@ private struct ConfigReader {
     private static func suggestion(for id: String) -> String {
         let name = id.split(separator: ":").first.map(String.init) ?? id
         let known = Action.simpleIDs + ["nav.jump", "zoom.set", "pan.edge", "file.move", "file.copy", "file.copy_picks",
-                                        "file.open_with", "meta.rate", "meta.label", "meta.flag", "exec"]
+                                        "file.copy_filtered", "file.open_with", "view.filter", "meta.rate", "meta.label",
+                                        "meta.flag", "exec"]
         if known.contains(name) { return " (check its argument)" }
         let best = known.min { distance($0, name) < distance($1, name) }
         guard let best, distance(best, name) <= 3 else { return "" }

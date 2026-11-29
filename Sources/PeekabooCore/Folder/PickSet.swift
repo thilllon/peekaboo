@@ -20,28 +20,31 @@ public struct PicksRead: Sendable, Equatable {
     public var picks: Set<URL> { marks.urls }
 }
 
-/// What the cull counter knows of a file from its Finder tags: the flags Pick and Reject and the rating (1–5 stars;
-/// 0: none).
+/// What the cull counter and the filter (#98) know of a file from its Finder tags: the flags Pick and Reject, the rating
+/// (1–5 stars; 0: none) and the colours of its tags.
 public struct CullMarks: Equatable, Hashable, Sendable {
     public var pick: Bool
     public var reject: Bool
+    /// Stored before the rating, so that the marks take 16 bytes.
+    public var labels: ColorLabels
     public var rating: Int
 
-    public init(pick: Bool = false, reject: Bool = false, rating: Int = 0) {
+    public init(pick: Bool = false, reject: Bool = false, rating: Int = 0, labels: ColorLabels = []) {
         self.pick = pick
         self.reject = reject
+        self.labels = labels
         self.rating = rating
     }
 
-    /// No flag and no rating.
-    public var isEmpty: Bool { !pick && !reject && rating == 0 }
+    /// No flag, no rating and no colour.
+    public var isEmpty: Bool { !pick && !reject && rating == 0 && labels.isEmpty }
 }
 
 /// The photos of the browsing set flagged Pick (the Finder tag "Pick" that `meta.flag:pick` writes), for the
-/// picks-only view, the pick counter and copying every pick; and what the cull counter counts besides (#99): the
-/// photos flagged Reject and the rated ones. No database: the tags live on the files. The viewer reads them off the
-/// main thread once per listing (`FileOperations.readPicks`) and applies every change it makes or reads at once; every
-/// count is kept as files change, so reading one is O(1).
+/// picks-only view, the pick counter and copying every pick; what the cull counter counts besides (#99): the photos
+/// flagged Reject and the rated ones; and every file's marks, colours included, for the filter (#98). No database: the
+/// tags live on the files. The viewer reads them off the main thread once per listing (`FileOperations.readPicks`) and
+/// applies every change it makes or reads at once; every count is kept as files change, so reading one is O(1).
 ///
 /// A folder-wide read can predate a change made while it ran (the user picks a photo meanwhile): `beginRead()` starts
 /// noting changes, and `finishRead(_:)` applies the read except to the files changed since, which keep their newer
@@ -49,26 +52,43 @@ public struct CullMarks: Equatable, Hashable, Sendable {
 public struct PickSet: Equatable, Sendable {
     /// The picked files (the picks-only view filters by it).
     public private(set) var urls: Set<URL> = []
-    /// The marks of every file that has any: one lookup tells a file's marks.
-    private var marked: [URL: CullMarks] = [:]
+    /// The marks of every file that has any, by name (`ImageFile.name`, its URL's last component), with its URL: a walk
+    /// of the folder hashes each file's name, a fifth of what hashing its URL costs, and compares a URL only for a marked
+    /// name. A file whose name a marked file of another folder has already (several folders open together) keeps its
+    /// marks in `sharing`, by URL.
+    private var marked: [String: Marked] = [:]
+    private var sharing: [URL: CullMarks] = [:]
     /// The files flagged Reject.
     public private(set) var rejectCount = 0
     /// How many files have each rating: `rated[n]` for n stars (`rated[0]` is unused).
     private var rated = [Int](repeating: 0, count: 6)
-    /// Files set since the folder-wide read in flight began, with their marks; nil when no read is in flight.
-    private var changedDuringRead: [URL: CullMarks]?
+    /// Files set since the folder-wide read in flight began, with their names and marks; nil when no read is in flight.
+    private var changedDuringRead: [URL: Change]?
+
+    private struct Marked: Equatable, Sendable {
+        let url: URL
+        var marks: CullMarks
+    }
+
+    private struct Change: Equatable, Sendable {
+        let name: String
+        let marks: CullMarks
+    }
 
     public init() {}
 
     /// The marks a folder-wide read found, each file once and none of them empty: the collections are sized once, and no
     /// file is looked up first (3,750 marked files of 5,000: 0.45 ms, against 2.1 ms one `set` at a time, on the read's
     /// utility queue).
-    init(read entries: [(url: URL, marks: CullMarks)]) {
+    init(read entries: [(file: ImageFile, marks: CullMarks)]) {
         marked.reserveCapacity(entries.count)
         urls.reserveCapacity(entries.reduce(0) { $1.marks.pick ? $0 + 1 : $0 })
-        for (url, marks) in entries {
-            marked[url] = marks
-            if marks.pick { urls.insert(url) }
+        for (file, marks) in entries {
+            if let first = marked.updateValue(Marked(url: file.url, marks: marks), forKey: file.name) {
+                marked[file.name] = first  // the first file of that name keeps it; later ones are found by URL
+                sharing[file.url] = marks
+            }
+            if marks.pick { urls.insert(file.url) }
             tally(marks, 1)
         }
     }
@@ -85,8 +105,19 @@ public struct PickSet: Equatable, Sendable {
         return rated[stars...].reduce(0, +)
     }
 
-    /// What is known of one file.
-    public func marks(of url: URL) -> CullMarks { marked[url] ?? CullMarks() }
+    /// What is known of one file: a hash of its name.
+    public func marks(of file: ImageFile) -> CullMarks { marks(file.url, file.name) }
+
+    /// What is known of the file at `url` (its name is taken from the URL, which `marks(of: ImageFile)` saves).
+    public func marks(of url: URL) -> CullMarks { marks(url, url.lastPathComponent) }
+
+    private func marks(_ url: URL, _ name: String) -> CullMarks {
+        if let entry = marked[name], entry.url == url { return entry.marks }
+        return sharing.isEmpty ? CullMarks() : sharing[url] ?? CullMarks()
+    }
+
+    /// Whether `filter` keeps `file`: one lookup.
+    public func matches(_ file: ImageFile, _ filter: BrowseFilter) -> Bool { filter.matches(marks(of: file)) }
 
     /// The counts with `marks` added (`sign` 1) or taken away (-1).
     private mutating func tally(_ marks: CullMarks, _ sign: Int) {
@@ -101,57 +132,144 @@ public struct PickSet: Equatable, Sendable {
     public mutating func finishRead(_ read: PicksRead) {
         let changed = changedDuringRead ?? [:]
         self = read.marks
-        for (url, marks) in changed { apply(url, marks) }
+        for (url, change) in changed { apply(url, change.name, change.marks) }
         changedDuringRead = nil
     }
 
     /// One file's marks, as just written, read, or cleared (the file left the set). Returns the marks it had before.
     @discardableResult
-    public mutating func set(_ url: URL, marks: CullMarks) -> CullMarks {
-        changedDuringRead?[url] = marks
-        return apply(url, marks)
+    public mutating func set(_ file: ImageFile, marks: CullMarks) -> CullMarks { set(file.url, file.name, marks) }
+
+    /// `set(_:marks:)` of the file at `url` (its name is taken from the URL).
+    @discardableResult
+    public mutating func set(_ url: URL, marks: CullMarks) -> CullMarks { set(url, url.lastPathComponent, marks) }
+
+    private mutating func set(_ url: URL, _ name: String, _ marks: CullMarks) -> CullMarks {
+        changedDuringRead?[url] = Change(name: name, marks: marks)
+        return apply(url, name, marks)
     }
 
     @discardableResult
-    private mutating func apply(_ url: URL, _ marks: CullMarks) -> CullMarks {
-        let before = self.marks(of: url)
+    private mutating func apply(_ url: URL, _ name: String, _ marks: CullMarks) -> CullMarks {
+        let before = self.marks(url, name)
         guard marks != before else { return before }
         if marks.pick != before.pick {
             if marks.pick { urls.insert(url) } else { urls.remove(url) }
         }
         tally(before, -1)
         tally(marks, 1)
-        marked[url] = marks.isEmpty ? nil : marks
+        let entry = marks.isEmpty ? nil : Marked(url: url, marks: marks)
+        if let holder = marked[name] {
+            if holder.url == url { marked[name] = entry } else { sharing[url] = entry?.marks }
+        } else if !sharing.isEmpty, sharing[url] != nil {
+            sharing[url] = entry?.marks
+        } else if let entry {
+            marked[name] = entry
+        }
         return before
     }
 
-    /// The picks among `files`, in their order, plus `keeping` (an un-picked photo on screen: it stays in the picks-only
-    /// view until the user moves on). Hashes every file's URL: 0.75 ms for 5,000 files, 18 ms for 50,000.
-    public func filter(_ files: [ImageFile], keeping: ImageFile? = nil) -> [ImageFile] {
-        guard let keeping else { return files.filter { urls.contains($0.url) } }
-        return files.filter { urls.contains($0.url) || $0 == keeping }
+    /// What `subset(of:by:keeping:index:)` keeps: the files, in their order, and where the photo kept on screen is in
+    /// them (nil: not kept).
+    public struct Subset: Equatable, Sendable {
+        public var files: [ImageFile]
+        public var kept: Int?
     }
 
-    /// `filter(files, keeping:)` found through `index` (the position of a URL in `files`, e.g. the pipeline's lookup by
-    /// name): it costs the picks, not the folder (0.03 ms for 100 picks of 5,000 files, 0.55 ms for 1,000 of 50,000).
-    /// Falls back to `filter` when `index` does not find every pick.
-    public func view(of files: [ImageFile], keeping: ImageFile?, index: (URL) -> Int?) -> [ImageFile] {
+    /// The files of `files` in `filter` (the picks by default), in their order, plus `keeping` (the photo on screen: one
+    /// whose marks no longer match stays until the user moves on).
+    public func filter(_ files: [ImageFile], by filter: BrowseFilter = .picks, keeping: ImageFile? = nil) -> [ImageFile] {
+        subset(of: files, by: filter, keeping: keeping).files
+    }
+
+    /// `filter(files, by:, keeping:)`, and where `keeping` is in it. Without `index`, a walk of `files` that hashes each
+    /// one's name. With `index` (the position in `files` of a URL, by its name: the pipeline's lookup), it costs the
+    /// marked files, not the folder: the picks are looked up (0.03 ms for 100 picks of 5,000 files), and so are the
+    /// marked files another filter keeps, or, for a filter that keeps unmarked files (unflagged, unrated, hiding the
+    /// rejects), the marked ones it leaves out, and the others are copied in order without a lookup. It walks when more
+    /// than half the folder is marked, and when `index` does not find one of the files.
+    public func subset(of files: [ImageFile], by filter: BrowseFilter = .picks, keeping: ImageFile?,
+                       index: ((URL, String) -> Int?)? = nil) -> Subset {
+        guard let index else { return walk(files, filter, keeping) }
         var positions: [Int] = []
-        positions.reserveCapacity(urls.count + 1)
-        func add(_ url: URL) -> Bool {
-            guard let i = index(url), files.indices.contains(i), files[i].url == url else { return false }
+        func add(_ url: URL, _ name: String) -> Bool {
+            guard let i = index(url, name), files.indices.contains(i), files[i].url == url else { return false }
             positions.append(i)
             return true
         }
-        for url in urls {
-            guard add(url) else { return filter(files, keeping: keeping) }
+        // Where the photo kept on screen is in `files`.
+        var at: Int?
+        if let keeping {
+            guard let i = index(keeping.url, keeping.name), files.indices.contains(i), files[i].url == keeping.url else {
+                return walk(files, filter, keeping)
+            }
+            at = i
         }
-        if let keeping, !urls.contains(keeping.url), !add(keeping.url) { return filter(files, keeping: keeping) }
+        // Whether the filter keeps an unmarked file: then `positions` are the marked files it leaves out (but the photo
+        // on screen), else the marked files it keeps.
+        let keeps = filter.matches(CullMarks())
+        if filter == .picks {
+            positions.reserveCapacity(urls.count + 1)
+            for url in urls {
+                guard add(url, url.lastPathComponent) else { return walk(files, filter, keeping) }
+            }
+        } else {
+            // A lookup costs about twice a step of the walk: past half the folder marked, the walk is cheaper.
+            guard (marked.count + sharing.count) * 2 <= files.count else { return walk(files, filter, keeping) }
+            for (name, entry) in marked where filter.matches(entry.marks) != keeps {
+                if keeps, name == keeping?.name, entry.url == keeping?.url { continue }
+                guard add(entry.url, name) else { return walk(files, filter, keeping) }
+            }
+            for (url, marks) in sharing where filter.matches(marks) != keeps {
+                if keeps, url == keeping?.url { continue }
+                guard add(url, url.lastPathComponent) else { return walk(files, filter, keeping) }
+            }
+        }
+        guard keeps else {
+            if let at, let keeping, !matches(keeping, filter) { positions.append(at) }
+            positions.sort()
+            return Subset(files: positions.map { files[$0] }, kept: at.map { lowerBound(positions, $0) })
+        }
+        // Every file but the marked ones the filter leaves out (`positions`, in order).
         positions.sort()
-        return positions.map { files[$0] }
+        var set: [ImageFile] = []
+        set.reserveCapacity(files.count - positions.count)
+        var start = 0
+        for i in positions {
+            set += files[start..<i]
+            start = i + 1
+        }
+        set += files[start...]
+        return Subset(files: set, kept: at.map { $0 - lowerBound(positions, $0) })
     }
 
-    /// Put the entries of `view` (a subsequence of `all`, such as the picks-only view the pipeline browses) back into
+    /// The walk: each file's marks found by its name; `keeping` by its name, then its URL.
+    private func walk(_ files: [ImageFile], _ filter: BrowseFilter, _ keeping: ImageFile?) -> Subset {
+        var set: [ImageFile] = []
+        var kept: Int?
+        let keepingName = keeping?.name
+        for file in files {
+            if let keepingName, kept == nil, file.name == keepingName, file.url == keeping?.url {
+                kept = set.count
+                set.append(file)
+            } else if filter.matches(marks(file.url, file.name)) {
+                set.append(file)
+            }
+        }
+        return Subset(files: set, kept: kept)
+    }
+
+    /// The first index of the sorted `values` whose value is `value` or more.
+    private func lowerBound(_ values: [Int], _ value: Int) -> Int {
+        var low = 0, high = values.count
+        while low < high {
+            let mid = (low + high) / 2
+            if values[mid] < value { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
+
+    /// Put the entries of `view` (a subsequence of `all`, such as the filtered set the pipeline browses) back into
     /// `all`, in place: the pipeline restamps a file that changed on disk, and handing it the older stamp again would make
     /// it decode the file again. Returns where each entry of `view` is in `all`. One walk, comparing names before URLs.
     @discardableResult

@@ -21,8 +21,13 @@ public enum Action: Hashable, Sendable {
     case rotateClockwise, rotateCounterClockwise, flipHorizontal, flipVertical
     /// Animations (GIF, APNG, WebP, HEICS, AVIS): play / pause, and pause then step one frame.
     case playPause, frameNext, framePrevious
-    /// Toggle the picks-only view: browse only the photos flagged Pick (the folder's order).
+    /// Toggle the picks-only view: browse only the photos flagged Pick (the folder's order). It is the filter's flag
+    /// criterion `picks` (`BrowseFilter`).
     case picksOnly
+    /// The filter (#98): turn one of its criteria on or off (`unflagged`, `rejects`, `no_rejects`, `rating:1`…`rating:5`
+    /// (that many stars or more), `unrated`, `label:<colour>`), filter by the photo on screen (`same`: its colours, else
+    /// its flag; again: every photo) or clear it (`none`). `Action.filters` lists them.
+    case filter(String)
     /// Open or close the image list at the right edge of the window (every image of the browsing set).
     case imageList
     // file
@@ -31,6 +36,8 @@ public enum Action: Hashable, Sendable {
     case move(String), copy(String)
     /// Copy every picked photo of the browsing set to a folder (the targets of `copy`).
     case copyPicks(String)
+    /// Copy every photo of the browsing set the filter keeps to a folder (the targets of `copy`).
+    case copyFiltered(String)
     /// Open with an app slot, bundle id, app name or path.
     case openWith(String)
     // meta (stored as Finder tags)
@@ -101,6 +108,10 @@ public enum Action: Hashable, Sendable {
         case "file.move": self = .move(arg)
         case "file.copy": self = .copy(arg)
         case "file.copy_picks": self = .copyPicks(arg)
+        case "file.copy_filtered": self = .copyFiltered(arg)
+        case "view.filter":
+            guard Action.filters.contains(arg) else { return nil }
+            self = .filter(arg)
         case "file.open_with": self = .openWith(arg)
         case "meta.rate":
             guard let n = Int(arg), (0...5).contains(n) else { return nil }
@@ -126,6 +137,11 @@ public enum Action: Hashable, Sendable {
 
     public static let labels = ["red", "orange", "yellow", "green", "blue", "purple", "gray", "none"]
 
+    /// The arguments of `view.filter`, in View › Filter's order: the flag criteria (the picks are `view.picks_only`),
+    /// the ratings, the colours, then filtering by the photo on screen and clearing the filter.
+    public static let filters = ["unflagged", "rejects", "no_rejects"] + (1...5).map { "rating:\($0)" } + ["unrated"]
+        + labels.dropLast().map { "label:" + $0 } + ["same", "none"]
+
     /// Canonical config id (round-trips through `init(id:)`).
     public var id: String {
         switch self {
@@ -135,6 +151,8 @@ public enum Action: Hashable, Sendable {
         case .move(let target): return "file.move:\(target)"
         case .copy(let target): return "file.copy:\(target)"
         case .copyPicks(let target): return "file.copy_picks:\(target)"
+        case .copyFiltered(let target): return "file.copy_filtered:\(target)"
+        case .filter(let criterion): return "view.filter:\(criterion)"
         case .openWith(let app): return "file.open_with:\(app)"
         case .rate(let n): return "meta.rate:\(n)"
         case .label(let color): return "meta.label:\(color)"

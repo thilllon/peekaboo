@@ -74,7 +74,7 @@ enum MainMenu {
         main.addItem(submenu("File", [item(.open)] + recent + [
             item(.openWithChooser), .separator(),
             item(.trash), item(.reveal), .separator(),
-            item(.copyPicks("ask")), .separator(),
+            item(.copyPicks("ask")), item(.copyFiltered("ask")), .separator(),
             item(.close),
         ]))
 
@@ -87,9 +87,23 @@ enum MainMenu {
             item(.autoAdvance),
         ]))
 
+        // The filter (#98): every criterion, checked while it is on (`AppDelegate.validateMenuItem`), each group apart:
+        // the flag (the picks are the picks-only view's key), the rating, the colours; then the photo on screen's label.
+        func filterItem(_ criterion: String) -> NSMenuItem {
+            item(.filter(criterion), KeyLabels.filterTitle(criterion))
+        }
+        let groups: [[String]] = [["unflagged", "rejects", "no_rejects"], (1...5).map { "rating:\($0)" } + ["unrated"],
+                                  Action.labels.dropLast().map { "label:" + $0 }]
+        var filters = [item(.picksOnly, "Picks")]
+        for (i, group) in groups.enumerated() {
+            if i > 0 { filters.append(.separator()) }
+            filters += group.map(filterItem)
+        }
+        filters += [.separator(), filterItem("same"), filterItem("none")]
+
         main.addItem(submenu("View", [
             item(.hud, "Cycle Info Overlay"), item(.hudHide), item(.help), .separator(),
-            item(.picksOnly), item(.imageList), .separator(),
+            submenu("Filter", filters), item(.imageList), .separator(),
             item(.zoomFit), item(.zoomFill), item(.zoomActual), item(.zoomSet(2)), item(.zoomIn), item(.zoomOut),
             item(.zoomToggle), item(.zoomKeep), .separator(),
             item(.rotateClockwise), item(.rotateCounterClockwise), item(.flipHorizontal), item(.flipVertical), .separator(),
