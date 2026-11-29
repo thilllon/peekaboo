@@ -6,7 +6,7 @@ import XCTest
 
 /// Browsing forwards at about 3 Hz (#147): every step finds the next image prepared, makes one GPU image (the new
 /// next-but-one, off the main thread) and evicts one, keeps ±1 and +2 prepared, and frees no GPU image on the main
-/// thread.
+/// thread. A step back finds the image just left prepared, with its fit canvas.
 final class NeighbourPreparationTests: ViewerTestCase {
     func testEachForwardStepMakesOneGPUImageAndEvictsOne() throws {
         let viewer = try makeViewer()
@@ -37,5 +37,34 @@ final class NeighbourPreparationTests: ViewerTestCase {
         }
         spin(0.4)   // retired images are freed 20 ms after they were let go
         XCTAssertEqual(GPUImage.freedOnMainThread - freedOnMain, 0, "a GPU image was freed on the main thread")
+    }
+
+    /// A step against the direction of travel (back one photo, an A/B comparison) finds the photo just left with its fit
+    /// canvas: its first frame only presents, as a step forwards does. Every prepared neighbour keeps its canvas.
+    func testAStepBackIsAPresentOnlyFrame() throws {
+        let viewer = try makeViewer()
+        // Larger than the window (the fit view is a reduction), small enough that the screen tier is the whole image.
+        let urls = writeSequence(12, width: 3000, height: 2000)
+        openAndWait(viewer, [urls[0]])
+        let r = renderer(viewer)
+        let pipeline = viewer.pipeline
+        func ready(_ offsets: [Int]) -> Bool {
+            offsets.allSatisfy { offset in
+                let j = pipeline.index + offset
+                guard pipeline.files.indices.contains(j), let best = pipeline.best(for: pipeline.files[j]) else { return false }
+                return best.tier != .preview && r.isPrepared(best)
+            }
+        }
+        XCTAssertTrue(spin(10) { ready([1, 2]) }, "the neighbours of the first image")
+        for (k, action) in [Action.next, .next, .next, .previous, .next, .previous, .previous].enumerated() {
+            let started = Date()
+            spin(0.2)   // the fit canvases land with their pyramid levels
+            viewer.perform(action)
+            XCTAssertEqual(viewer.displayedFile, pipeline.currentFile, "step \(k): not shown in its frame")
+            XCTAssertEqual(r.lastPath, "canvas", "step \(k) (\(action.id))")
+            XCTAssertFalse(r.lastFrameRasterised, "step \(k) (\(action.id)): its first frame ran a resampling pass")
+            XCTAssertTrue(spin(10) { ready([-1, 1]) }, "step \(k): ±1 prepared")
+            spin(max(0.34 - Date().timeIntervalSince(started), 0.05))
+        }
     }
 }

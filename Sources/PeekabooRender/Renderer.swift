@@ -404,8 +404,10 @@ public final class Renderer {
     private static let prepareQueue = DispatchQueue(label: "com.thilllon.peekaboo.prepare", qos: .userInitiated)
     /// GPU images made (on any thread) and evicted from the prepared ones (tests, the trace).
     public private(set) var preparedStats = (made: 0, evicted: 0)
-    /// Pre-rendered fit canvases kept for images other than the shown one (≈ 60 MB each at 3456×2234: next + previous).
-    private static let fitCanvasLimit = 2
+    /// Pre-rendered fit canvases kept for images other than the shown one (≈ 60 MB each at 3456×2234): every prepared
+    /// neighbour's, ±1 and +2. A forward step lands the new +2 last, so with two kept it dropped the one of the image just
+    /// left: a step back then rasterised its first frame (~1.2 ms more GPU before it showed, #147).
+    private static let fitCanvasLimit = 3
     private var refitWork: DispatchWorkItem?
 
     private var hdrActive = false
