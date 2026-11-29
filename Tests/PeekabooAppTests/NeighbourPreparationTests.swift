@@ -67,4 +67,21 @@ final class NeighbourPreparationTests: ViewerTestCase {
             spin(max(0.34 - Date().timeIntervalSince(started), 0.05))
         }
     }
+
+    /// Closing the window (the app stays resident) gives back what the renderer holds for other photos: the prepared
+    /// neighbours with their pyramids and fit canvases, each canvas the drawable's size.
+    func testClosingTheWindowLetsTheRendererGoOfTheNeighbours() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(6, width: 1600, height: 1067)
+        openAndWait(viewer, [urls[2]])
+        let r = renderer(viewer)
+        let pipeline = viewer.pipeline
+        func neighbours() -> [DecodedImage] {
+            [1, 3].compactMap { pipeline.best(for: pipeline.files[$0]) }.filter { $0.tier != .preview }
+        }
+        XCTAssertTrue(spin(10) { neighbours().count == 2 && neighbours().allSatisfy(r.isPrepared) }, "the neighbours were not prepared")
+        let prepared = neighbours()
+        viewer.window?.close()
+        XCTAssertFalse(prepared.contains(where: r.isPrepared), "the renderer keeps the neighbours of a closed window")
+    }
 }

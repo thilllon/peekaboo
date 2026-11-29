@@ -3302,9 +3302,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         isClosed = true
         // Nothing is made for the image list while the window is closed (`syncImageList` resumes it).
         imageList?.thumbnails.isPaused = true
+        // The renderer's too: the prepared neighbours with their pyramids and fit canvases (each canvas the drawable's
+        // size: 155 MB at 6016×3384), the scratch textures. It frees them 20 ms from now, off the main thread, and some
+        // hold their pixels last: the pool is drained after that.
+        renderer.trim(critical: false)
         let trimmed = DeferredRelease(cachedImages())
         applyPipelineConfig(config)
-        trimmed.release(drainingPool: pipeline.pool)
+        trimmed.release(after: 0.05, drainingPool: pipeline.pool)
     }
 
     func windowDidResignKey(_ notification: Notification) {
