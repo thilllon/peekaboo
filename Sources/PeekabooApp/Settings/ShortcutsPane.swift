@@ -368,7 +368,7 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
             return
         }
         switch action {
-        case .move(let target), .copy(let target), .copyPicks(let target):
+        case .move(let target), .copy(let target), .copyPicks(let target), .copyFiltered(let target):
             guard FileOperations.isKnownTarget(target, slots: model.config.slots) else {
                 showStatus("There is no destination “\(target)”: add it in Files › Move and copy destinations.")
                 return

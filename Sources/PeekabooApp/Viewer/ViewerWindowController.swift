@@ -148,14 +148,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var tagReadSerials: [URL: Int] = [:]
     private var tagReadSerial = 0
 
-    // Picks
-    /// The browsing set's picks (the Finder tag "Pick"): read off the main thread once per listing and kept current as
-    /// the user marks. Empty while `[rating] storage = "none"`.
+    // Picks and the filter
+    /// The browsing set's picks (the Finder tag "Pick") and every file's marks: read off the main thread once per
+    /// listing and kept current as the user marks. Empty while `[rating] storage = "none"`.
     private var picks = PickSet()
-    /// The picks-only view (`view.picks_only`): `pipeline.files` holds the picks of `allFiles` in their order, plus the
-    /// photo on screen when it is not a pick (it was un-picked there, or the view began on it) until the user moves on.
-    private var picksOnly = false
-    /// The whole browsing set while `picksOnly` (otherwise that is `pipeline.files`).
+    /// The filter (#98; nil: every photo): `pipeline.files` holds the photos of `allFiles` it keeps, in their order, plus
+    /// the photo on screen when it does not match (its marks changed there, or the filter began on it) until the user
+    /// moves on. The picks-only view (`view.picks_only`) is the filter `.picks`.
+    private var filter: BrowseFilter?
+    /// What the HUD and the toasts call the filter (`BrowseFilter.name`), made when it changes, never per navigation.
+    private var filterName = ""
+    /// The whole browsing set while a filter is on (otherwise that is `pipeline.files`).
     private var allFiles: [ImageFile] = []
     /// The listing the picks were last read for, as it was listed then (sizes, dates, inodes): the next read of the
     /// folder reads only the files that are new or changed since. Empty until the first read of the folder lands.
@@ -665,10 +668,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         showWindow(nil)
         makeKeyAndOrderFront()
         let before = pipeline.currentFile
-        // In the picks-only view the file is looked up among the view's few files; a photo the view leaves out ends it,
-        // on that photo.
-        let position = picksOnly ? pipeline.files.firstIndex(of: browsingSet[index]) : index
-        if picksOnly, position == nil { leavePicksOnly(showing: index, toast: "All photos") }
+        // With a filter on, the file is looked up among the filtered photos; one the filter leaves out ends it, on that
+        // photo.
+        let position = filter != nil ? pipeline.files.firstIndex(of: browsingSet[index]) : index
+        if filter != nil, position == nil { clearFilter(showing: index, toast: "All photos") }
         if let position, position != pipeline.index {
             navigate(to: position, isRepeat: false)
         } else {
@@ -976,8 +979,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // A folder Peekaboo may not list browses the opened image alone: say why, not that it is the last one.
             if let refusal = refusedListing {
                 if !isRepeat { hud.showToast(refusal, seconds: Self.accessDeniedToastSeconds) }
-            } else if picksOnly {
+            } else if filter == .picks {
                 hud.showToast(index < 0 ? "First pick" : "Last pick")
+            } else if filter != nil {
+                hud.showToast(index < 0 ? "First in \(filterName)" : "Last in \(filterName)")
             } else {
                 hud.showToast(index < 0 ? "First image" : "Last image")
             }
@@ -987,10 +992,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         beginNavigation()
         if target != pipeline.index { holdsPosition = false }  // browsing: the folder is left on the photo gone to
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
-        let leaving = picksOnly ? pipeline.currentFile : nil
+        let leaving = filter != nil ? pipeline.currentFile : nil
         pipeline.navigate(to: target, isRepeat: isRepeat, heading: heading)
-        // Moving on from a photo that is not a pick takes it out of the picks-only view.
-        if let leaving, leaving != pipeline.currentFile, !picks.contains(leaving) { dropFromPicksView(leaving) }
+        // Moving on from a photo the filter no longer keeps (one un-picked in the picks-only view) takes it out of the
+        // filtered set: one lookup.
+        if let leaving, leaving != pipeline.currentFile, !matches(leaving) { dropFromFilteredSet(leaving) }
         let t1 = Trace.now()
         presentCurrent()
         let t2 = Trace.now()
@@ -1031,30 +1037,47 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let position: String
         var counter: String?
+        /// What is left of the filtered set while the photo on screen is not in it (the picks-only view: `counter`).
+        var left: String?
         let config = self.config
         let target = config.cullTarget
         /// `Picks 37`, or against the target: `Picks 37/40`.
         func picksCounter(_ count: Int) -> String { target > 0 ? "Picks \(count)/\(target)" : "Picks \(count)" }
+        // Shown once the folder's first tag read has landed: before, it would count only the picks seen so far.
+        let countsPicks = picksKnown && (!picks.isEmpty || target > 0)
         if listingPending {
             position = "…/…"
-        } else if picksOnly {
-            if picks.contains(file) {
-                // Until the folder's first tag read lands, the view's size is not known yet.
-                position = "Picks \(pipeline.index + 1)/\(picksKnown ? "\(pipeline.files.count)" : "…")"
-                // The position counts the picks: the target shows on its own.
-                if target > 0 { counter = "Target \(target)" }
+        } else if let filter {
+            // Until the folder's first tag read lands, the filtered set's size is not known yet.
+            let known = picksKnown
+            if matches(file) {
+                // The position counts the filtered set (`Picks 12/37`, `Yellow 12/120`); in the picks-only view, the
+                // target shows on its own.
+                let count = known ? "\(pipeline.files.count)" : "…"
+                if filter == .picks {
+                    position = "Picks \(pipeline.index + 1)/\(count)"
+                    if target > 0 { counter = "Target \(target)" }
+                } else {
+                    position = "\(filterName) \(pipeline.index + 1)/\(count)"
+                    if countsPicks { counter = picksCounter(picks.count) }
+                }
             } else {
-                // A photo that is not a pick (un-picked on screen, or the view began on it) stays until the user moves
-                // on.
-                let picksInView = pipeline.files.count - 1
-                position = "Not a pick"
-                counter = !picksKnown ? "Picks …" : picksInView == 0 ? "No picks left" : picksCounter(picksInView)
+                // A photo the filter does not keep (its marks changed on screen, or the filter began on it) stays until
+                // the user moves on.
+                let inSet = pipeline.files.count - 1
+                if filter == .picks {
+                    position = "Not a pick"
+                    counter = !known ? "Picks …" : inSet == 0 ? "No picks left" : picksCounter(inSet)
+                } else {
+                    position = "Filtered out"
+                    if countsPicks { counter = picksCounter(picks.count) }
+                    left = !known ? "\(filterName) …" : inSet == 0 ? "\(filterName): none left" : "\(filterName) \(inSet)"
+                }
             }
         } else {
             // A folder that may not be listed has images nobody counted.
             position = "\(pipeline.index + 1)/\(refusedListing == nil ? "\(pipeline.files.count)" : "?")"
-            // Shown once the folder's first tag read has landed: before, it would count only the picks seen so far.
-            if picksKnown, !picks.isEmpty || target > 0 { counter = picksCounter(picks.count) }
+            if countsPicks { counter = picksCounter(picks.count) }
         }
         let name = displayName(of: file)
         var parts = [name, position]
@@ -1066,6 +1089,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if picks.rejectCount > 0 { parts.append("✗ \(picks.rejectCount)") }
         }
         if let counter { parts.append(counter) }
+        if let left { parts.append(left) }
         let info = pipeline.info(for: file)
         let onScreen = isShowing(file) ? renderer.image : nil
         if let info {
@@ -1157,10 +1181,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         tagReadSerials[url] = serial
         let star = config.starCharacter.first ?? "★"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // A fresh URL: NSURL caches resource values, which would hide a tag just written.
-            let values = try? URL(fileURLWithPath: url.path, isDirectory: false).resourceValues(forKeys: [.tagNamesKey, .labelNumberKey])
-            let result = FileTags(names: values?.tagNames ?? [], labelNumber: values?.labelNumber ?? 0)
-            let marks = FileOperations.marks(ofTags: result.names, star: star)
+            // The tag attribute itself, as the folder-wide read does: the tags' colours too, which the filter reads. Its
+            // label number from a fresh URL: NSURL caches resource values, which would hide a tag just written.
+            let tags = FileOperations.tags(of: URL(fileURLWithPath: url.path, isDirectory: false))
+            let result = FileTags(names: tags.names, labelNumber: tags.label)
+            let marks = FileOperations.marks(of: tags, star: star)
             DispatchQueue.main.async {
                 guard let self, self.tagReadSerials[url] == serial else { return }
                 self.tagReadSerials[url] = nil
@@ -1170,30 +1195,37 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 self.tagSummaries[url] = result.summary
                 // The read also says whether the file is a pick or a reject and how it is rated (e.g. one an undo
                 // brought back).
-                let marksChanged = self.config.ratingStorage == .finderTags && self.setMarks(url, marks)
+                let marksChanged = self.config.ratingStorage == .finderTags && self.setMarks(file, marks)
                 if changed || marksChanged, self.pipeline.currentFile?.url == url { self.updateHUD() }
             }
         }
     }
 
-    // MARK: Picks
+    // MARK: Picks and the filter
 
-    /// The picks-only view is on (the View menu's check mark).
-    var isPicksOnly: Bool { picksOnly }
+    /// The filter keeps the picks: the picks-only view, or another filter with the picks (View › Filter › Picks's check
+    /// mark).
+    var isPicksOnly: Bool { filter?.flag == .picks }
 
     /// Auto-advance is on for this session (the Edit menu's check mark).
     var isAutoAdvance: Bool { autoAdvance }
 
-    /// Every file browsed: `allFiles` in the picks-only view, else the pipeline's set.
-    private var browsingSet: [ImageFile] { picksOnly ? allFiles : pipeline.files }
+    /// Every file browsed: `allFiles` while a filter is on, else the pipeline's set.
+    private var browsingSet: [ImageFile] { filter != nil ? allFiles : pipeline.files }
+
+    /// The filter keeps `file` (any file, without a filter): one lookup.
+    private func matches(_ file: ImageFile) -> Bool {
+        guard let filter else { return true }
+        return picks.matches(file, filter)
+    }
 
     /// The folder's first tag read has landed: every pick of the listing is known (until then the counter would count
     /// only the picks seen so far, such as the photo on screen).
     private var picksKnown: Bool { !picksListing.isEmpty }
 
-    /// Which files of the browsing set are picks, rejects and rated (the same tag read): read off the main thread (utility
-    /// QoS) after this run-loop turn, so at launch after the first frame. Files of the listing read last keep their known
-    /// state while they are unchanged on disk; new, changed and returning files are read.
+    /// Which files of the browsing set are picks, rejects, rated and coloured (the same tag read): read off the main thread
+    /// (utility QoS) after this run-loop turn, so at launch after the first frame. Files of the listing read last keep
+    /// their known state while they are unchanged on disk; new, changed and returning files are read.
     private func readPicks() {
         guard config.ratingStorage == .finderTags else { return }
         let listing = browsingSet
@@ -1236,35 +1268,61 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         picksListing = read.listing
         Trace.log(String(format: "picks: %d of %d files, %d rejects, %d rated (%d read in %.1f ms)", picks.count,
                          read.listing.count, picks.rejectCount, picks.ratedCount(atLeast: 1), read.read, ms))
-        if picksOnly, picks.isEmpty {
-            leavePicksOnly(toast: spansFolders ? "No picks in these folders" : "No picks in this folder")
-            return
+        if let filter {
+            let place = spansFolders ? "these folders" : "this folder"
+            if filter == .picks, picks.isEmpty {
+                clearFilter(toast: "No picks in \(place)")
+                return
+            }
+            // The picks-only view follows the picks; another filter any file's marks, which the read may have changed.
+            if filter != .picks || picks.urls != before || !wasKnown { refreshFilteredSet() }
+            if filter != .picks, !pipeline.files.contains(where: matches) {
+                clearFilter(toast: "No photos in \(place) match \(filterName)")
+                return
+            }
         }
-        if picks.urls != before || !wasKnown { refreshPicksView() }
         // The cull counter's counts may have changed without the picks.
         updateHUD()
     }
 
-    /// What the tags of `url` say now (a mark written, a tag read): the picks and the cull counter follow. In the
-    /// picks-only view another photo joins or leaves the view at once; the photo on screen stays until the user moves on.
-    /// Returns whether anything changed.
+    /// What the tags of `file` say now (a mark written, a tag read): the picks, the cull counter and the filter follow.
+    /// With a filter on, another photo joins or leaves the filtered set at once; the photo on screen stays until the user
+    /// moves on. Returns whether anything changed.
     @discardableResult
-    private func setMarks(_ url: URL, _ marks: CullMarks) -> Bool {
-        let before = picks.set(url, marks: marks)
+    private func setMarks(_ file: ImageFile, _ marks: CullMarks) -> Bool {
+        let before = picks.set(file, marks: marks)
         guard before != marks else { return false }
-        if before.pick != marks.pick, picksOnly, url != pipeline.currentFile?.url { refreshPicksView() }
+        if let filter, filter.matches(before) != filter.matches(marks), file != pipeline.currentFile {
+            refreshFilteredSet()
+        }
         return true
     }
 
-    /// `view.picks_only`: browse only the picks, or every photo again. The photo on screen stays either way: a photo
-    /// that is not a pick stays in the picks-only view until the user moves on (→ goes to the next pick after it).
-    private func togglePicksOnly() {
-        if picksOnly {
-            leavePicksOnly(toast: "All photos: \(allFiles.count)")
-            return
+    /// `view.picks_only` (`picks`) and `view.filter:<criterion>`: turn a criterion of the filter on or off, filter by the
+    /// photo on screen (`same`: its colours, else its flag; again: every photo), or clear the filter (`none`).
+    private func changeFilter(_ criterion: String) {
+        let next: BrowseFilter?
+        switch criterion {
+        case "none":
+            next = nil
+        case "same":
+            guard let file = pipeline.currentFile else { return }
+            let same = BrowseFilter.same(as: picks.marks(of: file))
+            next = same == filter ? nil : same
+        default:
+            guard let toggled = (filter ?? BrowseFilter()).toggling(criterion) else { return }
+            next = toggled.isEmpty ? nil : toggled
         }
+        if let next { setFilter(next) } else { clearFilter(toast: "All photos: \(allFiles.count)") }
+    }
+
+    /// Browse only the photos `next` keeps (from every photo, or from another filter). The photo on screen stays either
+    /// way: one the filter does not keep stays until the user moves on (→ goes to the next photo it keeps after it).
+    private func setFilter(_ next: BrowseFilter) {
+        guard next != filter else { return }
+        let picksOnly = next == .picks
         guard config.ratingStorage == .finderTags else {
-            hud.showToast("Picks are off ([rating] storage = \"none\")")
+            hud.showToast("\(picksOnly ? "Picks" : "Filters") are off ([rating] storage = \"none\")")
             return
         }
         guard let current = pipeline.currentFile else { return }
@@ -1272,33 +1330,54 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.showToast(spansFolders ? "Still listing the folders" : "Still listing the folder")
             return
         }
-        guard !picks.isEmpty || !picksKnown else {
+        if picksOnly, picks.isEmpty, picksKnown {
             hud.showToast("No picks yet: P picks the photo on screen")
             return
         }
         let started = Trace.now()
-        let all = pipeline.files
-        // Found through the pipeline's lookup by name: the cost is the picks', not a hash of every file of the folder.
-        let view = picks.view(of: all, keeping: current) { self.pipeline.index(of: $0) }
-        picksOnly = true
+        let all: [ImageFile]
+        let set: PickSet.Subset
+        if filter == nil {
+            all = pipeline.files
+            // Found through the pipeline's lookup by name: the cost is the marked files', not a hash of every file.
+            set = picks.subset(of: all, by: next, keeping: current) { self.pipeline.index(of: $0, name: $1) }
+        } else {
+            // From another filter: a walk of every photo, which hashes their names.
+            mergeViewIntoAllFiles()
+            all = allFiles
+            set = picks.subset(of: all, by: next, keeping: current)
+        }
+        let count = picks.matches(current, next) ? set.files.count : set.files.count - 1
+        if !picksOnly, picksKnown, count == 0 {
+            hud.showToast("No photos match \(next.name)")
+            return
+        }
+        filter = next
+        filterName = next.name
         allFiles = all
-        pipeline.setFiles(view, index: view.firstIndex(of: current) ?? 0)
+        pipeline.setFiles(set.files, index: set.kept ?? 0)
         restartPrefetch()
         presentCurrent()
         updateHUD()
-        hud.showToast(picksKnown ? "Picks only: \(picks.count)" : "Picks only (reading the tags…)")
-        Trace.log(String(format: "picks only: %d of %d files, %.2f ms", view.count, all.count, Trace.ms(since: started)))
+        if picksOnly {
+            hud.showToast(picksKnown ? "Picks only: \(picks.count)" : "Picks only (reading the tags…)")
+        } else {
+            hud.showToast(picksKnown ? "Filter: \(filterName) · \(count)" : "Filter: \(filterName) (reading the tags…)")
+        }
+        Trace.log(String(format: "filter %@: %d of %d files, %.2f ms", filterName, set.files.count, all.count,
+                         Trace.ms(since: started)))
     }
 
     /// Back to every photo, on the photo at `showing` in `allFiles` (default: the photo on screen).
-    private func leavePicksOnly(showing: Int? = nil, toast: String?) {
-        guard picksOnly else { return }
+    private func clearFilter(showing: Int? = nil, toast: String?) {
+        guard filter != nil else { return }
         let started = Trace.now()
         let current = pipeline.currentFile
-        // One walk of the folder puts the view's newer stamps back and says where the photo on screen is in it.
+        // One walk of the folder puts the filtered set's newer stamps back and says where the photo on screen is in it.
         let positions = mergeViewIntoAllFiles()
         let all = allFiles
-        picksOnly = false
+        filter = nil
+        filterName = ""
         allFiles = []
         let target: Int
         if let showing {
@@ -1307,7 +1386,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else if positions.count == pipeline.files.count, positions.indices.contains(pipeline.index) {
             target = positions[pipeline.index]
         } else {
-            target = current.flatMap { all.firstIndex(of: $0) } ?? 0  // not expected: the view is a part of the folder
+            target = current.flatMap { all.firstIndex(of: $0) } ?? 0  // not expected: the set is a part of the folder
         }
         pipeline.setFiles(all, index: target)
         if pipeline.currentFile == current { restartPrefetch() }
@@ -1317,38 +1396,38 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Trace.log(String(format: "all photos: %d files, %.2f ms", all.count, Trace.ms(since: started)))
     }
 
-    /// Rebuild the picks-only view after the picks changed for photos not on screen (an undo, a redo, a read), keeping
-    /// the photo on screen.
-    private func refreshPicksView() {
-        guard picksOnly, let current = pipeline.currentFile else { return }
+    /// Rebuild the filtered set after the marks of photos not on screen changed (an undo, a redo, a read), keeping the
+    /// photo on screen.
+    private func refreshFilteredSet() {
+        guard let filter, let current = pipeline.currentFile else { return }
         mergeViewIntoAllFiles()
-        let view = picks.filter(allFiles, keeping: current)
-        guard view != pipeline.files else { return }
-        pipeline.setFiles(view, index: view.firstIndex(of: current) ?? 0)
+        let set = picks.subset(of: allFiles, by: filter, keeping: current)
+        guard set.files != pipeline.files else { return }
+        pipeline.setFiles(set.files, index: set.kept ?? 0)
         restartPrefetch()
         updateHUD()
     }
 
-    /// The browsing set changed around the photo on screen (the picks-only view began, ended or changed): prefetch for
-    /// its new neighbours as right after a key press. `setFiles` keeps the pipeline's navigation clock, so after a look
-    /// at the photo longer than the prefetch horizon (2.5 s) the new neighbours would seem too far off to decode, and
-    /// the next key press would find nothing ready. A step of 0 keeps the direction and the rhythm.
+    /// The browsing set changed around the photo on screen (a filter began, ended or changed): prefetch for its new
+    /// neighbours as right after a key press. `setFiles` keeps the pipeline's navigation clock, so after a look at the
+    /// photo longer than the prefetch horizon (2.5 s) the new neighbours would seem too far off to decode, and the next
+    /// key press would find nothing ready. A step of 0 keeps the direction and the rhythm.
     private func restartPrefetch() {
         pipeline.navigate(to: pipeline.index, isRepeat: false)
         prepareNeighbours()
     }
 
-    /// The picks-only view's newer stamps back in `allFiles` (`PickSet.merge`); returns where each entry of the view is
-    /// in it.
+    /// The filtered set's newer stamps back in `allFiles` (`PickSet.merge`); returns where each of its entries is in it.
     @discardableResult
     private func mergeViewIntoAllFiles() -> [Int] { PickSet.merge(pipeline.files, into: &allFiles) }
 
-    /// The user moved on from `file`, which is no longer a pick: it leaves the picks-only view.
-    private func dropFromPicksView(_ file: ImageFile) {
-        var view = pipeline.files
-        guard let i = view.firstIndex(of: file) else { return }
-        view.remove(at: i)
-        setFiles(view, index: pipeline.index > i ? pipeline.index - 1 : pipeline.index, change: .removed(i))
+    /// The user moved on from `file`, which the filter no longer keeps (no longer a pick, in the picks-only view): it
+    /// leaves the filtered set.
+    private func dropFromFilteredSet(_ file: ImageFile) {
+        var set = pipeline.files
+        guard let i = set.firstIndex(of: file) else { return }
+        set.remove(at: i)
+        setFiles(set, index: pipeline.index > i ? pipeline.index - 1 : pipeline.index, change: .removed(i))
     }
 
     /// `pipeline.setFiles` for a set that differs from the browsing set by `change` alone (one file gone or come in, or
@@ -1360,14 +1439,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if imageListOpen { imageList?.setChanged(change, from: before, to: pipeline.filesRevision) }
     }
 
-    /// Forget the picks: another folder opens, or `[rating] storage` became "none". The picks-only view ends; with
-    /// `replacingFiles` the caller replaces the browsing set next, so the view's files are not put back first.
+    /// Forget the picks: another folder opens, or `[rating] storage` became "none". The filter ends; with
+    /// `replacingFiles` the caller replaces the browsing set next, so the filtered set's files are not put back first.
     private func forgetPicks(replacingFiles: Bool = false) {
-        if picksOnly, !replacingFiles { leavePicksOnly(toast: nil) }
+        if filter != nil, !replacingFiles { clearFilter(toast: nil) }
         // Often the last references to the previous folder's lists: freed off the main thread, since an open's first
         // decode is submitted next.
         Retired.release(allFiles, picksListing, picks, picksForgotten)
-        picksOnly = false
+        filter = nil
+        filterName = ""
         allFiles = []
         picks = PickSet()
         picksListing = []
@@ -1381,13 +1461,27 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
-    /// `file.copy_picks`: every pick of the browsing set, in its order, to the target's folder. The copy reads the tags
-    /// again first (another app may have changed them) and hands that read back: the counter and the view follow it.
+    /// `file.copy_picks`: every pick of the browsing set, in its order, to the target's folder.
     private func copyPicks(_ target: String) {
         guard config.ratingStorage == .finderTags else {
             hud.showToast("Picks are off ([rating] storage = \"none\")")
             return
         }
+        copy(.picks, count: picks.count, to: target)
+    }
+
+    /// `file.copy_filtered`: every photo of the browsing set the filter keeps, in its order, to the target's folder.
+    private func copyFiltered(_ target: String) {
+        guard let filter, let file = pipeline.currentFile else {
+            hud.showToast("No filter on: View › Filter chooses one")
+            return
+        }
+        copy(.filtered(filter), count: matches(file) ? pipeline.files.count : pipeline.files.count - 1, to: target)
+    }
+
+    /// Copy `photos` (`count` of them, as far as the viewer knows) to the target's folder. The copy reads the tags again
+    /// first (another app may have changed them) and hands that read back: the counter and the filter follow it.
+    private func copy(_ photos: FileActions.CopiedPhotos, count: Int, to target: String) {
         guard let file = pipeline.currentFile else { return }
         guard !listingPending, picksKnown else {
             hud.showToast("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
@@ -1395,7 +1489,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
         let folder: URL
-        switch fileActions.picksDestination(target, count: picks.count, context: context) {
+        switch fileActions.copyDestination(target, count: count, of: photos, context: context) {
         case .folder(let url): folder = url
         case .none(let result):
             handle(result)
@@ -1407,7 +1501,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let generation = picksReadGeneration
         picks.beginRead()
         let started = Trace.now()
-        handle(fileActions.copyPicks(of: browsingSet, count: picks.count, to: folder) { [weak self] read in
+        handle(fileActions.copy(photos, of: browsingSet, count: count, to: folder) { [weak self] read in
             guard let self, generation == self.picksReadGeneration else {
                 Retired.release(read)
                 return
@@ -1555,8 +1649,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return true
         case .fullscreen, .fullscreenNative, .close, .escape, .imageList:
             return window?.isVisible == true
+        case .filter("none"), .copyFiltered:
+            return filter != nil && pipeline.currentFile != nil
         default:
             return pipeline.currentFile != nil
+        }
+    }
+
+    /// The check mark of `action`'s menu item: the filter's criteria (View › Filter, the picks-only view's included), the
+    /// image list, auto-advance; nil for an item without one.
+    func menuState(for action: Action) -> NSControl.StateValue? {
+        switch action {
+        case .picksOnly: return isPicksOnly ? .on : .off
+        case .filter(let criterion): return filter?.includes(criterion) == true ? .on : .off
+        case .imageList: return imageListOpen ? .on : .off
+        case .autoAdvance: return autoAdvance ? .on : .off
+        default: return nil
         }
     }
 
@@ -1577,12 +1685,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             default: return
             }
         }
-        if picksOnly, pipeline.files.count == 1, picksKnown, let current = pipeline.currentFile,
-           !picks.contains(current) {
-            // The picks-only view holds no pick any more (its one photo, on screen, was un-picked): a move goes on
-            // among every photo instead of finding no pick to go to.
+        if let filter, pipeline.files.count == 1, picksKnown, let current = pipeline.currentFile, !matches(current) {
+            // The filtered set holds no photo it keeps any more (its one photo, on screen, was un-picked in the picks-only
+            // view): a move goes on among every photo instead of finding nothing to go to.
             switch action {
-            case .next, .previous, .first, .last, .jump: leavePicksOnly(toast: "No picks left: all photos")
+            case .next, .previous, .first, .last, .jump:
+                clearFilter(toast: filter == .picks ? "No picks left: all photos" : "Nothing left in \(filterName): all photos")
             default: break
             }
         }
@@ -1613,9 +1721,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .playPause: togglePlayback()
         case .frameNext: stepFrame(1)
         case .framePrevious: stepFrame(-1)
-        case .picksOnly: togglePicksOnly()
+        case .picksOnly: changeFilter("picks")
+        case .filter(let criterion): changeFilter(criterion)
         case .imageList: toggleImageList()
         case .copyPicks(let target): copyPicks(target)
+        case .copyFiltered(let target): copyFiltered(target)
         case .autoAdvance:
             // A flag of the session, checked as keys are handled: nothing is written, reloaded or rebuilt.
             autoAdvance.toggle()
@@ -1682,14 +1792,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let picksBefore = picks.count
         switch result.outcome {
         case .removed(let file):
-            if remove(file), let text = toast { toast = text + " · no picks left" }
+            let left = filter == .picks ? "no picks left" : "nothing left in \(filterName)"
+            if remove(file), let text = toast { toast = text + " · " + left }
         case .restored(let file):
             restore(file)
         case .changed(let file, let marks):
             // The undo stack outlives a folder: an undo can reach a photo of the folder browsed before, whose tags are
             // not this set's.
             guard isBrowsed(file) else { break }
-            if let marks, config.ratingStorage == .finderTags { setMarks(file.url, marks) }
+            if let marks, config.ratingStorage == .finderTags { setMarks(file, marks) }
             loadTags(for: file, force: true)
             updateHUD()
         case .unchanged:
@@ -1715,10 +1826,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// A file action took `file` out of the browsing set (trash, a move, delete). Returns true when that emptied the
-    /// picks-only view, which then ends on the photo that took the last pick's place.
+    /// filtered set, which then ends on the photo that took the last one's place.
     private func remove(_ file: ImageFile) -> Bool {
         var indexInAll: Int?
-        if picksOnly, let k = allFiles.firstIndex(of: file) {
+        if filter != nil, let k = allFiles.firstIndex(of: file) {
             allFiles.remove(at: k)
             indexInAll = k
         }
@@ -1732,17 +1843,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A tag read in flight must not bring its tags, or its pick, back; and if the file comes back (Finder, Put
         // Back), its tags are read again.
         tagReadSerials[file.url] = nil
-        picks.set(file.url, marks: CullMarks())
+        picks.set(file, marks: CullMarks())
         picksForgotten.insert(file.url)
         guard let i = index else {
-            updateHUD()  // a photo the picks-only view leaves out: only the counter changes
+            updateHUD()  // a photo the filter leaves out: only the counters change
             return false
         }
         files.remove(at: i)
         if files.isEmpty {
-            if picksOnly, !allFiles.isEmpty {
+            if filter != nil, !allFiles.isEmpty {
                 let all = allFiles
-                picksOnly = false
+                filter = nil
+                filterName = ""
                 allFiles = []
                 beginNavigation()
                 pipeline.setFiles(all, index: indexAfterRemoving(at: indexInAll ?? 0, count: all.count),
@@ -1777,7 +1889,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Back where it was, but only into the set it belongs to: an undo after opening another folder (or a
         // background move failing after the user moved on) must not inject a file of another folder.
         guard isInBrowsingSet(file) else { return }
-        if picksOnly { mergeViewIntoAllFiles() }
+        if filter != nil { mergeViewIntoAllFiles() }
         var files = browsingSet
         listingEpoch &+= 1
         let inserted = !files.contains(file)
@@ -1791,13 +1903,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         hud.setMessage(nil)
         beginNavigation()
-        if picksOnly {
-            // In the picks-only view it shows as the photo on screen (a pick once its tags are read: they travel with
-            // the file); the photo on screen before is left behind if it was no longer a pick.
+        if let filter {
+            // With a filter on it shows as the photo on screen (in the filtered set once its tags are read: they travel
+            // with the file); the photo on screen before is left behind if the filter no longer kept it.
             Retired.release(allFiles)
             allFiles = files
-            let view = picks.filter(files, keeping: file)
-            pipeline.setFiles(view, index: view.firstIndex(of: file) ?? 0, keepingDirection: true)
+            let set = picks.subset(of: files, by: filter, keeping: file)
+            pipeline.setFiles(set.files, index: set.kept ?? 0, keepingDirection: true)
         } else {
             let index = files.firstIndex(of: file) ?? pipeline.index
             setFiles(files, index: index, change: inserted ? .inserted(index) : .same)
@@ -2409,8 +2521,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// What a rescan's listing is compared with, taken on the main thread as it begins; the browsing set itself goes to
     /// the listing thread as array references (`browsingSnapshot`, O(1)), never back. Another session or a file action
     /// since (each bumps `listingEpoch`) makes the result stale. Anything else that changes the set changes only stamps
-    /// (the pipeline's `stat`) or the picks-only view, never its files: one folder's new set is its listing, whatever
-    /// changed meanwhile, while a set of several keeps the folders it did not list as they were (`revision`).
+    /// (the pipeline's `stat`) or the filtered set (the picks-only view's included), never its files: one folder's new
+    /// set is its listing, whatever changed meanwhile, while a set of several keeps the folders it did not list as they
+    /// were (`revision`).
     private struct RescanBase {
         let generation: Int
         let epoch: Int
@@ -2424,14 +2537,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                    unlisted: unlistedFile, shown: pipeline.currentFile)
     }
 
-    /// The browsing set for the listing thread: the pipeline's files, or in the picks-only view every file and the
-    /// view, whose newer stamps `merged` puts back there.
+    /// The browsing set for the listing thread: the pipeline's files, or while a filter is on every file and the
+    /// filtered set, whose newer stamps `merged` puts back there.
     private var browsingSnapshot: (files: [ImageFile], view: [ImageFile]?) {
-        picksOnly ? (allFiles, pipeline.files) : (pipeline.files, nil)
+        filter != nil ? (allFiles, pipeline.files) : (pipeline.files, nil)
     }
 
-    /// The browsing set as `browsingSnapshot` had it, with the view's newer stamps (`PickSet.merge`): off the main
-    /// thread.
+    /// The browsing set as `browsingSnapshot` had it, with the filtered set's newer stamps (`PickSet.merge`): off the
+    /// main thread.
     private static func merged(_ snapshot: (files: [ImageFile], view: [ImageFile]?)) -> [ImageFile] {
         guard let view = snapshot.view else { return snapshot.files }
         var all = snapshot.files
@@ -2533,25 +2646,27 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Found off the main thread for the photo on screen as the listing began (renamed in Finder, by another app:
         // the same file under its new name stays on screen); the user may have moved on since.
         let index = current == shown ? place : Rescan.place(of: current, in: files)
-        var viewEnded = false
-        if picksOnly {
-            // The view follows the new listing: its picks, and the photo on screen if it is still there.
+        var ended: String?
+        if let filter {
+            // The filtered set follows the new listing: the photos the filter keeps, and the photo on screen if it is
+            // still there.
             let before = allFiles
             Retired.release(allFiles)
             allFiles = files
             let kept = index.map { files[$0] }
-            let view = picks.filter(files, keeping: kept)
-            if view.isEmpty {
-                // The last pick (and the photo on screen) left the folder: every photo again, at the photo on screen's
-                // place in the folder (the pipeline's index was a place in the view).
-                picksOnly = false
+            let set = picks.subset(of: files, by: filter, keeping: kept)
+            if set.files.isEmpty {
+                // The last photo it kept (and the photo on screen) left the folder: every photo again, at the photo on
+                // screen's place in the folder (the pipeline's index was a place in the filtered set).
+                ended = filter == .picks ? "No picks left: all photos" : "Nothing left in \(filterName): all photos"
+                self.filter = nil
+                filterName = ""
                 allFiles = []
                 let place = current.flatMap { before.firstIndex(of: $0) } ?? 0
                 pipeline.setFiles(files, index: index ?? min(place, files.count - 1), keepingDirection: true)
-                viewEnded = true
             } else {
-                let inView = kept.flatMap { view.firstIndex(of: $0) } ?? min(pipeline.index, view.count - 1)
-                pipeline.setFiles(view, index: inView, keepingDirection: true)
+                let inSet = set.kept ?? min(pipeline.index, set.files.count - 1)
+                pipeline.setFiles(set.files, index: inSet, keepingDirection: true)
             }
         } else {
             // The photo on screen may have gone (another app moved it): the one in its place shows, and the direction
@@ -2564,7 +2679,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         hud.setMessage(nil)
         presentCurrent()
         updateHUD()
-        if viewEnded { hud.showToast("No picks left: all photos") }
+        if let ended { hud.showToast(ended) }
         // New files (a rename gives a file a new name) may carry tags: read them.
         readPicks()
         Trace.log("folder rescanned: \(files.count) files")
@@ -2733,7 +2848,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // Spelled as the set lists its folder (opened through a link, say): the folder's listing finds it.
         let file = Self.placeholder(for: folder?.appendingPathComponent(url.lastPathComponent, isDirectory: false) ?? url)
-        if picksOnly { leavePicksOnly(toast: "All photos") }
+        if filter != nil { clearFilter(toast: "All photos") }
         var files = pipeline.files
         guard let index = set.insertionIndex(for: file, in: files) else { return false }
         files.insert(file, at: index)
@@ -2825,7 +2940,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 self.rescanInFlight = false
                 let session = base.generation == self.openGeneration && !self.listingPending
                 // The folders not listed again keep their files as the set had them when the listing began: once the
-                // pipeline has restamped one since (or the picks-only view changed), those are stale too.
+                // pipeline has restamped one since (or the filtered set changed), those are stale too.
                 let current = session && base.epoch == self.listingEpoch && base.revision == self.pipeline.filesRevision
                 if session, !current {
                     self.setRescans.formUnion(batch)  // a file action during the listing, or stale stamps: list again

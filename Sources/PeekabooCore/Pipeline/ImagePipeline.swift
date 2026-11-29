@@ -449,6 +449,9 @@ public final class ImagePipeline {
     /// there.
     public func index(of url: URL) -> Int? { position(of: url, name: url.lastPathComponent) }
 
+    /// `index(of:)` of a file whose name (`ImageFile.name`) is known: no name to take from the URL, a fifth of the cost.
+    public func index(of url: URL, name: String) -> Int? { position(of: url, name: name) }
+
     /// The user is skimming (fast navigation or key repeat): only previews are decoded for the visible image.
     public var isSkimming: Bool { navigation.isSkimming(now: Trace.now(), tuning: config.tuning) }
 

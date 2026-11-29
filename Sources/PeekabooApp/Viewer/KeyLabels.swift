@@ -122,6 +122,8 @@ enum KeyLabels {
         case .frameNext: return "Next Frame"
         case .framePrevious: return "Previous Frame"
         case .picksOnly: return "Show Picks Only"
+        case .filter("none"): return "Clear Filter"
+        case .filter(let criterion): return "Filter: " + filterTitle(criterion)
         case .imageList: return "Show Image List"
         case .trash: return "Move to Trash"
         case .delete: return "Delete Immediately"
@@ -137,6 +139,12 @@ enum KeyLabels {
             case "ask": return "Copy All Picks to…"
             case "last": return "Copy All Picks to the Last Folder"
             default: return "Copy All Picks to \(t)"
+            }
+        case .copyFiltered(let t):
+            switch t {
+            case "ask": return "Copy Filtered Photos to…"
+            case "last": return "Copy Filtered Photos to the Last Folder"
+            default: return "Copy Filtered Photos to \(t)"
             }
         case .openWith(let a): return "Open With \(a)"
         case .rate(let n): return n == 0 ? "Clear Rating" : "Rate " + String(repeating: "★", count: n)
@@ -158,6 +166,23 @@ enum KeyLabels {
         }
     }
 
+    /// The title of a `view.filter` criterion in View › Filter (`Unflagged`, `★★★ or More`, `Red`, …).
+    static func filterTitle(_ criterion: String) -> String {
+        switch criterion {
+        case "unflagged": return "Unflagged"
+        case "rejects": return "Rejects"
+        case "no_rejects": return "Hide Rejects"
+        case "unrated": return "Unrated"
+        case "same": return "Same Label as This Photo"
+        case "none": return "Clear Filter"
+        default:
+            if criterion.hasPrefix("rating:"), let stars = Int(criterion.dropFirst(7)) {
+                return String(repeating: "★", count: stars) + (stars < 5 ? " or More" : "")
+            }
+            return criterion.hasPrefix("label:") ? criterion.dropFirst(6).capitalized : criterion
+        }
+    }
+
     /// Help-overlay section of an action.
     static func section(_ action: Action) -> Int {
         switch action {
@@ -168,7 +193,7 @@ enum KeyLabels {
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
              .playPause, .frameNext, .framePrevious, .imageList: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec: return 4
-        case .rate, .label, .flag, .autoAdvance, .picksOnly, .copyPicks: return 5
+        case .rate, .label, .flag, .autoAdvance, .picksOnly, .copyPicks, .filter, .copyFiltered: return 5
         default: return 6
         }
     }
