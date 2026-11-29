@@ -64,6 +64,34 @@ final class HeadlessTests: ViewerTestCase {
         assertNothingOnScreen()
     }
 
+    /// When the presentation options change, AppKit moves ordered-in windows to fit the screens: onto the main one, and
+    /// with a display above it to a place off every screen but not where the window was parked, where it stayed
+    /// (#111). Wherever a headless window is moved (below, above or right of the displays, further left), it goes back
+    /// to where it is parked, a Settings window too: its frame does not depend on the displays' arrangement.
+    func testAMovedHeadlessWindowGoesBackToWhereItIsParked() throws {
+        let viewer = try makeViewer()
+        viewer.showEmpty(nil)
+        let store = ConfigStore(url: root.appendingPathComponent("config.toml"))
+        store.load()
+        let settings = SettingsWindowController(store: store, updateStatus: { nil }, presentation: .headless) {}
+        defer { settings.window?.close() }
+        settings.show()
+        let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
+        for window in [try XCTUnwrap(viewer.window), try XCTUnwrap(settings.window)] {
+            let parked = window.frame
+            XCTAssertFalse(NSScreen.screens.contains { $0.frame.intersects(parked) }, Self.describe(window))
+            let offEveryScreen = [NSPoint(x: screens.minX + 378, y: screens.minY - parked.height - 297),
+                                  NSPoint(x: screens.minX, y: screens.maxY + 100),
+                                  NSPoint(x: screens.maxX + 100, y: screens.midY),
+                                  NSPoint(x: parked.minX - 5000, y: parked.minY + 300)]
+            for origin in offEveryScreen {
+                window.setFrameOrigin(origin)
+                XCTAssertEqual(window.frame, parked, "\(Self.describe(window)) moved to \(origin)")
+            }
+        }
+        assertNothingOnScreen()
+    }
+
     /// The app delegate activates the app when it launches, while it presents the first frame and when it shows the
     /// Settings window: never headless.
     func testTheAppDelegateNeverActivatesTheApp() throws {

@@ -28,20 +28,23 @@ extension NSWindow {
         orderBack(nil)
     }
 
-    /// `.headless`, from creation on: whenever the window moves onto a screen, put it back off every screen. AppKit
-    /// moves an ordered-in titled window onto the screen when the app's presentation options change (instant full
-    /// screen shows the menu bar and the Dock again), without asking `constrainFrameRect`. Returns the observer, for
-    /// `NotificationCenter.removeObserver`.
+    /// `.headless`, from creation on: whenever the window moves, put it back where it is parked (`offScreenOrigin`).
+    /// AppKit adjusts ordered-in titled windows to the screens when the app's presentation options change (instant full
+    /// screen hides the menu bar and the Dock, then shows them again), without asking `constrainFrameRect`: it moves
+    /// such a window onto the main screen, and with a display above the main one to a place off every screen but not
+    /// where it was parked (#111). Returns the observer, for `NotificationCenter.removeObserver`.
     func keepOffScreen() -> NSObjectProtocol {
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: self, queue: nil) { [weak self] _ in
-            guard let self, NSScreen.screens.contains(where: { $0.frame.intersects(self.frame) }) else { return }
-            self.setFrameOrigin(Self.offScreenOrigin(for: self.frame.size))
+            guard let self else { return }
+            let parked = Self.offScreenOrigin(for: self.frame.size)
+            if self.frame.origin != parked { self.setFrameOrigin(parked) }
         }
     }
 
-    /// Bottom-left corner of a frame of `size` that is off every screen: left of all of them.
+    /// Bottom-left corner of a frame of `size` that is off every screen, whatever the displays' arrangement: left of
+    /// the union of their frames, level with its bottom. Whole points, so that the frame AppKit sets is this origin.
     static func offScreenOrigin(for size: NSSize) -> NSPoint {
         let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
-        return NSPoint(x: screens.minX - size.width - 1000, y: screens.minY)
+        return NSPoint(x: (screens.minX - size.width - 1000).rounded(.down), y: screens.minY.rounded(.down))
     }
 }
