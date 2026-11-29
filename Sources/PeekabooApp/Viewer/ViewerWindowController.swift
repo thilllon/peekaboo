@@ -1248,13 +1248,24 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         renderFrame()
         let t2 = Trace.now()
         requestFullResolutionIfNeeded()
+        let t3 = Trace.now()
         prepareNeighbours()
+        let t4 = Trace.now()
         startAnimationIfNeeded(file)
+        let t5 = Trace.now()
         updateHUD()
+        let t6 = Trace.now()
         if resumeToast != nil { resumeToastShown(file) }
         if Trace.enabled {
-            Trace.log(String(format: "show main thread: setImage %.3f  render %.3f  hud %.3f ms",
-                             Double(t1 &- t0) / 1e6, Double(t2 &- t1) / 1e6, Double(Trace.now() &- t2) / 1e6))
+            // `hud` is everything after the frame (scripts read it); the parentheses split it.
+            func ms(_ a: UInt64, _ b: UInt64) -> Double { Double(b &- a) / 1e6 }
+            let end = Trace.now()
+            let split = lastHUDSplit
+            Trace.log(String(format: "show main thread: setImage %.3f  render %.3f  hud %.3f ms (after the frame: "
+                             + "fullres %.3f  prepare %.3f  animation %.3f  hud update %.3f [content %.3f  info %.3f  "
+                             + "title %.3f  list %.3f]  rest %.3f)",
+                             ms(t0, t1), ms(t1, t2), ms(t2, end), ms(t2, t3), ms(t3, t4), ms(t4, t5), ms(t5, t6),
+                             split.content, split.info, split.title, split.list, ms(t6, end)))
             Trace.log("shown \(file.name) tier=\(image.tier) \(image.pixels.width)x\(image.pixels.height) decode=\(String(format: "%.1f", Double(image.decodeNanos) / 1e6)) ms\(wasNewFile ? String(format: " +%.2f ms after nav", Trace.ms(since: navigationStart)) : "")")
         }
     }
@@ -1336,9 +1347,31 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     // MARK: HUD
 
+    /// Where the last `updateHUD` spent its time (ms), with `PEEKABOO_TRACE` only: building the content, the info
+    /// overlay taking it, the title, the image list.
+    private struct HUDUpdateSplit { var content = 0.0, info = 0.0, title = 0.0, list = 0.0 }
+    private var lastHUDSplit = HUDUpdateSplit()
+    private var hudSplitMark: UInt64 = 0
+
+    /// Trace only: the time since the last mark (ms), and a new mark.
+    private func hudSplitLap() -> Double {
+        let now = Trace.now()
+        defer { hudSplitMark = now }
+        return Double(now &- hudSplitMark) / 1e6
+    }
+
     private func updateHUD() {
+        let tracing = Trace.enabled
+        if tracing {
+            lastHUDSplit = HUDUpdateSplit()
+            hudSplitMark = Trace.now()
+        }
         // The image list follows in the same turn (the same frame).
-        defer { syncImageList() }
+        defer {
+            if tracing { _ = hudSplitLap() }
+            syncImageList()
+            if tracing { lastHUDSplit.list = hudSplitLap() }
+        }
         guard let file = pipeline.currentFile else {
             hud.setContent(HUDContent())
             setTitle("Peekaboo")
@@ -1416,8 +1449,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if hud.mode == .full { content.details = detailRows(file, info, onScreen) }
         // Where marking goes on to while auto-advance is on (#101, #102).
         if autoAdvance { content.badge = pipeline.navigation.direction < 0 ? "Auto-advance ←" : "Auto-advance →" }
+        if tracing { lastHUDSplit.content = hudSplitLap() }
         hud.setContent(content)
+        if tracing { lastHUDSplit.info = hudSplitLap() }
         setTitle("\(name) — \(position)")
+        if tracing { lastHUDSplit.title = hudSplitLap() }
         // Another photo on screen is remembered at the next pause: while one is awaited, this is one branch.
         if resumeStore != nil, !pauseScheduled, !holdsPosition, !Self.sameStamp(file, rememberedFile), config.resume {
             schedulePause()
