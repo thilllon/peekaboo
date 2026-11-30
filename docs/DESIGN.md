@@ -172,7 +172,8 @@ time-to-sharp equal to no-prefetch.
   the listing began (`Rescan`, 0.6 ms for 10k files; a set of several compares the folders it listed): the main thread
   takes nothing when the set already reflects it, as for the app's own moves, trashes and undos, whose folder events
   cost it ~1 µs (comparing there cost 7 ms for 5k files, 13 ms for 10k), else the new set (1.4 ms for 10k: the
-  pipeline's `setFiles`, the HUD). A file action during the listing makes it stale: it lists again.
+  pipeline's `setFiles`, the HUD). A file action during the listing makes it stale: it lists again. A batch of many
+  files (every reject, its undo) holds the rescans until it ends, then lists the folder once.
 - `F_RDADVISE` read-ahead when a file enters a prefetch window.
 
 ## 4. Renderer — PPR (Peekaboo Progressive Resampler)
@@ -318,7 +319,12 @@ viewers score 21–26 dB and alias 10–25× more.
   0.23 ms instead of 0.33, so the config work before the first frame went from 0.41 to 0.51 ms. Decoder and trace
   switches are process-wide flags set once per config apply, never looked up per decode.
 - File actions: trash with ⌘Z undo, move/copy to slots with undo, reveal, copy path/name/image, open with;
-  stars/labels/flags as Finder tags.
+  stars/labels/flags as Finder tags. An action on many files is one entry of the undo stack (`FileOperations.Batch`):
+  the file work (`trashAll`, `moveAll`) runs on a utility queue and notes each file's identity (`Stamp`, one
+  `lstat`) right after its change, so that recording it is O(1) on the main thread; its undo and redo are taken off the
+  stack and run there too (`takeSlowUndo`, `perform`, `finish`), each file with the checks of its own change: one that
+  can never come back is dropped and named, one that may (a read-only folder) stays on the stack as a smaller batch.
+  A batch's change goes below the changes recorded while it ran (`record(_:since:)`): those came after it.
 - Picks (no database: the Finder tag `Pick` on the file): the folder's tags are read once per listing on a utility
   queue after the first frame (one `getxattr` per file, four lanes: ~40 ms for 5,000 files; a rescan reads only the
   files that are new, changed in size, date or inode, or back after the viewer moved them out) and kept current from
@@ -341,7 +347,21 @@ viewers score 21–26 dB and alias 10–25× more.
   the lookup notes the position that left, and nothing is hashed or checked again, where a new set of thousands of files
   cost the key press ~1 ms. Replaced lists are freed on a
   utility queue (their last release is 0.65 ms per 5,000 files on the main thread). Copying every pick reads the tags
-  again, then copies on a utility queue through the same never-overwrite placement as `file.copy`. The cull counter
+  again, then copies on a utility queue through the same never-overwrite placement as `file.copy`. Every reject at
+  once (#109, `file.trash_rejects` after a confirmation, or `file.move_rejects`) takes the rejects the viewer knows out
+  of the browsing set in one pass and one `setFiles` (the files found by name, then URL; their marks cleared; the list
+  of them kept for the next read, which hashes their URLs off the main thread): for 4,000 of 5,000 photos the turn of
+  the key takes 2.7–3.5 ms (the set's change 1.7–2.0 ms of it, the toast about 1), where one at a time cost each press
+  a `setFiles` (4.6 s of main-thread CPU for 4,000, and 10.1 s for their undos, each sorting the set again). The files
+  go on a utility queue, each only while it is still flagged Reject; the rescans wait for the end, whose one listing
+  brings back what stayed (an unflagged or locked photo), and an undo's brings back every photo it put back, in one new
+  set (its key's turn 0.4–0.6 ms). A set of files opened together (#91) has no folder listing for them: the batch hands
+  over the files it left in place or put back, and the listing looks at each (one `stat`, on its queue). A redo names
+  its files on its own queue and takes them out in one turn too (2.3 ms). When the photo on screen stays, the batch's
+  turn and the listing that ends it restart the prefetch, as a filter change does: `setFiles` keeps the navigation
+  clock, so after a look past the 2.5 s horizon the new neighbours waited for the next key (24 MP, → sharp 35–59 ms
+  after a batch and 32–45 ms after its undo; now 0.3–0.7 ms, the turn's 3.1 ms unchanged).
+  The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
   rating, so the read builds every marked file's marks and the counts (rejects, one per star level) off the main
   thread, sized once (0.45 ms for 3,750 marked files of 5,000), and every mark, undo or move
@@ -600,7 +620,8 @@ viewers score 21–26 dB and alias 10–25× more.
   (asked about or not) unless the updater installs a build as new or newer then. The question waits
   for a mount still being looked at (counted on the main thread as AppKit posts it, so the activation the double-click
   on its copy causes is never lost to a slow scan), a copy being staged, a background file operation (copy, move to
-  another volume, slow undo or redo, copying the picks; 2.5 s more so its result can be read) and a menu or modal panel
+  another volume, slow undo or redo, copying the picks, every reject trashed or moved; 2.5 s more so its result can be
+  read) and a menu or modal panel
   (it runs in the default run-loop mode only), and needs the app still in front; one attempt per version and run, and an
   installer that cannot start leaves the app running with a toast. Never in tests (headless; they answer
   `DiskImageUpdate.Hooks.ask`), `--selftest`, `PEEKABOO_ACTIONS`, an installing copy, an app that cannot replace itself,

@@ -77,6 +77,7 @@ enum MainMenu {
             item(.openWithChooser), .separator(),
             item(.trash), item(.reveal), .separator(),
             item(.copyPicks("ask")), item(.copyFiltered("ask")), .separator(),
+            item(.trashRejects), item(.moveRejects("ask")), .separator(),
             item(.close),
         ]))
 

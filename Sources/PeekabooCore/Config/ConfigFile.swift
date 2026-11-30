@@ -94,8 +94,8 @@ public enum ConfigFile {
     /// with the generation of a new setting or default binding. 2: the image list's `t` (`view.image_list`, #93). 3:
     /// `view.resume` (#100). 4: the cull counter's `[cull]` (#99) and auto-advance's `a` (`meta.auto_advance`, #101). 5:
     /// the filter's `shift+v` (`view.filter:same`, #98). 6: `general.recursive` and the next and previous folder's
-    /// `opt+down` / `opt+up` (#120).
-    public static let generation = 6
+    /// `opt+down` / `opt+up` (#120). 7: every reject to the Trash's `cmd+shift+backspace` (`file.trash_rejects`, #109).
+    public static let generation = 7
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

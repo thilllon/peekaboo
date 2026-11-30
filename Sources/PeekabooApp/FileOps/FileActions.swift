@@ -13,6 +13,13 @@ enum FileActionOutcome: Equatable {
     /// Metadata changed (tags, rating): refresh the HUD. `marks`: the flags and rating the file carries now, for the
     /// picks and the cull counter (nil when not known).
     case changed(ImageFile, marks: CullMarks?)
+    /// A batch takes these files out of the browsing set as it begins (every reject trashed or moved, the redo of such a
+    /// batch): they leave it at once, in one change of the set.
+    case removedAll([ImageFile])
+    /// A batch of many files ended (its undo and redo included): the folder is listed again, which brings back what it
+    /// left in place or put back, and the rescans it held go on. Those files, as named now: a set of several looks at
+    /// the ones it opened on their own (#91), which no folder listing shows.
+    case batchEnded([URL])
 }
 
 struct FileActionResult: Equatable {
@@ -24,10 +31,10 @@ struct FileActionResult: Equatable {
     /// The toast reports work running in the background: `.start` begins a run of progress toasts, and each `.update`
     /// shows only while the one before it is still on screen, so it never covers what the user did meanwhile.
     var progress: ProgressToast?
-    /// The folder a move or a copy put its file into: a folder opened with its subfolders leaves it out (#120) when the
-    /// move or the folder panel made it, or when it held none of the tree's photos, so that the file moved there
+    /// The folders a move or a copy put its files into: a folder opened with its subfolders leaves each out (#120) when
+    /// the move or the folder panel made it, or when it held none of the tree's photos, so that a file moved there
     /// leaves the set and a copy never joins it.
-    var destination: Destination?
+    var destinations: [Destination] = []
 
     enum ProgressToast { case start, update }
 
@@ -64,7 +71,7 @@ final class FileActions {
     /// Main thread: the last file operation running in the background has ended, after its late result.
     var onIdle: (() -> Void)?
     /// File operations running in the background (main thread): copies, moves to another volume, undos and redos that
-    /// copy across volumes, copying the picks.
+    /// copy across volumes or are batches, copying the picks, trashing or moving the rejects.
     private var running = 0
 
     init(config: @escaping () -> AppConfig) {
@@ -73,6 +80,14 @@ final class FileActions {
 
     /// A file operation runs in the background (an app update waits for it: `DiskImageUpdate`).
     var isBusy: Bool { running > 0 }
+
+    /// A batch that takes files out of the browsed folders or puts them back runs in the background (every reject
+    /// trashed or moved, the undo or redo of a batch): the folder's rescans wait for its end (`.batchEnded`), so that
+    /// none lists it halfway.
+    var isChangingFolders: Bool {
+        if let job, job.changesFolders { return true }
+        return slowInFlight?.change.isBatch == true
+    }
 
     private func began() { running += 1 }
 
@@ -100,7 +115,7 @@ final class FileActions {
     }
 
     func undo() -> FileActionResult {
-        if let busy = slowInFlight { return Self.busyResult(busy) }
+        if let busy = busyResult() { return busy }
         if let slow = operations.takeSlowUndo() { return runInBackground(slow) }
         do {
             guard let change = try operations.undo() else { return FileActionResult(toast: "Nothing to undo") }
@@ -111,7 +126,7 @@ final class FileActions {
     }
 
     func redo() -> FileActionResult {
-        if let busy = slowInFlight { return Self.busyResult(busy) }
+        if let busy = busyResult() { return busy }
         if let slow = operations.takeSlowRedo() { return runInBackground(slow) }
         do {
             guard let change = try operations.redo() else { return FileActionResult(toast: "Nothing to redo") }
@@ -121,18 +136,26 @@ final class FileActions {
         }
     }
 
-    /// An undo or redo that copies a file across volumes, running in the background; further undos and redos
-    /// wait for it, so that the stacks stay in order.
+    /// An undo or redo that copies a file across volumes, or that of a batch, running in the background; further undos
+    /// and redos wait for it, so that the stacks stay in order.
     private var slowInFlight: FileOperations.SlowChange?
 
-    private static func busyResult(_ slow: FileOperations.SlowChange) -> FileActionResult {
-        FileActionResult(toast: "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish")
+    /// Why an undo or redo cannot start now: one runs (`slowInFlight`), or the rejects go, whose change joins the stack
+    /// once they are done (an undo now would reach the change before it). Copying the picks records nothing: undo and
+    /// redo go on meanwhile.
+    private func busyResult() -> FileActionResult? {
+        if let slow = slowInFlight {
+            return FileActionResult(toast: "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish")
+        }
+        if let job, job.changesFolders { return FileActionResult(toast: "Still \(job.busy): wait for it to finish") }
+        return nil
     }
 
     /// Like the forward move and copy: the bytes move off the main thread, the viewer updates at once where it
     /// can (a redone move takes the file out of the list), the result comes as a late result, and a failure
     /// puts the file back in the list.
     private func runInBackground(_ slow: FileOperations.SlowChange) -> FileActionResult {
+        if case .batch(let changes) = slow.change { return runInBackground(slow, batch: changes) }
         slowInFlight = slow
         began()
         let verb = slow.isUndo ? "Undo" : "Redo"
@@ -151,7 +174,7 @@ final class FileActions {
         case .copied(_, let to):
             leaving = nil
             started = FileActionResult(toast: "\(verb): copying to \(to.deletingLastPathComponent().lastPathComponent)…")
-        case .trashed, .tagged:
+        case .trashed, .tagged, .batch:
             leaving = nil
             started = FileActionResult()
         }
@@ -178,6 +201,107 @@ final class FileActions {
             }
         }
         return started
+    }
+
+    /// The undo or redo of a batch: its files one after another on a utility queue (on a slow disk the work yields to
+    /// the viewer's decodes), with progress toasts, then one late result that ends the batch (`.batchEnded`: the folder
+    /// is listed again, which shows what came back and what stayed). A redo takes its files out of the browsing set as
+    /// it begins, as the batch did.
+    private func runInBackground(_ slow: FileOperations.SlowChange, batch changes: [FileOperations.Change]) -> FileActionResult {
+        slowInFlight = slow
+        began()
+        let verb = slow.isUndo ? "Undo" : "Redo"
+        let total = changes.count
+        let progress = ProgressJob(busy: "\(slow.isUndo ? "undoing" : "redoing") the last change") { done, total in
+            "\(verb): \(done) of \(total) photos…"
+        }
+        progress.setTotal(total)
+        startToasts(progress)
+        let owner = WeakFileActions(self)
+        let started = Trace.now()
+        let isUndo = slow.isUndo
+        DispatchQueue.global(qos: .utility).async {
+            if !isUndo {
+                // The files a redone trash or move takes out of the browsing set, as the batch did: named here, before the
+                // files go (4,000 names made in the turn of the key cost it 2.4 ms, and their lookups 3 ms more).
+                let leaving = changes.compactMap { change -> ImageFile? in
+                    switch change {
+                    case .trashed(let original, _): return Self.placeholder(original)
+                    case .moved(let from, _): return Self.placeholder(from)
+                    default: return nil
+                    }
+                }
+                DispatchQueue.main.async { owner.value?.onLateResult?(FileActionResult(outcome: .removedAll(leaving))) }
+            }
+            let result = FileOperations.perform(slow) { progress.setDone($0) }
+            DispatchQueue.main.async {
+                progress.timer?.invalidate()
+                guard let actions = owner.value else { return }
+                actions.slowInFlight = nil
+                defer { actions.ended() }
+                // A batch never throws: what it did is the change returned, and why each other file failed is listed.
+                let change = (try? actions.operations.finish(slow, with: result)) ?? .batch([])
+                guard case .batch(let done) = change else { return }
+                Trace.log(String(format: "%@ of a batch: %d of %d files in %.1f ms, %d failed", verb, done.count, total,
+                                 Trace.ms(since: started), result.failures.count))
+                var text = done.isEmpty ? "\(verb) failed" : "\(verb): " + Self.batchText(changes, done: done.count)
+                if let first = result.failures.first {
+                    text += done.isEmpty ? ": \(first)" : " · \(result.failures.count) failed: \(first)"
+                    if result.failures.count > 1 { text += " (+\(result.failures.count - 1) more)" }
+                }
+                actions.onLateResult?(FileActionResult(outcome: .batchEnded(result.inPlace), toast: text,
+                                                       toastSeconds: result.failures.isEmpty ? 2.5 : 6))
+            }
+        }
+        return FileActionResult(toast: "\(verb): " + Self.batchText(running: changes, undo: isUndo), progress: .start)
+    }
+
+    /// What a batch does, as its undo and redo say it: `Move 4000 photos to the Trash`, `Move 12 photos to _rejects`, `Copy
+    /// 37 photos to Selects`; `done` of them (`Move 3998 of 4000 photos to the Trash`).
+    static func batchText(_ changes: [FileOperations.Change], done: Int? = nil) -> String {
+        let count = done.map { $0 == changes.count ? "\($0)" : "\($0) of \(changes.count)" } ?? "\(changes.count)"
+        return "\(isCopies(changes) ? "Copy" : "Move") \(count) \(count == "1" ? "photo" : "photos") to \(place(of: changes))"
+    }
+
+    /// What happens to a batch's files while its undo (`undo`) or redo runs: a redo does the batch again (`moving 4000
+    /// photos to the Trash…`, `copying 37 photos to Selects…`), an undo puts the files back (`moving 4000 photos back…`)
+    /// or its copies away (`moving 37 copies to the Trash…`).
+    static func batchText(running changes: [FileOperations.Change], undo: Bool) -> String {
+        let count = changes.count
+        let copies = isCopies(changes)
+        guard undo else {
+            return "\(copies ? "copying" : "moving") \(count) \(count == 1 ? "photo" : "photos") to \(place(of: changes))…"
+        }
+        return copies ? "moving \(count) \(count == 1 ? "copy" : "copies") to the Trash…"
+            : "moving \(count) \(count == 1 ? "photo" : "photos") back…"
+    }
+
+    /// Where a batch put its files: one destination, or one per folder of the same name (`./_rejects`), as its first and
+    /// last change say (4,000 changes looked at one by one cost the turn of the key 4.5 ms); else `several folders`.
+    private static func place(of changes: [FileOperations.Change]) -> String {
+        func place(_ change: FileOperations.Change?) -> String {
+            switch change {
+            case .trashed?: return "the Trash"
+            case .moved(_, let to)?, .copied(_, let to)?: return to.deletingLastPathComponent().lastPathComponent
+            default: return ""
+            }
+        }
+        let first = place(changes.first), last = place(changes.last)
+        return first == last ? first : "several folders"
+    }
+
+    /// The batch copied every file (copying the picks). A move that ended as a copy (the file changed meanwhile) leaves
+    /// the batch a move.
+    private static func isCopies(_ changes: [FileOperations.Change]) -> Bool {
+        !changes.isEmpty && changes.allSatisfy { if case .copied = $0 { return true } else { return false } }
+    }
+
+    /// `url` as the browsing set lists it, for a removal (the set finds its entry by name, then URL). The name is a string
+    /// of its own, not the bridged `NSString` the URL gives, which the set's lookups would hash several times slower.
+    private static func placeholder(_ url: URL) -> ImageFile {
+        var name = url.lastPathComponent
+        name.makeContiguousUTF8()
+        return ImageFile(url: url, name: name, byteSize: 0, modified: 0, fileID: 0)
     }
 
     // MARK: Dispatch
@@ -250,6 +374,9 @@ final class FileActions {
             let tags = undo ? before : after
             return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks(of: tags)),
                                     toast: "\(verb): Tags")
+        case .batch(let changes):
+            // Batches run in the background (`takeSlowUndo`, `takeSlowRedo`): not expected here.
+            return FileActionResult(outcome: .batchEnded([]), toast: "\(verb): " + Self.batchText(changes))
         }
     }
 
@@ -286,7 +413,7 @@ final class FileActions {
             guard let chosen = askDestination(title: title, prompt: prompt, context: context) else {
                 return .none(FileActionResult())
             }
-            return .folder(chosen.url, made: chosen.made)
+            return .folder(chosen.folder, made: chosen.made)
         case "last":
             guard let last = lastDestination else { return .none(FileActionResult(toast: "No previous destination yet")) }
             return .folder(last)
@@ -358,13 +485,13 @@ final class FileActions {
             }
             return FileActionResult(outcome: copy ? .unchanged : .removed(file),
                                     toast: copy ? "Copied to \(folder.lastPathComponent) · ⌘Z" : "Moving to \(folder.lastPathComponent)…",
-                                    destination: placed)
+                                    destinations: [placed])
         }
         do {
             let change = try operations.move(file.url, toFolder: folder)
             lastDestination = folder
             var result = moved(change, viewerDroppedIt: false)
-            result.destination = placed
+            result.destinations = [placed]
             return result
         } catch {
             return FileActionResult(toast: "\(error)")
@@ -398,23 +525,28 @@ final class FileActions {
         }
     }
 
-    /// The copy of the picks (or of the photos the filter keeps) in progress: how many of how many files are done (set on
-    /// the copying thread), and the timer that shows it.
-    private final class PhotosCopy: @unchecked Sendable {
-        let folderName: String
-        /// What the toasts call the photos copied (`picks`, `photos`).
-        let many: String
+    /// A job of many files in the background (copying the picks, trashing or moving the rejects, the undo or redo of such
+    /// a batch): how many of how many files are done (set on its thread), the timer whose toasts show it, and what they
+    /// say.
+    private final class ProgressJob: @unchecked Sendable {
+        /// What a refused action says it is still doing: `copying the picks`, `moving the rejects to the Trash`.
+        let busy: String
+        /// It takes files out of the browsed folders: their rescans wait for its end.
+        let changesFolders: Bool
+        /// The progress toast's text for `done` of `total` files.
+        let text: (_ done: Int, _ total: Int) -> String
         var timer: Timer?
         private let lock = NSLock()
         private var doneCount = 0
         private var totalCount: Int?
 
-        init(folderName: String, many: String) {
-            self.folderName = folderName
-            self.many = many
+        init(busy: String, changesFolders: Bool = false, text: @escaping (_ done: Int, _ total: Int) -> String) {
+            self.busy = busy
+            self.changesFolders = changesFolders
+            self.text = text
         }
 
-        /// Files copied so far, of `total` (nil while the tags are being read).
+        /// Files done so far, of `total` (nil while the tags are being read).
         var progress: (done: Int, total: Int?) {
             lock.lock()
             defer { lock.unlock() }
@@ -434,16 +566,37 @@ final class FileActions {
         }
     }
 
-    private var photosCopy: PhotosCopy?
-    /// Seconds between progress toasts while picks are copied (they also keep the toast on screen).
-    private static let picksProgressInterval = 0.5
+    /// The batch running in the background (copying the picks, trashing or moving the rejects): one at a time. Undo and
+    /// redo wait for the rejects, whose change joins the undo stack once they are done.
+    private var job: ProgressJob?
+    /// Seconds between progress toasts while a batch runs (they also keep the toast on screen).
+    private static let progressInterval = 0.5
+
+    /// Show `progress` every `progressInterval` until its timer is invalidated, as `.update` toasts: each only while the
+    /// toast before it is still on screen.
+    private func startToasts(_ progress: ProgressJob) {
+        let timer = Timer(timeInterval: Self.progressInterval, repeats: true) { [weak self] _ in
+            let state = progress.progress
+            guard let self, let total = state.total else { return }
+            self.onLateResult?(FileActionResult(toast: progress.text(state.done, total), progress: .update))
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        progress.timer = timer
+    }
+
+    /// A batch runs (copying the picks, trashing or moving the rejects), or a batch's undo or redo: why another batch
+    /// cannot start now.
+    var busyBatch: String? {
+        if let slow = slowInFlight, slow.change.isBatch {
+            return "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish"
+        }
+        return job.map { "Still \($0.busy): wait for it to finish" }
+    }
 
     /// `file.copy_picks:<target>` / `file.copy_filtered:<target>`: the folder to copy the browsing set's `count` picks
     /// (or `photos`) to (`ask`: the picker, headed "Copy 37 Picks to…"), or why there is none.
     func copyDestination(_ target: String, count: Int, of photos: CopiedPhotos, context: FileActionContext) -> Destination {
-        if let running = photosCopy {
-            return .none(FileActionResult(toast: "Still copying the \(running.many): wait for it to finish"))
-        }
+        if let busyBatch { return .none(FileActionResult(toast: busyBatch)) }
         guard count > 0 else { return .none(FileActionResult(toast: photos.noneYet)) }
         let noun = (count == 1 ? photos.one : photos.many).capitalized
         return destination(target, title: "Copy \(count) \(noun) to…", prompt: "Copy \(noun) Here", context: context)
@@ -458,18 +611,13 @@ final class FileActions {
     func copy(_ photos: CopiedPhotos, of listing: [ImageFile], count: Int, to folder: URL,
               onRead: @escaping (PicksRead) -> Void) -> FileActionResult {
         lastDestination = folder
-        let job = PhotosCopy(folderName: folder.lastPathComponent, many: photos.many)
-        photosCopy = job
-        began()
-        let timer = Timer(timeInterval: Self.picksProgressInterval, repeats: true) { [weak self] _ in
-            guard let self, let job = self.photosCopy else { return }
-            let progress = job.progress
-            guard let total = progress.total else { return }
-            let text = "Copying \(job.many) to \(job.folderName): \(progress.done) of \(total)…"
-            self.onLateResult?(FileActionResult(toast: text, progress: .update))
+        let folderName = folder.lastPathComponent
+        let job = ProgressJob(busy: "copying the \(photos.many)") { done, total in
+            "Copying \(photos.many) to \(folderName): \(done) of \(total)…"
         }
-        RunLoop.main.add(timer, forMode: .common)
-        job.timer = timer
+        self.job = job
+        began()
+        startToasts(job)
         let owner = WeakFileActions(self)
         let onRead = MainThreadCallback(call: onRead)
         let started = Trace.now()
@@ -484,16 +632,16 @@ final class FileActions {
             DispatchQueue.main.async {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
-                actions.photosCopy = nil
+                actions.job = nil
                 defer { actions.ended() }
                 Trace.log(String(format: "copy %@: %d to %@ in %.1f ms: %d copied, %d renamed, %d already there, %d failed",
-                                 photos.many, chosen.count, job.folderName, Trace.ms(since: started), result.copied,
+                                 photos.many, chosen.count, folderName, Trace.ms(since: started), result.copied,
                                  result.renamed, result.alreadyThere, result.failures.count))
                 for failure in result.failures { Trace.log("copy \(photos.many): \(failure)") }
-                actions.onLateResult?(Self.summary(of: result, total: chosen.count, folder: job.folderName, photos: photos))
+                actions.onLateResult?(Self.summary(of: result, total: chosen.count, folder: folderName, photos: photos))
             }
         }
-        return FileActionResult(toast: "Copying \(count) \(count == 1 ? photos.one : photos.many) to \(job.folderName)…",
+        return FileActionResult(toast: "Copying \(count) \(count == 1 ? photos.one : photos.many) to \(folderName)…",
                                 progress: .start)
     }
 
@@ -527,9 +675,150 @@ final class FileActions {
         return FileActionResult(toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6)
     }
 
-    /// Slot picker: 1–9 (or the slot's key) choose, Return repeats the last destination. `made`: the folder panel made
-    /// the folder chosen.
-    private func askDestination(title: String, prompt: String, context: FileActionContext) -> (url: URL, made: Bool)? {
+    // MARK: Trash or move every reject
+
+    /// Where every reject goes: the Trash, a folder (the picker's, or the last one), or a slot or path that each photo's
+    /// folder resolves (a relative one, `./_rejects`, is a folder next to each photo, as a move of that photo alone).
+    enum RejectsDestination {
+        case trash
+        case folder(URL, made: Bool)
+        case target(String)
+    }
+
+    /// `file.move_rejects:<target>`: where to move the browsing set's `count` rejects (`ask`: the picker, headed "Move 4000
+    /// Rejects to…"), or nil with the reason in a toast (none when the picker was dismissed).
+    func rejectsDestination(_ target: String, count: Int, context: FileActionContext) -> (RejectsDestination?, toast: String?) {
+        switch target {
+        case "ask":
+            let noun = count == 1 ? "Reject" : "Rejects"
+            guard let chosen = askDestination(title: "Move \(count) \(noun) to…", prompt: "Move \(noun) Here",
+                                              context: context) else { return (nil, nil) }
+            // A slot chosen there is resolved next to each photo, as `file.move_rejects:<slot>` is: a relative one is a
+            // folder in each photo's own folder, not only in the folder of the photo on screen.
+            if let slot = chosen.slot { return (.target(slot), nil) }
+            return (.folder(chosen.folder, made: chosen.made), nil)
+        case "last":
+            guard let last = lastDestination else { return (nil, "No previous destination yet") }
+            return (.folder(last, made: false), nil)
+        default:
+            guard FileOperations.destination(for: target, slots: config().slots, imageURL: context.file.url) != nil else {
+                return (nil, "Slot \(target) is not set: add it under [slots] in config.toml")
+            }
+            return (.target(target), nil)
+        }
+    }
+
+    /// Trash every one of `rejects` (the browsing set's rejects, in its order) or move it to `destination`, one after
+    /// another on a utility queue (on a slow disk the work yields to the viewer's decodes), each only if it still is
+    /// flagged Reject when its turn comes (another app may have cleared the flag: such a photo stays where it is).
+    /// Progress toasts, then a summary that ends the batch (`.batchEnded`); the change joins the undo stack as one, so that
+    /// ⌘Z puts every reject back. The viewer takes them out of the browsing set as the batch begins (`.removedAll`).
+    func removeRejects(_ rejects: [ImageFile], to destination: RejectsDestination) -> FileActionResult {
+        let total = rejects.count
+        let urls = rejects.map(\.url)
+        let slots = config().slots
+        let place: String
+        switch destination {
+        case .trash: place = "the Trash"
+        case .folder(let url, _): place = url.lastPathComponent
+        case .target(let target):
+            place = urls.first.flatMap { FileOperations.destination(for: target, slots: slots, imageURL: $0) }?
+                .lastPathComponent ?? target
+        }
+        if case .folder(let url, _) = destination { lastDestination = url }
+        let job = ProgressJob(busy: "moving the rejects to \(place)", changesFolders: true) { done, total in
+            "Moving rejects to \(place): \(done) of \(total)…"
+        }
+        job.setTotal(total)
+        self.job = job
+        began()
+        startToasts(job)
+        let owner = WeakFileActions(self)
+        let started = Trace.now()
+        // The changes recorded while it runs (a photo trashed or flagged meanwhile) stay above its own: they came after
+        // it, and the next undo reaches them first.
+        let since = operations.recordedChanges
+        DispatchQueue.global(qos: .utility).async {
+            let skipping: (URL) -> Bool = { !FileOperations.isRejected($0) }
+            var folders: [FileActionResult.Destination] = []
+            let batch: FileOperations.Batch
+            switch destination {
+            case .trash:
+                batch = FileOperations.trashAll(urls, skipping: skipping) { job.setDone($0) }
+            case .folder(let folder, let made):
+                folders = [FileActionResult.Destination(folder: folder,
+                                                        made: made || !FileManager.default.fileExists(atPath: folder.path))]
+                batch = FileOperations.moveAll(urls, toFolder: { _ in folder }, skipping: skipping) { job.setDone($0) }
+            case .target(let target):
+                // Resolved once per folder of the photos: a relative target is a folder next to each of them.
+                var byFolder: [String: URL] = [:]
+                batch = FileOperations.moveAll(urls, toFolder: { url in
+                    let parent = url.deletingLastPathComponent()
+                    if let folder = byFolder[parent.path] { return folder }
+                    let folder = FileOperations.destination(for: target, slots: slots, imageURL: url) ?? parent
+                    byFolder[parent.path] = folder
+                    if !folders.contains(where: { $0.folder == folder }) {
+                        folders.append(FileActionResult.Destination(folder: folder,
+                                                                    made: !FileManager.default.fileExists(atPath: folder.path)))
+                    }
+                    return folder
+                }, skipping: skipping) { job.setDone($0) }
+            }
+            let destinations = folders
+            DispatchQueue.main.async {
+                job.timer?.invalidate()
+                guard let actions = owner.value else { return }
+                actions.job = nil
+                defer { actions.ended() }
+                actions.operations.record(batch, since: since)
+                if case .target = destination, let first = destinations.first { actions.lastDestination = first.folder }
+                Trace.log(String(format: "rejects to %@: %d of %d in %.1f ms, %d skipped, %d failed", place, batch.count,
+                                 total, Trace.ms(since: started), batch.skipped, batch.failures.count))
+                for failure in batch.failures { Trace.log("rejects: \(failure)") }
+                var summary = Self.summary(of: batch, total: total, place: place,
+                                           newFolder: destinations.count == 1 && destinations[0].made)
+                summary.destinations = destinations
+                actions.onLateResult?(summary)
+            }
+        }
+        return FileActionResult(outcome: .removedAll(rejects),
+                                toast: "Moving \(total) \(total == 1 ? "reject" : "rejects") to \(place)…", progress: .start)
+    }
+
+    /// The toast after trashing or moving the rejects, e.g. `Moved 4000 rejects to the Trash · ⌘Z`, `Moved 3998 of 4000
+    /// rejects to _rejects · 1 no longer flagged Reject, left as it is · 1 failed: Cannot move IMG_0042.jpg: … · ⌘Z`.
+    static func summary(of batch: FileOperations.Batch, total: Int, place: String, newFolder: Bool = false) -> FileActionResult {
+        let moved = batch.count
+        var text = moved == total ? "Moved \(total) \(total == 1 ? "reject" : "rejects") to \(place)"
+            : moved == 0 ? "No reject moved to \(place)" : "Moved \(moved) of \(total) rejects to \(place)"
+        if newFolder, moved > 0 { text += " (new folder)" }
+        if batch.skipped > 0 {
+            text += batch.skipped == 1 ? " · 1 no longer flagged Reject, left as it is"
+                : " · \(batch.skipped) no longer flagged Reject, left as they are"
+        }
+        if let first = batch.failures.first {
+            text += " · \(batch.failures.count) failed: \(first)"
+                + (batch.failures.count > 1 ? " (+\(batch.failures.count - 1) more)" : "")
+        }
+        if moved > 0 { text += " · ⌘Z" }
+        return FileActionResult(outcome: .batchEnded(batch.inPlace), toast: text,
+                                toastSeconds: batch.failures.isEmpty && batch.skipped == 0 ? 2.5 : 6)
+    }
+
+    /// What the destination picker chose: a folder (for the photo on screen), which the folder panel `made` (its New
+    /// Folder), or the `slot` of that name.
+    private struct Chosen {
+        let folder: URL
+        var made = false
+        var slot: String?
+    }
+
+    /// Tests answer the destination picker instead of showing it: the tag of the item chosen in its menu (nil: dismissed).
+    /// A headless viewer's dismisses it, so that no test pops a menu up.
+    var pickDestination: ((NSMenu) -> Int?)?
+
+    /// Slot picker: 1–9 (or the slot's key) choose, Return repeats the last destination.
+    private func askDestination(title: String, prompt: String, context: FileActionContext) -> Chosen? {
         let slots = config().slots
         let names = slots.keys.sorted { a, b in
             switch (Int(a), Int(b)) {
@@ -544,19 +833,20 @@ final class FileActions {
         menu.autoenablesItems = false
         let header = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
         header.isEnabled = false
-        var choices: [URL] = []
-        func add(_ title: String, _ url: URL, key: String) {
+        var choices: [Chosen] = []
+        func add(_ title: String, _ choice: Chosen, key: String) {
             let item = menu.addItem(withTitle: title, action: #selector(MenuPicker.pick(_:)), keyEquivalent: key)
             item.keyEquivalentModifierMask = []
             item.target = picker
             item.tag = choices.count
-            item.toolTip = url.path
-            choices.append(url)
+            item.toolTip = choice.folder.path
+            choices.append(choice)
         }
-        if let last = lastDestination { add("Last: \(last.lastPathComponent)", last, key: "\r") }
+        if let last = lastDestination { add("Last: \(last.lastPathComponent)", Chosen(folder: last), key: "\r") }
         for name in names {
             guard let url = FileOperations.destination(for: name, slots: slots, imageURL: context.file.url) else { continue }
-            add("\(name)   \(url.lastPathComponent)  (\(slots[name]!))", url, key: name.count == 1 ? name : "")
+            add("\(name)   \(url.lastPathComponent)  (\(slots[name]!))", Chosen(folder: url, slot: name),
+                key: name.count == 1 ? name : "")
         }
         menu.addItem(.separator())
         let other = menu.addItem(withTitle: "Other Folder…", action: #selector(MenuPicker.pick(_:)),
@@ -564,14 +854,20 @@ final class FileActions {
         other.keyEquivalentModifierMask = []
         other.target = picker
         other.tag = -1
-        guard let view = context.window?.contentView else { return chooseFolder(prompt: prompt) }
-        guard let tag = picker.run(menu, in: view) else { return nil }
-        return tag >= 0 ? (choices[tag], false) : chooseFolder(prompt: prompt)
+        let tag: Int?
+        if let pickDestination {
+            tag = pickDestination(menu)
+        } else {
+            guard let view = context.window?.contentView else { return chooseFolder(prompt: prompt) }
+            tag = picker.run(menu, in: view)
+        }
+        guard let tag else { return nil }
+        return tag >= 0 ? choices[tag] : chooseFolder(prompt: prompt)
     }
 
     /// The folder panel; `made`: the folder chosen was made while it was open (its New Folder), so it is the move's or
     /// the copy's, as one a move makes (#120).
-    private func chooseFolder(prompt: String) -> (url: URL, made: Bool)? {
+    private func chooseFolder(prompt: String) -> Chosen? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -582,7 +878,7 @@ final class FileActions {
         let opened = Date().addingTimeInterval(-1)
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         let created = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
-        return (url, created.map { $0 >= opened } ?? false)
+        return Chosen(folder: url, made: created.map { $0 >= opened } ?? false)
     }
 
     // MARK: Tags

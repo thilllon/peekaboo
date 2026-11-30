@@ -71,13 +71,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Work that finishes later (exec:, open-with, make-default) still updates the list and shows its toast.
         actions.onLateResult = { [weak self] result in self?.handle(result) }
         actions.onIdle = { [weak self] in self?.onFileOperationsEnded?() }
+        // Tests answer it themselves: a headless viewer never shows the destination picker.
+        if presentation == .headless { actions.pickDestination = { _ in nil } }
         return actions
     }()
     /// Main thread: the last file operation running in the background has ended, and its result is shown.
     var onFileOperationsEnded: (() -> Void)?
 
     /// A file operation runs in the background: a copy, a move to another volume, an undo or redo that copies across
-    /// volumes, copying the picks.
+    /// volumes, copying the picks, trashing or moving every reject, and the undo or redo of such a batch.
     var isRunningFileOperation: Bool { fileActions.isBusy }
     private let hud: HUD
     private lazy var gate = InteractionGate(
@@ -178,6 +180,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Files the viewer took out of the browsing set (moved away, trashed) since the folder was opened: one that comes
     /// back (Finder, Put Back) is read again rather than taken for what it was before it left.
     private var picksForgotten: Set<URL> = []
+    /// The same, for the files a batch took out (every reject): kept as the batch's lists, which the folder's read adds
+    /// to `picksForgotten` on its own queue (4,000 URLs hashed: 1.8 ms of the main thread).
+    private var picksForgottenBatches: [[ImageFile]] = []
     /// Drops the result of a folder-wide read that a newer listing (or another folder) replaced.
     private var picksReadGeneration = 0
     /// The generation of the toast that shows the progress of copying the picks: a newer toast (another action's)
@@ -353,6 +358,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             configStore.config, base: PipelineConfig(screenLongSide: Self.largestScreenLongSide()))
         pipeline = ImagePipeline(decoder: decoder, pool: pool, config: pipelineConfig)
         super.init(window: window)
+        // Tests answer it themselves: a headless viewer never shows an alert.
+        if presentation == .headless { confirm = { _, _, _ in false } }
         window.delegate = self
         rootView.delegate = self
         viewerView.delegate = self
@@ -1922,7 +1929,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let generation = picksReadGeneration
         let previous = picksListing
         let known = picks
-        let unknown = picksForgotten
+        let forgotten = picksForgotten
+        let forgottenBatches = picksForgottenBatches
         let star = config.starCharacter
         picks.beginRead()
         DispatchQueue.main.async { [weak self] in
@@ -1932,6 +1940,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let started = Trace.now()
+                var unknown = forgotten
+                for batch in forgottenBatches { for file in batch { unknown.insert(file.url) } }
                 let read = FileOperations.readPicks(of: listing, previous: previous, known: known, unknown: unknown,
                                                     star: star)
                 let ms = Trace.ms(since: started)
@@ -2134,13 +2144,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if filter != nil, !replacingFiles { clearFilter(toast: nil) }
         // Often the last references to the previous folder's lists: freed off the main thread, since an open's first
         // decode is submitted next.
-        Retired.release(allFiles, picksListing, picks, picksForgotten)
+        Retired.release(allFiles, picksListing, picks, picksForgotten, picksForgottenBatches)
         filter = nil
         filterName = ""
         allFiles = []
         picks = PickSet()
         picksListing = []
         picksForgotten = []
+        picksForgottenBatches = []
         picksReadGeneration &+= 1
         if replacingFiles {
             // A tag read of the previous folder's photo that lands late is not about this set.
@@ -2166,6 +2177,76 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         copy(.filtered(filter), count: matches(file) ? pipeline.files.count : pipeline.files.count - 1, to: target)
+    }
+
+    /// `file.trash_rejects` (`target` nil) and `file.move_rejects:<target>`: every photo of the browsing set flagged Reject
+    /// to the Trash, once the confirmation that says how many is answered, or to a folder (a relative one next to each
+    /// photo). They leave the browsing set at once, in one change of it; their files go in the background, one after
+    /// another (`FileActions.removeRejects`), each only while it is still flagged Reject; the folder's rescans wait for the
+    /// batch's end, which lists it again; and one undo puts them all back. The rejects are those the viewer knows (the
+    /// folder's tag read and every mark since): never more than the confirmation named.
+    private func removeRejects(to target: String?) {
+        guard config.ratingStorage == .finderTags else {
+            hud.showToast("Rejects are off ([rating] storage = \"none\")")
+            return
+        }
+        guard let file = pipeline.currentFile else { return }
+        guard !listingPending, picksKnown else {
+            hud.showToast("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+            return
+        }
+        if let busy = fileActions.busyBatch {
+            hud.showToast(busy)
+            return
+        }
+        let rejects = browsingRejects()
+        guard !rejects.isEmpty else {
+            hud.showToast("No rejects: X rejects the photo on screen")
+            return
+        }
+        let destination: FileActions.RejectsDestination
+        if let target {
+            let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
+            let (chosen, refusal) = fileActions.rejectsDestination(target, count: rejects.count, context: context)
+            guard let chosen else {
+                if let refusal { hud.showToast(refusal) }
+                return
+            }
+            destination = chosen
+        } else {
+            let noun = rejects.count == 1 ? "reject" : "rejects"
+            let place = spansFolders ? "these folders" : "this folder"
+            guard confirm("Move \(rejects.count) \(noun) to the Trash?",
+                          "Every photo of \(place) flagged Reject goes to the Trash. Undo (⌘Z) puts them all back.",
+                          "Move to Trash") else { return }
+            destination = .trash
+        }
+        handle(fileActions.removeRejects(rejects, to: destination))
+    }
+
+    /// The browsing set's photos flagged Reject, in its order: through the pipeline's lookup when no filter is on (the
+    /// cost of the marked files, while they are fewer than half the folder), else a walk that hashes each photo's name.
+    private func browsingRejects() -> [ImageFile] {
+        let rejects = BrowseFilter(flag: .rejects)
+        guard filter != nil else {
+            return picks.subset(of: pipeline.files, by: rejects, keeping: nil) { self.pipeline.index(of: $0, name: $1) }.files
+        }
+        mergeViewIntoAllFiles()
+        return picks.filter(allFiles, by: rejects)
+    }
+
+    /// Asks before every reject goes to the Trash (`message`, `information`, the button that goes on): true goes on. An
+    /// alert, app-modal; a headless viewer answers no unless a test answers it, so that a test never shows one.
+    var confirm: (_ message: String, _ information: String, _ button: String) -> Bool = ViewerWindowController.alert
+
+    private static func alert(_ message: String, _ information: String, _ button: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = information
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: button)  // Return
+        alert.addButton(withTitle: "Cancel")  // Escape
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// Copy `photos` (`count` of them, as far as the viewer knows) to the target's folder. The copy reads the tags again
@@ -2493,6 +2574,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .imageList: toggleImageList()
         case .copyPicks(let target): copyPicks(target)
         case .copyFiltered(let target): copyFiltered(target)
+        case .trashRejects: removeRejects(to: nil)
+        case .moveRejects(let target): removeRejects(to: target)
         case .autoAdvance:
             // A flag of the session, checked as keys are handled: nothing is written, reloaded or rebuilt.
             autoAdvance.toggle()
@@ -2590,14 +2673,25 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Update the browsing set after a file action.
     private func handle(_ result: FileActionResult) {
-        // The folder a move or a copy put its file into (#120): left out of a tree when it is a destination.
-        if let destination = result.destination { noteDestination(destination.folder, made: destination.made) }
+        // The folders a move or a copy put its files into (#120): left out of a tree when they are destinations.
+        for destination in result.destinations { noteDestination(destination.folder, made: destination.made) }
         var toast = result.toast
         let picksBefore = picks.count
         switch result.outcome {
         case .removed(let file):
             let left = filter == .picks ? "no picks left" : "nothing left in \(filterName)"
             if remove(file), let text = toast { toast = text + " · " + left }
+        case .removedAll(let files):
+            let left = filter == .picks ? "no picks left" : "nothing left in \(filterName)"
+            if removeAll(files), let text = toast { toast = text + " · " + left }
+        case .batchEnded(let inPlace):
+            // The rescans it held go on, and the folder is listed again: what the batch left in place or put back shows,
+            // and the new neighbours of the photo on screen are prefetched (`listingEndsBatch`). A set of several also
+            // looks at the files among them it opened on their own (#91), which no folder listing shows.
+            if !inPlace.isEmpty, case .set(let set) = browseSource, set.hasFileItems { setFilesBack.append(inPlace) }
+            listingEndsBatch = true
+            rescanQueued = false
+            rescanFolder()
         case .restored(let file):
             restore(file)
         case .changed(let file, let marks):
@@ -2686,6 +2780,105 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// an end of the set. Either is prefetched: the scheduler orders the neighbours by when the user reaches them.
     private func indexAfterRemoving(at i: Int, count: Int) -> Int {
         pipeline.navigation.direction < 0 ? max(i - 1, 0) : min(i, count - 1)
+    }
+
+    /// A batch takes `gone` out of the browsing set as it begins (every reject trashed or moved, the redo of such a
+    /// batch): one pass over the set and one `setFiles`, where a file at a time costs a pass and a `setFiles` each
+    /// (`remove`: 4,000 rejects of 5,000 photos, seconds of the main thread). The photo on screen, when it goes, gives way
+    /// to its neighbour in the direction of travel; when it stays, its new neighbours are prefetched as after a key press.
+    /// A filtered set left with nothing the filter keeps (but the photo on screen it began on, at most) ends, on the photo
+    /// on screen or the one that takes its place. The counts drop them at once, and a file that comes back is read again.
+    /// What the batch leaves in place comes back with the listing at its end (`.batchEnded`). Returns true when it emptied
+    /// the filtered set.
+    @discardableResult
+    private func removeAll(_ gone: [ImageFile]) -> Bool {
+        guard !gone.isEmpty else { return false }
+        let started = Trace.now()
+        let leaving = NamedFiles(gone)
+        let files = pipeline.files
+        let current = pipeline.index
+        var kept: [ImageFile] = []
+        kept.reserveCapacity(files.count)
+        // The set's own entries of the files that leave: the marks are kept with their URLs, which compare as the same
+        // objects (a redo's placeholders compare by value, three times each in `PickSet.set`).
+        var left: [ImageFile] = []
+        left.reserveCapacity(gone.count)
+        var currentLeaves = false
+        // Where the photo on screen is among those kept (the first one after it, when it leaves).
+        var place = 0
+        for (i, file) in files.enumerated() {
+            if leaving.contains(file) {
+                if i == current { currentLeaves = true }
+                if filter == nil { left.append(file) }
+            } else {
+                if i < current { place += 1 }
+                kept.append(file)
+            }
+        }
+        var all = allFiles
+        var placeInAll = 0
+        if filter != nil {
+            let shown = pipeline.currentFile
+            var reached = false
+            all.removeAll { file in
+                if !reached, file.name == shown?.name, file == shown { reached = true }
+                let leaves = leaving.contains(file)
+                if leaves { left.append(file) } else if !reached { placeInAll += 1 }
+                return leaves
+            }
+        }
+        guard !left.isEmpty else { return false }
+        listingEpoch &+= 1
+        if let unlisted = unlistedFile, leaving.contains(unlisted) { unlistedFile = nil }
+        // Their marks leave the counts; one that comes back (Put Back, an undo) is read again (`picksForgottenBatches`:
+        // the folder's read hashes their URLs, off the main thread). A tag read in flight must not bring its tags, or its
+        // marks, back.
+        for file in left { picks.set(file, marks: CullMarks()) }
+        picksForgottenBatches.append(left)
+        for url in Array(tagReadSerials.keys) where leaving.contains(url) { tagReadSerials[url] = nil }
+        var emptied = false
+        if filter != nil {
+            Retired.release(allFiles)
+            allFiles = all
+        }
+        // The filtered set held only photos that left, or keeps but the photo on screen, which it began on and no longer
+        // matches (it stays until the user moves on): every photo again, at the photo on screen or at its place.
+        let filterEnds = filter != nil && !all.isEmpty
+            && (kept.isEmpty || (kept.count == 1 && kept.count < files.count && !currentLeaves && !matches(kept[0])))
+        if filterEnds {
+            filter = nil
+            filterName = ""
+            allFiles = []
+            if currentLeaves { beginNavigation() }
+            pipeline.setFiles(all, index: currentLeaves ? indexAfterRemoving(at: placeInAll, count: all.count) : placeInAll,
+                              keepingDirection: true)
+            if !currentLeaves { restartPrefetch() }
+            presentCurrent()
+            updateHUD()
+            emptied = true
+        } else if kept.isEmpty {
+            showEmpty(currentFolder)
+        } else if kept.count < files.count {
+            if currentLeaves { beginNavigation() }
+            pipeline.setFiles(kept, index: currentLeaves ? indexAfterRemoving(at: place, count: kept.count) : place,
+                              keepingDirection: true)
+            // The photo on screen stays: `setFiles` keeps the navigation clock, which a look at it longer than the
+            // prefetch horizon has left too old to decode its new neighbours before the next key press.
+            if !currentLeaves { restartPrefetch() }
+            presentCurrent()
+            updateHUD()
+        } else {
+            updateHUD()  // photos the filter leaves out: only the counters change
+        }
+        // The tags read for the files that left go with the others' but the photo on screen's and its neighbours'
+        // (`trimTagCache`: a few lookups, where looking up every cached file cost ~1 ms); a photo shown later is read
+        // again, one `getxattr` off the main thread.
+        if !tags.isEmpty { trimTagCache() }
+        // The replaced set and the lookup are possibly the last references to thousands of entries.
+        Retired.release(files, leaving)
+        Trace.log(String(format: "batch: %d of %d files left the set, main thread %.2f ms", files.count - kept.count,
+                         files.count, Trace.ms(since: started)))
+        return emptied
     }
 
     /// An undo (or a move that failed) brought `file` back: it shows again.
@@ -3434,8 +3627,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// keeping the photo on screen, or nothing. The app's own moves, trashes and undos come back as such folder events:
     /// the set already reflects them. A `FolderWatcher` callback can call this directly.
     func rescanFolder() {
-        // A tree's subfolders are still listing: its set is not whole yet, and is listed again once it is.
-        guard treeListing == nil else {
+        // A tree's subfolders are still listing: its set is not whole yet, and is listed again once it is. A batch takes
+        // files out of the folder or puts them back: its end lists the folder again (`.batchEnded`), not each of its
+        // folder events halfway.
+        guard treeListing == nil, !fileActions.isChangingFolders else {
             rescanQueued = true
             return
         }
@@ -3551,6 +3746,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// the browsing set. `shown`: the photo on screen as the listing began (`folder` nil: a set of several, whose
     /// folders `applySetRescan` took).
     private func applyRescan(_ rescan: Rescan, of folder: URL?, shown: ImageFile?) -> Bool {
+        let endsBatch = listingEndsBatch
+        listingEndsBatch = false
         // A folder that was refused lists now (allowed in System Settings, its permissions changed): browse it, and
         // watch it, which needed the same access.
         if refusedListing != nil, let folder {
@@ -3599,7 +3796,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // of travel stays.
             pipeline.setFiles(files, index: index ?? min(pipeline.index, files.count - 1), keepingDirection: true)
         }
-        if pipeline.currentFile != current { beginNavigation() }
+        if pipeline.currentFile != current {
+            beginNavigation()
+        } else if endsBatch {
+            // The listing that ends a batch (its undo brings thousands of photos back around the photo on screen): the
+            // new neighbours are prefetched as after a key press, however long the user has looked at the photo.
+            restartPrefetch()
+        }
         // The message was about the previous state (an empty folder, a removed file's error); `presentCurrent`
         // shows the current file's error again if it still has one.
         hud.setMessage(nil)
@@ -3618,6 +3821,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var folderWatchers: [Int: FolderWatcher] = [:]
     /// Folders of the set to list again: their watcher fired, they were refused, a file of the set was opened.
     private var setRescans: Set<Int> = []
+    /// The files batches left in place or put back (`.batchEnded`), in a set that opened files on their own (#91): no
+    /// folder listing shows those, so the next rescan of the set looks at each of them that is such a file (one `stat`).
+    /// Kept as the batches' lists: their items are found on the listing's thread.
+    private var setFilesBack: [[URL]] = []
+    /// The next listing ends a batch (`.batchEnded`): when the photo on screen stays, its new neighbours are prefetched.
+    private var listingEndsBatch = false
     /// `listingEpoch` when the set began to show: a file action since then changed what the listing in flight hands
     /// over (a file moved away would come back), which then lists again.
     private var setListingEpoch = 0
@@ -3651,6 +3860,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         folderWatcher = nil
         folderWatchers = [:]
         setRescans = []
+        setFilesBack = []
         setRefusal = nil
         let first = urls.lazy.prefix { !$0.hasDirectoryPath }.first(where: FolderScanner.isSupported)
         setShown = first != nil
@@ -3852,6 +4062,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             return
         }
+        // A batch's end lists every folder of the set again (`rescanFolder`).
+        guard !fileActions.isChangingFolders else {
+            rescanQueued = true
+            return
+        }
         guard case .set(let set) = browseSource, !listingPending else { return }
         setRescans.formUnion(folders ?? set.folders.map(\.item))
         guard !rescanInFlight else {
@@ -3860,10 +4075,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // A tree's changes are kept by path until now: a rescan in flight may have changed its folders.
         if set.tree != nil { setRescans.formUnion(takeTreeChanges(in: set)) }
-        // Only the set's own folders are listed (`set.list(k)` reads `items[k]`).
+        // Only the set's own items are listed (`set.list(k)` reads `items[k]`).
         let batch = setRescans.filter(set.items.indices.contains).sorted()
         setRescans.removeAll()
-        guard !batch.isEmpty else { return }
+        let back = setFilesBack
+        setFilesBack = []
+        guard !batch.isEmpty || !back.isEmpty else { return }
         rescanInFlight = true
         let base = rescanBase()
         let snapshot = browsingSnapshot
@@ -3877,6 +4094,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 isTree ? set.listTree(k) : set.list(k).map { FolderTree.Listing(files: $0, subfolders: []) }
             }
             var listed = batch.map { (item: $0, result: list($0)) }
+            if !back.isEmpty {
+                // The set's own files that a batch left in place or put back: each looked at where it is now.
+                var files = Set<Int>()
+                for urls in back {
+                    for url in urls {
+                        guard let k = set.item(of: url), case .file = set.items[k] else { continue }
+                        files.insert(k)
+                    }
+                }
+                files.subtract(batch)
+                if !files.isEmpty {
+                    listed += files.map { (item: $0, result: list($0)) }
+                    listed.sort { $0.item < $1.item }
+                }
+            }
             // The photo on screen left its folder for another folder of the set (a Finder move, which both see): that
             // folder lists in this batch too, so the photo stays on screen at its new place, as a rename keeps it within
             // one folder, whichever folder's watcher fires first.
@@ -3887,8 +4119,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 listed.sort { $0.item < $1.item }
             }
             let refusal = listed.lazy.compactMap { entry -> String? in
-                guard case .failure(let error) = entry.result else { return nil }
-                return Self.accessDeniedToast(error, folder: set.items[entry.item].url)
+                guard case .failure(let error) = entry.result, case .folder(let folder) = set.items[entry.item] else {
+                    return nil
+                }
+                return Self.accessDeniedToast(error, folder: folder)
             }.first
             let items = listed.map(\.item)
             let browsing = Self.merged(snapshot)
@@ -3912,7 +4146,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 // pipeline has restamped one since (or the filtered set changed), those are stale too.
                 let current = session && base.epoch == self.listingEpoch && base.revision == self.pipeline.filesRevision
                 if session, !current {
-                    self.setRescans.formUnion(batch)  // a file action during the listing, or stale stamps: list again
+                    self.setRescans.formUnion(items)  // a file action during the listing, or stale stamps: list again
                 }
                 self.take(result, since: started) {
                     current ? self.applySetRescan($0, items: items, refusal: refusal, shown: base.shown) : nil
@@ -4127,6 +4361,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         treeStats = TreeStats()
         folderWatchers = [:]
         setRescans = []  // folders of the set before, by item
+        setFilesBack = []
     }
 
     /// The event a tree's watcher starts from: the one its listing began at.
@@ -4426,6 +4661,32 @@ private final class Retired: @unchecked Sendable {
     static func release(_ values: Any...) {
         let retired = Retired(values)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.1) { retired.values.removeAll() }
+    }
+}
+
+/// Files to find among many (a batch's, in the browsing set): by name, then URL, as the pipeline's lookup does (hashing a
+/// name costs a fifth of hashing its URL); a name that more than one of them has (several folders) is found by URL.
+private struct NamedFiles {
+    private var byName: [String: URL] = [:]
+    private var sharing: Set<URL> = []
+
+    init(_ files: [ImageFile]) {
+        byName.reserveCapacity(files.count)
+        for file in files {
+            if let first = byName.updateValue(file.url, forKey: file.name), first != file.url {
+                byName[file.name] = first
+                sharing.insert(file.url)
+            }
+        }
+    }
+
+    func contains(_ file: ImageFile) -> Bool { contains(file.url, name: file.name) }
+
+    func contains(_ url: URL) -> Bool { contains(url, name: url.lastPathComponent) }
+
+    private func contains(_ url: URL, name: String) -> Bool {
+        if let found = byName[name], found == url { return true }
+        return !sharing.isEmpty && sharing.contains(url)
     }
 }
 

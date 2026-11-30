@@ -51,6 +51,21 @@ final class ActionTests: XCTestCase {
         XCTAssertEqual(Action.copyFiltered("last").namespace, "file")
     }
 
+    /// Every reject at once (#109): to the Trash, or to a move's targets.
+    func testRejectsIDs() {
+        XCTAssertEqual(Action(id: "file.trash_rejects"), .trashRejects)
+        XCTAssertEqual(Action.trashRejects.id, "file.trash_rejects")
+        XCTAssertTrue(Action.simpleIDs.contains("file.trash_rejects"))
+        for target in ["ask", "last", "rejects", "./_rejects", "~/Rejects"] {
+            XCTAssertEqual(Action(id: "file.move_rejects:\(target)"), .moveRejects(target), target)
+            XCTAssertEqual(Action.moveRejects(target).id, "file.move_rejects:\(target)")
+        }
+        XCTAssertEqual(Action.moveRejects("ask").namespace, "file")
+        XCTAssertFalse(Action.trashRejects.marks)
+        XCTAssertNil(Action(id: "file.move_rejects:"))
+        XCTAssertNil(Action(id: "file.trash_rejects:all"))
+    }
+
     /// Auto-advance's toggle is a meta action, and marking then going on goes on in the direction of travel (#102):
     /// backwards, the marks-then-steps lists step back; anything else runs as it is written.
     func testMarkingGoesOnInTheDirectionOfTravel() {
