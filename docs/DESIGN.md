@@ -423,11 +423,14 @@ viewers score 21–26 dB and alias 10–25× more.
   VoiceOver reads, follows once browsing pauses, with the window's title (its change costs 0.13 M instructions with
   the two rows' display and the commit). At the edge of the rows in view the step also scrolls by one row with the
   layers alone: the table holds a row on each side of the rows on screen (`ImageListTable.visibleRect` reaches a row
-  beyond the clip view's), so the row a step brings into view was made, drawn and given its thumbnail in an idle turn,
-  and the clip view's layer moves the rows (`sublayerTransform`), committed with the step's frame. A turn that makes a
-  screenful of rows (the first layout, a reload, a far scroll) holds no row beyond them, and the next turn makes that
-  row only once the image on screen comes next to the edge of the rows in view: after a reload it costs as much as a
-  row on screen (3.3 M instructions, its row view and cell made anew, as a reload makes them all). The clip view makes
+  beyond the clip view's), so the row a step brings into view was made and drawn in an idle turn, and asked for its
+  thumbnail then (usually made by the step: none starts while the image on screen decodes), and the clip view's layer
+  moves the rows (`sublayerTransform`), committed with the step's frame. A turn that makes a screenful of rows (the
+  first layout, a reload, a far scroll) holds no row beyond them, and a later turn makes that row only once the image
+  on screen is the first or the last row in view or next to it (`nearsEdge`): never while a far jump's image decodes
+  (the list's screenful there would drop it), nor after a reload that leaves the rows scrolled away from the image on
+  screen. After a reload it costs as much as a row on screen (3.3 M instructions, its row view and cell made anew, as
+  a reload makes them all). The clip view makes
   the same scroll in the next turn and the transform goes in the same transaction, so that no frame shows anything
   else; the table makes the next row ahead then (`catchUp`). AppKit's scroll costs 0.8 M instructions even when it
   brings no new row (the clip view's bounds, the scroll view's edge indicators and overlay scrollers, the tracking
@@ -453,8 +456,8 @@ viewers score 21–26 dB and alias 10–25× more.
   first reduced by averaging up to 4×4 samples per block, 0.6–1.5 ms for a 15–24 MP screen tier where CoreGraphics'
   filter over every pixel took 25–55 ms), else the file's embedded preview (JPEG EXIF thumbnail 0.3–3 ms, its letterbox
   trimmed; HEIC thumbnail item 1–3 ms; RAW preview 11–33 ms; a CR3's container rendition 13 ms), two at a time on a
-  utility queue, for the rows the table holds only (those on screen and the row a step brings into view; a waiting job
-  leaves with its row), none started while the image on screen
+  utility queue, for the rows the table holds only (those on screen and, once the image on screen is next to their
+  edge, the row on each side; a waiting job leaves with its row), none started while the image on screen
   decodes or the window is closed. A file with neither is decoded, QuickLook's thumbnail cache first, else ImageIO from
   the image (24 MP JPEG 34–69 ms, HEIC 48–77 ms on the HEVC engine, PNG 119–288 ms, WebP 327–386 ms), only as the
   pipeline's idle work (`runWhenIdle`): one at a time on a thread of its own, once nothing is queued or decoding and the

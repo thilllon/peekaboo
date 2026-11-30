@@ -235,7 +235,8 @@ final class ImageListTests: ViewerTestCase {
     /// and the clip view does not scroll, yet the row is drawn wholly in view, moved there by the clip view's layer; the
     /// table made it ahead (it holds a row on each side of the rows on screen). In the next turn the clip view scrolls by
     /// as much and the layer stops moving the rows, so that the row is drawn where it was (no frame shows anything else),
-    /// and the table makes the next row ahead; its selection follows once browsing pauses.
+    /// and the table makes the next row ahead, and no other row (nothing is reloaded); its selection follows once
+    /// browsing pauses.
     private func stepPastTheEdge(_ viewer: ViewerWindowController, _ list: ImageListPanel, _ action: Action, to row: Int,
                                  line: UInt = #line) {
         XCTAssertTrue(spin(2) { list.shift == 0 }, "the clip view did not follow the step before", line: line)
@@ -246,6 +247,7 @@ final class ImageListTests: ViewerTestCase {
             (list.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageListCell)?.needsThumbnail == false
         }, "row \(row) has no thumbnail yet", line: line)
         let clip = list.scrollView.contentView.bounds, cells = list.cellRequests, selected = list.table.selectedRow
+        let reloads = list.reloadCount
         let before = drawnFrame(list, row)
         viewer.perform(action)
         display(viewer)
@@ -267,6 +269,9 @@ final class ImageListTests: ViewerTestCase {
             XCTFail("row \(row) has no layer", line: line)
         }
         XCTAssertTrue(spin(2) { list.shift == 0 }, "the clip view did not follow", line: line)
+        XCTAssertLessThanOrEqual(list.cellRequests - cells, 1,
+                                 "the clip view's scroll made more rows than the one ahead", line: line)
+        XCTAssertEqual(list.reloadCount, reloads, "the rows were reloaded", line: line)
         XCTAssertNotEqual(list.scrollView.contentView.bounds.minY, clip.minY, "the clip view did not scroll", line: line)
         XCTAssertTrue(isWhollyInView(list, row), line: line)
         XCTAssertEqual(drawnFrame(list, row), shown, "the rows moved when the clip view followed", line: line)
@@ -572,6 +577,67 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.index, row, "the click showed another row's image than the one under the pointer")
         XCTAssertEqual(list.selectedRow, row)
         XCTAssertEqual(list.shift, 0)
+    }
+
+    /// The table holds the row beyond each edge of the rows on screen only once the image on screen is next to that
+    /// edge. A far jump (End, here, and a jump up past the rows in view) makes no row in the turns after its own while
+    /// its image decodes: the list follows it with a screenful of its own once the image is sharp, which would throw
+    /// away a row made beyond the rows where the list was. Nor does a reload while the user has scrolled the rows away
+    /// from the image on screen. Once the list followed the jump into the middle of the set, the turn after holds the
+    /// row beyond the edge, and the next step past it moves layers alone.
+    func testOnlyTheImageOnScreenAtAnEdgeMakesTheRowBeyondIt() throws {
+        let decoder = RecordingDecoder()
+        // Every decode of the viewer's takes as long as a large photo's: a far jump's image decodes for a while.
+        decoder.laneDelay = 0.5
+        let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker, decoder: decoder)
+        viewer.titleQuietTime = 0.2
+        let urls = writeSequence(100, width: 320, height: 240)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        drainMainQueue()
+        XCTAssertFalse(list.table.holdsMargin, "the first row, at the top: no row beyond the rows on screen")
+        func farJump(_ action: Action, to row: Int, line: UInt = #line) {
+            XCTAssertFalse(isOnScreen(list, row), line: line)
+            let clip = list.scrollView.contentView.bounds, cells = list.cellRequests
+            viewer.perform(action)
+            display(viewer)
+            XCTAssertEqual(list.selectedRow, row, line: line)
+            XCTAssertTrue(list.thumbnails.isPaused, "row \(row)'s image is not decoding", line: line)
+            spin(0.1)
+            XCTAssertTrue(list.thumbnails.isPaused, "row \(row)'s image is decoded already", line: line)
+            XCTAssertEqual(list.cellRequests, cells, "a row was made before the list followed the jump to row \(row)",
+                           line: line)
+            XCTAssertFalse(list.table.holdsMargin, line: line)
+            XCTAssertEqual(list.scrollView.contentView.bounds, clip, line: line)
+            XCTAssertTrue(spin(5) { !list.thumbnails.isPaused && self.isOnScreen(list, row) },
+                          "the list did not follow the jump to row \(row)", line: line)
+            drainMainQueue(line: line)
+        }
+        farJump(.last, to: 99)
+        XCTAssertFalse(list.table.holdsMargin, "the last row: no row beyond the bottom edge, and the top edge is far")
+        farJump(.jump(-50), to: 49)
+        XCTAssertTrue(list.table.holdsMargin, "row 49 at the top edge of the rows in view: the row above was not made")
+        stepPastTheEdge(viewer, list, .previous, to: 48)
+        // The user scrolls the rows away from the image on screen, below it and then above it; another set (every photo
+        // unflagged: the filter keeps them all, then all photos again) reloads them where they are.
+        for away in [95, 0] {
+            list.table.scrollRowToVisible(away)
+            display(viewer)
+            XCTAssertFalse(isOnScreen(list, 48))
+            let reloads = list.reloadCount
+            viewer.perform(.filter("unflagged"))
+            display(viewer)
+            XCTAssertEqual(list.reloadCount, reloads + 1, "the filter did not reload the rows")
+            XCTAssertFalse(isOnScreen(list, 48), "the reload scrolled to the image on screen")
+            let cells = list.cellRequests
+            drainMainQueue()
+            spin(0.1)
+            XCTAssertEqual(list.cellRequests, cells, "the turn after the reload made a row beyond the rows on screen, "
+                           + "row \(away) in view")
+            XCTAssertFalse(list.table.holdsMargin)
+        }
     }
 
     /// In the picks-only view the list shows the picks (with the photo on screen while it stays); flags follow P and U.

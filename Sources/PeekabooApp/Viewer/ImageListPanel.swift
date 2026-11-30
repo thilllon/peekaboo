@@ -21,9 +21,9 @@ import PeekabooCore
 ///   they flag from the picks' revision: the list holds no array, so a restamp never copies the set and a replaced set is
 ///   never freed on the main thread here, and a step looks up no pick.
 /// - Rows are layers (thumbnail, name, flag): no controls and no view drawing; text is rasterised off the main thread.
-/// - Thumbnails come from `ThumbnailLoader`: for the rows the table holds only (those on screen, and the row a step
-///   brings into view), off the main thread, paused while the viewer decodes the image on screen, decoding a file only
-///   when the viewer's pipeline is idle.
+/// - Thumbnails come from `ThumbnailLoader`: for the rows the table holds only (those on screen, and the row on each
+///   side once the image on screen comes next to their edge), off the main thread, paused while the viewer decodes the
+///   image on screen, decoding a file only when the viewer's pipeline is idle.
 /// - It never takes the keyboard focus: every key stays the viewer's.
 final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     static let width: CGFloat = 240
@@ -291,7 +291,7 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     /// the views in it), 1.5 M with the row it makes and draws, 1–1.5 ms on an efficiency core. A row farther away (Home,
     /// End, a jump) is only selected: scrolling to it would tile and commit a screenful of rows (5–6 ms of main thread)
     /// in the navigation's turn, ahead of the decode of the image it shows. It is scrolled to once that image is sharp
-    /// (`update`), in a turn of its own.
+    /// (`update`), in a turn of its own; no row is made for the list before then.
     private func select(_ row: Int, url: URL?) {
         selectedURL = url
         guard row != selectedRow else { return }
@@ -302,12 +302,13 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             return
         }
         showSelection(row, true)
-        // Without the row on each side yet (a screenful was made since), the next turn looks whether it is needed.
-        if !table.holdsMargin { scheduleCatchUp() }
         let seen = seenRect
         let inView = table.rows(in: seen)
         scrollPending = row < inView.location - 1 || row > inView.location + inView.length
+        // A row farther away waits for a screenful of its own, which holds no row beyond the rows on screen.
         guard !scrollPending else { return }
+        // Without the row on each side yet (a screenful was made since), the next turn looks whether it is needed.
+        if !table.holdsMargin { scheduleCatchUp() }
         // How far the rows must move for this one to be wholly in view below the title bar, as `scrollRowToVisible` would.
         let rect = table.rect(ofRow: row), top = seen.minY + scrollView.contentInsets.top
         let delta = rect.maxY > seen.maxY ? rect.maxY - seen.maxY : (rect.minY < top ? rect.minY - top : 0)
@@ -367,7 +368,8 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         guard catchUpScheduled else { return }
         catchUpScheduled = false
         settleShift()
-        guard !table.holdsMargin, nearsEdge else { return }
+        // A row waiting to be scrolled to gets a screenful there (`makingScreenful`), which would drop rows made here.
+        guard !table.holdsMargin, !scrollPending, nearsEdge else { return }
         table.holdsMargin = true
         table.prepareContent(in: table.visibleRect)
     }
@@ -441,13 +443,15 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         scheduleCatchUp()
     }
 
-    /// The selected row is the first or the last one in view, or next to it, and rows lie beyond it: the next step may
-    /// bring one of them into view.
+    /// The selected row is the first or the last one in view, or next to it on either side, and rows lie beyond that
+    /// edge: the next step may bring one of them into view. A row farther from the edges needs none: one in the
+    /// middle of the rows in view, or one farther away (a far jump's, whose screenful comes once its image is sharp,
+    /// or one the user scrolled the rows away from), from which a step does not scroll by one row.
     private var nearsEdge: Bool {
         let row = selectedRow, inView = rows(in: seenRect)
         guard row >= 0, !inView.isEmpty else { return false }
-        return (row >= inView.upperBound - 2 && inView.upperBound < table.numberOfRows)
-            || (row <= inView.lowerBound + 1 && inView.lowerBound > 0)
+        return (((inView.upperBound - 2)...inView.upperBound).contains(row) && inView.upperBound < table.numberOfRows)
+            || (((inView.lowerBound - 1)...(inView.lowerBound + 1)).contains(row) && inView.lowerBound > 0)
     }
 
     /// Reload the set that waits to be (`reloadPending`) in a main-queue turn of its own, once however many updates ask:
@@ -622,7 +626,8 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private func isOnScreen(_ row: Int) -> Bool { table.visibleRect.intersects(table.rect(ofRow: row)) }
 
     /// Rows that came on screen or next to it (scrolling, a reload, the list opening) ask for their thumbnails: the row a
-    /// step brings into view has its thumbnail by then.
+    /// step brings into view asked for its own when it was made ahead, so it usually has it by then (none starts while
+    /// the viewer decodes the image on screen).
     private func requestThumbnailsOnScreen() {
         guard !isHiddenOrHasHiddenAncestor else { return }
         for row in rowsOnScreen {
