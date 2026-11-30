@@ -130,10 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // `load()` ran before `onError` was set: show a broken config, or the keys it skipped, now.
         if let problem = configStore.lastError ?? configStore.lastWarning { viewer?.toast(problem) }
         scheduleScriptedActions()
-        // Launched from the Dock or Spotlight without a document: show the drop hint.
+        // Launched from the Dock or Spotlight without a document: show the drop hint, in the window ordered in.
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.openedSomething else { return }
-            self.viewer?.showEmpty(nil)
+            self.viewer?.showEmpty(nil, ordersIn: true)
         }
         // In-app updates start a second after launch, behind the first frame and its sharp tier; the first check
         // waits 10 s more. The first launch's folder-access prompts start then too, a copy just installed from a disk

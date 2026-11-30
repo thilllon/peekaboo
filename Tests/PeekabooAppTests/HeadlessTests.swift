@@ -36,7 +36,7 @@ final class HeadlessTests: ViewerTestCase {
         window.close()
         viewer.reopen()
         XCTAssertTrue(window.isVisible)
-        viewer.showEmpty(nil)
+        viewer.showEmpty(nil, ordersIn: true)
         spin(0.2)
         assertNothingOnScreen()
         assertWindowServerShowsNothing()
@@ -51,7 +51,7 @@ final class HeadlessTests: ViewerTestCase {
             other.window?.close()
             spin(0.05)
         }
-        other.showEmpty(nil)
+        other.showEmpty(nil, ordersIn: true)
         let frame = try XCTUnwrap(other.window?.frame)
         let viewer = try makeViewer()
         openAndWait(viewer, [writeImage(folder.appendingPathComponent("a.jpg"), width: 900, height: 600, gray: 0.4)])
@@ -70,7 +70,7 @@ final class HeadlessTests: ViewerTestCase {
     /// to where it is parked, a Settings window too: its frame does not depend on the displays' arrangement.
     func testAMovedHeadlessWindowGoesBackToWhereItIsParked() throws {
         let viewer = try makeViewer()
-        viewer.showEmpty(nil)
+        viewer.showEmpty(nil, ordersIn: true)
         let store = ConfigStore(url: root.appendingPathComponent("config.toml"))
         store.load()
         let settings = SettingsWindowController(store: store, updateStatus: { nil }, presentation: .headless) {}

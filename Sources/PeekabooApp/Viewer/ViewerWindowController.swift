@@ -1037,9 +1037,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                          ready ? "presented" : "not ready", Trace.ms(since: start)))
     }
 
-    /// Nothing to show: an empty folder (or one Peekaboo may not read: `refusedListing`), or no file opened yet. A closed
-    /// window stays closed (a listing or a rescan that lands after the close, #154): it shows this when it comes back.
-    func showEmpty(_ folder: URL?) {
+    /// Nothing to show: an empty folder (or one Peekaboo may not read: `refusedListing`), or no file opened yet. Only
+    /// the launch's drop hint orders the window in (`ordersIn`), never a closed one. Any other empty set's window was
+    /// shown by `open` before, and it stays where the user left it: closed (a listing or a rescan that lands after the
+    /// close, #154: it shows this when it comes back), minimized, behind the Settings window.
+    func showEmpty(_ folder: URL?, ordersIn: Bool = false) {
         stopAnimation()
         forgetPicks(replacingFiles: true)
         replaceFiles([], index: 0)
@@ -1059,7 +1061,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.setMessage("Drop images or a folder here\nor press ⌘O to open")
         }
         afterHUD()
-        if !isClosed { showWindow(nil) }
+        if ordersIn, !isClosed { showWindow(nil) }
         // An image list open since the last launch is built once this frame is on screen (launched without a document).
         syncImageList()
     }
@@ -3482,6 +3484,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 self.rescanInFlight = false
                 if reopens, base.generation == self.openGeneration, self.refusedListing != nil, !self.listingPending {
                     self.rescanQueued = false
+                    // Closed meanwhile (#154), minimized or hidden: `open` would order the window in, so nothing
+                    // opens out of sight. The window says the folder is refused until it is key again, which lists
+                    // the folder again and opens it then.
+                    guard self.window?.isVisible == true else {
+                        Trace.log("folder readable now: \(folder.lastPathComponent), opened once the window is back")
+                        return
+                    }
                     Trace.log("folder readable now: \(folder.lastPathComponent), opened again with its subfolders")
                     return self.open([folder])
                 }

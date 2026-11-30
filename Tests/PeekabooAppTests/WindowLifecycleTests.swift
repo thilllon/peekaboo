@@ -92,6 +92,29 @@ final class WindowLifecycleTests: ViewerTestCase {
         XCTAssertEqual(hudMessage(viewer), "No images in “images”\nDrop images here or press ⌘O")
     }
 
+    /// A window out of sight but not closed (minimized, hidden: here ordered out) stays where it is when its folder
+    /// lists empty or a rescan empties it, and so does one behind the Settings window: only the launch's drop hint
+    /// orders the window in.
+    func testAnEmptySetLeavesAWindowOutOfSightWhereItIs() throws {
+        let viewer = try makeViewer()
+        let window = try XCTUnwrap(viewer.window)
+        let empty = root.appendingPathComponent("empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        viewer.open([empty])
+        window.orderOut(nil)  // in the turn of the open: its listing lands in a later one
+        XCTAssertTrue(spin(10) { !viewer.isListingPendingForTests }, "the folder was not listed")
+        XCTAssertFalse(window.isVisible, "the empty listing ordered the window in")
+        XCTAssertEqual(hudMessage(viewer), "No images in “empty”\nDrop images here or press ⌘O")
+
+        let url = writeImage(folder.appendingPathComponent("a.jpg"), width: 900, height: 600, gray: 0.4)
+        openAndWait(viewer, [folder], file: "a.jpg")
+        window.orderOut(nil)
+        try FileManager.default.removeItem(at: url)
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.isEmpty }, "no rescan emptied the set")
+        XCTAssertFalse(window.isVisible, "the rescan ordered the window in")
+        XCTAssertEqual(hudMessage(viewer), "No images in “images”\nDrop images here or press ⌘O")
+    }
+
     /// Closing still gives memory back: full-resolution tiers of other images and the buffer pool.
     func testClosingTheWindowGivesBackFullResolutionAndPooledBuffers() throws {
         let viewer = try makeViewer()

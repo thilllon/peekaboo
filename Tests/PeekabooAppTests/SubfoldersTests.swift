@@ -503,18 +503,24 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "r00.jpg")
     }
 
+    /// The opened folder lists no more until the test allows it again (chmod 755) or ends; returns what the viewer says
+    /// of it. Skipped where permissions are not enforced.
+    private func refuseListing() throws -> String {
+        XCTAssertEqual(chmod(folder.path, 0o311), 0)  // -wx--x--x: it cannot be listed (EACCES)
+        addTeardownBlock { [folder] in _ = chmod(folder!.path, 0o755) }
+        let fd = open(folder.path, O_RDONLY | O_DIRECTORY)
+        if fd >= 0 { close(fd) }
+        guard fd < 0 else { throw XCTSkip("permissions are not enforced for this user") }
+        return try XCTUnwrap(ViewerWindowController.accessDeniedToast(POSIXError(.EACCES), folder: folder))
+    }
+
     /// A folder Peekaboo could not read, whose photos are all in subfolders (a card's DCIM): once allowed and the window
     /// is key again, it opens with its subfolders, not as the folder alone.
     func testARefusedFolderListsItsSubfoldersOnceAllowed() throws {
         let viewer = try makeViewer()
         let c = photos(2, in: sub("100CANON"), prefix: "c")
         photos(1, in: sub("101CANON"), prefix: "d")
-        XCTAssertEqual(chmod(folder.path, 0o311), 0)  // -wx--x--x: it cannot be listed (EACCES)
-        addTeardownBlock { [folder] in _ = chmod(folder!.path, 0o755) }
-        let fd = open(folder.path, O_RDONLY | O_DIRECTORY)
-        if fd >= 0 { close(fd) }
-        guard fd < 0 else { throw XCTSkip("permissions are not enforced for this user") }
-        let refusal = try XCTUnwrap(ViewerWindowController.accessDeniedToast(POSIXError(.EACCES), folder: folder))
+        let refusal = try refuseListing()
         viewer.open([folder])
         XCTAssertTrue(spin(5) { !viewer.isListingPendingForTests && self.hudMessage(viewer) != nil })
         XCTAssertEqual(hudMessage(viewer), refusal)
@@ -529,6 +535,44 @@ final class SubfoldersTests: ViewerTestCase {
         }, "\(viewer.displayedFile?.name ?? "nothing") on screen: \(hudMessage(viewer) ?? "")")
         XCTAssertEqual(places(viewer), ["100CANON/c00.jpg", "100CANON/c01.jpg", "101CANON/d00.jpg"])
         XCTAssertNil(hudMessage(viewer))
+    }
+
+    /// Allowed, and the window closed, or minimized or hidden (here ordered out), before the rescan that finds the
+    /// folder readable lands (a slow volume): the window stays out of sight (#154). It comes back saying the folder is
+    /// refused, until it is key again, which opens the folder with its subfolders.
+    func testARefusedFolderFoundReadableOutOfSightOpensOnceTheWindowIsBack() throws {
+        let viewer = try makeViewer()
+        let window = try XCTUnwrap(viewer.window)
+        let c = photos(1, in: sub("100CANON"), prefix: "c")
+        let becomeKey = Notification(name: NSWindow.didBecomeKeyNotification, object: window)
+        let rescanning = { (self.property(viewer, "rescanInFlight") as Bool?) ?? false }
+        let ways: [(name: String, leave: () -> Void, comeBack: () -> Void)] = [
+            ("closed", { window.close() }, { viewer.reopen() }),
+            ("ordered out", { window.orderOut(nil) }, { viewer.showWindow(nil) }),
+        ]
+        for way in ways {
+            let refusal = try refuseListing()
+            viewer.open([folder])
+            XCTAssertTrue(spin(5) { !viewer.isListingPendingForTests && self.hudMessage(viewer) != nil }, way.name)
+            XCTAssertEqual(hudMessage(viewer), refusal, way.name)
+            XCTAssertEqual(chmod(folder.path, 0o755), 0)
+            viewer.windowDidBecomeKey(becomeKey)
+            XCTAssertTrue(rescanning(), "\(way.name): becoming key did not list the refused folder again")
+            // In the turn of the rescan: it lands in a later one (the test serves the main queue only when it spins).
+            way.leave()
+            XCTAssertTrue(spin(10) { !rescanning() }, "\(way.name): the rescan did not land")
+            XCTAssertFalse(window.isVisible, "\(way.name): the rescan showed the window again")
+            XCTAssertEqual(hudMessage(viewer), refusal, "\(way.name): the folder was opened out of sight")
+            way.comeBack()
+            XCTAssertTrue(window.isVisible, way.name)
+            XCTAssertEqual(hudMessage(viewer), refusal, way.name)
+            viewer.windowDidBecomeKey(becomeKey)  // as the window back on screen becomes key
+            XCTAssertTrue(spin(10) {
+                viewer.displayedFile?.url == c[0] && !viewer.isListingPendingForTests && !viewer.isListingTree
+            }, "\(way.name): \(viewer.displayedFile?.name ?? "nothing") on screen: \(hudMessage(viewer) ?? "")")
+            XCTAssertEqual(places(viewer), ["100CANON/c00.jpg"], way.name)
+            XCTAssertNil(hudMessage(viewer), way.name)
+        }
     }
 
     /// Subfolders without photos when the folder opens (cards to be imported into), and ones made later, also in a folder
