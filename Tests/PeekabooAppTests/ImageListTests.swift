@@ -164,114 +164,6 @@ final class Locked<Value>: @unchecked Sendable {
     }
 }
 
-/// How long a thread is blocked while it works (waiting on a lock, a semaphore, a reply, a timer, a drawable), as
-/// opposed to running or waiting to run: a thread of its own reads the thread's scheduling state
-/// (`thread_basic_info.run_state`) every 40 µs or so meanwhile, at a few percent of a core (a small runner keeps its
-/// cores for the work measured). To the scheduler, a thread that a busy machine keeps waiting to run is running: a load
-/// is not counted, as CPU time does not count it. Only a span between two readings that both saw the thread waiting
-/// counts: a reader that a load keeps off the CPU misses part of a wait rather than counting the thread's work.
-final class BlockedTime: @unchecked Sendable {
-    private enum Phase { case idle, start, sampling, stop, done, quit }
-    private struct Reading {
-        var time: UInt64
-        var waiting: Bool
-    }
-
-    private let thread: mach_port_t
-    private let condition = NSCondition()
-    private var phase = Phase.idle
-    /// The readings of the measurement under way, in `CLOCK_UPTIME_RAW` nanoseconds: 2.6 s of them at most (later ones
-    /// are left out, so a wait is missed, never made up). Written by the reading thread, read once it stopped.
-    private let readings = UnsafeMutableBufferPointer<Reading>.allocate(capacity: 1 << 16)
-    private var count = 0
-
-    /// Measures `thread` (the calling one by default) until `stop()`.
-    init(of thread: pthread_t = pthread_self()) {
-        self.thread = pthread_mach_thread_np(thread)
-        let reader = Thread { [self] in read() }
-        reader.qualityOfService = .userInteractive
-        reader.start()
-    }
-
-    deinit { readings.deallocate() }
-
-    /// Runs `body` on the thread measured and returns how long that thread was blocked in each part of it, in ms:
-    /// `body` ends a part when it calls the closure it is given, and the last one when it returns.
-    func measure(_ body: (_ split: () -> Void) -> Void) -> [Double] {
-        condition.lock()
-        phase = .start
-        condition.broadcast()
-        while phase != .sampling { condition.wait() }
-        condition.unlock()
-        var marks: [UInt64] = []
-        marks.reserveCapacity(8)
-        marks.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
-        body { marks.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
-        marks.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
-        condition.lock()
-        phase = .stop
-        while phase != .done { condition.wait() }
-        phase = .idle
-        let read = count
-        condition.unlock()
-        var blocked = [UInt64](repeating: 0, count: marks.count - 1)
-        for i in 1..<max(read, 1) where readings[i - 1].waiting && readings[i].waiting {
-            for part in blocked.indices {
-                let start = max(readings[i - 1].time, marks[part]), end = min(readings[i].time, marks[part + 1])
-                if end > start { blocked[part] += end - start }
-            }
-        }
-        return blocked.map { Double($0) / 1e6 }
-    }
-
-    /// Ends the reading thread.
-    func stop() {
-        condition.lock()
-        phase = .quit
-        condition.broadcast()
-        condition.unlock()
-    }
-
-    private func read() {
-        condition.lock()
-        defer { condition.unlock() }
-        while true {
-            while phase != .start, phase != .quit { condition.wait() }
-            guard phase == .start else { return }
-            count = 0
-            phase = .sampling
-            condition.broadcast()
-            var stopping = false
-            while !stopping {
-                condition.unlock()
-                if count > 0 { usleep(20) }
-                let waiting = isWaiting(), time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                condition.lock()
-                if count < readings.count {
-                    readings[count] = Reading(time: time, waiting: waiting)
-                    count += 1
-                }
-                stopping = phase == .stop
-            }
-            phase = .done
-            condition.broadcast()
-        }
-    }
-
-    /// The thread waits for something (`TH_STATE_WAITING`, or uninterruptibly): it neither runs nor is ready to.
-    private func isWaiting() -> Bool {
-        var info = thread_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
-            }
-        }
-        guard result == KERN_SUCCESS else { return false }
-        return info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE
-    }
-}
-
 /// The image list (`view.image_list`, `t`): built on first use only, kept open or closed across launches (in the
 /// injected store, never the defaults), following navigation, the picks-only view, file operations and rescans, and
 /// costing navigation nothing measurable. Headless viewers throughout.
@@ -1399,15 +1291,13 @@ final class ImageListTests: ViewerTestCase {
     /// un-picked photo in the picks-only view move one row. Measured with the window's layout and display pass and the
     /// Core Animation commit.
     ///
-    /// Measured so that a busy machine slows both sides alike (#153): in rounds, each of which makes every move with
-    /// the list closed and with it open, back to back (the order swaps from move to move and from round to round),
-    /// each action from the same settled state (the image on screen sharp, the pipeline idle, the list's own turns
-    /// run). An action costs the best of its rounds in each of the two parts of the main thread's wall time that are
-    /// its own: its CPU time, and the time it is blocked (waiting on a lock, a reply, a timer: `BlockedTime`), bounded
-    /// where a navigation without the list is hardly ever blocked. A thread that a busy runner keeps waiting to run is
-    /// charged for neither (the wall time is printed beside them). And the turn of every action with the list open is
-    /// counted: the table asks for no cell in it (a reload of any rows, or a scroll that tiles rows, would ask for
-    /// some), or for one in a one-row change.
+    /// Measured so that a busy machine slows both sides alike (#153): in interleaved rounds, each action from the same
+    /// settled state (`measureNavigation`). An action costs the best of its rounds in each of the two parts of the main
+    /// thread's wall time that are its own: its CPU time, and the time it is blocked (waiting on a lock, a reply, a timer:
+    /// `BlockedTime`), bounded where a navigation without the list is hardly ever blocked. A thread that a busy runner
+    /// keeps waiting to run is charged for neither (the wall time is printed beside them). And the turn of every action
+    /// with the list open is counted: the table asks for no cell in it (a reload of any rows, or a scroll that tiles
+    /// rows, would ask for some), or for one in a one-row change.
     func testNavigationCostsTheSameWithTheListOpen() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)
@@ -1422,149 +1312,50 @@ final class ImageListTests: ViewerTestCase {
                 return picks?.isReading == false && picks?.count == urls.count
             }, "the picks were not read")
         }
-        let window = try XCTUnwrap(viewer.window)
         // `]` and `[` from the row before the last one in view of the default window (17 rows): each lands beyond the
         // rows in view, but for the first step back. Forward from the first photo: 16 steps within the rows in view, 24
-        // at their edge. `before` runs ahead of each measured action, unmeasured.
-        var moves: [(name: String, start: Int, picksOnly: Bool, before: Action?, actions: [Action], rounds: Int)] = [
-            ("next / previous", 0, false, nil, [.next, .previous], 10),
-            ("End / Home", 0, false, nil, [.last, .first], 10),
-            ("] / [ at the edge", 15, false, nil,
-             Array(repeating: .jump(10), count: 4) + Array(repeating: .jump(-10), count: 4), 10),
-            ("40 × next from the first photo", 0, false, nil, Array(repeating: .next, count: 40), 4),
-            ("move to a folder and undo", 20, false, nil, [.move("./_out"), .undo], 10),
+        // at their edge.
+        var moves = [
+            NavigationMove(name: "next / previous", start: 0, actions: [.next, .previous], rounds: 10),
+            NavigationMove(name: "End / Home", start: 0, actions: [.last, .first], rounds: 10),
+            NavigationMove(name: "] / [ at the edge", start: 15,
+                           actions: Array(repeating: .jump(10), count: 4) + Array(repeating: .jump(-10), count: 4),
+                           rounds: 10),
+            NavigationMove(name: "40 × next from the first photo", start: 0, actions: Array(repeating: .next, count: 40),
+                           rounds: 4),
+            NavigationMove(name: "move to a folder and undo", start: 20, actions: [.move("./_out"), .undo], rounds: 10),
         ]
-        if tags { moves.append(("next from an un-picked photo, picks only", 0, true, .flag("none"), [.next], 10)) }
-        /// Until the image on screen is sharp, the pipeline has nothing more to decode (its neighbours are cached), and
-        /// the main-queue turns queued meanwhile (the list's scroll or reload, its thumbnails) have run; then a few
-        /// frames' time, for the drawables of the frames before to come back, as after a pause between two key presses.
-        /// False, with the failure recorded, when that never came about (at `point`): the test stops there, as every
-        /// wait after it would last its whole deadline (hours, over the hundreds of settles of the rounds).
-        func settle(_ point: @autoclosure () -> String) -> Bool {
-            guard spin(10, until: {
-                viewer.displayedFile == viewer.pipeline.currentFile
-                    && viewer.shownTierForTests.map { $0 >= .screen } == true
-            }) else {
-                XCTFail("the image on screen is not sharp, \(point())")
-                return false
-            }
-            let idle = Locked(false)
-            viewer.pipeline.runWhenIdle(lane: .cpu) { idle.mutate { $0 = true } }
-            guard spin(10, until: { idle.value }) else {
-                XCTFail("the pipeline did not get idle (idle work held: \(viewer.pipeline.holdsIdleWork)), \(point())")
-                return false
-            }
-            drainMainQueue()
-            spin(0.03)
-            return true
+        if tags {
+            moves.append(NavigationMove(name: "next from an un-picked photo, picks only", start: 0, view: .picksOnly,
+                                        before: .flag("none"), actions: [.next], rounds: 10))
         }
         // Built and laid out before the first round, so that no round pays for that, once the image on screen is sharp:
         // the list opened while the viewer decodes that image holds idle work, and closed before it is sharp it keeps the
         // hold until it opens again.
-        guard settle("before the list is built") else { return }
+        guard settleNavigation(viewer, "before the list is built") else { return }
         viewer.perform(.imageList)
         let list = try XCTUnwrap(panel(viewer))
         display(viewer)
         viewer.perform(.imageList)
         guard !viewer.pipeline.holdsIdleWork else { return XCTFail("the closed list holds idle work") }
-        // cpu[move][open][action], wall[…], blocked[…] (and its parts: the navigation, the display pass, the commit): the
-        // cost of an action in each round; cells[move][action]: the cells the table asked for in its turns with the list
-        // open, and reloads[move]: the reloads.
-        var cpu = moves.map { [[[Double]]](repeating: [[Double]](repeating: [], count: $0.actions.count), count: 2) }
-        var wall = cpu, blocked = cpu, blockedNavigation = cpu, blockedDisplay = cpu, blockedCommit = cpu
-        var cells = moves.map { [Int](repeating: 0, count: $0.actions.count) }
-        var reloads = [Int](repeating: 0, count: moves.count)
-        let meter = BlockedTime()
-        defer { meter.stop() }
-        // Every round makes each move in turn, so that the rounds of a move spread over the whole test. Round -1 is not
-        // measured: the images the moves go to are decoded then, so that the first measured round starts as every round
-        // after it does (a jump to an image not decoded yet presents nothing, and costs less).
-        for round in -1..<(moves.map { $0.rounds }.max() ?? 0) {
-            for (m, move) in moves.enumerated() where round < move.rounds {
-                // Closed then open, or open then closed: swapped from one round, and one move, to the next.
-                for open in round < 0 ? [false] : (round + m) % 2 == 0 ? [false, true] : [true, false] {
-                    if viewer.isImageListOpen != open { viewer.perform(.imageList) }
-                    if move.picksOnly { viewer.perform(.picksOnly) }
-                    viewer.perform(.jump(move.start - viewer.pipeline.index))
-                    let side = "\(move.name), round \(round), list \(open ? "open" : "closed")"
-                    guard settle("at the start of \(side)") else { return }
-                    for (k, action) in move.actions.enumerated() {
-                        if let before = move.before {
-                            viewer.perform(before)
-                            guard settle("before action \(k) of \(side)") else { return }
-                        }
-                        let cellsBefore = list.cellRequests, reloadsBefore = list.reloadCount
-                        var cpuMs = 0.0, wallMs = 0.0
-                        // Blocked in the navigation (where the list follows the viewer), the display pass and the commit.
-                        let blockedMs = meter.measure { split in
-                            let started = Trace.now(), startedCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-                            viewer.perform(action)
-                            split()
-                            window.displayIfNeeded()
-                            split()
-                            CATransaction.flush()
-                            cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startedCPU) / 1e6
-                            wallMs = Trace.ms(since: started)
-                        }
-                        if round >= 0 {
-                            cpu[m][open ? 1 : 0][k].append(cpuMs)
-                            wall[m][open ? 1 : 0][k].append(wallMs)
-                            blocked[m][open ? 1 : 0][k].append(blockedMs.reduce(0, +))
-                            blockedNavigation[m][open ? 1 : 0][k].append(blockedMs[0])
-                            blockedDisplay[m][open ? 1 : 0][k].append(blockedMs[1])
-                            blockedCommit[m][open ? 1 : 0][k].append(blockedMs[2])
-                        }
-                        if open {
-                            cells[m][k] = max(cells[m][k], list.cellRequests - cellsBefore)
-                            reloads[m] += list.reloadCount - reloadsBefore
-                        }
-                        guard settle("after action \(k) of \(side)") else { return }
-                    }
-                    if move.picksOnly { viewer.perform(.picksOnly) }
-                }
-            }
-        }
-        if viewer.isImageListOpen { viewer.perform(.imageList) }
-        /// The cost of a move with the list closed (0) or open (1): the median over its actions of each one's best
-        /// round.
-        func cost(_ samples: [[[[Double]]]], _ m: Int, _ open: Int) -> Double {
-            let best = samples[m][open].map { $0.min() ?? .infinity }.sorted()
-            return best[best.count / 2]
-        }
-        // The time blocked tells a wait the list adds only where a navigation without the list waits for next to nothing
-        // itself (0.24 ms at most on an M4 Pro). A virtual machine's does (CI: up to 3 ms, in the navigation), and more
-        // with the list closed or with it open from one run to the next, by up to 3 ms either way: there the bound is not
-        // asserted, and the times are printed all the same.
-        let closedWait = moves.indices.map { cost(blocked, $0, 0) }.max() ?? 0
-        let boundsWaits = closedWait < 0.5
-        if !boundsWaits {
-            print(String(format: "navigation main thread: a navigation with the list closed is blocked %.3f ms here: "
-                         + "the time blocked with the list open is not bounded", closedWait))
+        func side(_ open: Int) { if viewer.isImageListOpen != (open == 1) { viewer.perform(.imageList) } }
+        // Counted in each action's turn: the cells the table asks for, and its reloads (none with the list closed).
+        guard let costs = measureNavigation(viewer, moves, sides: ("with the list closed", "with the list open"),
+                                            side: side, counters: { [list.cellRequests, list.reloadCount] }) else {
+            return
         }
         for (m, move) in moves.enumerated() {
-            let closed = cost(cpu, m, 0), open = cost(cpu, m, 1)
-            let closedBlocked = cost(blocked, m, 0), openBlocked = cost(blocked, m, 1)
-            print(String(format: "navigation main thread, %@ (best of %d rounds, median of %d actions): list closed "
-                         + "%.3f ms, open %.3f ms CPU, blocked %.3f, %.3f ms (in the navigation %.3f, %.3f ms; display "
-                         + "pass %.3f, %.3f ms; commit %.3f, %.3f ms; wall %.3f, %.3f ms); with the list open at most %d "
-                         + "cells asked for in a turn, %d reloads", move.name, move.rounds, move.actions.count, closed,
-                         open, closedBlocked, openBlocked, cost(blockedNavigation, m, 0), cost(blockedNavigation, m, 1),
-                         cost(blockedDisplay, m, 0), cost(blockedDisplay, m, 1), cost(blockedCommit, m, 0),
-                         cost(blockedCommit, m, 1), cost(wall, m, 0), cost(wall, m, 1), cells[m].max() ?? 0, reloads[m]))
+            print(costs.report(m) + "; with the list open at most \(costs.most(0, m, 1)) cells asked for in a turn, "
+                  + "\(costs.total(1, m, 1)) reloads")
             // A row moved in or out (`removeRows` / `insertRows`, the rows' layout and the commit) costs about what the
             // navigation itself costs, on a slow machine as on a fast one: 1–2 ms of CPU time on an M4 Pro, 4 ms on its
             // efficiency cores. So a one-row change may cost 4× as much with the list open, or 4 ms more. The reload of
-            // every row in view that it replaces costs 4–5× as much: the counts below catch that one.
+            // every row in view that it replaces costs 4–5× as much: the counts below catch that one. The list waits for
+            // nothing in the turn (a lock or a queue it shares with its thumbnails or the text rasteriser, a sleep).
             let oneRow = move.before != nil || move.actions.contains(.undo)
-            let bound = oneRow ? max(4 * closed, closed + 4) : max(2 * closed, closed + 1)
-            XCTAssertLessThan(open, bound, "\(move.name) costs more with the list open")
-            // The list waits for nothing in the turn: a wait it adds (a lock or a queue it shares with its thumbnails or
-            // the text rasteriser, a sleep) costs no CPU time and holds the frame back all the same. At most 1 ms more.
-            if boundsWaits {
-                XCTAssertLessThan(openBlocked, closedBlocked + 1, "\(move.name) waits longer with the list open")
-            }
-            XCTAssertEqual(reloads[m], 0, "\(move.name): the list reloaded its rows in the turn of a navigation")
-            XCTAssertLessThanOrEqual(cells[m].max() ?? 0, oneRow ? 1 : 0,
+            costs.assertBounds(m, factor: oneRow ? 4 : 2, plus: oneRow ? 4 : 1)
+            XCTAssertEqual(costs.total(1, m, 1), 0, "\(move.name): the list reloaded its rows in the turn of a navigation")
+            XCTAssertLessThanOrEqual(costs.most(0, m, 1), oneRow ? 1 : 0,
                                      "\(move.name): the table asked for cells in the navigation's turn")
         }
     }

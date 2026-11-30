@@ -672,31 +672,42 @@ final class FilterTests: ViewerTestCase {
     }
 
     /// Rule #1: a navigation costs the main thread the same with a filter on as in the whole folder (one lookup more for
-    /// the photo it leaves).
+    /// the photo it leaves): a step and a step back from the 21st photo of each set, and a run of steps from the first,
+    /// at a user's pace (steps, not skims). Measured as the image list's cost is, so that a busy machine slows both
+    /// alike (#160): the best of interleaved rounds, each action from the same settled state, in CPU time and in the
+    /// time blocked (`measureNavigation`). And counted in every action's turn: the browsing set stays as it is (every
+    /// photo of the filtered set matches, so none leaves it), and the filter builds no more info lines than the folder
+    /// (a step swaps in its line, drawn ahead, and builds the new neighbours').
     func testNavigationCostsTheSameWithAFilterOn() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)
         for url in stride(from: 0, to: 60, by: 2).map({ urls[$0] }) { try mark(url, label: "yellow") }
         openAndWait(viewer, [urls[0]])
         waitForTags(viewer)
-        func measure() -> Double {
-            spin(1)
-            var times: [Double] = []
-            for action in [Action.next, .previous] {
-                for _ in 0..<20 {
-                    let started = Trace.now()
-                    viewer.perform(action)
-                    times.append(Trace.ms(since: started))
-                    spin(0.15)
-                }
-            }
-            return times.sorted()[times.count / 2]
-        }
-        let all = measure()
         viewer.perform(.filter("label:yellow"))
         XCTAssertEqual(viewer.pipeline.files.count, 30)
-        let filtered = measure()
-        print(String(format: "navigation main thread (median): %.3f ms in the folder, %.3f ms with a filter on", all, filtered))
-        XCTAssertLessThan(filtered, max(2 * all, all + 1), "a navigation with a filter on costs more")
+        viewer.perform(.filter("label:yellow"))
+        XCTAssertNil(filter(viewer))
+        let moves = [
+            NavigationMove(name: "next / previous", start: 20, actions: [.next, .previous], rounds: 10),
+            NavigationMove(name: "10 × next from the first photo", start: 0, actions: Array(repeating: .next, count: 10),
+                           rounds: 3),
+        ]
+        let yellow = Action.filter("label:yellow")
+        func side(_ s: Int) { if (filter(viewer) != nil) != (s == 1) { viewer.perform(yellow) } }
+        // On the start photo after a jump, heading back, with the info lines of its neighbours alone drawn ahead (the
+        // filter off and on again, or on and off, draws them anew).
+        func arrive() { for action in [Action.jump(2), .jump(-2), yellow, yellow] { viewer.perform(action) } }
+        // Counted in each action's turn: the browsing set's revision, and the info lines built.
+        guard let costs = measureNavigation(viewer, moves, sides: ("in the folder", "with a filter on"), steps: true,
+                                            side: side, arrive: arrive,
+                                            counters: { [viewer.pipeline.filesRevision, viewer.linesBuilt] }) else { return }
+        for (m, move) in moves.enumerated() {
+            print(costs.report(m) + "; lines built \(costs.total(1, m, 0)), \(costs.total(1, m, 1))")
+            costs.assertBounds(m)
+            XCTAssertEqual(costs.most(0, m, 0) + costs.most(0, m, 1), 0, "\(move.name): a navigation changed the set")
+            XCTAssertLessThanOrEqual(costs.total(1, m, 1), costs.total(1, m, 0),
+                                     "\(move.name): a filter on builds more info lines")
+        }
     }
 }

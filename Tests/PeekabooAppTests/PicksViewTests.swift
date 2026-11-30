@@ -477,31 +477,38 @@ final class PicksViewTests: ViewerTestCase {
         XCTAssertEqual(KeyLabels.title(.copyPicks("keep")), "Copy All Picks to keep")
     }
 
-    /// Rule #1: a navigation costs the main thread the same in the picks-only view as in the whole folder.
+    /// Rule #1: a navigation costs the main thread the same in the picks-only view as in the whole folder: a step and a
+    /// step back from the 21st photo of each, and a run of steps from the first, at a user's pace (steps, not skims).
+    /// Measured as the image list's cost is, so that a busy machine slows both alike (#160): the best of interleaved
+    /// rounds, each action from the same settled state, in CPU time and in the time blocked (`measureNavigation`). And
+    /// counted in every action's turn: the browsing set stays as it is (the view holds picks only, so no photo leaves
+    /// it), and the view builds no more info lines than the folder (a step swaps in its line, drawn ahead, and builds
+    /// the new neighbours').
     func testNavigationCostsTheSameInThePicksOnlyView() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)
         try pick(stride(from: 0, to: 60, by: 2).map { urls[$0] })
         openAndWait(viewer, [urls[0]])
         waitForPicks(viewer, 30)
-        func measure() -> Double {
-            spin(1)
-            var times: [Double] = []
-            for action in [Action.next, .previous] {
-                for _ in 0..<20 {
-                    let started = Trace.now()
-                    viewer.perform(action)
-                    times.append(Trace.ms(since: started))
-                    spin(0.15)
-                }
-            }
-            return times.sorted()[times.count / 2]
+        let moves = [
+            NavigationMove(name: "next / previous", start: 20, actions: [.next, .previous], rounds: 10),
+            NavigationMove(name: "10 × next from the first photo", start: 0, actions: Array(repeating: .next, count: 10),
+                           rounds: 3),
+        ]
+        func side(_ s: Int) { if viewer.isPicksOnly != (s == 1) { viewer.perform(.picksOnly) } }
+        // On the start photo after a jump, heading back, with the info lines of its neighbours alone drawn ahead (out of
+        // the view and in again, or in and out, draws them anew).
+        func arrive() { for action in [Action.jump(2), .jump(-2), .picksOnly, .picksOnly] { viewer.perform(action) } }
+        // Counted in each action's turn: the browsing set's revision, and the info lines built.
+        guard let costs = measureNavigation(viewer, moves, sides: ("in the folder", "in the picks-only view"),
+                                            steps: true, side: side, arrive: arrive,
+                                            counters: { [viewer.pipeline.filesRevision, viewer.linesBuilt] }) else { return }
+        for (m, move) in moves.enumerated() {
+            print(costs.report(m) + "; lines built \(costs.total(1, m, 0)), \(costs.total(1, m, 1))")
+            costs.assertBounds(m)
+            XCTAssertEqual(costs.most(0, m, 0) + costs.most(0, m, 1), 0, "\(move.name): a navigation changed the set")
+            XCTAssertLessThanOrEqual(costs.total(1, m, 1), costs.total(1, m, 0),
+                                     "\(move.name): the picks-only view builds more info lines")
         }
-        let all = measure()
-        viewer.perform(.picksOnly)
-        let picksOnly = measure()
-        print(String(format: "navigation main thread (median): %.3f ms in the folder, %.3f ms in the picks-only view",
-                     all, picksOnly))
-        XCTAssertLessThan(picksOnly, max(2 * all, all + 1), "a navigation in the picks-only view costs more")
     }
 }
