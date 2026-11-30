@@ -114,8 +114,8 @@ final class InstallationTests: ViewerTestCase {
     }
 
     /// The calls a launch's hooks make, in order. Applications, the install and the processes are looked at off the main
-    /// thread (the ejector's hooks run on its queue), so they are recorded under a lock. The test waits for the copy to
-    /// quit (`terminated`, the last call) before it reads them, rather than reading them while a hook still records (#158).
+    /// thread (the ejector's hooks run on its queue), so they are recorded under a lock and any read is safe. A test that
+    /// waits for the copy to quit (`waitUntilQuit`) reads the complete list, instead of one a hook still adds to (#158).
     private final class Calls: @unchecked Sendable {
         private let recorded = Locked<[String]>([])
         /// Fulfilled when the copy quits (`Installation.Hooks.terminate`). Made with the initializer, unlike
@@ -180,6 +180,7 @@ final class InstallationTests: ViewerTestCase {
             opened(Opened(urls: urls, app: app, newInstance: newInstance, arguments: arguments))
             DispatchQueue.global().async { done(openError) }
         }, terminate: {
+            XCTAssertTrue(Thread.isMainThread, "Peekaboo quits on the main thread")
             record("quit")
             calls.terminated.fulfill()
         })
