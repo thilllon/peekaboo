@@ -164,6 +164,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The browsing set's picks (the Finder tag "Pick") and every file's marks: read off the main thread once per
     /// listing and kept current as the user marks. Empty while `[rating] storage = "none"`.
     private var picks = PickSet()
+    /// Moves whenever the flags of files in the browsing set may have changed (a file flagged or unflagged, a folder-wide
+    /// read, the picks forgotten), not at a tag read that finds what was known nor when a file leaves the set: the image
+    /// list looks up its rows' flags anew only when it moved.
+    private var picksRevision = 0
     /// The filter (#98; nil: every photo): `pipeline.files` holds the photos of `allFiles` it keeps, in their order, plus
     /// the photo on screen when it does not match (its marks changed there, or the filter began on it) until the user
     /// moves on. The picks-only view (`view.picks_only`) is the filter `.picks`.
@@ -1755,7 +1759,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// rarely, while setting it costs the main thread 2–4 ms in one turn (the setter and the commit it causes: 1.9 ms
     /// 0.1 s after a step, 3.7–3.9 ms after a pause, on an efficiency core slowed down meanwhile; #147): it follows the
     /// photo once browsing pauses for `titleQuietTime`, and at once when the Window menu is about to show
-    /// (`updateTitleNow`), never at every step. A step costs this one branch while a pause is awaited.
+    /// (`updateTitleNow`), never at every step. So does the image list's own selection, which VoiceOver reads too
+    /// (`ImageListPanel.syncTableSelection`). A step costs this one branch while a pause is awaited.
     private func titleMayHaveChanged() {
         guard !titleCheckScheduled else { return }
         titleCheckScheduled = true
@@ -1774,6 +1779,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         titleCheckScheduled = false
         updateTitleNow()
+        imageList?.syncTableSelection()
     }
 
     /// Title the window with the photo on screen now: at a pause, and when the Window menu is about to show.
@@ -1952,6 +1958,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // The marks the read replaces (a folder's rejects, say) are freed off the main thread.
         Retired.release(picks)
         picks.finishRead(read)
+        picksRevision &+= 1
         Retired.release(picksListing)
         picksListing = read.listing
         Trace.log(String(format: "picks: %d of %d files, %d rejects, %d rated (%d read in %.1f ms)", picks.count,
@@ -1980,6 +1987,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func setMarks(_ file: ImageFile, _ marks: CullMarks) -> Bool {
         let before = picks.set(file, marks: marks)
         guard before != marks else { return false }
+        if before.pick != marks.pick { picksRevision &+= 1 }
         if let filter, filter.matches(before) != filter.matches(marks), file != pipeline.currentFile {
             refreshFilteredSet()
         }
@@ -2139,6 +2147,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         filterName = ""
         allFiles = []
         picks = PickSet()
+        picksRevision &+= 1
         picksListing = []
         picksForgotten = []
         picksReadGeneration &+= 1
@@ -2647,6 +2656,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A tag read in flight must not bring its tags, or its pick, back; and if the file comes back (Finder, Put
         // Back), its tags are read again.
         tagReadSerials[file.url] = nil
+        // No row shows it any more: the image list's flags need no new look-up (`picksRevision`).
         picks.set(file, marks: CullMarks())
         picksForgotten.insert(file.url)
         guard let i = index else {
@@ -3155,7 +3165,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         imageList.update(revision: pipeline.filesRevision, index: pipeline.index,
-                         viewerBusy: isClosed || isDecodingCurrent)
+                         viewerBusy: isClosed || isDecodingCurrent, picks: picksRevision)
     }
 
     /// The viewer is decoding the image on screen: no exact sharp tier is shown yet and one is still to come (its decode

@@ -71,10 +71,11 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   its keepers, over as many sittings as it takes: a folder opens again at the photo you left it on, and File › Open Recent
   (and the Dock menu) lists the folders and files you opened.
 - An image list at the right edge (`t`): the thumbnail and name of every image, picks flagged, the image on screen
-  selected; a click shows another. With it open, a change of image only selects one row (after a jump past the rows in
-  view, the list follows once the image is sharp); thumbnails come from what the viewer already decoded or the files'
-  embedded previews, in the background, for the rows on screen, and a file is decoded for one only when the viewer has
-  nothing else to decode.
+  selected; a click shows another. With it open, a change of image only moves the highlight, and a step past the rows
+  in view moves them by one row, which was drawn ahead (after a jump past the rows in view, the list follows once the
+  image is sharp); thumbnails come from what the viewer already decoded or the files' embedded previews, in the
+  background, for the rows on screen and the one a step brings into view next, and a file is decoded for one only when
+  the viewer has nothing else to decode.
 - Trash with undo, move/copy to configurable slots, reveal, copy path or image, open with your editor, shell templates.
 - Instant (non-animated) full screen that respects the notch; HDR/EDR photos on XDR displays.
 - Pinch/scroll zoom around the pointer, pixel-exact 100 %, pixel grid when you zoom far in.

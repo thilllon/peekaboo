@@ -402,9 +402,10 @@ viewers score 21–26 dB and alias 10–25× more.
   empty window's first frame is as soon as with the list closed (41.6 against 40.9 ms cold, the list 5.5 ms after it;
   built ahead of the window, it had delayed that frame by 7 ms); with a 24 MP photo, the first frame's turn costs the
   same and the list follows 7 ms after the sharp tier. Rows have a fixed height and are layers (thumbnail, name, ⚑; in
-  a set of several folders the name carries its folder's, as in the HUD), so only the rows on screen exist and are
-  reused (18 row views for 5,000 images). The list follows the viewer from `updateHUD`. It holds no copy of the browsing
-  set: it reads `pipeline.files` when a row needs it and tells a new set by `ImagePipeline.filesRevision`, so a file
+  a set of several folders the name carries its folder's, as in the HUD), so only the rows on screen exist (with the
+  row a step needs next, below) and are reused (18 row views for 5,000 images). The list follows the viewer from
+  `updateHUD`. It holds no copy of the browsing set: it reads `pipeline.files` when a row needs it and tells a new set
+  by `ImagePipeline.filesRevision`, so a file
   restamped in place stays an O(1) write (a second owner of 50,000 files made each one copy the array, 0.63 ms) and a
   replaced set is freed by the pipeline's releaser, never on the main thread (5.7 ms for 50,000). A reload makes every
   row in view anew, their names drawn again: 12–14 ms of main thread with the display pass and the commit. So a file
@@ -417,16 +418,33 @@ viewers score 21–26 dB and alias 10–25× more.
   on screen (a rescan, the picks-only view) reloads at once, and the rows the user scrolled to stay where they are,
   also when files come in above them or the file of a row in view leaves: the first row in view still in the set (from
   the first one the title bar leaves uncovered) keeps its place, as the rows in view do when one row above them moves.
-  A step selects one row (0.02 ms, the commit +0.055 ms). At the edge of the rows in view it scrolls one row in the
-  next main-queue turn, after the navigation's turn: NSTableView's scroll and the commit of the row that comes in
-  (1–1.5 ms) had made a step forward past the rows in view cost 5.3 against 3.6 ms closed. A row farther away (Home,
-  End, `[` and `]` past the rows in view) is only selected in the navigation's turn, and the list follows in a
-  main-queue turn of its own once the image is sharp (or cannot be opened), also through a new set that keeps that
-  image on screen meanwhile: tiling and committing a screenful of rows in the turn had made End and Home cost 8.8–9.3
-  ms against 3.0–3.6 ms closed, and an undecoded photo's first frame 1.3–2.4 ms later. Pick flags are refreshed in
-  every row the table holds, those prepared out of view too. AppKit's selection
-  rendering is off (`selectionHighlightStyle = .none`, the row's own layer shows it): with it, every change of image
-  cost the display pass 0.13–0.17 ms and the commit 0.2–0.7 ms more. The table never takes the keyboard focus and
+  A change of image changes layers alone in its turn (#162): the highlight is the row view's own layer, so the row
+  before hides it and the new one shows it (`ImageListRowView.showsSelection`), and NSTableView's own selection, which
+  VoiceOver reads, follows once browsing pauses, with the window's title (its change costs 0.13 M instructions with
+  the two rows' display and the commit). At the edge of the rows in view the step also scrolls by one row with the
+  layers alone: the table holds a row on each side of the rows on screen (`ImageListTable.visibleRect` reaches a row
+  beyond the clip view's), so the row a step brings into view was made, drawn and given its thumbnail in an idle turn,
+  and the clip view's layer moves the rows (`sublayerTransform`), committed with the step's frame. A turn that makes a
+  screenful of rows (the first layout, a reload, a far scroll) holds no row beyond them, and the next turn makes that
+  row only once the image on screen comes next to the edge of the rows in view: after a reload it costs as much as a
+  row on screen (3.3 M instructions, its row view and cell made anew, as a reload makes them all). The clip view makes
+  the same scroll in the next turn and the transform goes in the same transaction, so that no frame shows anything
+  else; the table makes the next row ahead then (`catchUp`). AppKit's scroll costs 0.8 M instructions even when it
+  brings no new row (the clip view's bounds, the scroll view's edge indicators and overlay scrollers, the tracking
+  areas, the layout of the views in it) and 1.5 M with the row it makes and draws, 1–1.5 ms on an efficiency core. With
+  it and the selection in the step's turn, a 3 Hz step with the list open cost that turn 2.15 M instructions (the
+  self-test headless, median of 78 steps), against 0.59 M now; the navigation's turns together cost about the same,
+  4.18 against 4.23 M (the scroll's own turn commits once more). A click, a reload, a file that comes or goes and the
+  list's other scrolls make the clip view's scroll first. A row farther away (Home, End, `[` and `]` past the rows in
+  view) is only selected in the navigation's turn, and the list follows in a main-queue turn of its own once the image
+  is sharp (or cannot be opened), also
+  through a new set that keeps that image on screen meanwhile: tiling and committing a screenful of rows in the turn
+  had made End and Home cost 8.8–9.3 ms against 3.0–3.6 ms closed, and an undecoded photo's first frame 1.3–2.4 ms
+  later. Pick flags are looked up anew in every row the table holds, those prepared out of view too, when the picks
+  change (the viewer's `picksRevision` moves when a file is flagged or unflagged, a folder's tags are read or the
+  picks are forgotten, not when a tag read finds what was known), never at a step. AppKit's selection rendering is off
+  (`selectionHighlightStyle = .none`, the row's own layer shows it): with it, every change of image cost the display
+  pass 0.13–0.17 ms and the commit 0.2–0.7 ms more. The table never takes the keyboard focus and
   handles a click itself (it navigates at mouse-down; no selection tracking, no type-select). Opening or closing it
   resizes the viewer view, and the image refits from the tier on screen (a toggle 2 ms; nothing is decoded again).
   Thumbnails (`ThumbnailLoader`, `Thumbnail`, 96 px: twice the row height) come from the cheapest source, chosen when a
@@ -435,7 +453,8 @@ viewers score 21–26 dB and alias 10–25× more.
   first reduced by averaging up to 4×4 samples per block, 0.6–1.5 ms for a 15–24 MP screen tier where CoreGraphics'
   filter over every pixel took 25–55 ms), else the file's embedded preview (JPEG EXIF thumbnail 0.3–3 ms, its letterbox
   trimmed; HEIC thumbnail item 1–3 ms; RAW preview 11–33 ms; a CR3's container rendition 13 ms), two at a time on a
-  utility queue, for the rows on screen only (a waiting job leaves with its row), none started while the image on screen
+  utility queue, for the rows the table holds only (those on screen and the row a step brings into view; a waiting job
+  leaves with its row), none started while the image on screen
   decodes or the window is closed. A file with neither is decoded, QuickLook's thumbnail cache first, else ImageIO from
   the image (24 MP JPEG 34–69 ms, HEIC 48–77 ms on the HEVC engine, PNG 119–288 ms, WebP 327–386 ms), only as the
   pipeline's idle work (`runWhenIdle`): one at a time on a thread of its own, once nothing is queued or decoding and the
