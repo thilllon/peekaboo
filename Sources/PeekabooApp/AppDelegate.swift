@@ -252,8 +252,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Stay resident after the last window closes so the next open is instant.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Dock click: bring back the window with the last image (or the drop hint), unless the app is quitting for a copy
-    /// staged from a disk image. With one staged, the click starts that hand-over too.
+    /// Dock click: bring back the window with the last image (or what it says without one: the drop hint, an empty
+    /// folder), unless the app is quitting for a copy staged from a disk image. With one staged, the click starts that
+    /// hand-over too.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         if diskImageUpdate?.activated() == true { return false }
         if !hasVisibleWindows { viewer?.reopen() }

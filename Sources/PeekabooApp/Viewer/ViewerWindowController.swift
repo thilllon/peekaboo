@@ -1037,7 +1037,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                          ready ? "presented" : "not ready", Trace.ms(since: start)))
     }
 
-    /// Nothing to show: an empty folder (or one Peekaboo may not read: `refusedListing`), or no file opened yet.
+    /// Nothing to show: an empty folder (or one Peekaboo may not read: `refusedListing`), or no file opened yet. A closed
+    /// window stays closed (a listing or a rescan that lands after the close, #154): it shows this when it comes back.
     func showEmpty(_ folder: URL?) {
         stopAnimation()
         forgetPicks(replacingFiles: true)
@@ -1058,23 +1059,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.setMessage("Drop images or a folder here\nor press ⌘O to open")
         }
         afterHUD()
-        showWindow(nil)
+        if !isClosed { showWindow(nil) }
         // An image list open since the last launch is built once this frame is on screen (launched without a document).
         syncImageList()
     }
 
-    /// Re-show the window (Dock click) with the last image.
+    /// Re-show the window (Dock click) as it was kept: the last image, or the message of an empty set (the drop hint, a
+    /// folder without images or one Peekaboo may not read), also one listed while the window was closed.
     func reopen() {
         wakeFromClosed()
         showWindow(nil)
         makeKeyAndOrderFront()
-        if pipeline.currentFile == nil, shownFile == nil {
-            showEmpty(nil)
-        } else {
-            presentCurrent()   // an animation closed with the window shows its still again and plays from there
-            renderFrame()
-            syncImageList()    // an open list not built yet (the window closed before) is built now
-        }
+        presentCurrent()   // an animation closed with the window shows its still again and plays from there
+        renderFrame()
+        syncImageList()    // an open list not built yet (the window closed before) is built now
     }
 
     /// In front and key; headless: ordered in out of sight (`Presentation`).

@@ -135,8 +135,9 @@ class ViewerTestCase: XCTestCase {
     }
 
     /// Closes the windows of an app delegate the test made, once the main-queue work it queued has run: a launch
-    /// without documents shows its drop hint in the next turn, which would show the viewer again after the close (#82).
-    /// A delegate that built no window (an installing launch) costs the drain only.
+    /// without documents shows its drop hint in the next turn (#82), before the close rather than after it (where it
+    /// leaves the closed viewer closed, #154). A delegate that built no window (an installing launch) costs the drain
+    /// only.
     func closeWindows(of delegate: AppDelegate?) {
         guard let delegate else { return }
         drainMainQueue()

@@ -57,6 +57,41 @@ final class WindowLifecycleTests: ViewerTestCase {
         }
     }
 
+    /// An empty folder whose listing lands after the window closed (a slow network volume, say) leaves the window
+    /// closed (#154). The listing is kept: the window says the folder has no images when it comes back.
+    func testAnEmptyFolderListedAfterTheCloseLeavesTheWindowClosed() throws {
+        let viewer = try makeViewer()
+        let window = try XCTUnwrap(viewer.window)
+        viewer.open([folder])
+        // Closed in the turn of the open: its listing lands in a later one (the test serves the main queue only when
+        // it spins).
+        window.close()
+        XCTAssertTrue(spin(10) { !viewer.isListingPendingForTests }, "the folder was not listed")
+        XCTAssertFalse(window.isVisible, "the listing showed the closed window again")
+        XCTAssertEqual(viewer.pipeline.files, [])
+        viewer.reopen()
+        XCTAssertTrue(window.isVisible, "a Dock click shows the window again")
+        XCTAssertEqual(hudMessage(viewer), "No images in “images”\nDrop images here or press ⌘O")
+    }
+
+    /// The photos of the folder browsed leave it while the window is closed (moved away in Finder): its rescan leaves
+    /// the window closed, and the window says the folder has no images when it comes back.
+    func testAFolderEmptiedWhileTheWindowIsClosedLeavesItClosed() throws {
+        let viewer = try makeViewer()
+        let window = try XCTUnwrap(viewer.window)
+        let url = writeImage(folder.appendingPathComponent("a.jpg"), width: 900, height: 600, gray: 0.4)
+        openAndWait(viewer, [folder], file: "a.jpg")
+        window.close()
+        try FileManager.default.removeItem(at: url)
+        // Its folder event (debounced 50 ms); the rescan runs on a utility queue, slow to get a core on a loaded CI
+        // machine. The set is emptied in the turn that would order the window in.
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.isEmpty }, "no rescan emptied the set")
+        XCTAssertFalse(window.isVisible, "the rescan showed the closed window again")
+        viewer.reopen()
+        XCTAssertTrue(window.isVisible, "a Dock click shows the window again")
+        XCTAssertEqual(hudMessage(viewer), "No images in “images”\nDrop images here or press ⌘O")
+    }
+
     /// Closing still gives memory back: full-resolution tiers of other images and the buffer pool.
     func testClosingTheWindowGivesBackFullResolutionAndPooledBuffers() throws {
         let viewer = try makeViewer()
