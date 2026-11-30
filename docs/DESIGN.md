@@ -474,10 +474,15 @@ viewers score 21–26 dB and alias 10–25× more.
   code signature with Peekaboo's identifier and the running app's Developer ID team), staged on the app's volume
   (`~/Library/Caches/com.thilllon.Peekaboo/Updates`, or one fixed folder among the system's temporary items of the
   app's volume, so nothing piles up per run) and swapped in with one `renamex_np(RENAME_SWAP)` by the app's own
-  executable (`--install-update`) once the app has quit. An install that fails there is recorded
-  (`InstallFailure.plist` in the same cache folder): the next run says so in one toast (a file read on the utility
-  queue 1 s after launch), and automatic checks then offer that version as a download instead of fetching it again
-  to fail on every quit; "Check for Updates…" or a newer release tries again.
+  executable (`--install-update`) once the app has quit and no other process runs the bundle (one scan of every
+  account's processes, 1–2 ms): with two accounts logged in, the other one's Peekaboo would go on from a bundle that
+  is gone, reading the other build's files by path (#135). Another account's process is not waited for (its user
+  comes from `proc_pidinfo`, 0.2–0.5 µs), this account's for up to 10 s (a second copy that quits). An install that
+  fails there is recorded (`InstallFailure.plist` in the same cache folder): the next run says so in one toast (a file
+  read on the utility queue 1 s after launch), and automatic checks then offer that version as a download instead of
+  fetching it again to fail on every quit; "Check for Updates…" or a newer release tries again. Not after a bundle in
+  use: nothing was tried, the staged copy stays, and that version installs at a later quit, as the other Peekaboo may
+  have quit by then (a disk image's copy is staged again too).
   Nothing of it runs before the first frame; launch → first frame is unchanged. The banner (an AppKit text field and
   buttons: 5–20 ms of main-thread work to build) waits for 1.5 s without input unless the user asked for it, so it
   never lands between two images or in a gesture.
@@ -529,8 +534,12 @@ viewers score 21–26 dB and alias 10–25× more.
   that name is never touched. Peekaboo stays open after its last window closes, so an older copy usually runs at the
   target: it is quit (`NSRunningApplication.terminate`), and the install waits until no process runs that bundle
   (`proc_pidpath` of every process, 1.6–2.3 ms a scan, so the update installer the quitting copy may start counts too)
-  for at most 10 s, then reads the target again; a copy that does not quit leaves Peekaboo here with a toast. A copy
-  of the same or a newer build that runs gets the files as they are. Otherwise the copy opens the files in the
+  for at most 10 s, then reads the target again; a copy that does not quit leaves Peekaboo here with a toast. That
+  scan names other accounts' processes too, which this session can neither quit nor hand files to (#135): an older
+  copy that another account runs (its user from `proc_pidinfo`, 0.2–0.5 µs a process) fails the install at once, with a
+  toast that says so, and nothing is quit. A copy of the same or a newer build that runs in this session
+  (`NSRunningApplication`, matched by bundle URL) gets the files as they are; one that only another account runs
+  counts as one that does not run. Otherwise the copy opens the files in the
   installed one, a new instance (`NSWorkspace.OpenConfiguration.createsNewApplicationInstance`) started with
   `--eject-disk-images=<pid>` (it never installs again; `--kept-newer` when nothing was installed), sends the files
   opened meanwhile after them, and quits. A second after launch, on a utility queue, the installed copy waits for that

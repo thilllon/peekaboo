@@ -143,7 +143,8 @@ Installed apps read `https://github.com/thilllon/peekaboo/releases/latest/downlo
 (`Sources/PeekabooApp/Update`, `Sources/PeekabooCore/Update`): keep its fields and the zip layout stable, since every
 installed version parses them. The updater is set up 1 s after launch (0.3 ms), touches the network and the disk
 only from 11 s on and never on the main thread, and installs only a download whose SHA-256 matches and whose
-signature carries the running app's identifier and team.
+signature carries the running app's identifier and team, and only while no other process runs the bundle (another
+account's Peekaboo too, which it does not wait for: that version then installs at a later quit, #135).
 
 There is always one Peekaboo.app (`Sources/PeekabooCore/Update/AppInstall.swift`,
 `Sources/PeekabooApp/Update/Installation.swift`): a copy started from a disk image (a read-only volume under
@@ -157,10 +158,13 @@ images of other accounts too (they predate #95), and 517cb0 and later would stag
 mounted and install it after all. After the answer it runs as before: it installs itself into `/Applications`
 (`~/Applications` when it may not replace the Peekaboo there), verified like an update and without its quarantine flag,
 after quitting an older copy that runs there (Reinstall replaces the copy of the same build where it is, quitting it
-too); a newer copy in either Applications folder is kept instead. It opens its files in the installed copy with
-`--eject-disk-images=<pid>` (and `--kept-newer` when it installed nothing) and quits; the installed copy quits the older
-copies that run from the disk images and ejects every read-only disk image this user mounted with a Peekaboo.app of
-this bundle identifier at its top. A disk image another account mounted is never ejected, nor installed from (below):
+too; one that another account runs is neither quit nor waited for: the install fails at once and says so, #135); a
+newer copy in either Applications folder is kept instead. It opens its files in the installed copy with
+`--eject-disk-images=<pid>` (and `--kept-newer` when it installed nothing), or in the copy that runs in this session
+(`NSRunningApplication`: never another account's, which the process scan names too), and quits; the installed copy
+quits the older copies that run from the disk images and ejects every read-only disk image this user mounted with a
+Peekaboo.app of this bundle identifier at its top. A disk image another account mounted is never ejected, nor
+installed from (below):
 `statfs`'s `f_owner` names the user who mounted a volume (`AppInstall.Volume.owner`), while `st_uid` cannot tell, as
 disk images are mounted with `MNT_IGNORE_OWNERSHIP` (#90).
 The disk image holds Peekaboo.app alone (`mise run dmg`, #139): no Applications link, onto which a drag copied the app
