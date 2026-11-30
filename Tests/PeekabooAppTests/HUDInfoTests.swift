@@ -860,4 +860,50 @@ final class HUDInfoTests: ViewerTestCase {
         play(1)
         XCTAssertEqual(frameRow(), "\((last ?? -1) + 1)/4", "the first frame after the info shows again names another")
     }
+
+    /// Full mode shown again (`hud_hide`) while an animation plays names the frame on screen at once, before the next
+    /// animation frame, and never shows the number of the frame it was hidden on meanwhile (nothing was built while it
+    /// was hidden). The display link is emulated: a tick at each deadline, none after the info shows again.
+    func testShowingTheInfoAgainNamesTheFrameOnScreen() throws {
+        let gif = try writeGIF(folder.appendingPathComponent("c.gif"), delay: 0.25)
+        let viewer = try makeViewer(toml: "[hud]\nmode = \"full\"\n")
+        openAndWait(viewer, [gif])
+        let player: () -> AnimationPlayer? = { self.property(viewer, "player") }
+        if player()?.isPlaying != true { viewer.perform(.playPause) }
+        guard let playing = player(), playing.isPlaying else { throw XCTSkip("not playing") }
+        XCTAssertTrue(spin(3) { playing.deadline != nil }, "the animation's timing was not read")
+        waitForTheTags(viewer)
+        let clock: AnimationClock = try XCTUnwrap(property(viewer, "animationClock"))
+        var last: Int? = property(viewer, "shownFrame") ?? nil
+        func play(_ count: Int, line: UInt = #line) {
+            var frames = 0
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline, frames < count {
+                if let due = playing.deadline, CACurrentMediaTime() >= due - 1.0 / 120 {
+                    clock.onTick?(CACurrentMediaTime() + 1.0 / 120, 1.0 / 120)
+                    let now: Int? = property(viewer, "shownFrame") ?? nil
+                    if now != last {
+                        last = now
+                        frames += 1
+                    }
+                }
+                spin(0.004)
+            }
+            XCTAssertEqual(frames, count, "the animation did not advance", line: line)
+        }
+        func frameRow(_ rows: [HUDContent.Row]?) -> String? { rows?.first { $0.label == "Frame" }?.value }
+        play(1)
+        _ = settle(viewer)
+        viewer.perform(.hudHide)
+        // Two frames (of four) while hidden: the frame on screen is not the one the info was hidden on.
+        play(2)
+        let onScreen = try XCTUnwrap(property(viewer, "shownFrame") as Int?)
+        let right = "\(onScreen + 1)/4"
+        viewer.perform(.hudHide)
+        XCTAssertEqual(frameRow(content(viewer).details), right, "the details were not built for the frame on screen")
+        XCTAssertTrue([nil, right].contains(frameRow(hud(viewer).shownText.details)), "the older frame's number showed")
+        XCTAssertTrue(spin(2) { frameRow(self.hud(viewer).shownText.details) == right },
+                      "the frame on screen's number did not show before the next animation frame")
+        XCTAssertEqual(property(viewer, "shownFrame") as Int?, onScreen, "the animation moved on: the check says nothing")
+    }
 }

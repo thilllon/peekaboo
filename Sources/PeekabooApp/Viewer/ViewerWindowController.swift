@@ -2510,9 +2510,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.mode = all[((all.firstIndex(of: hud.mode) ?? 0) + 1) % all.count]
             updateHUD()
         case .hudHide:
+            if hud.hidesAll, hud.mode != .off {
+                // To show again: nothing was built while it was hidden (a playing animation's details stopped at the frame
+                // it was hidden on, `showFrame`). The photo's line is built for what is on screen first, so that only it
+                // shows once its box lands, never an older one meanwhile.
+                updateInfo()
+                frameHUDRefreshed = Trace.now()
+            }
             hud.hidesAll.toggle()
-            // Shown again: the steps made while it was hidden drew no neighbour's line ahead.
-            if hud.drawsInfo { prepareNeighbourInfo() }
+            // Shown again: the steps made while it was hidden drew no neighbour's line ahead, nor a playing animation the
+            // details of its next refresh.
+            if hud.drawsInfo {
+                prepareNeighbourInfo()
+                if hud.mode == .full { frameHUDRefresh = prepareFrameHUD() }
+            }
         case .help: toggleHelp()
         case .fullscreen:
             if config.fullscreen == .native { toggleNativeFullscreen() } else { toggleInstantFullscreen() }
