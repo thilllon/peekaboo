@@ -57,6 +57,31 @@ final class PreparedNeighbourTests: XCTestCase {
         XCTAssertEqual(GPUImage.freedOnMainThread - freedOnMain, 0, "a GPU image was freed on the main thread")
     }
 
+    /// `Retire.now` frees what it is given off the main thread even while the caller still holds it for a while in the
+    /// same turn (a local of the evicting loop, in a debug build or on a busy machine): the queue drops it only after
+    /// that turn, so the caller's release is never the last one.
+    func testRetireNowFreesOffTheMainThreadWhileTheCallerStillHoldsIt() {
+        final class Probe {
+            let freed: (Bool) -> Void
+            init(_ freed: @escaping (Bool) -> Void) { self.freed = freed }
+            deinit { freed(Thread.isMainThread) }
+        }
+        let lock = NSLock()
+        var onMain: Bool?
+        let done = expectation(description: "freed")
+        do {
+            let probe = Probe { main in
+                lock.withLock { onMain = main }
+                done.fulfill()
+            }
+            Retire.now(probe)
+            usleep(20_000)   // the caller's reference outlives the call
+            withExtendedLifetime(probe) {}
+        }
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(lock.withLock { onMain }, false, "freed on the main thread: the caller's release was the last one")
+    }
+
     /// A key press that comes before the neighbour's GPU image lands makes it itself; the one made off the main thread
     /// is dropped when it lands (off the main thread too), and the image keeps the GPU image it is shown with.
     func testAShowBeforeThePreparedImageLandsMakesItsOwn() {

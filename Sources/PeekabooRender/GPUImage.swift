@@ -41,12 +41,14 @@ enum Retire {
         queue.asyncAfter(deadline: .now() + delay) { box.drop() }
     }
 
-    /// Free `object` on the queue as soon as it gets to it: for an object the caller holds no other reference to once
-    /// this returns (an image evicted from the prepared ones), so that its memory is gone before the next image's
-    /// pyramid takes as much (held 20 ms it was still there, a peak 20–30 MB higher).
+    /// Free `object` on the queue as soon as the caller's turn of the main thread is over: for an object the caller
+    /// holds no other reference to once that turn ends (an image evicted from the prepared ones), so that its memory is
+    /// gone before the next image's pyramid takes as much (held 20 ms it was still there, a peak 20–30 MB higher). The
+    /// hop through the main queue lets the caller's own references go first: dropped on the queue at once, a local of
+    /// the caller still holding it (a debug build, a busy machine) made the main thread's release the last one.
     static func now(_ object: AnyObject) {
         let box = RetiredObject(object)
-        queue.async { box.drop() }
+        DispatchQueue.main.async { queue.async { box.drop() } }
     }
 }
 
