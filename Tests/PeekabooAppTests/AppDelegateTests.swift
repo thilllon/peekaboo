@@ -14,7 +14,7 @@ final class AppDelegateTests: ViewerTestCase {
     }
 
     /// Unknown keys in the config present at launch are toasted once the app has launched (`load()` runs before the
-    /// toast callbacks are installed).
+    /// toast callbacks are installed), over the drop hint of a launch without documents, which orders the window in.
     func testConfigWarningsAtLaunchAreToasted() throws {
         let config = root.appendingPathComponent("launch.toml")
         try Data("[view]\nfit = \"contain\"\n".utf8).write(to: config)
@@ -31,10 +31,14 @@ final class AppDelegateTests: ViewerTestCase {
         self.delegate = delegate
         delegate.applicationWillFinishLaunching(Notification(name: NSApplication.willFinishLaunchingNotification))
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
-        drainMainQueue()  // the drop hint of a launch without documents
         let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
+        XCTAssertNotEqual(viewer.window?.isVisible, true, "the window was ordered in before the drop hint")
+        drainMainQueue()  // the drop hint of a launch without documents
         let toast = try XCTUnwrap(toastText(viewer), "no toast at launch")
         XCTAssertTrue(toast.contains("view.fit"), toast)
+        // The only empty set that orders the window in (`showEmpty`).
+        XCTAssertEqual(viewer.window?.isVisible, true, "the drop hint did not order the window in")
+        XCTAssertEqual(hudMessage(viewer), "Drop images or a folder here\nor press ⌘O to open")
     }
 
     /// The upgrade of an untouched starter file (a second after launch) never runs headless: a test never rewrites a

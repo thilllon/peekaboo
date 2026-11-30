@@ -130,10 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // `load()` ran before `onError` was set: show a broken config, or the keys it skipped, now.
         if let problem = configStore.lastError ?? configStore.lastWarning { viewer?.toast(problem) }
         scheduleScriptedActions()
-        // Launched from the Dock or Spotlight without a document: show the drop hint.
+        // Launched from the Dock or Spotlight without a document: show the drop hint, in the window ordered in.
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.openedSomething else { return }
-            self.viewer?.showEmpty(nil)
+            self.viewer?.showEmpty(nil, ordersIn: true)
         }
         // In-app updates start a second after launch, behind the first frame and its sharp tier; the first check
         // waits 10 s more. The first launch's folder-access prompts start then too, a copy just installed from a disk
@@ -252,8 +252,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Stay resident after the last window closes so the next open is instant.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Dock click: bring back the window with the last image (or the drop hint), unless the app is quitting for a copy
-    /// staged from a disk image. With one staged, the click starts that hand-over too.
+    /// Dock click: bring back the window with the last image (or what it says without one: the drop hint, an empty
+    /// folder), unless the app is quitting for a copy staged from a disk image. With one staged, the click starts that
+    /// hand-over too.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         if diskImageUpdate?.activated() == true { return false }
         if !hasVisibleWindows { viewer?.reopen() }

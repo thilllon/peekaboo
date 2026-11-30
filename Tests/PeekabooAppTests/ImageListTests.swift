@@ -307,7 +307,7 @@ final class ImageListTests: ViewerTestCase {
             viewer.window?.close()
             spin(0.05)
         }
-        viewer.showEmpty(nil)
+        viewer.showEmpty(nil, ordersIn: true)
         viewer.perform(.imageList)
         XCTAssertTrue(viewer.isImageListOpen)
         viewer.perform(.imageList)
@@ -323,7 +323,7 @@ final class ImageListTests: ViewerTestCase {
         spin(0.2)
         XCTAssertNil(panel(viewer), "the list was built before the window was shown")
         XCTAssertEqual(rootView(viewer).sidebarWidth, ImageListPanel.width, "the first frame would not fit beside the list")
-        viewer.showEmpty(nil)
+        viewer.showEmpty(nil, ordersIn: true)
         XCTAssertEqual(viewer.window?.isVisible, true)
         XCTAssertNil(panel(viewer), "the list was built in the turn of the first frame")
         XCTAssertTrue(spin(2) { self.panel(viewer) != nil }, "the list was not built after the first frame")
