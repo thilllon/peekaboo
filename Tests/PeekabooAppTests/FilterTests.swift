@@ -295,8 +295,9 @@ final class FilterTests: ViewerTestCase {
         viewer.perform(.filter("label:yellow"))
         viewer.perform(.last)
         hudStarts(viewer, ["img08.jpg", "★3+ 3/3"])
-        // The title follows the HUD.
-        XCTAssertTrue(spin(1) { viewer.window?.title == "img08.jpg — ★3+ 3/3" }, viewer.window?.title ?? "")
+        // The title names the photo the HUD does.
+        viewer.updateTitleNow()   // as at a pause, or the Window menu about to show
+        XCTAssertEqual(viewer.window?.title, "img08.jpg — ★3+ 3/3")
         // A photo moved out of the folder leaves the set and the counts; the last one ends the filter.
         viewer.perform(.move("./_out"))
         XCTAssertEqual(current(viewer), "img05.jpg")

@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import IOKit
 import PeekabooCore
 import QuartzCore
 
@@ -31,6 +32,63 @@ enum LaunchClock {
     }
 }
 
+/// Which logical CPUs are efficiency cores, for the self-test: macOS runs a mostly idle process's short bursts (a 3 Hz
+/// navigation) on them at a low clock, where the same work takes about 3.7× as long as on a performance core (#147).
+///
+/// Read once from the device tree: every `IODeviceTree:/cpus/cpuN` node carries its `logical-cpu-id` (the number
+/// `pthread_cpu_number_np` returns) and its `cluster-type`, "E" or "P" (M4 Pro: CPUs 0–3 are E, 4–13 P). The count is
+/// checked against `hw.perflevel1.logicalcpu` (the efficiency level's CPUs); without the device tree, the efficiency CPUs
+/// are taken to be numbered first, as on every Apple silicon chip so far.
+enum CPUClusters {
+    static let efficiency: (cpus: Set<Int>, source: String) = read()
+
+    /// The logical CPU the calling thread runs on now (-1: unknown).
+    static func current() -> Int {
+        var cpu = 0
+        return pthread_cpu_number_np(&cpu) == 0 ? cpu : -1
+    }
+
+    static func isEfficiency(_ cpu: Int) -> Bool { efficiency.cpus.contains(cpu) }
+
+    /// The main thread's CPU time so far (ns): it does not advance while the thread waits.
+    static func threadNanos() -> UInt64 { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
+
+    private static func read() -> (cpus: Set<Int>, source: String) {
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let levelCount = sysctlbyname("hw.perflevel1.logicalcpu", &count, &size, nil, 0) == 0 ? Int(count) : nil
+        if let tree = deviceTree(), !tree.isEmpty {
+            let agrees = levelCount.map { $0 == tree.count } ?? true
+            return (tree, agrees ? "devicetree" : "devicetree (hw.perflevel1.logicalcpu \(levelCount ?? -1))")
+        }
+        if let levelCount, levelCount > 0 { return (Set(0..<levelCount), "hw.perflevel1.logicalcpu") }
+        return ([], "unknown")
+    }
+
+    private static func deviceTree() -> Set<Int>? {
+        let cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus")
+        guard cpus != 0 else { return nil }
+        defer { IOObjectRelease(cpus) }
+        var iterator: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(cpus, "IODeviceTree", &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var efficiency = Set<Int>()
+        var entry = IOIteratorNext(iterator)
+        while entry != 0 {
+            defer {
+                IOObjectRelease(entry)
+                entry = IOIteratorNext(iterator)
+            }
+            let id = IORegistryEntryCreateCFProperty(entry, "logical-cpu-id" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? NSNumber
+            let type = IORegistryEntryCreateCFProperty(entry, "cluster-type" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? Data
+            if let id, type?.first == UInt8(ascii: "E") { efficiency.insert(id.intValue) }
+        }
+        return efficiency
+    }
+}
+
 /// `--selftest <folder>`: opens the folder, measures launch → first frame on glass and
 /// action → frame-presented latency for synthetic navigation, prints one JSON line, exits 0.
 ///
@@ -40,6 +98,12 @@ enum LaunchClock {
 ///     step: latency from the `perform` call to the presentation of the first frame showing
 ///     the target; `stale` counts steps whose target had no pixels at the action (the previous
 ///     image stayed on screen), `never_shown` steps whose target never reached the glass.
+///     Each step also records the CPU it started and ended on (efficiency or performance core,
+///     `CPUClusters`), the main thread's CPU time in its whole turn (`perform` and what the turn
+///     does after it, until the run loop waits) and from its start to the next step's: what the
+///     navigation cost the main thread in every turn, not only inside `perform`. The gate (#147),
+///     `gate_main_thread_ms`, is the `perform` median of the steps that started on an efficiency
+///     core, read only when at least half of them did: a loaded Mac runs them on performance cores.
 final class SelfTest {
     private struct Step {
         let start: UInt64
@@ -48,6 +112,15 @@ final class SelfTest {
         let immediate: Bool
         /// Main-thread time spent inside `perform(.next)` (key handling → frame committed).
         let mainThreadMs: Double
+        /// The logical CPU before and after `perform`.
+        let cpuStart: Int
+        let cpuEnd: Int
+        /// The main thread's CPU time at the step's start (ns), and its share inside `perform` (ms).
+        let threadStart: UInt64
+        let performCPUMs: Double
+        /// The main thread's CPU time in the step's whole turn (ms): from its start until the run loop next waits, after
+        /// the main-queue blocks the step queued, Core Animation's commit and AppKit's observers (`perform` is only part).
+        var turnCPUMs: Double?
         var committed: UInt64?
         var presented: UInt64?
         var tier: Tier?
@@ -63,6 +136,14 @@ final class SelfTest {
     private var phase = "launch"
     private var steps: [Step] = []
     private var results: [String: Any] = [:]
+    /// Ends each step's turn (`Step.turnCPUMs`): the last observer before the main run loop waits.
+    private var turnObserver: CFRunLoopObserver?
+    /// Steps of the 3 Hz and the 30 Hz phase (tests run fewer).
+    var stepCounts = (slow: 40, fast: 20)
+    /// How long to wait for the first frame on glass before navigating anyway (tests: none is ever presented).
+    var launchWait: TimeInterval = 5
+    /// Called with the results instead of printing them and exiting (tests).
+    var onFinish: (([String: Any]) -> Void)?
 
     init(folder: URL, viewer: ViewerWindowController) {
         self.folder = folder
@@ -75,7 +156,7 @@ final class SelfTest {
         viewer.onFramePresented = { [weak self] record, time in self?.presented(record, time) }
         viewer.open([folder])
         // Wait for the first image on glass (or give up after 5 s), then for the listing.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + launchWait) { [weak self] in
             guard let self, self.phase == "launch" else { return }
             self.phase = "wait-listing"
             self.waitForListing()
@@ -85,8 +166,9 @@ final class SelfTest {
 
     private func committed(_ record: FrameRecord) {
         if firstCommitWall == nil, record.file != nil { firstCommitWall = LaunchClock.wallNow() }
-        guard let file = record.file else { return }
-        for i in steps.indices where steps[i].committed == nil && steps[i].target == file && record.committed >= steps[i].start {
+        guard let file = record.file, let i = steps.indices.last else { return }
+        // Only the last step can wait for its first frame: every step moves to another file.
+        if steps[i].committed == nil, steps[i].target == file, record.committed >= steps[i].start {
             steps[i].committed = record.committed
         }
     }
@@ -113,7 +195,8 @@ final class SelfTest {
             }
         }
         let at = LaunchClock.traceNanos(fromMediaTime: time)
-        for i in steps.indices where steps[i].presented == nil && steps[i].target == file && record.committed >= steps[i].start {
+        // Each step's target is another file: the latest step showing `file` is the only one it can be.
+        if let i = steps.lastIndex(where: { $0.target == file }), steps[i].presented == nil, record.committed >= steps[i].start {
             steps[i].presented = at
             steps[i].tier = record.tier
         }
@@ -130,13 +213,21 @@ final class SelfTest {
 
     private func runNavigation() {
         recordLaunch()
+        // After every other observer of the turn (Core Animation's commit is at 2,000,000), before the run loop waits.
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, Int.max) {
+            [weak self] _, _ in
+            guard let self, let i = self.steps.indices.last, self.steps[i].turnCPUMs == nil else { return }
+            self.steps[i].turnCPUMs = Double(CPUClusters.threadNanos() &- self.steps[i].threadStart) / 1e6
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        turnObserver = observer
         phase = "nav_3hz"
-        run(count: 40, interval: 1.0 / 3, isRepeat: false) { [weak self] in
+        run(count: stepCounts.slow, interval: 1.0 / 3, isRepeat: false) { [weak self] in
             guard let self else { return }
             self.results["nav_3hz"] = self.summarize()
             self.steps.removeAll()
             self.phase = "nav_30hz"
-            self.run(count: 20, interval: 1.0 / 30, isRepeat: true) { [weak self] in
+            self.run(count: self.stepCounts.fast, interval: 1.0 / 30, isRepeat: true) { [weak self] in
                 guard let self else { return }
                 self.results["nav_30hz"] = self.summarize()
                 self.finish(timedOut: false)
@@ -154,12 +245,17 @@ final class SelfTest {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { then() }
                 return
             }
+            let cpuStart = CPUClusters.current()
+            let threadStart = CPUClusters.threadNanos()
             let start = Trace.now()
             self.viewer.perform(.next, isRepeat: isRepeat && done > 0)
             let mainThread = Trace.ms(since: start)
+            let cpuEnd = CPUClusters.current()
+            let performCPU = Double(CPUClusters.threadNanos() &- threadStart) / 1e6
             guard let target = self.viewer.pipeline.currentFile else { return }
             self.steps.append(Step(start: start, target: target, immediate: self.viewer.displayedFile == target,
-                                   mainThreadMs: mainThread))
+                                   mainThreadMs: mainThread, cpuStart: cpuStart, cpuEnd: cpuEnd, threadStart: threadStart,
+                                   performCPUMs: performCPU))
             // A frame committed inside perform() was reported before the step existed.
             if let last = self.viewer.lastCommittedFrame, last.file == target, last.committed >= start {
                 self.steps[self.steps.count - 1].committed = last.committed
@@ -191,6 +287,18 @@ final class SelfTest {
         let immediateLatencies = immediate.compactMap { s in s.presented.map { Double($0 &- s.start) / 1e6 } }
         var tiers: [String: Int] = [:]
         for step in steps { if let tier = step.tier { tiers["\(tier)", default: 0] += 1 } }
+        // Where each step ran: started on an efficiency or a performance core, and the steps that moved between them.
+        let onEfficiency = steps.filter { CPUClusters.isEfficiency($0.cpuStart) }
+        let onPerformance = steps.filter { $0.cpuStart >= 0 && !CPUClusters.isEfficiency($0.cpuStart) }
+        let migrated = steps.filter { CPUClusters.isEfficiency($0.cpuStart) != CPUClusters.isEfficiency($0.cpuEnd) }
+        // The main thread's CPU time from one step's start to the next one's: the navigation's every turn (the frame,
+        // the HUD, later decode landings, pyramid levels, the title...), not only `perform`.
+        let perStep = zip(steps, steps.dropFirst()).map { Double($1.threadStart &- $0.threadStart) / 1e6 }
+        // The gate (#147) is read from the steps that started on an efficiency core, where an idle Mac runs a 3 Hz step:
+        // load on the Mac moves steps to performance cores, which would read faster. Without at least half the steps
+        // there (and 10), the run says nothing about the gate.
+        let gate = onEfficiency.count >= max(10, (steps.count + 1) / 2)
+            ? percentile(onEfficiency.map(\.mainThreadMs), 0.5) : NSNull()
         return [
             "steps": steps.count,
             "presented": latencies.count,
@@ -204,6 +312,25 @@ final class SelfTest {
             "hit_p50_ms": percentile(immediateLatencies, 0.5),
             "commit_p50_ms": percentile(commits, 0.5),
             "first_tier": tiers,
+            "main_thread_p90_ms": percentile(steps.map(\.mainThreadMs), 0.9),
+            "e_start_steps": onEfficiency.count,
+            "p_start_steps": onPerformance.count,
+            "migrated_steps": migrated.count,
+            "main_thread_e_p50_ms": percentile(onEfficiency.map(\.mainThreadMs), 0.5),
+            "main_thread_p_p50_ms": percentile(onPerformance.map(\.mainThreadMs), 0.5),
+            "perform_cpu_p50_ms": percentile(steps.map(\.performCPUMs), 0.5),
+            "main_thread_cpu_per_step_p50_ms": percentile(perStep, 0.5),
+            "main_thread_cpu_per_step_p90_ms": percentile(perStep, 0.9),
+            "gate_main_thread_ms": gate,
+            "turn_cpu_p50_ms": percentile(steps.compactMap(\.turnCPUMs), 0.5),
+            "turn_cpu_e_p50_ms": percentile(onEfficiency.compactMap(\.turnCPUMs), 0.5),
+            // Per step, for pooling runs: the CPUs, `perform` (ms), the step's turn's CPU time (ms) and the main thread's
+            // CPU time to the next step (ms).
+            "step_cpu_start": steps.map(\.cpuStart),
+            "step_cpu_end": steps.map(\.cpuEnd),
+            "step_main_thread_ms": steps.map { SelfTest.number($0.mainThreadMs, digits: 3) },
+            "step_turn_cpu_ms": steps.map { $0.turnCPUMs.map { SelfTest.number($0, digits: 3) } ?? NSNull() },
+            "step_cpu_to_next_ms": perStep.map { SelfTest.number($0, digits: 3) },
         ]
     }
 
@@ -212,10 +339,23 @@ final class SelfTest {
         NSDecimalNumber(string: String(format: "%.\(digits)f", value))
     }
 
+    /// The process's physical footprint (Activity Monitor's "Memory") and its peak so far, MB.
+    private static func footprintMB() -> (now: Double, peak: Double)? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return (Double(info.phys_footprint) / 1_048_576, Double(info.ledger_phys_footprint_peak) / 1_048_576)
+    }
+
     private func finish(timedOut: Bool) {
         guard phase != "done" else { return }
         if firstCommitWall != nil, results["launch_to_main_ms"] == nil { recordLaunch() }
         phase = "done"
+        if let turnObserver { CFRunLoopRemoveObserver(CFRunLoopGetMain(), turnObserver, .commonModes) }
+        turnObserver = nil
         let stats = viewer.pipeline.stats
         results["selftest"] = "peekaboo"
         results["timed_out"] = timedOut
@@ -227,6 +367,13 @@ final class SelfTest {
         results["window_visible"] = viewer.window?.occlusionState.contains(.visible) ?? false
         results["pipeline"] = ["hits": stats.hits, "misses": stats.misses, "decodes": stats.decodes,
                                "cached_mb": stats.cachedBytes >> 20]
+        results["cpu_efficiency_cores"] = CPUClusters.efficiency.cpus.sorted()
+        results["cpu_topology"] = CPUClusters.efficiency.source
+        if let footprint = Self.footprintMB() {
+            results["memory_footprint_mb"] = Self.number(footprint.now, digits: 0)
+            results["memory_footprint_peak_mb"] = Self.number(footprint.peak, digits: 0)
+        }
+        if let onFinish { return onFinish(results) }
         if let data = try? JSONSerialization.data(withJSONObject: results, options: [.sortedKeys]),
            let line = String(data: data, encoding: .utf8) {
             print(line)

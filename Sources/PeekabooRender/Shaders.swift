@@ -445,5 +445,69 @@ enum Shaders {
         }
         return float4(lin, 1.0f);
     }
+
+    // ---------------- HUD overlay: a box of the info overlay over the frame (render pipeline, blended) ----------------
+    // White text (its coverage, colour alpha included, one byte per pixel of the box) over a black box of opacity
+    // `boxAlpha` with rounded corners: what Core Animation composited from a box layer and its text layer, in one step,
+    // premultiplied over the frame in the drawable's own encoding (encoded Display P3 in SDR, linear in EDR, as Core
+    // Animation blends into each). White and black are the same in every encoding, so the text is SDR white in EDR. Text
+    // with colour glyphs (an emoji) is held as RGBA in encoded Display P3 instead, in linear light for EDR.
+    struct OverlayP {
+        float4 rect;           // the box in drawable pixels (x0, y0, x1, y1)
+        float2 viewport;       // the drawable's size in pixels
+        float radius;          // corner radius in pixels
+        float boxAlpha;
+        float texScale;        // texels per drawable pixel: 1, but for a box of the scale before, until its own lands
+    };
+    // The text's texel at pixel centre `p` of a box of `size`.
+    inline uint2 overlayTexel(float2 p, float2 size, constant OverlayP& o) {
+        return uint2(clamp(p * o.texScale, 0.0f, size * o.texScale - 1.0f));
+    }
+    struct OverlayOut { float4 position [[position]]; };
+    vertex OverlayOut overlayVS(uint vid [[vertex_id]], constant OverlayP& o [[buffer(0)]]) {
+        float2 corner = float2(float(vid & 1), float(vid >> 1));   // triangle strip
+        float2 p = mix(o.rect.xy, o.rect.zw, corner);
+        OverlayOut out; out.position = float4(p.x / o.viewport.x * 2.0f - 1.0f, 1.0f - p.y / o.viewport.y * 2.0f, 0.0f, 1.0f);
+        return out;
+    }
+    // The box's opacity at pixel centre `p` of a box of `size`: a rounded rectangle, by its signed distance.
+    inline float overlayBox(float2 p, float2 size, constant OverlayP& o) {
+        float2 k = abs(p - size * 0.5f) - (size * 0.5f - o.radius);
+        float d = length(max(k, 0.0f)) + min(max(k.x, k.y), 0.0f) - o.radius;
+        return clamp(0.5f - d, 0.0f, 1.0f) * o.boxAlpha;
+    }
+    fragment float4 overlayFS(OverlayOut in [[stage_in]], texture2d<float, access::read> text [[texture(0)]],
+                              constant OverlayP& o [[buffer(0)]])
+    {
+        float2 size = o.rect.zw - o.rect.xy;
+        float2 p = in.position.xy - o.rect.xy;                     // pixel centre in the box
+        float box = overlayBox(p, size, o);
+        float c = text.read(overlayTexel(p, size, o)).r;
+        return float4(c, c, c, c + box * (1.0f - c));
+    }
+    // A box whose text has colour glyphs (emoji): the text premultiplied in encoded Display P3 (white is still 1 and
+    // its coverage), as the SDR drawable holds it.
+    fragment float4 overlayColorFS(OverlayOut in [[stage_in]], texture2d<float, access::read> text [[texture(0)]],
+                                   constant OverlayP& o [[buffer(0)]])
+    {
+        float2 size = o.rect.zw - o.rect.xy;
+        float2 p = in.position.xy - o.rect.xy;
+        float box = overlayBox(p, size, o);
+        float4 c = text.read(overlayTexel(p, size, o));
+        return float4(c.rgb, c.a + box * (1.0f - c.a));
+    }
+    // The same in an extended linear drawable (EDR): the text's colours in linear light, premultiplied (white stays its
+    // coverage, as in `overlayFS`).
+    fragment float4 overlayColorLinearFS(OverlayOut in [[stage_in]], texture2d<float, access::read> text [[texture(0)]],
+                                         constant OverlayP& o [[buffer(0)]])
+    {
+        float2 size = o.rect.zw - o.rect.xy;
+        float2 p = in.position.xy - o.rect.xy;
+        float box = overlayBox(p, size, o);
+        float4 c = text.read(overlayTexel(p, size, o));
+        float3 e = c.a > 0.0f ? c.rgb / c.a : float3(0.0f);
+        float3 lin = select(pow((e + 0.055f) / 1.055f, 2.4f), e / 12.92f, e <= 0.04045f);
+        return float4(lin * c.a, c.a + box * (1.0f - c.a));
+    }
     """
 }

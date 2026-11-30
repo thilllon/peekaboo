@@ -57,7 +57,8 @@ final class SeveralFoldersTests: ViewerTestCase {
         viewer.perform(.previous)
         viewer.perform(.previous)
         XCTAssertEqual(viewer.pipeline.currentFile?.url, trip[2], "← from a folder's first image goes to the folder before")
-        XCTAssertTrue(spin(1) { viewer.window?.title == "Trip › img02.jpg — 3/5" }, viewer.window?.title ?? "")
+        viewer.updateTitleNow()   // as at a pause, or the Window menu about to show
+        XCTAssertEqual(viewer.window?.title, "Trip › img02.jpg — 3/5")
 
         // Finder opens a file of one of the folders: it shows within the set, which stays as it is.
         viewer.open([home[1]])

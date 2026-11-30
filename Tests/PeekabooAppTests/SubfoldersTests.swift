@@ -88,7 +88,8 @@ final class SubfoldersTests: ViewerTestCase {
         hudStarts(viewer, ["images › r00.jpg", "1/8"])
         viewer.perform(.jump(3))
         hudStarts(viewer, ["Ceremony/Card 2 › c00.jpg", "4/8"])
-        XCTAssertTrue(spin(1) { viewer.window?.title == "Ceremony/Card 2 › c00.jpg — 4/8" }, viewer.window?.title ?? "")
+        viewer.updateTitleNow()   // as at a pause, or the Window menu about to show
+        XCTAssertEqual(viewer.window?.title, "Ceremony/Card 2 › c00.jpg — 4/8")
         viewer.perform(.last)
         viewer.perform(.next)
         XCTAssertEqual(toastText(viewer), "Last image")

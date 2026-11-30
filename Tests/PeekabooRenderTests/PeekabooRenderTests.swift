@@ -487,6 +487,46 @@ final class PeekabooRenderTests: XCTestCase {
         }
     }
 
+    /// The context is ready without the HUD overlay's pipelines, which no first frame needs (the line's box lands after
+    /// it) and whose compile took a cold-cache launch 10 ms before its first photo: they are made after (`prepareOverlay`,
+    /// which `prewarm`'s thread and the HUD's queue call), those of colour glyphs only when such a box is drawn.
+    func testTheOverlayPipelinesAreMadeAfterTheContextIsReady() {
+        let context = RenderContext.makeForTests()
+        XCTAssertFalse(context.hasOverlayPipelines(color: false), "made before the context was ready")
+        XCTAssertFalse(context.hasOverlayPipelines(color: true))
+        context.prepareOverlay()
+        XCTAssertTrue(context.hasOverlayPipelines(color: false))
+        XCTAssertFalse(context.hasOverlayPipelines(color: true), "the colour glyphs' made with them")
+        context.prepareOverlay(color: true)
+        XCTAssertTrue(context.hasOverlayPipelines(color: true))
+        // Each kind for both drawable formats.
+        for color in [false, true] {
+            let pipelines = context.overlayPipelines(color: color)
+            XCTAssertFalse(pipelines(.bgra8Unorm) === pipelines(.rgba16Float))
+        }
+    }
+
+    /// A lookup of the white text's pipelines never waits for a compile of the colour glyphs' ones (held here: about
+    /// 10 ms on a cold shader cache, which the HUD's queue spends when a neighbour's name has an emoji, while the main
+    /// thread's first frame with a line looks the white ones up), nor the other way round.
+    func testAnOverlayLookupNeverWaitsForTheOtherKindsCompile() {
+        let context = RenderContext.makeForTests()
+        context.prepareOverlay(color: true)
+        for (held, color) in [(context.colorLock, false), (context.coverageLock, true)] {
+            held.lock()
+            let looked = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = context.overlayPipelines(color: color)
+                looked.signal()
+            }
+            let result = looked.wait(timeout: .now() + 2)
+            held.unlock()
+            XCTAssertEqual(result, .success, "the \(color ? "colour" : "white text")'s lookup waited for the other kind's lock")
+            // Not to leave the lookup running past the test when it failed: it goes on once the lock is let go.
+            if result == .timedOut { _ = looked.wait(timeout: .now() + 2) }
+        }
+    }
+
     // MARK: Present latency
 
     /// Discrete updates present immediately (13.6 → 5.9 ms median present latency); gestures and animations keep

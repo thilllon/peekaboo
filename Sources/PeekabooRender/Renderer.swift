@@ -59,6 +59,8 @@ public final class RenderContext: @unchecked Sendable {
     public let queue: MTLCommandQueue
     let presentSDR: MTLRenderPipelineState
     let presentFloat: MTLRenderPipelineState
+    /// The library the pipelines come from (the HUD overlay's are made from it later, `overlayPipelines`).
+    private let library: MTLLibrary
     let axisWeights: MTLComputePipelineState
     let resampleHLevel: MTLComputePipelineState
     let resampleHFast: MTLComputePipelineState
@@ -72,6 +74,10 @@ public final class RenderContext: @unchecked Sendable {
     let convertLinear: MTLComputePipelineState
     /// 1×1 texture bound to unused slots.
     let dummy: MTLTexture
+    /// The 16 tile slots without an image (every one the dummy).
+    private let noTiles: [MTLTexture?]
+    /// The colour table of every image without one (two entries; the shaders read none): one buffer, not one per image.
+    let emptyLUT: MTLBuffer
 
     private static let lock = NSLock()
     private static var started = false
@@ -88,6 +94,9 @@ public final class RenderContext: @unchecked Sendable {
             let context = RenderContext()
             lock.lock(); instance = context; lock.unlock()
             ready.signal()
+            // Then the HUD overlay's, which no first frame needs (its box lands after it): on a cold shader cache their
+            // compile took 10 ms, which the first photo waited for when made before `ready`.
+            context.prepareOverlay()
         }
         thread.qualityOfService = .userInteractive
         thread.start()
@@ -111,6 +120,7 @@ public final class RenderContext: @unchecked Sendable {
         let start = Trace.now()
         do {
             let library = try device.makeLibrary(source: Shaders.source, options: Self.compileOptions())
+            self.library = library
             func compute(_ name: String) throws -> MTLComputePipelineState {
                 try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
             }
@@ -141,6 +151,8 @@ public final class RenderContext: @unchecked Sendable {
         d.usage = [.shaderRead]
         d.storageMode = .shared
         dummy = device.makeTexture(descriptor: d)!
+        noTiles = Array(repeating: dummy, count: 16)
+        emptyLUT = device.makeBuffer(bytes: [Float](repeating: 0, count: 2), length: 8, options: .storageModeShared)!
         Trace.log("render context ready in \(String(format: "%.1f", Trace.ms(since: start))) ms")
     }
 
@@ -156,16 +168,75 @@ public final class RenderContext: @unchecked Sendable {
         format == .rgba16Float ? presentFloat : presentSDR
     }
 
+    /// The HUD overlay's pipelines (blended premultiplied over), one per drawable format: for boxes of white text, whose
+    /// texture holds its coverage, and for boxes with colour glyphs (`OverlayBox.isColor`).
+    struct OverlayPipelines {
+        let sdr: MTLRenderPipelineState
+        let float: MTLRenderPipelineState
+        func callAsFunction(_ format: MTLPixelFormat) -> MTLRenderPipelineState { format == .rgba16Float ? float : sdr }
+    }
+
+    /// Made after the context is ready (`prewarm`'s thread, or the HUD's queue before it draws its first box of each kind:
+    /// `prepareOverlay`), so no first frame waits for them; any thread, once. Each kind has its own lock, held while it
+    /// compiles (about 10 ms on a cold shader cache), so that a lookup of the white text's pipelines (the main thread's
+    /// first frame with a line) never waits for the colour ones a neighbour's emoji has the HUD's queue make.
+    let coverageLock = NSLock()
+    let colorLock = NSLock()
+    private var coverageOverlay: OverlayPipelines?
+    private var colorOverlay: OverlayPipelines?
+
+    /// Make the HUD overlay's pipelines if they are not made yet (`color`: also those of boxes with colour glyphs). The
+    /// HUD calls it before it hands the renderer a box, so the main thread only looks them up.
+    public func prepareOverlay(color: Bool = false) {
+        _ = overlayPipelines(color: false)
+        if color { _ = overlayPipelines(color: true) }
+    }
+
+    /// A context of its own, not the shared one, made as `prewarm` makes it up to `ready` (tests).
+    static func makeForTests() -> RenderContext { RenderContext() }
+
+    /// The overlay's pipelines of that kind are made (tests).
+    func hasOverlayPipelines(color: Bool) -> Bool {
+        color ? colorLock.withLock { colorOverlay != nil } : coverageLock.withLock { coverageOverlay != nil }
+    }
+
+    func overlayPipelines(color: Bool) -> OverlayPipelines {
+        let lock = color ? colorLock : coverageLock
+        lock.lock()
+        defer { lock.unlock() }
+        if let made = color ? colorOverlay : coverageOverlay { return made }
+        func make(_ format: MTLPixelFormat, _ fragment: String) -> MTLRenderPipelineState {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "overlayVS")
+            descriptor.fragmentFunction = library.makeFunction(name: fragment)
+            let attachment = descriptor.colorAttachments[0]!
+            attachment.pixelFormat = format
+            attachment.isBlendingEnabled = true
+            attachment.sourceRGBBlendFactor = .one
+            attachment.sourceAlphaBlendFactor = .one
+            attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            do {
+                return try device.makeRenderPipelineState(descriptor: descriptor)
+            } catch {
+                fatalError("shader compilation failed: \(error)")
+            }
+        }
+        let start = Trace.now()
+        let made = color ? OverlayPipelines(sdr: make(.bgra8Unorm, "overlayColorFS"), float: make(.rgba16Float, "overlayColorLinearFS"))
+            : OverlayPipelines(sdr: make(.bgra8Unorm, "overlayFS"), float: make(.rgba16Float, "overlayFS"))
+        if color { colorOverlay = made } else { coverageOverlay = made }
+        Trace.log("overlay pipelines\(color ? " (colour)" : "") ready in \(String(format: "%.2f", Trace.ms(since: start))) ms")
+        return made
+    }
+
     /// Bind the level-0 tiles of `image` to compute texture slots 0..<16.
     func bindTiles(_ encoder: MTLComputeCommandEncoder, _ image: GPUImage?) {
         encoder.setTextures(tileArray(image), range: 0..<16)
     }
 
-    func tileArray(_ image: GPUImage?) -> [MTLTexture?] {
-        var list: [MTLTexture?] = Array(repeating: dummy, count: 16)
-        if let image { for (i, t) in image.tiles.prefix(16).enumerated() { list[i] = t } }
-        return list
-    }
+    /// The 16 tile slots of `image` (made with the image, not per frame).
+    func tileArray(_ image: GPUImage?) -> [MTLTexture?] { image?.tileArray ?? noTiles }
 }
 
 // MARK: - Geometry helpers
@@ -227,6 +298,14 @@ struct RP {
 
 struct AW { var o: Float = 0, s: Float = 1, k: Float = 1, radius: Float = 3, B: Float = 0, C: Float = 0; var filter: Int32 = 0, n: Int32 = 0 }
 
+struct OverlayP {
+    var rect: SIMD4<Float>
+    var viewport: SIMD2<Float>
+    var radius: Float
+    var boxAlpha: Float
+    var texScale: Float
+}
+
 struct PresentP {
     var imageRect = SIMD4<Float>(0, 0, 0, 0)
     var bg0 = SIMD4<Float>(0, 0, 0, 1), bg1 = SIMD4<Float>(0, 0, 0, 1)
@@ -279,10 +358,20 @@ public final class Renderer {
     public private(set) var quarterTurns = 0
     public private(set) var flippedHorizontally = false
     public private(set) var flippedVertically = false
-    /// GPU time of the last completed frame (ms), for tracing and the bench.
-    public private(set) var lastFrameGPUms: Double = 0
+    /// GPU time of the last completed frame (ms), for tracing and the bench (written by the frame's completed handler,
+    /// on Metal's thread: no main-queue turn per frame).
+    public var lastFrameGPUms: Double { frameGPUTime.load() }
+    private let frameGPUTime = GPUTime()
     /// Which path drew the last frame (tracing, tests).
-    public private(set) var lastPath = "none"
+    public var lastPath: String { frames == 0 ? "none" : "\(lastMode)" }
+    private var frames = 0
+    /// The present pass's descriptor, the same for every frame but its target.
+    private let passDescriptor: MTLRenderPassDescriptor = {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        return pass
+    }()
     /// Present mode of the last frame: true = vsync-aligned (`displaySyncEnabled`), false = immediate. Traced too.
     public private(set) var lastFrameDisplaySync = false
     /// The last frame ran a resampling pass (HQ canvas or preview conversion); false = present only (tests, bench).
@@ -290,6 +379,44 @@ public final class Renderer {
     /// An animation drives frames (besides gestures between `beginInteraction()` and `endInteraction()`): present
     /// vsync-aligned while it runs so continuous motion never tears.
     public var isAnimating = false { didSet { updatePresentMode() } }
+
+    /// A box of the HUD overlay, composited over every frame: `text` holds the coverage of its white text (one byte per
+    /// pixel, `rect`'s size), over a black box of opacity `boxAlpha` with corners of `cornerRadius` (drawable pixels).
+    /// `isColor`: the text has colour glyphs (emoji), and `text` holds it premultiplied, RGBA in encoded Display P3.
+    /// `textScale`: texels of `text` per drawable pixel (1; a box drawn for the backing scale before a change shows
+    /// scaled until its own lands).
+    public struct OverlayBox {
+        public let text: MTLTexture
+        public let rect: CGRect
+        public let cornerRadius: CGFloat
+        public let boxAlpha: Float
+        public let isColor: Bool
+        public let textScale: Float
+
+        public init(text: MTLTexture, rect: CGRect, cornerRadius: CGFloat, boxAlpha: Float, isColor: Bool = false,
+                    textScale: Float = 1) {
+            self.text = text
+            self.rect = rect
+            self.cornerRadius = cornerRadius
+            self.boxAlpha = boxAlpha
+            self.isColor = isColor
+            self.textScale = textScale
+        }
+    }
+
+    /// The HUD's info line and details (`HUD`): drawn in the frame, so they change with the image and no Core
+    /// Animation layer is committed when they do (#147). The host renders a frame after changing them.
+    public var overlay: [OverlayBox] = []
+    /// The overlay's pipelines, looked up in the context (a lock) at the first frame that needs them, then kept.
+    private var coverageOverlay: RenderContext.OverlayPipelines?
+    private var colorOverlay: RenderContext.OverlayPipelines?
+
+    private func overlayPipelines(color: Bool) -> RenderContext.OverlayPipelines {
+        if let made = color ? colorOverlay : coverageOverlay { return made }
+        let made = context.overlayPipelines(color: color)
+        if color { colorOverlay = made } else { coverageOverlay = made }
+        return made
+    }
     /// EDR headroom (× SDR white) the drawables of HDR images are tagged with (`contentsHeadroom`): 3 stops, above
     /// what current gain-map photos use (≈ 2–3 stops); the compositor clamps to what the display can show.
     public static let hdrHeadroom: CGFloat = 8
@@ -306,13 +433,18 @@ public final class Renderer {
     private var relativeCenter = SIMD2<Double>(0.5, 0.5)
 
     private typealias Canvas = HQCanvas
-    private var canvas: Canvas?
+    /// The canvas of the view on screen; one dropped is freed off the main thread (`Retire`).
+    private var canvas: Canvas? {
+        didSet { if let old = oldValue?.texture, old !== canvas?.texture { Retire.later(old) } }
+    }
     /// How the last frame was drawn (`.canvas`: `canvas` is on screen).
     private var lastMode = Mode.background
-    private var offscreenTarget: MTLTexture?
-    private var canvasTexture: MTLTexture?
-    private var tmpTexture: MTLTexture?
-    private var tables: (fx: MTLBuffer, wx: MTLBuffer, fy: MTLBuffer, wy: MTLBuffer, capacity: Int)?
+    private var offscreenTarget: MTLTexture? { didSet { if oldValue !== offscreenTarget { Retire.later(oldValue) } } }
+    private var canvasTexture: MTLTexture? { didSet { if oldValue !== canvasTexture { Retire.later(oldValue) } } }
+    private var tmpTexture: MTLTexture? { didSet { if oldValue !== tmpTexture { Retire.later(oldValue) } } }
+    private var tables: (fx: MTLBuffer, wx: MTLBuffer, fy: MTLBuffer, wy: MTLBuffer, capacity: Int)? {
+        didSet { if let old = oldValue, old.fx !== tables?.fx { Retire.later([old.fx, old.wx, old.fy, old.wy]) } }
+    }
     private static let tmpRowsCapacity = 2048
     private static let panMargin = 128
 
@@ -323,14 +455,24 @@ public final class Renderer {
     private var refineWork: DispatchWorkItem?
     /// The last frame used a lower pyramid level than wanted: redraw when it becomes ready.
     private var waitingForLevel = false
-    /// The previous tier of the same file, drawn while the new tier's pyramid level builds.
-    private var previousTier: GPUImage?
+    /// The previous tier of the same file, drawn while the new tier's pyramid level builds (freed off the main thread).
+    private var previousTier: GPUImage? { didSet { if oldValue !== previousTier { Retire.later(oldValue) } } }
 
     // Prepared neighbours (GPU resources built ahead of time).
+    /// The shown image and the prepared ones, least recently used first, at most `preparedLimit`.
     private var prepared: [(id: ObjectIdentifier, gpu: GPUImage)] = []
     private static let preparedLimit = 4
-    /// Pre-rendered fit canvases kept for images other than the shown one (≈ 60 MB each at 3456×2234: next + previous).
-    private static let fitCanvasLimit = 2
+    /// Images whose GPU image `prepare` is making off the main thread (by pixel buffer).
+    private var preparing: Set<ObjectIdentifier> = []
+    /// Bumped by `trim`: GPU images made before it are dropped when they land.
+    private var prepareGeneration = 0
+    private static let prepareQueue = DispatchQueue(label: "com.thilllon.peekaboo.prepare", qos: .userInitiated)
+    /// GPU images made (on any thread) and evicted from the prepared ones (tests, the trace).
+    public private(set) var preparedStats = (made: 0, evicted: 0)
+    /// Pre-rendered fit canvases kept for images other than the shown one (≈ 60 MB each at 3456×2234): every prepared
+    /// neighbour's, ±1 and +2. A forward step lands the new +2 last, so with two kept it dropped the one of the image just
+    /// left: a step back then rasterised its first frame (~1.2 ms more GPU before it showed, #147).
+    private static let fitCanvasLimit = 3
     private var refitWork: DispatchWorkItem?
 
     private var hdrActive = false
@@ -378,6 +520,10 @@ public final class Renderer {
             g.onColorReady = nil
         }
         prepared.removeAll { $0.gpu !== gpu }
+        // GPU images still being made are dropped when they land.
+        prepareGeneration &+= 1
+        preparing.removeAll()
+        Retire.later(released)
         previousTier = nil
         refitWork?.cancel()
         refitWork = nil
@@ -407,7 +553,10 @@ public final class Renderer {
         imageKey = key
         let previous = gpu
         gpu = image.map { gpuImage(for: $0) }
-        if let previous, previous !== gpu, !prepared.contains(where: { $0.gpu === previous }) { previous.cancel() }
+        if let previous, previous !== gpu, !prepared.contains(where: { $0.gpu === previous }) {
+            previous.cancel()
+            Retire.later(previous)   // its last reference may be this one
+        }
         if isNewFile {
             previousTier = nil
         } else if let previous, previous !== gpu, previous.isUsable {
@@ -447,9 +596,12 @@ public final class Renderer {
             if !playing { current.startPyramid(context: context) }
             return
         }
-        let made = GPUImage(image: frame, device: context.device)
+        let made = GPUImage(image: frame, context: context)
         made.defersPyramid = playing
-        if let previous = gpu, !prepared.contains(where: { $0.gpu === previous }) { previous.cancel() }
+        if let previous = gpu, !prepared.contains(where: { $0.gpu === previous }) {
+            previous.cancel()
+            Retire.later(previous)
+        }
         image = frame
         gpu = made
         previousTier = nil
@@ -462,22 +614,71 @@ public final class Renderer {
     }
 
     /// Build GPU resources (textures, colour transform, pyramid) for an image that will probably be shown next,
-    /// off the critical path. Cheap on the calling (main) thread; the pyramid builds in the background.
+    /// off the critical path (`prepare(_:)` with several).
+    public func prepare(_ image: DecodedImage) { prepare([image]) }
+
+    /// Build GPU resources (textures, colour transform, pyramid) for images that will probably be shown next, the
+    /// likeliest last. Those already prepared become the most recently used entries first, in that order, so that
+    /// making a missing one evicts none of them: a step to the next image makes one and evicts one (#147). The missing
+    /// ones are made off the main thread and join in a later turn, which only inserts them, attaches their callbacks
+    /// and starts their pyramid; `setImage` before that makes its image itself, as without preparation.
     ///
     /// Also pre-renders the HQ canvas of the fit view the image opens with at the current drawable size (once its
     /// pyramid level is ready), so `setImage` + `render` of a neighbour is a present-only frame (≈ 0.3 ms GPU instead
     /// of a residual pass). Invalidated by resizes and filter changes; at most `fitCanvasLimit` are kept.
-    public func prepare(_ image: DecodedImage) {
-        let gpu = gpuImage(for: image)
-        attach(gpu)
-        gpu.startPyramid(context: context)
-        guard gpu !== self.gpu else { return }
-        gpu.wantsFitCanvas = true
-        renderFitCanvas(gpu)
+    public func prepare(_ images: [DecodedImage]) {
+        var missing: [DecodedImage] = []
+        for image in images {
+            if let known = touch(image) { start(known) } else { missing.append(image) }
+        }
+        for image in missing { make(image) }
     }
 
-    /// Main-thread callbacks of `g` (shown or prepared).
+    /// The image is shown or prepared (tests, the trace).
+    public func isPrepared(_ image: DecodedImage) -> Bool { knownGPUImage(image) != nil }
+
+    /// The GPU image of `image` if it is shown or prepared; a prepared one becomes the most recently used entry.
+    private func touch(_ image: DecodedImage) -> GPUImage? {
+        let id = ObjectIdentifier(image.pixels)
+        if let current = gpu, ObjectIdentifier(current.image.pixels) == id { return current }
+        guard let index = prepared.firstIndex(where: { $0.id == id }) else { return nil }
+        let hit = prepared.remove(at: index)
+        prepared.append(hit)
+        return hit.gpu
+    }
+
+    /// Callbacks, pyramid, and for a neighbour its fit canvas.
+    private func start(_ g: GPUImage) {
+        attach(g)
+        g.startPyramid(context: context)
+        guard g !== gpu else { return }
+        g.wantsFitCanvas = true
+        renderFitCanvas(g)
+    }
+
+    /// Make the GPU image of `image` on the prepare queue (Metal objects can be made on any thread); the main thread
+    /// takes it in a later turn unless it has one by then (`setImage` made it) or `trim` ran meanwhile.
+    private func make(_ image: DecodedImage) {
+        let id = ObjectIdentifier(image.pixels)
+        guard preparing.insert(id).inserted else { return }
+        let generation = prepareGeneration
+        let context = self.context
+        Self.prepareQueue.async { [weak self] in
+            let made = GPUImage(image: image, context: context)
+            DispatchQueue.main.async {
+                guard let self else { return Retire.later(made) }
+                if generation == self.prepareGeneration { self.preparing.remove(id) }
+                guard generation == self.prepareGeneration, self.knownGPUImage(image) == nil else { return Retire.later(made) }
+                self.preparedStats.made += 1
+                self.insert(made)
+                self.start(made)
+            }
+        }
+    }
+
+    /// Main-thread callbacks of `g` (shown or prepared); once (an eviction or a trim clears them).
     private func attach(_ g: GPUImage) {
+        guard g.onLevelReady == nil else { return }
         g.onLevelReady = { [weak self, weak g] _ in
             guard let self, let g else { return }
             if g === self.gpu, self.waitingForLevel { self.requestDisplay() }
@@ -492,21 +693,29 @@ public final class Renderer {
         }
     }
 
+    /// The GPU image of `image`: the shown or a prepared one, else made now (a navigation to an image not prepared).
     private func gpuImage(for image: DecodedImage) -> GPUImage {
-        let id = ObjectIdentifier(image.pixels)
-        if let current = gpu, ObjectIdentifier(current.image.pixels) == id { return current }
-        if let index = prepared.firstIndex(where: { $0.id == id }) {
-            let hit = prepared.remove(at: index)
-            prepared.append(hit)
-            return hit.gpu
-        }
-        let made = GPUImage(image: image, device: context.device)
-        prepared.append((id, made))
-        while prepared.count > Self.preparedLimit {
-            let evicted = prepared.removeFirst()
-            if evicted.gpu !== gpu { evicted.gpu.cancel() }
-        }
+        if let known = touch(image) { return known }
+        let made = GPUImage(image: image, context: context)
+        preparedStats.made += 1
+        insert(made)
         return made
+    }
+
+    /// `made` becomes the most recently used entry; the least recently used beyond the limit are evicted (the shown
+    /// image stays), their pyramids stopped and their memory freed off the main thread.
+    private func insert(_ made: GPUImage) {
+        prepared.append((ObjectIdentifier(made.image.pixels), made))
+        while prepared.count > Self.preparedLimit {
+            let evicted = prepared.removeFirst().gpu
+            guard evicted !== gpu else { continue }
+            evicted.cancel()
+            // A level or colour transform landing later must not render a fit canvas for it.
+            evicted.onLevelReady = nil
+            evicted.onColorReady = nil
+            preparedStats.evicted += 1
+            Retire.now(evicted)   // the last reference here: freed before the next image's pyramid is built
+        }
     }
 
     /// EDR for HDR images (macOS 26 API: `preferredDynamicRange` + `contentsHeadroom` tag the drawables, so the
@@ -571,6 +780,19 @@ public final class Renderer {
         }
     }
 
+    /// The `effectiveScale` `image` opens with as another file (`setImage` with a new key): fit, or with `keepZoom` the
+    /// zoom mode on screen; no rotation. The HUD's line of a neighbour is drawn ahead with it.
+    public func openingScale(of image: DecodedImage) -> Double {
+        let display = SIMD2(Double(image.fullWidth), Double(image.fullHeight))
+        guard display.x > 0, display.y > 0 else { return 1 }
+        let drawable = drawableSize
+        switch keepZoom ? zoomMode : .fit {
+        case .fit: return min(drawable.x / display.x, drawable.y / display.y)
+        case .fill: return max(drawable.x / display.x, drawable.y / display.y)
+        case .scale(let s): return s
+        }
+    }
+
     /// True when the view shows more detail than the current tier holds (ask the pipeline for `.full`).
     public var wantsFullResolution: Bool {
         guard let image, image.tier != .full else { return false }
@@ -629,6 +851,12 @@ public final class Renderer {
         updatePresentMode()
     }
 
+    /// A gesture is in progress (between `beginInteraction()` and `endInteraction()`): its events draw the frames.
+    public var isInteracting: Bool { interacting }
+
+    /// The last frame drew a lower pyramid level than its view wants: another frame follows once that level is built.
+    public var isWaitingForLevel: Bool { waitingForLevel }
+
     public func endInteraction() {
         interacting = false
         updatePresentMode()
@@ -685,7 +913,7 @@ public final class Renderer {
         encodeFrame(commands, target: target)
         commands.commit()
         commands.waitUntilCompleted()
-        lastFrameGPUms = (commands.gpuEndTime - commands.gpuStartTime) * 1000
+        frameGPUTime.store((commands.gpuEndTime - commands.gpuStartTime) * 1000)
         return target
     }
 
@@ -711,6 +939,9 @@ public final class Renderer {
         canvas = nil
         gpu?.fitCanvas = nil
     }
+
+    /// The GPU image of `image` if it is shown or prepared (tests).
+    func gpuImageForTests(_ image: DecodedImage) -> GPUImage? { knownGPUImage(image) }
 
     private func knownGPUImage(_ image: DecodedImage) -> GPUImage? {
         let id = ObjectIdentifier(image.pixels)
@@ -865,14 +1096,16 @@ public final class Renderer {
                 }
             }
         }
-        lastPath = "\(mode)"
         lastMode = mode
+        frames &+= 1
         q.mode = mode.rawValue
+        // The pyramid job hands its levels over once the one this view waits for is built.
+        if waitingForLevel, let g = gpu { g.requestLevel(g.wantedLevel(f: 1 / effectiveScaleFor(drawable: D))) }
 
-        let pass = MTLRenderPassDescriptor()
+        // One descriptor for every frame (the encoder copies it).
+        let pass = passDescriptor
         pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
+        defer { pass.colorAttachments[0].texture = nil }
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.setRenderPipelineState(context.presentPipeline(for: target.pixelFormat))
         encoder.setFragmentBytes(&q, length: MemoryLayout<PresentP>.stride, index: 0)
@@ -884,12 +1117,30 @@ public final class Renderer {
         encoder.setFragmentTexture(levelB ?? context.dummy, index: 2)
         encoder.setFragmentTextures(context.tileArray(g), range: 3..<19)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        let overlay = self.overlay
+        if !overlay.isEmpty {
+            var bound: MTLRenderPipelineState?
+            for box in overlay {
+                let pipeline = overlayPipelines(color: box.isColor)(target.pixelFormat)
+                if pipeline !== bound {
+                    encoder.setRenderPipelineState(pipeline)
+                    bound = pipeline
+                }
+                var o = OverlayP(rect: SIMD4(Float(box.rect.minX), Float(box.rect.minY), Float(box.rect.maxX), Float(box.rect.maxY)),
+                                 viewport: SIMD2(Float(D.x), Float(D.y)), radius: Float(box.cornerRadius), boxAlpha: box.boxAlpha,
+                                 texScale: box.textScale)
+                encoder.setVertexBytes(&o, length: MemoryLayout<OverlayP>.stride, index: 0)
+                encoder.setFragmentBytes(&o, length: MemoryLayout<OverlayP>.stride, index: 0)
+                encoder.setFragmentTexture(box.text, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
         encoder.endEncoding()
-        let retained = (g, canvasTex, levelA, levelB)
-        commands.addCompletedHandler { [weak self] cb in
+        let retained = (g, canvasTex, levelA, levelB, overlay)
+        let gpuTime = frameGPUTime
+        commands.addCompletedHandler { cb in
             _ = retained
-            let ms = (cb.gpuEndTime - cb.gpuStartTime) * 1000
-            DispatchQueue.main.async { self?.lastFrameGPUms = ms }
+            gpuTime.store((cb.gpuEndTime - cb.gpuStartTime) * 1000)
         }
         if Trace.enabled {
             let cpu = Trace.ms(since: start)
@@ -1086,7 +1337,10 @@ public final class Renderer {
         if abs(f * ts.x - 1) < 1e-6 && abs(f * ts.y - 1) < 1e-6 || g.isFullResolution && s >= 4
             || image.tier == .preview && fT <= 1 + 1e-9 { return }
         let wanted = fT > 1 + 1e-9 ? min(Int(floor(log2(fT) + 1e-9)), g.maxLevel) : 0
-        guard g.bestLevel(atMost: wanted) >= wanted else { return }   // retried when the level lands
+        guard g.bestLevel(atMost: wanted) >= wanted else {
+            g.requestLevel(wanted)   // retried when the level lands
+            return
+        }
         let minv = Perm.exif(image.orientation).transposed
         let center = disp / 2
         let c0 = minv.apply(center - disp / 2) + SIMD2(g.storedWidth, g.storedHeight) / 2
@@ -1200,4 +1454,18 @@ public final class Renderer {
             }
         }
     }
+}
+
+/// The GPU time of the last completed frame, written on Metal's completion thread and read on the main thread. The
+/// lock is every renderer's (a static, made once) and the first value is written under it: the completion thread
+/// reads nothing written without it, so the Thread Sanitizer sees the order, which a commit and its completion carry
+/// through Metal unseen.
+private final class GPUTime: @unchecked Sendable {
+    private static let lock = NSLock()
+    private var ms = 0.0
+
+    init() { Self.lock.withLock { ms = 0 } }
+
+    func store(_ value: Double) { Self.lock.withLock { ms = value } }
+    func load() -> Double { Self.lock.withLock { ms } }
 }

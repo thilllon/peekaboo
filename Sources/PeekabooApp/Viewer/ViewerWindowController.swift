@@ -97,8 +97,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var pausedWhileHidden = false
     /// Starts the animation on screen once a skim past it is over.
     private var startAnimationWork: DispatchWorkItem?
-    /// When the full HUD last showed a playing frame: it follows playback at most 10 times a second.
-    private var frameHUDUpdated: UInt64 = 0
+    /// The frame of the playing animation whose details full mode shows next (drawn ahead; nil: the next one shown). It
+    /// follows playback at most 10 times a second.
+    private var frameHUDRefresh: Int?
+    /// When full mode last refreshed a playing animation's details, when the last frame was shown and how long after the
+    /// one before (`Trace.now()` ns).
+    private var frameHUDRefreshed: UInt64 = 0
+    private var frameShownAt: UInt64 = 0
+    private var framePace: UInt64 = 0
 
     /// Open requests from the window (drag & drop) and the `app.open` action.
     var onOpenURLs: (([URL]) -> Void)?
@@ -114,7 +120,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The shown tier is an early rendition (`DecodedImage.isApproximate`): its exact decode replaces it.
     private var shownApproximate = false
     /// Version of the shown file's contents (nil = not known: opened before its folder was listed).
-    private var shownVersion: String?
+    private var shownVersion: ContentVersion?
     /// Bumped when the shown file's contents change on disk, so the renderer treats the new version as another image.
     private var contentRevision = 0
     /// Neighbours not prepared while skimming are prepared when the skim ends.
@@ -139,8 +145,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Files without pixels whose decode failed (the pipeline never retries them), for the version that failed.
     private var failures: [URL: Failure] = [:]
     private struct Failure {
-        let version: String?
+        let version: ContentVersion?
         let reason: String
+    }
+    /// The size and modification time of a file's contents, compared as numbers (`isShowing` runs several times a
+    /// navigation: a version string made at each call cost more, #147).
+    private struct ContentVersion: Equatable {
+        let size: Int64
+        let modified: Double
     }
     private var tags: [URL: FileTags] = [:]
     private var tagSummaries: [URL: String] = [:]
@@ -298,8 +310,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// until the next open (`pipelineConfig(_:base:closed:)`).
     private var isClosed = false
     private var observers: [NSObjectProtocol] = []
-    private var lastTitle = ""
-    private var pendingTitle: String?
 
     /// `uiState`: where window state is kept across launches; by default the app's defaults, in memory when headless.
     /// `resumeStore`: where each folder's position is kept (nil: nowhere). `thumbnailMaker`: how the image list makes its
@@ -347,6 +357,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         rootView.delegate = self
         viewerView.delegate = self
         renderer.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
+        // The info overlay is drawn in the frame. A box drawn later (a line not prepared ahead) asks for a frame, unless
+        // another one comes first (`overlayChanged`).
+        hud.onOverlay = { [weak self] boxes in self?.renderer.overlay = boxes }
+        hud.onNeedsFrame = { [weak self] in self?.overlayChanged() }
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
         motion.viewport = { [weak self] in self?.viewerView.bounds.size ?? CGSize(width: 1000, height: 700) }
@@ -980,8 +994,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             navigate(to: position, isRepeat: false)
         } else {
             presentCurrent()
+            updateInfo()
             renderFrame()
-            updateHUD()
+            afterHUD()
         }
         if pipeline.currentFile != before { holdsPosition = true }
         // Pick up what the folder watcher cannot see (in-place edits while the window was closed).
@@ -1033,6 +1048,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         shownVersion = nil
         renderer.setImage(nil, key: nil)
         setLoading(false)
+        updateInfo()   // no line: nothing over the frame
         renderFrame()
         if let folder {
             hud.setMessage(refusedListing ?? "No images in “\(folder.lastPathComponent)”\nDrop images here or press ⌘O")
@@ -1041,7 +1057,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else {
             hud.setMessage("Drop images or a folder here\nor press ⌘O to open")
         }
-        updateHUD()
+        afterHUD()
         showWindow(nil)
         // An image list open since the last launch is built once this frame is on screen (launched without a document).
         syncImageList()
@@ -1080,6 +1096,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let hadFailed = failures.removeValue(forKey: file.url) != nil
         guard file == pipeline.currentFile else {
             prepareIfNeighbour(image, for: file)
+            // Its first pixels, or a better tier: the line drawn ahead for it (its zoom, full mode's tier) is not the one a
+            // step will show.
+            if let prepared = neighbourInfo[file.url], let best = pipeline.best(for: file),
+               prepared.pixels != ObjectIdentifier(best.pixels) { neighbourInfoChanged(file) }
             return
         }
         if hadFailed { hud.setMessage(nil) }
@@ -1096,8 +1116,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Version of `file`'s contents; nil when not known (a file opened before its folder was listed).
-    private static func knownVersion(_ file: ImageFile) -> String? {
-        file.byteSize == 0 && file.modified == 0 ? nil : file.version
+    private static func knownVersion(_ file: ImageFile) -> ContentVersion? {
+        file.byteSize == 0 && file.modified == 0 ? nil : ContentVersion(size: file.byteSize, modified: file.modified)
     }
 
     /// The screen shows `file` as it is now: that file (its pixels, or its error), and no other version of its
@@ -1132,9 +1152,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// next-but-one in the direction of travel. With the image on screen that is the renderer's limit of 4 prepared
     /// images, so preparing never evicts what the next key press will show.
     private func neighbourOffsets() -> [Int] {
-        let direction = pipeline.navigation.direction >= 0 ? 1 : -1
-        return [direction, -direction, 2 * direction]
+        pipeline.navigation.direction >= 0 ? Self.forwardNeighbours : Self.backwardNeighbours
     }
+
+    private static let forwardNeighbours = [1, -1, 2]
+    private static let backwardNeighbours = [-1, 1, -2]
 
     /// Neighbours are prepared only once the current image shows a sharp tier: until then the renderer's LRU still
     /// holds the current preview, which it draws while the screen tier's pyramid builds.
@@ -1161,7 +1183,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// After the current image is shown: prepare the sharp tiers of the neighbours that are already decoded (the
-    /// farthest first, so the next image is the most recently used entry of the renderer's LRU).
+    /// farthest first, so the next image is the most recently used entry of the renderer's LRU). The renderer makes
+    /// the ones already prepared its most recent entries before it makes the missing ones (off the main thread), so a
+    /// step makes and evicts one GPU image, not three (#147).
     private func prepareNeighbours() {
         guard currentIsSharp else { return }
         guard !pipeline.isSkimming else {
@@ -1169,11 +1193,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         let files = pipeline.files
+        var images: [DecodedImage] = []
+        images.reserveCapacity(3)
         for offset in neighbourOffsets().reversed() {
             let j = pipeline.index + offset
             guard files.indices.contains(j), let best = pipeline.best(for: files[j]), best.tier != .preview else { continue }
-            renderer.prepare(best)
+            images.append(best)
         }
+        if !images.isEmpty { renderer.prepare(images) }
     }
 
     /// While skimming nothing is prepared (the cursor moves on before it would pay off), and no decode may land
@@ -1187,6 +1214,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard let self else { return }
             self.prepareAfterSkim = nil
             self.prepareNeighbours()
+            self.prepareNeighbourInfo()
         }
         prepareAfterSkim = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(remainingMs.rounded(.up)) + 2), execute: work)
@@ -1204,7 +1232,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // so reaching it later must show this error.
         let reason = Self.failureReason(error, file: file)
         failures[file.url] = Failure(version: Self.knownVersion(file), reason: reason)
-        guard file == pipeline.currentFile else { return }
+        guard file == pipeline.currentFile else {
+            neighbourInfoChanged(file)   // its line says it cannot be opened
+            return
+        }
         showFailure(file, reason: reason)
     }
 
@@ -1232,7 +1263,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if !isShowing(file) || shownTier != nil {
             setShown(file, nil)
             setLoading(false)
+            hud.setMessage("Cannot open “\(file.name)”\n\(reason)")
+            updateInfo()   // in the frame
             renderFrame()
+            afterHUD()
+            return
         }
         hud.setMessage("Cannot open “\(file.name)”\n\(reason)")
         updateHUD()
@@ -1244,17 +1279,36 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setShown(file, image)
         setLoading(false)
         if failureReason(for: file) == nil { hud.setMessage(nil) }
+        // The info overlay is part of the frame: a neighbour's line drawn ahead is swapped in now (a lookup). Any other
+        // line (a jump's) is built after the frame, which it would otherwise delay, and shows once drawn, in a frame of
+        // its own: a box still kept from an earlier visit lands right after the step's frame.
+        let state = wasNewFile && hud.drawsInfo ? hudState : nil
+        let swapped = state.map { swapInPreparedInfo(for: file, showing: image, state: $0) } ?? false
         let t1 = Trace.now()
         renderFrame()
         let t2 = Trace.now()
+        if !swapped { updateInfo() }
+        let t3 = Trace.now()
         requestFullResolutionIfNeeded()
         prepareNeighbours()
+        let t4 = Trace.now()
         startAnimationIfNeeded(file)
-        updateHUD()
+        let t5 = Trace.now()
+        afterHUD()
+        let t6 = Trace.now()
+        prepareNeighbourInfo(state)
+        let t7 = Trace.now()
         if resumeToast != nil { resumeToastShown(file) }
         if Trace.enabled {
-            Trace.log(String(format: "show main thread: setImage %.3f  render %.3f  hud %.3f ms",
-                             Double(t1 &- t0) / 1e6, Double(t2 &- t1) / 1e6, Double(Trace.now() &- t2) / 1e6))
+            // `hud` is everything after the frame (scripts read it); the parentheses split it.
+            func ms(_ a: UInt64, _ b: UInt64) -> Double { Double(b &- a) / 1e6 }
+            let end = Trace.now()
+            let split = lastHUDSplit
+            Trace.log(String(format: "show main thread: setImage %.3f  render %.3f  hud %.3f ms (line drawn ahead: %@; "
+                             + "after the frame: info %.3f [content %.3f  box %.3f]  fullres+prepare %.3f  animation %.3f  "
+                             + "title %.3f  list %.3f  neighbour lines %.3f  rest %.3f)",
+                             ms(t0, t1), ms(t1, t2), ms(t2, end), swapped ? "swapped in" : "no", ms(t2, t3), split.content,
+                             split.info, ms(t3, t4), ms(t4, t5), split.title, split.list, ms(t6, t7), ms(t7, end)))
             Trace.log("shown \(file.name) tier=\(image.tier) \(image.pixels.width)x\(image.pixels.height) decode=\(String(format: "%.1f", Double(image.decodeNanos) / 1e6)) ms\(wasNewFile ? String(format: " +%.2f ms after nav", Trace.ms(since: navigationStart)) : "")")
         }
     }
@@ -1307,10 +1361,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let leaving, leaving != pipeline.currentFile, !matches(leaving) { dropFromFilteredSet(leaving, at: left) }
         let t1 = Trace.now()
         lastNavigationPipelineMs = Double(t1 &- navigationStart) / 1e6
+        let updates = hudUpdates
         presentCurrent()
         let t2 = Trace.now()
-        // Title and HUD switch to the target in the same run-loop turn (same frame) as the swap.
-        updateHUD()
+        // The HUD switches to the target in the same frame as the swap; `show` updated it already if it showed one.
+        if hudUpdates == updates { updateHUD() }
         if Trace.enabled {
             let t3 = Trace.now()
             Trace.log(String(format: "nav main thread: pipeline %.3f  present %.3f  hud %.3f ms",
@@ -1336,20 +1391,94 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     // MARK: HUD
 
+    /// Where the last `updateHUD` spent its time (ms), with `PEEKABOO_TRACE` only: building the info line's content, the
+    /// info overlay taking it, the title, the image list.
+    private struct HUDUpdateSplit { var content = 0.0, info = 0.0, title = 0.0, list = 0.0 }
+    private var lastHUDSplit = HUDUpdateSplit()
+    /// `updateInfo` calls, so that a navigation whose `show` updated the HUD does not update it again.
+    private var hudUpdates = 0
+    /// Lines built (`hudContent`), the photo on screen's and the neighbours' (tests: a step to a neighbour builds one, the
+    /// new next-but-one's).
+    private(set) var linesBuilt = 0
+    /// The title's parts of the photo on screen, from its last info update (nil: none).
+    private var hudTitle: (name: String, position: String)?
+
+    /// The HUD of the photo on screen: its info overlay (drawn in the next frame), then the rest (`afterHUD`). Something
+    /// every line shows may have changed without a step (the folder listed after the photo opened, the picks, a filter,
+    /// the mode): the neighbours' lines are then drawn again at once, not at the next step, which still only swaps its
+    /// line in. A step does not come here (`show` updates the HUD), nor a zoom or a resize: a zoom changes the
+    /// neighbours' lines only with keep zoom on, and `afterGeometryChange` draws them again then; the step after a resize
+    /// draws them for the new size.
     private func updateHUD() {
-        // The image list follows in the same turn (the same frame).
-        defer { syncImageList() }
+        updateInfo()
+        afterHUD()
+        redrawNeighbourInfoIfStale()
+    }
+
+    /// Something every line shows may have changed without a step: the neighbours' lines are drawn again at once if so
+    /// (a `hudState` compared, when nothing did).
+    private func redrawNeighbourInfoIfStale() {
+        guard hud.drawsInfo, !pipeline.isSkimming else { return }
+        let state = hudState
+        if state != neighbourInfoState { prepareNeighbourInfo(state) }
+    }
+
+    /// The info overlay of the photo on screen, for the next frame: a line drawn ahead (a neighbour's) shows in it, one
+    /// that is not is drawn off the main thread and shows once it is.
+    private func updateInfo() {
+        let tracing = Trace.enabled
+        let started = tracing ? Trace.now() : 0
+        hudUpdates &+= 1
         guard let file = pipeline.currentFile else {
+            hudTitle = nil
             hud.setContent(HUDContent())
-            setTitle("Peekaboo")
             return
         }
+        let onScreen = isShowing(file) ? renderer.image : nil
+        let built = hudContent(for: file, at: pipeline.index, onScreen: onScreen, tier: shownTier,
+                               zoom: renderer.effectiveScale, direction: pipeline.navigation.direction)
+        hudTitle = (built.name, built.position)
+        let builtAt = tracing ? Trace.now() : 0
+        hud.setContent(built.content)
+        if tracing {
+            lastHUDSplit.content = Double(builtAt &- started) / 1e6
+            lastHUDSplit.info = Trace.ms(since: builtAt)
+        }
+    }
+
+    /// After the info overlay: the title, the pause that remembers the photo on screen, the image list (all in the same
+    /// turn as the frame).
+    private func afterHUD() {
+        let tracing = Trace.enabled
+        let started = tracing ? Trace.now() : 0
+        titleMayHaveChanged()
+        // Another photo on screen is remembered at the next pause: while one is awaited, this is one branch.
+        if resumeStore != nil, !pauseScheduled, !holdsPosition, let file = pipeline.currentFile,
+           !Self.sameStamp(file, rememberedFile), configStore.config.resume {
+            schedulePause()
+        }
+        let listed = tracing ? Trace.now() : 0
+        syncImageList()
+        if tracing {
+            lastHUDSplit.title = Double(listed &- started) / 1e6
+            lastHUDSplit.list = Trace.ms(since: listed)
+        }
+    }
+
+    /// The HUD of `file`, photo `index` of the browsing set, with `onScreen` of tier `tier` shown at `zoom` (nil: no
+    /// pixels of it): the photo on screen's, or a neighbour's as it will be once a step shows it. With the title's parts.
+    /// `frame`: the frame of the animation on screen its details name (nil: the player's). `count`: the size of the set
+    /// the step shows it in (nil: the browsing set's).
+    private func hudContent(for file: ImageFile, at index: Int, onScreen: DecodedImage?, tier: Tier?, zoom: Double,
+                            direction: Int, frame: Int? = nil,
+                            count: Int? = nil) -> (content: HUDContent, name: String, position: String) {
+        linesBuilt &+= 1
         let position: String
         var counter: String?
         /// What is left of the filtered set while the photo on screen is not in it (the picks-only view: `counter`).
         var left: String?
-        let config = self.config
-        let target = config.cullTarget
+        let target = configStore.config.cullTarget
+        let count = count ?? pipeline.files.count
         /// `Picks 37`, or against the target: `Picks 37/40`.
         func picksCounter(_ count: Int) -> String { target > 0 ? "Picks \(count)/\(target)" : "Picks \(count)" }
         // Shown once the folder's first tag read has landed: before, it would count only the picks seen so far.
@@ -1362,18 +1491,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if matches(file) {
                 // The position counts the filtered set (`Picks 12/37`, `Yellow 12/120`); in the picks-only view, the
                 // target shows on its own.
-                let count = known ? "\(pipeline.files.count)" : "…"
+                let total = known ? "\(count)" : "…"
                 if filter == .picks {
-                    position = "Picks \(pipeline.index + 1)/\(count)"
+                    position = "Picks \(index + 1)/\(total)"
                     if target > 0 { counter = "Target \(target)" }
                 } else {
-                    position = "\(filterName) \(pipeline.index + 1)/\(count)"
+                    position = "\(filterName) \(index + 1)/\(total)"
                     if countsPicks { counter = picksCounter(picks.count) }
                 }
             } else {
                 // A photo the filter does not keep (its marks changed on screen, or the filter began on it) stays until
                 // the user moves on.
-                let inSet = pipeline.files.count - 1
+                let inSet = count - 1
                 if filter == .picks {
                     position = "Not a pick"
                     counter = !known ? "Picks …" : inSet == 0 ? "No picks left" : picksCounter(inSet)
@@ -1385,17 +1514,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
         } else if treeListing != nil {
             // A tree whose subfolders are still listing: the images so far (#120).
-            position = "\(pipeline.index + 1)/\(pipeline.files.count)…"
+            position = "\(index + 1)/\(count)…"
         } else {
             // A folder that may not be listed has images nobody counted.
-            position = "\(pipeline.index + 1)/\(refusedListing == nil ? "\(pipeline.files.count)" : "?")"
+            position = "\(index + 1)/\(refusedListing == nil ? "\(count)" : "?")"
             if countsPicks { counter = picksCounter(picks.count) }
         }
         let name = displayName(of: file)
         var parts = [name, position]
         // The cull counter (#99), once the folder's tags are read: every count is kept as the tags change, so this is O(1).
         if picksKnown {
-            let stars = config.cullMinRating
+            let stars = configStore.config.cullMinRating
             let rated = picks.ratedCount(atLeast: stars)
             if rated > 0 { parts.append("★\(stars)+ \(rated)") }
             if picks.rejectCount > 0 { parts.append("✗ \(picks.rejectCount)") }
@@ -1403,47 +1532,261 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let counter { parts.append(counter) }
         if let left { parts.append(left) }
         let info = pipeline.info(for: file)
-        let onScreen = isShowing(file) ? renderer.image : nil
         if let info {
             parts.append("\(info.orientedWidth)×\(info.orientedHeight)")
         } else if let onScreen {
             parts.append("\(onScreen.fullWidth)×\(onScreen.fullHeight)")
         }
-        if onScreen != nil { parts.append("Zoom \(KeyLabels.percent(renderer.effectiveScale))%") }
+        if onScreen != nil { parts.append("Zoom \(KeyLabels.percent(zoom))%") }
         if let summary = tagSummaries[file.url], !summary.isEmpty { parts.append(summary) }
         if failureReason(for: file) != nil { parts.append("cannot open") }
         var content = HUDContent(line: parts.joined(separator: "  ·  "))
-        if hud.mode == .full { content.details = detailRows(file, info, onScreen) }
+        if hud.mode == .full { content.details = detailRows(file, info, onScreen, tier: tier, frame: frame) }
         // Where marking goes on to while auto-advance is on (#101, #102).
-        if autoAdvance { content.badge = pipeline.navigation.direction < 0 ? "Auto-advance ←" : "Auto-advance →" }
-        hud.setContent(content)
-        setTitle("\(name) — \(position)")
-        // Another photo on screen is remembered at the next pause: while one is awaited, this is one branch.
-        if resumeStore != nil, !pauseScheduled, !holdsPosition, !Self.sameStamp(file, rememberedFile), config.resume {
-            schedulePause()
+        content.badge = autoAdvanceBadge(direction: direction)
+        return (content, name, position)
+    }
+
+    // MARK: Neighbours' info lines
+
+    /// What the info line of every photo depends on besides the photo itself: when it changes, the lines drawn ahead for
+    /// the neighbours are drawn again.
+    private struct HUDState: Equatable {
+        var open = 0, files = 0, filesRevision = 0
+        var listing = false, tree = false, refused = false
+        var filter = "", picksKnown = false, picks = 0, rated = 0, rejects = 0, target = 0, minRating = 0
+        var autoAdvance = false, mode = AppConfig.HUDMode.minimal
+        var drawable = CGSize.zero, keepZoom = false, zoom = ZoomMode.fit
+        /// The filter no longer keeps the photo on screen (one un-picked in the picks-only view): the next step takes it
+        /// out of the filtered set (`navigate`), and the neighbours' lines are drawn as they read after that.
+        var leaves = false
+
+        /// The state once a step has taken the photo on screen out of the filtered set (`ImagePipeline.removeFile`: one
+        /// file fewer, one revision more), which the neighbours' lines drawn while it `leaves` are drawn for.
+        var afterLeaving: HUDState {
+            var state = self
+            state.files -= 1
+            state.filesRevision &+= 1
+            state.leaves = false
+            return state
         }
     }
 
-    /// The title is hidden (Window menu and Mission Control only) and costs ~0.5 ms to set, so it
-    /// follows the HUD after the frame instead of on the navigation's critical path, coalesced
-    /// while skimming.
-    private func setTitle(_ title: String) {
-        guard title != lastTitle else {
-            pendingTitle = nil
+    private var hudState: HUDState {
+        // The two settings read from the store's config, not a copy of all of it.
+        let minRating = configStore.config.cullMinRating
+        return HUDState(open: openGeneration, files: pipeline.files.count, filesRevision: pipeline.filesRevision,
+                        listing: listingPending, tree: treeListing != nil, refused: refusedListing != nil,
+                        filter: filter == nil ? "" : filterName, picksKnown: picksKnown, picks: picks.count,
+                        rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
+                        target: configStore.config.cullTarget, minRating: minRating, autoAdvance: autoAdvance, mode: hud.mode,
+                        drawable: viewerView.metalLayer.drawableSize, keepZoom: renderer.keepZoom,
+                        zoom: renderer.keepZoom ? renderer.zoomMode : .fit,
+                        leaves: filter != nil && pipeline.currentFile.map { !matches($0) } == true)
+    }
+
+    /// The state the neighbours' lines were drawn ahead for.
+    private var neighbourInfoState = HUDState()
+    /// The neighbours' lines drawn ahead, by file: the pixels it had then (the tier a step there shows), the line and
+    /// the title's parts.
+    private var neighbourInfo: [URL: PreparedInfo] = [:]
+    /// The lines drawn ahead for the state before (`neighbourInfoState` just changed, a mark's counters say): a step
+    /// before its new line is drawn shows this one, the photo's own (its counters one change behind, for a frame), not the
+    /// line of the photo it leaves. A key that marks the photo and goes on does both in one turn (#101, #102); the next
+    /// `prepareNeighbourInfo` (that step's) forgets them.
+    private var previousNeighbourInfo: [URL: PreparedInfo] = [:]
+    private struct PreparedInfo {
+        let pixels: ObjectIdentifier?
+        let content: HUDContent
+        let name: String, position: String
+    }
+
+    /// Draw ahead, off the main thread, the info lines of the neighbours the renderer prepares (±1, +2), as each will
+    /// be once a step shows it, so that the step only swaps its line in (#147). A step builds the line of the new
+    /// next-but-one only; the others were drawn at an earlier step, unless something every line shows changed. Their tags
+    /// are read now too, so that a rating or a label is in the line drawn. While skimming, only the next photo's in the
+    /// direction of travel: the next key repeat shows it (the renderer prepares nothing then). While the photo on screen
+    /// `leaves` the filtered set, as they read once a step has taken it out (their places after it one lower, the set one
+    /// smaller).
+    private func prepareNeighbourInfo(_ state: HUDState? = nil) {
+        guard hud.drawsInfo else { return }
+        let state = state ?? hudState
+        if state != neighbourInfoState {
+            neighbourInfoState = state
+            // For a step in this very turn (a mark's), until the next call.
+            if !neighbourInfo.isEmpty { previousNeighbourInfo = neighbourInfo }
+            neighbourInfo.removeAll(keepingCapacity: true)
+        } else if !previousNeighbourInfo.isEmpty {
+            previousNeighbourInfo.removeAll()
+        }
+        let files = pipeline.files
+        var contents: [HUDContent] = []
+        contents.reserveCapacity(3)
+        let offsets = pipeline.isSkimming ? (pipeline.navigation.direction >= 0 ? Self.skimForward : Self.skimBackward)
+            : neighbourOffsets()
+        for offset in offsets {
+            let j = pipeline.index + offset
+            guard files.indices.contains(j) else { continue }
+            contents.append(neighbourContent(files[j], at: j, leaving: state.leaves))
+        }
+        // Every neighbour's line, drawn or not: the HUD keeps their boxes (and draws one it had to drop again).
+        if !contents.isEmpty { hud.prepare(contents) }
+    }
+
+    private static let skimForward = [1]
+    private static let skimBackward = [-1]
+
+    /// The line of neighbour `file` (photo `j`): the one drawn ahead while it is still its line, else built now.
+    /// `leaving`: as it reads once a step has taken the photo on screen out of the filtered set.
+    private func neighbourContent(_ file: ImageFile, at j: Int, leaving: Bool) -> HUDContent {
+        let best = pipeline.best(for: file)
+        let pixels = best.map { ObjectIdentifier($0.pixels) }
+        if let prepared = neighbourInfo[file.url], prepared.pixels == pixels { return prepared.content }
+        if tags[file.url] == nil, tagReadSerials[file.url] == nil { loadTags(for: file) }
+        // A step there shows its best tier at the scale it opens with, heading that way.
+        let zoom = best.map(renderer.openingScale(of:)) ?? 1
+        let index = pipeline.index
+        let place = leaving && j > index ? j - 1 : j
+        let built = hudContent(for: file, at: place, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - index,
+                               count: leaving ? pipeline.files.count - 1 : nil)
+        // Only the neighbours' lines matter (a long browse would keep every file it passed): the others go once there are a
+        // few dozen, never the lines the next steps swap in.
+        if neighbourInfo.count >= 32 { keepOnlyNeighboursInfo() }
+        neighbourInfo[file.url] = PreparedInfo(pixels: pixels, content: built.content, name: built.name, position: built.position)
+        return built.content
+    }
+
+    /// Forget the lines drawn ahead for files that are no neighbours any more (either way: ±1, ±2).
+    private func keepOnlyNeighboursInfo() {
+        let files = pipeline.files
+        var neighbours = Set<URL>()
+        for offset in Self.forwardNeighbours + Self.backwardNeighbours {
+            let j = pipeline.index + offset
+            if files.indices.contains(j) { neighbours.insert(files[j].url) }
+        }
+        neighbourInfo = neighbourInfo.filter { neighbours.contains($0.key) }
+    }
+
+    /// A neighbour's pixels, tags or decode outcome changed after its line was drawn ahead: draw it again now (with the
+    /// other neighbours' lines, which the HUD keeps).
+    private func neighbourInfoChanged(_ file: ImageFile) {
+        guard neighbourInfo.removeValue(forKey: file.url) != nil, hud.drawsInfo else { return }
+        prepareNeighbourInfo()
+    }
+
+    /// A step shows `image` of `file`: the line drawn ahead for it goes into this frame, if it was drawn for these very
+    /// pixels and nothing every line shows changed since (`state`), or only the photo the step left went out of the
+    /// filtered set, which the lines were drawn for (`HUDState.leaves`): a lookup, no line built for the step. Its tags,
+    /// pixels and decode outcome changing since drew it again (`neighbourInfoChanged`), so it is the line `updateInfo`
+    /// would build. True if it went in. Its box not drawn yet (the state changed in this very turn: a mark, then its
+    /// step), the line drawn for the state before shows meanwhile. Drawn for another state (the step's turn changed
+    /// the set otherwise: the photo on screen moved or trashed, a resize), the line is built after the frame
+    /// (`updateInfo`), and the step's frame shows the one drawn before for the same pixels (its position or zoom one
+    /// change behind, for a frame) rather than the line of the photo left.
+    private func swapInPreparedInfo(for file: ImageFile, showing image: DecodedImage, state: HUDState) -> Bool {
+        let pixels = ObjectIdentifier(image.pixels)
+        guard let prepared = neighbourInfo[file.url], prepared.pixels == pixels else { return false }
+        // The badge follows the direction of travel the step set (Home and End head the way they go on, not the way
+        // they move); everything else is the line's.
+        let badge = autoAdvanceBadge(direction: pipeline.navigation.direction)
+        func before(_ info: PreparedInfo?) -> HUDContent? {
+            guard let info, info.pixels == pixels else { return nil }
+            var content = info.content
+            content.badge = badge
+            return content
+        }
+        if state != neighbourInfoState {
+            guard neighbourInfoState.leaves, state == neighbourInfoState.afterLeaving else {
+                for meanwhile in [before(prepared), before(previousNeighbourInfo[file.url])] {
+                    if let meanwhile, hud.showMeanwhile(meanwhile) { break }
+                }
+                return false
+            }
+            // Drawn for the set without the photo just left: the lines drawn ahead are this state's.
+            neighbourInfoState = state
+        }
+        hudUpdates &+= 1
+        hudTitle = (prepared.name, prepared.position)
+        if Trace.enabled { lastHUDSplit.content = 0; lastHUDSplit.info = 0 }
+        var content = prepared.content
+        content.badge = badge
+        let interim = previousNeighbourInfo.isEmpty ? nil : before(previousNeighbourInfo[file.url])
+        hud.setContent(content, frameFollows: true, interim: interim)
+        return true
+    }
+
+    /// A step to every neighbour would swap its line in (tests): each has its sharp tier and its tags read, its line is
+    /// drawn ahead for them in the state of now, and the HUD draws nothing more.
+    var neighbourLinesDrawnForTests: Bool {
+        guard !hud.isDrawing else { return false }
+        guard hud.drawsInfo else { return true }
+        let files = pipeline.files
+        let state = hudState
+        return neighbourOffsets().allSatisfy { offset in
+            let j = pipeline.index + offset
+            guard files.indices.contains(j) else { return true }
+            let url = files[j].url
+            guard let best = pipeline.best(for: files[j]), best.tier != .preview, tagReadSerials[url] == nil else { return false }
+            return state == neighbourInfoState && neighbourInfo[url]?.pixels == ObjectIdentifier(best.pixels)
+        }
+    }
+
+    /// The HUD `updateInfo` would build for the photo on screen now (tests: a line swapped in must be it).
+    var builtHUDContentForTests: HUDContent? {
+        guard let file = pipeline.currentFile else { return nil }
+        return hudContent(for: file, at: pipeline.index, onScreen: isShowing(file) ? renderer.image : nil, tier: shownTier,
+                          zoom: renderer.effectiveScale, direction: pipeline.navigation.direction).content
+    }
+
+    /// Where marking goes on to while auto-advance is on (#101, #102); nil while it is off.
+    private func autoAdvanceBadge(direction: Int) -> String? {
+        guard autoAdvance else { return nil }
+        return direction < 0 ? "Auto-advance ←" : "Auto-advance →"
+    }
+
+    // MARK: Title
+
+    /// How long browsing must pause before the window's title follows the photo on screen (internal for tests).
+    var titleQuietTime: TimeInterval = 1.5
+    /// A pause is awaited to title the window with the photo on screen (`titleCheck`).
+    private var titleCheckScheduled = false
+
+    /// The window's title names the photo on screen for the Window menu, Mission Control and VoiceOver, which read it
+    /// rarely, while setting it costs the main thread 2–4 ms in one turn (the setter and the commit it causes: 1.9 ms
+    /// 0.1 s after a step, 3.7–3.9 ms after a pause, on an efficiency core slowed down meanwhile; #147): it follows the
+    /// photo once browsing pauses for `titleQuietTime`, and at once when the Window menu is about to show
+    /// (`updateTitleNow`), never at every step. A step costs this one branch while a pause is awaited.
+    private func titleMayHaveChanged() {
+        guard !titleCheckScheduled else { return }
+        titleCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + titleQuietTime) { [weak self] in self?.titleCheck() }
+    }
+
+    /// The pause, unless the user navigated within `titleQuietTime`: then a little later (as `pauseCheck`).
+    private func titleCheck() {
+        let quietMs = titleQuietTime * 1000
+        let since = pipeline.navigation.msSinceNav(now: Trace.now())
+        if since < quietMs {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (quietMs - since) / 1000 + 0.005) { [weak self] in
+                self?.titleCheck()
+            }
             return
         }
-        let schedule = pendingTitle == nil
-        pendingTitle = title
-        guard schedule else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, let title = self.pendingTitle else { return }
-            self.pendingTitle = nil
-            self.lastTitle = title
-            self.window?.title = title
-        }
+        titleCheckScheduled = false
+        updateTitleNow()
     }
 
-    private func detailRows(_ file: ImageFile, _ info: ImageInfo?, _ image: DecodedImage?) -> [HUDContent.Row] {
+    /// Title the window with the photo on screen now: at a pause, and when the Window menu is about to show.
+    func updateTitleNow() {
+        let title = hudTitle.map { "\($0.name) — \($0.position)" } ?? "Peekaboo"
+        guard let window, window.title != title else { return }
+        window.title = title
+    }
+
+    /// Full mode's rows of `file`, with `image` of tier `tier` shown (the photo on screen, or a neighbour once shown), and
+    /// of an animation on screen frame `frame` (nil: the player's).
+    private func detailRows(_ file: ImageFile, _ info: ImageInfo?, _ image: DecodedImage?, tier: Tier?,
+                            frame: Int? = nil) -> [HUDContent.Row] {
         var rows: [HUDContent.Row] = []
         let exif = info?.exif ?? [:]
         func add(_ label: String, _ value: String?) {
@@ -1461,7 +1804,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let info, info.frameCount > 1 { format = (format ?? "") + " · \(info.frameCount) frames" }
         add("Format", format)
         if let player, player.url == file.url {
-            add("Frame", "\(player.index + 1)/\(player.frameCount)"
+            add("Frame", "\((frame ?? player.index) + 1)/\(player.frameCount)"
                 + (player.isPlaying ? "" : player.isFinished ? " · ended" : " · paused"))
         }
         if let info {
@@ -1469,7 +1812,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             add("Pixels", "\(info.orientedWidth)×\(info.orientedHeight) (\(String(format: "%.1f", mp)) MP)")
         }
         if file.byteSize > 0 { add("Size", ByteCountFormatter.string(fromByteCount: file.byteSize, countStyle: .file)) }
-        if let image, let tier = shownTier {
+        if let image, let tier {
             add("Shown", "\(tier) \(image.pixels.width)×\(image.pixels.height)\(image.isHDR ? " HDR" : "")"
                 + (image.isApproximate ? " (first scans)" : ""))
         }
@@ -1491,7 +1834,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         tagReadSerial &+= 1
         let serial = tagReadSerial
         tagReadSerials[url] = serial
-        let star = config.starCharacter.first ?? "★"
+        // A folder-wide read that begins meanwhile (a copy's, say) is newer, and what lands during it keeps its state.
+        let picksGeneration = picksReadGeneration
+        let star = configStore.config.starCharacter.first ?? "★"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // The tag attribute itself, as the folder-wide read does: the tags' colours too, which the filter reads. Its
             // label number from a fresh URL: NSURL caches resource values, which would hide a tag just written.
@@ -1501,16 +1846,47 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             DispatchQueue.main.async {
                 guard let self, self.tagReadSerials[url] == serial else { return }
                 self.tagReadSerials[url] = nil
-                if self.tags.count > 4096 { self.tags.removeAll(); self.tagSummaries.removeAll() }
+                // Read before it, this read must not undo what the folder's read finds: the file is read again (a tag
+                // read ahead for a neighbour can still be in flight when a copy reads the folder's tags).
+                guard picksGeneration == self.picksReadGeneration else { return self.loadTags(for: file, force: true) }
+                if self.tags.count > self.tagCacheLimit { self.trimTagCache() }
                 let changed = self.tags[url] != result
+                let summary = result.summary
+                let summaryChanged = (self.tagSummaries[url] ?? "") != summary
                 self.tags[url] = result
-                self.tagSummaries[url] = result.summary
+                self.tagSummaries[url] = summary
                 // The read also says whether the file is a pick or a reject and how it is rated (e.g. one an undo
                 // brought back).
-                let marksChanged = self.config.ratingStorage == .finderTags && self.setMarks(file, marks)
-                if changed || marksChanged, self.pipeline.currentFile?.url == url { self.updateHUD() }
+                let marksChanged = self.configStore.config.ratingStorage == .finderTags && self.setMarks(file, marks)
+                if changed || marksChanged, self.pipeline.currentFile?.url == url {
+                    // Its line drawn ahead when it was a neighbour (a label or the stars changed on screen, which no
+                    // count every line shows may follow) is not the one a step back to it must show.
+                    if summaryChanged { self.neighbourInfo[url] = nil }
+                    self.updateHUD()
+                }
+                // A neighbour's tags, read ahead: its line drawn without them is drawn again with them.
+                else if summaryChanged { self.neighbourInfoChanged(file) }
             }
         }
+    }
+
+    /// How many files' tags are kept (internal for tests): past it, `trimTagCache`.
+    var tagCacheLimit = 4096
+
+    /// Forget the tags read, but the photo on screen's and its neighbours' (±2): their lines show them, and a neighbour's
+    /// read ahead, now the most frequent, would otherwise drop the stars of the photo on screen until it is read again at
+    /// the next visit. The tables let go are freed off the main thread.
+    private func trimTagCache() {
+        let files = pipeline.files
+        var kept: [URL: FileTags] = [:], keptSummaries: [URL: String] = [:]
+        for j in max(pipeline.index - 2, 0)..<min(pipeline.index + 3, files.count) {
+            let url = files[j].url
+            if let t = tags[url] { kept[url] = t }
+            if let s = tagSummaries[url] { keptSummaries[url] = s }
+        }
+        Retired.release(tags, tagSummaries)
+        tags = kept
+        tagSummaries = keptSummaries
     }
 
     // MARK: Picks and the filter
@@ -1843,9 +2219,79 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
+    /// Frames rendered: a frame drawn after an overlay change showed it.
+    private var framesRendered = 0
+    /// The latest overlay change not drawn by its own frame: when a frame for it is due, and the frames rendered then.
+    private var overlayChange: (due: UInt64, rendered: Int)?
+    /// When the pending check for it runs (nil: none).
+    private var overlayCheckDue: UInt64?
+
+    /// The HUD's overlay changed outside a frame (a line drawn off the main thread landed, a mark, `hud_hide`): a frame
+    /// must show it, the next one whatever draws it. The latest change counts: once its wait is over, a frame is drawn
+    /// unless one came since it, so a change is never lost behind an earlier one, nor drawn twice. One check is pending
+    /// at a time.
+    private func overlayChanged() {
+        let due = Trace.now() &+ UInt64(overlayFrameDelay * 1e9)
+        overlayChange = (due, framesRendered)
+        scheduleOverlayCheck(at: due)
+    }
+
+    private func scheduleOverlayCheck(at due: UInt64) {
+        if let pending = overlayCheckDue, pending <= due { return }   // it comes first, and looks at the latest change
+        overlayCheckDue = due
+        let check: () -> Void = { [weak self] in self?.overlayCheck(due) }
+        let now = Trace.now()
+        if due <= now {
+            DispatchQueue.main.async(execute: check)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(due - now) / 1e9, execute: check)
+        }
+    }
+
+    private func overlayCheck(_ scheduled: UInt64) {
+        guard overlayCheckDue == scheduled else { return }   // an earlier check took over
+        overlayCheckDue = nil
+        guard let change = overlayChange, change.rendered == framesRendered else {
+            overlayChange = nil   // a frame came since the latest change: it showed it
+            return
+        }
+        guard change.due <= Trace.now() else { return scheduleOverlayCheck(at: change.due) }   // it waits longer
+        overlayChange = nil
+        renderFrame()
+    }
+
+    /// How long a frame for the overlay alone waits for another frame to show it instead (seconds):
+    /// - a gesture that draws a frame at every event (a pinch, a drag, momentum, held pan keys): its next event's frame
+    ///   or the one its end draws, unless the gesture holds still (the button held, the fingers resting) for three
+    ///   refreshes; a pinch's zoom % lands at every event, and one check is pending at a time, so this wakes the main
+    ///   thread at most once per wait, not once per event;
+    /// - a playing animation whose next frame is due within two refreshes: that frame's, if it comes;
+    /// - an image frame on its way (the pixels of an open or of a navigation to a photo still decoding, the pyramid level
+    ///   the frame on screen waits for) or a mouse-wheel zoom's next notch: about a display refresh;
+    /// - nothing else coming (a mark, a tag read or a key zoom on a sharp still): none, the frame is drawn in this turn.
+    private var overlayFrameDelay: TimeInterval {
+        if magnifying || dragging || motion.isActive { return 0.025 }
+        if renderer.isAnimating, let player, let deadline = player.deadline {
+            let lead = deadline - CACurrentMediaTime()
+            if lead < 0.02 { return max(lead, 0) + 0.008 }
+            return 0
+        }
+        return renderer.isInteracting || imageFrameExpected ? 0.008 : 0
+    }
+
+    /// A frame of the image on screen is on its way: its pixels (an open, a navigation to a photo still decoding, the
+    /// exact or sharp tier after an early rendition or a preview), or the pyramid level its last frame waits for.
+    private var imageFrameExpected: Bool {
+        guard let file = pipeline.currentFile else { return false }
+        guard isShowing(file) else { return true }
+        guard let tier = shownTier else { return false }   // its error is shown
+        return tier == .preview || shownApproximate || renderer.isWaitingForLevel
+    }
+
     /// Encode and present one frame now (every frame of the window goes through here).
     private func renderFrame() {
         renderScheduled = false
+        framesRendered &+= 1
         guard tracksFrames else {
             renderer.render()
             return
@@ -2031,6 +2477,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .zoomKeep:
             renderer.keepZoom.toggle()
             hud.showToast(renderer.keepZoom ? "Keep zoom: on" : "Keep zoom: off")
+            redrawNeighbourInfoIfStale()   // the neighbours open at the zoom kept, or at their fit
         case .pan(let direction): motion.tap(direction)
         case .panEdge(let edge): panToEdge(edge)
         case .panCenter: centerImage()
@@ -2062,7 +2509,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let all = AppConfig.HUDMode.allCases
             hud.mode = all[((all.firstIndex(of: hud.mode) ?? 0) + 1) % all.count]
             updateHUD()
-        case .hudHide: hud.hidesAll.toggle()
+        case .hudHide:
+            if hud.hidesAll, hud.mode != .off {
+                // To show again: nothing was built while it was hidden (a playing animation's details stopped at the frame
+                // it was hidden on, `showFrame`). The photo's line is built for what is on screen first, so that only it
+                // shows once its box lands, never an older one meanwhile.
+                updateInfo()
+                frameHUDRefreshed = Trace.now()
+            }
+            hud.hidesAll.toggle()
+            // Shown again: the steps made while it was hidden drew no neighbour's line ahead, nor a playing animation the
+            // details of its next refresh.
+            if hud.drawsInfo {
+                prepareNeighbourInfo()
+                if hud.mode == .full { frameHUDRefresh = prepareFrameHUD() }
+            }
         case .help: toggleHelp()
         case .fullscreen:
             if config.fullscreen == .native { toggleNativeFullscreen() } else { toggleInstantFullscreen() }
@@ -2318,6 +2779,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard let self, let player, player === self.player else { return }
             if player.isPlaying {
                 self.animationClock.schedule(player.deadline)   // the first frame also brings the timing
+                // With the timing known, full mode's details of the frame it shows next are drawn ahead.
+                if self.frameHUDRefresh == nil, self.hud.mode == .full { self.frameHUDRefresh = self.prepareFrameHUD() }
             } else if i == player.index, self.shownFrame != i, let frame = player.frame(i) {
                 self.showFrame(frame, index: i, playing: false)   // the frame a step asked for
             }
@@ -2328,6 +2791,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         self.player = player
         shownFrame = nil
+        frameShownAt = Trace.now()   // its first frame, the still, is on screen
         player.start(at: CACurrentMediaTime())
         animationStateChanged()
         Trace.log("animation \(file.name): \(info.frameCount) frames, \(player.keepsAllFrames ? "every frame kept" : "a window kept")")
@@ -2345,6 +2809,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             shownApproximate = false
         }
         shownFrame = nil
+        frameHUDRefresh = nil
         pausedWhileHidden = false
         animationClock.schedule(nil)
         renderer.isAnimating = false
@@ -2361,6 +2826,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             setNeedsRender()
         }
         updateHUD()
+        // Playing on: full mode's details of the frame it refreshes next are drawn ahead (nil: the next frame refreshes).
+        frameHUDRefresh = hud.mode == .full ? prepareFrameHUD() : nil
     }
 
     private func animationTick(target: CFTimeInterval, period: CFTimeInterval) {
@@ -2381,10 +2848,46 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         shownTier = .full
         shownApproximate = false
         shownFrame = index
+        let now = Trace.now()
+        framePace = now &- frameShownAt
+        frameShownAt = now
+        // Full mode shows the frame's number in the frame: while playing, at frames about 100 ms apart, whose details are
+        // drawn ahead (a box drawn after its frame would show with the next one). A frame shown 100 ms or more after the
+        // last refresh refreshes too: frames that come late (a slow decode, a stalled display) are each that far apart.
+        // Nothing while the info is hidden (`hud_hide`): the first frame after it shows again refreshes.
+        let refreshesHUD = hud.mode == .full && hud.drawsInfo
+            && (!playing || frameHUDRefresh.map { $0 == index } ?? true || now &- frameHUDRefreshed >= 100_000_000)
+        if refreshesHUD {
+            updateInfo()
+            frameHUDRefreshed = now
+        }
         renderFrame()
-        guard hud.mode == .full, !playing || Trace.ms(since: frameHUDUpdated) >= 100 else { return }
-        frameHUDUpdated = Trace.now()
-        updateHUD()
+        guard refreshesHUD else { return }
+        afterHUD()
+        frameHUDRefresh = playing ? prepareFrameHUD() : nil
+    }
+
+    /// Draw ahead the details of the frame of the playing animation that full mode shows next: the first one due 100 ms
+    /// or more from now, or the next one while frames come 100 ms or more apart (late ones: the player's timeline
+    /// re-anchors at each, so its deadlines say nothing about when the next one shows). Returns its index (nil: its
+    /// timing is not known yet).
+    private func prepareFrameHUD() -> Int? {
+        guard let player, player.isPlaying, let timing = player.timing, var due = player.deadline,
+              timing.delays.count == player.frameCount, player.frameCount > 1, hud.drawsInfo,
+              let file = pipeline.currentFile, player.url == file.url else { return nil }
+        let now = CACurrentMediaTime()
+        var k = (player.index + 1) % player.frameCount, passed = 0
+        while due - now < 0.1, passed < 64, framePace < 100_000_000 {
+            due += timing.delays[k]
+            k = (k + 1) % player.frameCount
+            passed += 1
+        }
+        // As that frame will show: one of the player's frames (exact, the full tier), not the pipeline's still of frame 0.
+        guard let shows = player.frame(k) ?? (shownFrame != nil ? renderer.image : nil) else { return nil }
+        let built = hudContent(for: file, at: pipeline.index, onScreen: shows, tier: .full, zoom: renderer.effectiveScale,
+                               direction: pipeline.navigation.direction, frame: k)
+        hud.prepare([built.content], pin: false)
+        return k
     }
 
     /// The player of the image on screen, started now if it is an animation that has not started yet.
@@ -2471,11 +2974,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         afterGeometryChange()
     }
 
-    /// Present the new geometry, ask for full resolution when the view needs it, refresh the zoom %.
+    /// Present the new geometry (with the zoom % of the info line, once drawn), ask for full resolution when the view
+    /// needs it. With keep zoom on, the neighbours open at this zoom: their lines are drawn again (a zoom key, a
+    /// gesture's end; one branch otherwise).
     private func afterGeometryChange() {
+        updateInfo()
         renderFrame()
         requestFullResolutionIfNeeded()
-        updateHUD()
+        afterHUD()
+        if renderer.keepZoom { redrawNeighbourInfoIfStale() }
     }
 
     /// Ask for `.full` only when the view shows more detail than the tier on screen holds — never when that tier
@@ -2824,9 +3331,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         isClosed = true
         // Nothing is made for the image list while the window is closed (`syncImageList` resumes it).
         imageList?.thumbnails.isPaused = true
+        // The renderer's too: the prepared neighbours with their pyramids and fit canvases (each canvas the drawable's
+        // size: 155 MB at 6016×3384), the scratch textures. It frees them 20 ms from now, off the main thread, and some
+        // hold their pixels last: the pool is drained after that.
+        renderer.trim(critical: false)
         let trimmed = DeferredRelease(cachedImages())
         applyPipelineConfig(config)
-        trimmed.release(drainingPool: pipeline.pool)
+        trimmed.release(after: 0.05, drainingPool: pipeline.pool)
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -3739,8 +4250,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let scale = window?.backingScaleFactor ?? 2
         renderer.setViewSize(view.bounds.size, backingScale: scale)
         hud.layout(size: view.bounds.size, topInset: instantFullscreen == nil ? 28 : 0, scale: scale)
+        updateInfo()
         renderFrame()
-        updateHUD()
+        afterHUD()
     }
 
     func viewer(_: ViewerView, magnifyBy factor: Double, at point: CGPoint, phase: NSEvent.Phase) {
@@ -3749,8 +4261,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             motion.stopMomentum()
         }
         renderer.zoom(by: factor, anchor: point)
+        updateInfo()
         renderFrame()
-        updateHUD()
+        afterHUD()
         if phase.contains(.ended) || phase.contains(.cancelled) {
             magnifying = false
             gate.release()
@@ -3763,8 +4276,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if modifiers.contains(.command) || !precise {
             // Mouse wheel or ⌘-scroll: zoom around the pointer.
             renderer.zoom(by: pow(1.0025, Double(delta.dy) * (precise ? 1 : 20)), anchor: point)
+            updateInfo()
             renderFrame()
-            updateHUD()
+            afterHUD()
         } else {
             if phase.contains(.began) { motion.stopMomentum() }
             renderer.pan(by: delta)
