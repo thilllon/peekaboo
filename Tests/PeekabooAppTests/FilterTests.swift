@@ -677,7 +677,10 @@ final class FilterTests: ViewerTestCase {
     /// alike (#160): the best of interleaved rounds, each action from the same settled state, in CPU time and in the
     /// time blocked (`measureNavigation`). And counted in every action's turn: the browsing set stays as it is (every
     /// photo of the filtered set matches, so none leaves it), and the filter builds no more info lines than the folder
-    /// (a step swaps in its line, drawn ahead, and builds the new neighbours').
+    /// (a step swaps in its line, drawn ahead, and builds the new neighbours'). The CPU time may be twice the folder's
+    /// or 1 ms more, and the time blocked 1 ms longer (`assertBounds`): where a navigation costs the folder 0.3–0.6 ms
+    /// (an M4 Pro), only 1 ms or more of extra work or waiting with a filter on fails the test; the counts catch extra
+    /// lines and a changed set however cheap.
     func testNavigationCostsTheSameWithAFilterOn() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)

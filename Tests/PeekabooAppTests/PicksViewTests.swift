@@ -483,7 +483,9 @@ final class PicksViewTests: ViewerTestCase {
     /// rounds, each action from the same settled state, in CPU time and in the time blocked (`measureNavigation`). And
     /// counted in every action's turn: the browsing set stays as it is (the view holds picks only, so no photo leaves
     /// it), and the view builds no more info lines than the folder (a step swaps in its line, drawn ahead, and builds
-    /// the new neighbours').
+    /// the new neighbours'). The CPU time may be twice the folder's or 1 ms more, and the time blocked 1 ms longer
+    /// (`assertBounds`): where a navigation costs the folder 0.3–0.6 ms (an M4 Pro), only 1 ms or more of extra work or
+    /// waiting in the view fails the test; the counts catch extra lines and a changed set however cheap.
     func testNavigationCostsTheSameInThePicksOnlyView() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)

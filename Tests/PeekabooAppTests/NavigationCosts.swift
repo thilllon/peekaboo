@@ -198,16 +198,20 @@ extension ViewerTestCase {
     /// Until the image on screen is sharp, the pipeline has nothing more to decode (its neighbours are cached), and the
     /// main-queue turns queued meanwhile (the image list's scroll or reload, its thumbnails) have run; then a few
     /// frames' time, for the drawables of the frames before to come back, as after a pause between two key presses.
-    /// With `step`, at a user's pace: first until the skim interval (120 ms) has passed since the last navigation, so
-    /// that the pipeline takes the next one for a step whatever the rhythm before (a step prepares the neighbours and
-    /// draws their info lines ahead, a skim does neither), and the HUD has drawn the boxes of those lines too. False,
-    /// with the failure recorded, when that never came about (at `point`): a test stops there, as every wait after it
-    /// would last its whole deadline (hours, over the hundreds of settles of its rounds).
+    /// With `step`, at a user's pace: first until the skim interval (120 ms) has passed since the last navigation, and
+    /// twice that less the average interval (`emaIntervalMs`: a step averages it with its own interval, so steps back
+    /// to back halve it). A step then leaves the average at the skim interval or above, and the pipeline takes it for a
+    /// step whatever the rhythm before: in its turn a step prepares its three neighbours and draws their info lines
+    /// ahead, a skim only the next one's line (the rest once it ends). Then until the HUD has drawn the boxes of those
+    /// lines too. False, with the failure recorded, when that never came about (at `point`): a test stops there, as
+    /// every wait after it would last its whole deadline (hours, over the hundreds of settles of its rounds).
     func settleNavigation(_ viewer: ViewerWindowController, step: Bool = false,
                           _ point: @autoclosure () -> String) -> Bool {
         let pipeline = viewer.pipeline
+        let skim = pipeline.config.tuning.skimIntervalMs
         guard !step || spin(10, until: {
-            pipeline.navigation.msSinceNav(now: Trace.now()) >= pipeline.config.tuning.skimIntervalMs
+            let navigation = pipeline.navigation
+            return navigation.msSinceNav(now: Trace.now()) >= max(skim, 2 * skim - navigation.emaIntervalMs)
         }) else {
             XCTFail("no pause for a step, \(point())")
             return false
@@ -240,10 +244,11 @@ extension ViewerTestCase {
     /// action from the same settled state (`settleNavigation`). A first round is not measured: the images the moves go
     /// to are decoded then, so that the first measured round starts as every round after it does (a jump to an image
     /// not decoded yet presents nothing, and costs less). `arrive` runs once a move is on its start photo, before it
-    /// settles: what puts the viewer in the same state there on both sides. With `steps`, every action is a step,
-    /// never a skim (`settleNavigation`). Each action is measured with the window's layout and display pass and the
-    /// Core Animation commit; `counters` are read before and after it, outside the measurement. Nil, with the failure
-    /// recorded, when an action did not settle.
+    /// settles: what puts the viewer in the same state there on both sides. With `steps`, every action comes at a
+    /// user's pace (`settleNavigation`), so that the pipeline takes a navigation for a step, never a skim, whatever
+    /// `arrive` did: an action after which it skims all the same fails the test. Each action is measured with the
+    /// window's layout and display pass and the Core Animation commit; `counters` are read before and after it, outside
+    /// the measurement. Nil, with the failure recorded, when an action did not settle or, with `steps`, was a skim.
     func measureNavigation(_ viewer: ViewerWindowController, _ moves: [NavigationMove], sides: (String, String),
                            steps: Bool = false, side: (Int) -> Void, arrive: () -> Void = {},
                            counters: () -> [Int] = { [] }) -> NavigationCosts? {
@@ -283,6 +288,11 @@ extension ViewerTestCase {
                             CATransaction.flush()
                             cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startedCPU) / 1e6
                             wallMs = Trace.ms(since: started)
+                        }
+                        guard !steps || !viewer.pipeline.isSkimming else {
+                            let average = Int(viewer.pipeline.navigation.emaIntervalMs.rounded())
+                            XCTFail("action \(k) of \(place) was a skim (average interval \(average) ms)")
+                            return nil
                         }
                         if round >= 0 {
                             let parts = [cpuMs, wallMs, blockedMs.reduce(0, +)] + blockedMs
