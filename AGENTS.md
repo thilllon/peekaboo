@@ -120,8 +120,8 @@ One-time setup on the maintainer's Mac (never commit any of it):
 GitHub holds nothing of the signing identity but the certificate's expiry: the secret `DEVELOPER_ID_CERT_NOT_AFTER`
 (`YYYY-MM-DDTHH:MM:SSZ`, UTC), which `.github/workflows/cert-expiry.yml` reads monthly or by hand
 (`gh workflow run cert-expiry.yml -f threshold_days=<n>`, #55): from 60 days before, it opens one `cert-renewal` issue
-with the renewal runbook, or comments on the open one. GitHub turns the schedule off after 60 days without repository
-activity, so keep a calendar reminder too.
+with the renewal runbook, assigned to the repository owner, or comments on the open one. GitHub turns the schedule off
+after 60 days without repository activity, so keep a calendar reminder too.
 
 `mise run release`, from a clean `main` in sync with `origin/main`:
 

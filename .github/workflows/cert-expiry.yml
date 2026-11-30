@@ -19,7 +19,8 @@ permissions:
   contents: read
   issues: write
 
-# One run at a time, so that two runs never both find no issue and open one each.
+# One run at a time, so that two runs never both find no issue and open one each. At most one more run waits: a newer
+# run cancels the waiting one and checks again.
 concurrency:
   group: cert-expiry
   cancel-in-progress: false
@@ -123,6 +124,8 @@ jobs:
           While this issue is open, the check (`.github/workflows/cert-expiry.yml`) comments here instead of opening another one: close it once the secret holds the new date.
           EOF
             printf '\nOpened by %s.\n' "$run_url" >>"$body"
-            url="$(gh issue create --title "$title" --label "$label" --body-file "$body")"
+            # Assigned to the owner: GitHub notifies an assignee whatever they watch, and of every later comment.
+            url="$(gh issue create --title "$title" --label "$label" --body-file "$body" \
+              --assignee "$GITHUB_REPOSITORY_OWNER")"
             echo "Opened $url." >>"$GITHUB_STEP_SUMMARY"
           fi
