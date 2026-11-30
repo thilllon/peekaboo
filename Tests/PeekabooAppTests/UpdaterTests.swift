@@ -174,25 +174,47 @@ final class UpdaterTests: XCTestCase {
         XCTAssertNil(UpdateInstaller.Failure.read(in: cache))
     }
 
-    /// The helper found the app in use behind the last quit (another account's Peekaboo ran it, #135) and tried
-    /// nothing: the next run says so once, but fetches that version again, as it may install at the next quit.
+    /// The helper found the app in use behind the last quit (another account's Peekaboo ran it, #135) and swapped
+    /// nothing: the next run says so once, but fetches that version again, as it may install at the next quit. The
+    /// record stays, told, so that a quit that finds the app in use again is not told at the launch after it; a manual
+    /// check forgets it.
     func testAnInstallThatFoundTheAppInUseIsToldOnceButNotHeldBack() throws {
         let missing = root.appendingPathComponent("missing.zip").absoluteString
         try publishManifest(in: root, version: releaseVersion(26), zip: missing)
         let app = try fakeApp(releaseVersion(25))
         let reason = "Peekaboo.app in Applications is open in another account"
-        UpdateInstaller.Failure(version: releaseVersion(26), target: app.bundleURL, reason: reason, inUse: true)
-            .write(in: cache)
+        let failure = UpdateInstaller.Failure(version: releaseVersion(26), target: app.bundleURL, reason: reason, inUse: true)
+        failure.write(in: cache)
+        var told = failure
+        told.reported = true
         var policy = UpdatePolicy()
         policy.firstCheckDelay = 0
-        let updater = try XCTUnwrap(Updater(settings: AppConfig.Updates(), bundle: app, cache: cache, policy: policy))
-        let seen = phases(of: updater, until: { if case .downloading = $0 { return true } else { return false } }) {
-            updater.start()
+        func available(_ phase: Updater.Phase) -> Bool { if case .available = phase { return true } else { return false } }
+        func downloading(_ phase: Updater.Phase) -> Bool { if case .downloading = phase { return true } else { return false } }
+        /// The download failed (the zip does not exist): the check is over.
+        func over(_ phase: Updater.Phase) -> Bool {
+            if case .failed(let message) = phase { return message.hasPrefix("Update failed: ") } else { return false }
         }
+
+        let updater = try XCTUnwrap(Updater(settings: AppConfig.Updates(), bundle: app, cache: cache, policy: policy))
+        let seen = phases(of: updater, until: over) { updater.start() }
         XCTAssertEqual(seen.filter(\.shown).map(\.phase),
                        [.failed("Peekaboo 20261126-000026 could not be installed: \(reason)")])
-        XCTAssertFalse(seen.contains { if case .available = $0.phase { return true } else { return false } }, "\(seen)")
-        XCTAssertNil(UpdateInstaller.Failure.read(in: cache), "forgotten")
+        XCTAssertTrue(seen.contains { downloading($0.phase) }, "\(seen)")
+        XCTAssertFalse(seen.contains { available($0.phase) }, "\(seen)")
+        XCTAssertEqual(UpdateInstaller.Failure.read(in: cache), told, "kept, told")
+
+        // A later run: fetched again, not told again.
+        let later = try XCTUnwrap(Updater(settings: AppConfig.Updates(), bundle: app, cache: cache, policy: policy))
+        let again = phases(of: later, until: over) { later.start() }
+        XCTAssertTrue(again.contains { downloading($0.phase) }, "\(again)")
+        XCTAssertFalse(again.contains { $0.shown || available($0.phase) }, "\(again)")
+        XCTAssertEqual(UpdateInstaller.Failure.read(in: cache), told)
+
+        // A manual check forgets it.
+        let retry = phases(of: later, until: over) { later.checkNow(show: false) }
+        XCTAssertTrue(retry.contains { downloading($0.phase) }, "\(retry)")
+        XCTAssertNil(UpdateInstaller.Failure.read(in: cache))
     }
 }
 

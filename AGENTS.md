@@ -180,7 +180,8 @@ launch it watches the mounts (observers registered on a utility queue), and the 
 at the top of a disk image under `/Volumes` (DiskArbitration's device model: no other volume is read, so no privacy
 prompt) is staged like a download (`AppInstall.stage`: the updater's staging folder, verified against the running
 app's Developer ID requirement and the macOS it needs, then cleared of its quarantine flag; a Peekaboo.app that is a
-symbolic link, an ad-hoc signed app and a version whose install failed here before are left). The next activation,
+symbolic link, an ad-hoc signed app and a version whose install failed here before are left, unless that install found
+the app in use, #135). The next activation,
 which is what that double-click causes (one while the mount is still being looked at waits for it; a plain click back
 into the window too), asks first: "Peekaboo <new> is on the disk image. Replace <old> with it now?" (Replace and
 Restart / Later; no default button, so a Return typed for the viewer answers nothing, and Escape is Later). Replace and

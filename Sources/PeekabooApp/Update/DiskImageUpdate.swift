@@ -317,7 +317,7 @@ final class DiskImageUpdate {
 
     /// The install the update installer could not finish here (`UpdateInstaller.Failure`): never tried again from a disk
     /// image, so that a failing install cannot relaunch the app over and over. Not one that found the app in use: it
-    /// tried nothing, and what ran the app (another account's Peekaboo) may have quit since.
+    /// swapped nothing, and what ran the app (another account's Peekaboo) may have quit since.
     private func failedInstall() -> UpdateInstaller.Failure? {
         guard let cache, let failure = UpdateInstaller.Failure.read(in: cache), failure.inUse != true,
               URL(fileURLWithPath: failure.target).resolvingSymlinksInPath().path == app.resolvingSymlinksInPath().path

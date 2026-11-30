@@ -358,8 +358,8 @@ public enum AppInstall {
 
     /// The processes other than this one whose executable lies in the bundle at `app`: copies of the app (other users'
     /// too: with two accounts logged in, `proc_pidpath` named 240 of the other's 252 processes), and the update
-    /// installer a quitting copy starts (`--install-update`), which no list of apps shows. 1–2 ms. `running` lists the
-    /// processes (`runningExecutables`); it is asked only when `app` exists.
+    /// installer a quitting copy starts (`--install-update`), which no list of apps shows. 1.8–2.7 ms. `running` lists
+    /// the processes (`runningExecutables`); it is asked only when `app` exists.
     public static func processes(runningFrom app: URL,
                                  among running: () -> [(pid: pid_t, executable: String)] = runningExecutables) -> [pid_t] {
         // The path as the kernel names an executable (`/private/var/…`, where `resolvingSymlinksInPath` drops `/private`).
@@ -386,7 +386,7 @@ public enum AppInstall {
     }
 
     /// The user process `pid` runs as: its short BSD info, which the system gives for every account's process, as it
-    /// gives their executables' paths (0.2–0.5 µs a call); nil once it has exited.
+    /// gives their executables' paths (0.2–0.3 µs a call); nil once it has exited.
     public static func owner(of pid: pid_t) -> uid_t? {
         var info = proc_bsdshortinfo()
         let size = Int32(MemoryLayout<proc_bsdshortinfo>.size)

@@ -359,6 +359,7 @@ final class UpdateTests: XCTestCase {
     /// Another process runs the target, another account's Peekaboo say (#135): the bundle it started from would be
     /// gone, and every read by path in it would get the other build's files. The helper installs nothing, says why
     /// without holding that version back, keeps the staged copy for the next attempt and relaunches the build that ran.
+    /// It looks before the signature check and once more right before the swap, for a copy started during the check.
     func testHelperInstallsNothingUnderACopyAnotherProcessRuns() throws {
         let target = try makeApp(directory.appendingPathComponent("Applications/Peekaboo.app"), version: releaseVersion(25))
         let staged = try makeApp(directory.appendingPathComponent("Updates/\(releaseVersion(26).token)/Peekaboo.app"),
@@ -367,33 +368,99 @@ final class UpdateTests: XCTestCase {
         try Data("jpeg".utf8).write(to: photo)
         let cache = directory.appendingPathComponent("cache")
         let reason = "Peekaboo.app in Applications is open in another account"
-        var asked: [URL] = [], relaunches: [[String]] = []
-        func run(_ job: UpdateInstaller.Job, inUse: String?) -> Int32 {
-            UpdateInstaller.runHelper(job.arguments, requirement: adHoc, cache: cache, relaunch: {
+        // Each look's timeout, and the build at the target as it looks.
+        var timeouts: [TimeInterval] = [], builds: [Int?] = [], relaunches: [[String]] = []
+        /// Run `job` while `inUse[n]` is the answer to the n-th look (nil: nothing runs the target, as after the last).
+        func run(_ job: UpdateInstaller.Job, inUse answers: [String?]) -> Int32 {
+            (timeouts, builds, relaunches) = ([], [], [])
+            return UpdateInstaller.runHelper(job.arguments, requirement: adHoc, cache: cache, relaunch: {
                 relaunches.append($0)
                 return true
-            }, inUse: { target in
-                asked.append(target)
-                return inUse
+            }, inUse: { app, timeout in
+                XCTAssertEqual(app.path, target.path)
+                timeouts.append(timeout)
+                builds.append((try? version(of: app))?.map(\.build))
+                return timeouts.count <= answers.count ? answers[timeouts.count - 1] : nil
             })
+        }
+        func assertNothingInstalled(_ message: String, line: UInt = #line) {
+            XCTAssertEqual(try version(of: target), releaseVersion(25), "nothing is swapped under it: \(message)", line: line)
+            XCTAssertNoThrow(try UpdateInstaller.verify(staged, version: releaseVersion(26), requirement: adHoc),
+                             "the staged copy stays: \(message)", line: line)
+            XCTAssertEqual(UpdateInstaller.Failure.read(in: cache),
+                           UpdateInstaller.Failure(version: releaseVersion(26), target: target, reason: reason, inUse: true),
+                           message, line: line)
+            XCTAssertEqual(relaunches, [["-a", target.path, photo.path]], "the build that ran, which has nothing to eject",
+                           line: line)
         }
         let job = UpdateInstaller.Job(pid: try exitedProcess(), staged: staged, target: target, version: releaseVersion(26),
                                       relaunch: true, reopen: photo, ejectDiskImages: true)
-        XCTAssertEqual(run(job, inUse: reason), 1)
-        XCTAssertEqual(asked.map(\.path), [target.path])
-        XCTAssertEqual(try version(of: target), releaseVersion(25), "nothing is swapped under it")
-        XCTAssertNoThrow(try UpdateInstaller.verify(staged, version: releaseVersion(26), requirement: adHoc), "the staged copy stays")
-        XCTAssertEqual(UpdateInstaller.Failure.read(in: cache),
-                       UpdateInstaller.Failure(version: releaseVersion(26), target: target, reason: reason, inUse: true))
-        XCTAssertEqual(relaunches, [["-a", target.path, photo.path]], "the build that ran, which has nothing to eject")
+        XCTAssertEqual(run(job, inUse: [reason]), 1)
+        XCTAssertEqual(timeouts, [10], "this account's processes get 10 s to exit; nothing else is tried")
+        assertNothingInstalled("in use at the first look")
 
-        // Once nothing runs it, the same job installs.
-        asked = []
-        relaunches = []
-        XCTAssertEqual(run(job, inUse: nil), 0)
-        XCTAssertEqual(asked.map(\.path), [target.path])
+        // A copy started during the signature check (14–53 ms for a release) keeps its bundle too.
+        UpdateInstaller.Failure.remove(in: cache)
+        XCTAssertEqual(run(job, inUse: [nil, reason]), 1)
+        XCTAssertEqual(timeouts, [10, 0], "the second look waits for nothing")
+        assertNothingInstalled("in use at the second look")
+
+        // That look comes after the checks: a copy that fails them is not looked at again.
+        let tampered = try makeApp(directory.appendingPathComponent("Updates/\(releaseVersion(27).token)/Peekaboo.app"),
+                                   version: releaseVersion(27))
+        try Data("tampered".utf8).write(to: tampered.appendingPathComponent("Contents/Resources/data.txt"))
+        let failing = UpdateInstaller.Job(pid: try exitedProcess(), staged: tampered, target: target, version: releaseVersion(27))
+        XCTAssertEqual(run(failing, inUse: []), 1)
+        XCTAssertEqual(timeouts, [10])
+        XCTAssertEqual(UpdateInstaller.Failure.read(in: cache)?.inUse, nil, "a failed check, not the app in use")
+
+        // Once nothing runs it, the same job installs, right after the second look.
+        XCTAssertEqual(run(job, inUse: []), 0)
+        XCTAssertEqual(timeouts, [10, 0])
+        XCTAssertEqual(builds, [25, 25], "both looks come before the swap")
         XCTAssertEqual(try version(of: target), releaseVersion(26))
         XCTAssertEqual(relaunches, [["-a", target.path, photo.path, "--args", "--eject-disk-images=\(getpid())"]])
+    }
+
+    /// An install on quit that finds the target in use again, as while another account keeps its Peekaboo open for
+    /// days, is told once per version: the record the next run told about stays told. A restart the user asked for,
+    /// another reason or another version is told again.
+    func testAnInstallThatFindsTheAppInUseAgainIsToldOncePerVersion() throws {
+        let target = try makeApp(directory.appendingPathComponent("Applications/Peekaboo.app"), version: releaseVersion(25))
+        let staged = try makeApp(directory.appendingPathComponent("Updates/\(releaseVersion(26).token)/Peekaboo.app"),
+                                 version: releaseVersion(26))
+        let cache = directory.appendingPathComponent("cache")
+        let otherAccount = "Peekaboo.app in Applications is open in another account"
+        /// The record after a helper for `version` found the target in use for `reason`.
+        func run(_ version: AppVersion = releaseVersion(26), relaunch: Bool = false,
+                 reason: String = otherAccount) throws -> UpdateInstaller.Failure? {
+            let job = UpdateInstaller.Job(pid: try exitedProcess(), staged: staged, target: target, version: version,
+                                          relaunch: relaunch)
+            XCTAssertEqual(UpdateInstaller.runHelper(job.arguments, requirement: adHoc, cache: cache, relaunch: { _ in true },
+                                                     inUse: { _, _ in reason }), 1)
+            return UpdateInstaller.Failure.read(in: cache)
+        }
+        /// The next run tells the user (`Updater`), once.
+        func tell() throws {
+            var failure = try XCTUnwrap(UpdateInstaller.Failure.read(in: cache))
+            failure.reported = true
+            failure.write(in: cache)
+        }
+        XCTAssertEqual(try run()?.reported, false, "the first time")
+        try tell()
+        XCTAssertEqual(try run()?.reported, true, "the next quit: told already")
+        XCTAssertEqual(try run()?.reported, true)
+        XCTAssertEqual(try run(relaunch: true)?.reported, false, "Restart to Update says why every time")
+        try tell()
+        XCTAssertEqual(try run(reason: "Peekaboo.app in Applications is still running")?.reported, false, "another reason")
+        try tell()
+        XCTAssertEqual(try run(releaseVersion(27))?.reported, false, "another version")
+        // The record of a failure that found nothing in use is another one: told again.
+        UpdateInstaller.Failure(version: releaseVersion(26), target: target, reason: otherAccount).write(in: cache)
+        try tell()
+        XCTAssertEqual(try run()?.reported, false)
+        XCTAssertEqual(UpdateInstaller.Failure.read(in: cache)?.inUse, true)
+        XCTAssertEqual(try version(of: target), releaseVersion(25))
     }
 
     func testTheTargetIsInUseWhileAnotherProcessRunsIt() throws {
