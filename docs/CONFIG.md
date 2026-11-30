@@ -390,8 +390,9 @@ Home or End, the list follows once the image is sharp); a click on a row shows t
 the image on screen changes: files another app adds, removes or renames leave
 the rows you scrolled to where they are. Opening it narrows the image area and the image refits (nothing is
 decoded again). It is built the first time you open it, and whether it is open is remembered across launches, in
-Peekaboo's defaults (`PeekabooImageListOpen`), not in this file. Thumbnails are made in the background, for the rows
-on screen only, from what the viewer already decoded (the image on screen, its neighbours, previews) or the files'
+Peekaboo's defaults (`PeekabooImageListOpen`), not in this file. Thumbnails are made in the background, only for the
+rows on screen and, once the image on screen is next to their edge, the row on each side (usually ready by the step that
+brings it into view), from what the viewer already decoded (the image on screen, its neighbours, previews) or the files'
 embedded previews; a file with neither is decoded for its thumbnail (QuickLook's thumbnail cache first) only once the
 viewer has nothing else to decode.
 

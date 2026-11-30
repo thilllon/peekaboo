@@ -193,14 +193,93 @@ final class ImageListTests: ViewerTestCase {
         viewer.window?.displayIfNeeded()
     }
 
-    /// The rows of the list on screen.
+    /// The rows of the list on screen: what the user sees (`seenRect`), not the row on each side that the table holds too.
     private func rowsOnScreen(_ panel: ImageListPanel) -> Range<Int> {
-        let range = panel.table.rows(in: panel.table.visibleRect)
+        let range = panel.table.rows(in: panel.seenRect)
         return range.location..<(range.location + range.length)
     }
 
     private func isOnScreen(_ panel: ImageListPanel, _ row: Int) -> Bool {
-        panel.table.visibleRect.intersects(panel.table.rect(ofRow: row))
+        panel.seenRect.intersects(panel.table.rect(ofRow: row))
+    }
+
+    /// The user sees all of `row`, below the title bar.
+    private func isWhollyInView(_ panel: ImageListPanel, _ row: Int) -> Bool {
+        var seen = panel.seenRect
+        let top = panel.scrollView.contentInsets.top
+        seen.origin.y += top
+        seen.size.height -= top
+        return seen.contains(panel.table.rect(ofRow: row))
+    }
+
+    /// Where Core Animation draws `row`'s row view, in the scroll view's layer: with the clip view's scroll and the
+    /// transform of its layer (nil: the table holds no row view for it).
+    private func drawnFrame(_ panel: ImageListPanel, _ row: Int) -> CGRect? {
+        guard let rowLayer = panel.table.rowView(atRow: row, makeIfNecessary: false)?.layer,
+              let scrollLayer = panel.scrollView.layer else { return nil }
+        return rowLayer.convert(rowLayer.bounds, to: scrollLayer)
+    }
+
+    /// The rows whose highlight shows (AppKit draws no selection: it is the row view's own layer).
+    private func highlightedRows(_ panel: ImageListPanel) -> [Int] {
+        var highlighted: [Int] = []
+        panel.table.enumerateAvailableRowViews { rowView, index in
+            let layer: CALayer? = self.property(rowView, "highlight")
+            if layer?.isHidden == false { highlighted.append(index) }
+        }
+        return highlighted.sorted()
+    }
+
+    /// A step (`action`) from a row at the edge of the rows in view to `row`, just beyond it. In the navigation's turn
+    /// (with the display pass and the commit) it changes layers alone: the table asks for no cell, changes no selection
+    /// and the clip view does not scroll, yet the row is drawn wholly in view, moved there by the clip view's layer; the
+    /// table made it ahead (it holds a row on each side of the rows on screen). In the next turn the clip view scrolls by
+    /// as much and the layer stops moving the rows, so that the row is drawn where it was (no frame shows anything else),
+    /// and the table makes the next row ahead, and no other row (nothing is reloaded); its selection follows once
+    /// browsing pauses.
+    private func stepPastTheEdge(_ viewer: ViewerWindowController, _ list: ImageListPanel, _ action: Action, to row: Int,
+                                 line: UInt = #line) {
+        XCTAssertTrue(spin(2) { list.shift == 0 }, "the clip view did not follow the step before", line: line)
+        display(viewer)
+        drainMainQueue()
+        XCTAssertNotNil(list.table.rowView(atRow: row, makeIfNecessary: false), "row \(row) was not made ahead", line: line)
+        XCTAssertTrue(spin(2) {
+            (list.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageListCell)?.needsThumbnail == false
+        }, "row \(row) has no thumbnail yet", line: line)
+        let clip = list.scrollView.contentView.bounds, cells = list.cellRequests, selected = list.table.selectedRow
+        let reloads = list.reloadCount
+        let before = drawnFrame(list, row)
+        viewer.perform(action)
+        display(viewer)
+        CATransaction.flush()
+        XCTAssertEqual(list.selectedRow, row, line: line)
+        XCTAssertEqual(list.scrollView.contentView.bounds, clip, "the clip view scrolled in the navigation's turn", line: line)
+        XCTAssertEqual(list.cellRequests, cells, "the table made a row in the navigation's turn", line: line)
+        XCTAssertEqual(list.table.selectedRow, selected, "the table's selection changed in the navigation's turn", line: line)
+        XCTAssertNotEqual(list.shift, 0, "the layers did not bring row \(row) into view", line: line)
+        XCTAssertTrue(isWhollyInView(list, row), "row \(row) is not in view", line: line)
+        XCTAssertEqual(highlightedRows(list), [row], line: line)
+        let shown = drawnFrame(list, row)
+        if let before, let shown, let clipLayer = list.scrollView.contentView.layer, let scrollLayer = list.scrollView.layer {
+            let visible = clipLayer.convert(clipLayer.bounds, to: scrollLayer)
+            XCTAssertTrue(visible.contains(shown), "row \(row) is drawn at \(shown), out of \(visible)", line: line)
+            XCTAssertEqual(abs(shown.minY - before.minY), abs(list.shift), accuracy: 0.01, "the row moved by another amount",
+                           line: line)
+        } else {
+            XCTFail("row \(row) has no layer", line: line)
+        }
+        XCTAssertTrue(spin(2) { list.shift == 0 }, "the clip view did not follow", line: line)
+        XCTAssertLessThanOrEqual(list.cellRequests - cells, 1,
+                                 "the clip view's scroll made more rows than the one ahead", line: line)
+        XCTAssertEqual(list.reloadCount, reloads, "the rows were reloaded", line: line)
+        XCTAssertNotEqual(list.scrollView.contentView.bounds.minY, clip.minY, "the clip view did not scroll", line: line)
+        XCTAssertTrue(isWhollyInView(list, row), line: line)
+        XCTAssertEqual(drawnFrame(list, row), shown, "the rows moved when the clip view followed", line: line)
+        let ahead = action == .previous ? row - 1 : row + 1
+        XCTAssertNotNil(list.table.rowView(atRow: ahead, makeIfNecessary: false), "row \(ahead) was not made ahead",
+                        line: line)
+        XCTAssertTrue(spin(viewer.titleQuietTime + 2) { list.table.selectedRow == row }, "the table's selection did not follow",
+                      line: line)
     }
 
     private func cells(_ panel: ImageListPanel) -> [ImageListCell] {
@@ -214,7 +293,11 @@ final class ImageListTests: ViewerTestCase {
     /// A click on `row` of the list (mouse down, in window coordinates).
     private func click(_ panel: ImageListPanel, row: Int, in viewer: ViewerWindowController) throws {
         let rect = panel.table.rect(ofRow: row)
-        let point = panel.table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+        try click(panel, at: panel.table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil), in: viewer)
+    }
+
+    /// A click at `point` (window coordinates).
+    private func click(_ panel: ImageListPanel, at point: NSPoint, in viewer: ViewerWindowController) throws {
         let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
                                                      timestamp: ProcessInfo.processInfo.systemUptime,
                                                      windowNumber: viewer.window?.windowNumber ?? 0, context: nil,
@@ -244,7 +327,7 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(list.frame.maxX, root.bounds.maxX)
         XCTAssertEqual(viewerView(viewer).frame.width, root.bounds.width - ImageListPanel.width)
         XCTAssertEqual(list.files.map(\.name), viewer.pipeline.files.map(\.name))
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         XCTAssertFalse(list.table.acceptsFirstResponder, "the list would take the keys")
 
         viewer.perform(.imageList)
@@ -362,6 +445,7 @@ final class ImageListTests: ViewerTestCase {
 
     func testTheSelectionFollowsNavigationAndStaysInView() throws {
         let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker)
+        viewer.titleQuietTime = 0.2
         let urls = writeFolder(400)
         openAndWait(viewer, [urls[0]])
         viewer.perform(.imageList)
@@ -370,34 +454,34 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(list.table.numberOfRows, 400)
         for step in 1...3 {
             viewer.perform(.next)
-            XCTAssertEqual(list.table.selectedRow, step)
+            XCTAssertEqual(list.selectedRow, step)
         }
-        // Down to the last row in view, then one beyond it: the step is scrolled to in the next main-queue turn (one row
-        // tiled), after the navigation's turn, which scrolls nothing.
+        // Down to the last row in view, then one beyond it, and back up past the top: see `stepPastTheEdge`.
         let edge = rowsOnScreen(list).upperBound - 1
         viewer.perform(.jump(edge - viewer.pipeline.index))
-        XCTAssertTrue(spin(2) { list.table.visibleRect.contains(list.table.rect(ofRow: edge)) }, "row \(edge) is not in view")
-        display(viewer)
-        let inView = rowsOnScreen(list)
-        viewer.perform(.next)
-        display(viewer)
-        XCTAssertEqual(list.table.selectedRow, edge + 1)
-        XCTAssertEqual(rowsOnScreen(list), inView, "a step beyond the rows in view scrolled in the navigation's turn")
-        XCTAssertTrue(spin(2) { list.table.visibleRect.contains(list.table.rect(ofRow: edge + 1)) },
-                      "a step beyond the rows in view was not scrolled to")
+        XCTAssertTrue(spin(2) { self.isWhollyInView(list, edge) }, "row \(edge) is not in view")
+        stepPastTheEdge(viewer, list, .next, to: edge + 1)
+        stepPastTheEdge(viewer, list, .next, to: edge + 2)
+        let top = rowsOnScreen(list).lowerBound + 1
+        viewer.perform(.jump(top - viewer.pipeline.index))
+        XCTAssertTrue(spin(2) { self.isWhollyInView(list, top) }, "row \(top) is not in view")
+        stepPastTheEdge(viewer, list, .previous, to: top - 1)
         for action in [Action.last, .jump(-10), .first, .jump(10), .jump(10), .jump(10)] {
             let before = rowsOnScreen(list)
             viewer.perform(action)
             display(viewer)
             let row = viewer.pipeline.index
-            XCTAssertEqual(list.table.selectedRow, row, action.id)
-            XCTAssertEqual(list.table.selectedRowIndexes.count, 1)
+            XCTAssertEqual(list.selectedRow, row, action.id)
             // A row farther than one beyond the rows in view is not scrolled to in the navigation's turn, which would
             // tile a screenful of rows there: once the image is sharp (or cannot be opened), in a turn of its own.
             if row < before.lowerBound - 1 || row > before.upperBound {
                 XCTAssertEqual(rowsOnScreen(list), before, "\(action.id): the list scrolled in the navigation's turn")
             }
             XCTAssertTrue(spin(5) { self.isOnScreen(list, row) }, "\(action.id): row \(row) is not in view (\(rowsOnScreen(list)))")
+            // The table's own selection (VoiceOver's) follows once browsing pauses, as the window's title does.
+            XCTAssertTrue(spin(viewer.titleQuietTime + 2) {
+                list.table.selectedRow == row && list.table.numberOfSelectedRows == 1
+            }, action.id)
             display(viewer)
             // The highlight is the row view's own layer (AppKit draws no selection): only the selected row shows it.
             var highlighted: [Int] = []
@@ -407,6 +491,19 @@ final class ImageListTests: ViewerTestCase {
             }
             XCTAssertEqual(highlighted, [row], action.id)
         }
+        // After a far jump the table holds no row beyond the rows on screen (it made a screenful), until the image on
+        // screen comes next to their edge: steps back past the top edge then come into view with the layers alone too.
+        viewer.perform(.last)
+        XCTAssertTrue(spin(5) { self.isWhollyInView(list, viewer.pipeline.index) && list.shift == 0 }, "End was not followed")
+        XCTAssertFalse(list.table.holdsMargin)
+        let uncovered = list.seenRect.minY + list.scrollView.contentInsets.top
+        let first = try XCTUnwrap(rowsOnScreen(list).first { list.table.rect(ofRow: $0).minY >= uncovered })
+        let end = list.scrollView.contentView.bounds
+        viewer.perform(.jump(first - viewer.pipeline.index))
+        XCTAssertTrue(spin(2) { list.shift == 0 })
+        XCTAssertEqual(list.scrollView.contentView.bounds, end, "row \(first) was not wholly in view")
+        for row in stride(from: first - 1, through: first - 3, by: -1) { stepPastTheEdge(viewer, list, .previous, to: row) }
+        XCTAssertTrue(list.table.holdsMargin)
         // Rows are reused: only about a screenful exists, of 400.
         var rowViews = 0
         list.table.enumerateAvailableRowViews { _, _ in rowViews += 1 }
@@ -422,14 +519,125 @@ final class ImageListTests: ViewerTestCase {
         display(viewer)
         try click(list, row: 5, in: viewer)
         XCTAssertEqual(viewer.pipeline.index, 5)
-        XCTAssertEqual(list.table.selectedRow, 5)
+        XCTAssertEqual(list.selectedRow, 5)
         XCTAssertTrue(spin(5) { viewer.displayedFile?.name == "img05.jpg" }, "\(viewer.displayedFile?.name ?? "nothing") on screen")
         // Keys stay the viewer's.
         XCTAssertFalse(viewer.window?.firstResponder === list.table)
         let right = String(UnicodeScalar(UInt16(NSRightArrowFunctionKey))!)
         XCTAssertTrue(viewer.handleKey(keyDown(viewer, keyCode: kVK_RightArrow, characters: right)))
         XCTAssertEqual(viewer.pipeline.index, 6)
-        XCTAssertEqual(list.table.selectedRow, 6)
+        XCTAssertEqual(list.selectedRow, 6)
+    }
+
+    /// A filter turned on in a run of steps at the edge of the rows in view reloads the rows: in that turn the table holds
+    /// no row beyond the rows on screen, and the next turn makes the row ahead (nothing scrolls in it), so that the next
+    /// step still comes into view with the layers alone.
+    func testAfterAReloadAtTheEdgeTheNextStepStillMovesLayersAlone() throws {
+        let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker)
+        viewer.titleQuietTime = 0.2
+        let urls = writeSequence(60, width: 320, height: 240)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        let edge = rowsOnScreen(list).upperBound - 1
+        viewer.perform(.jump(edge - viewer.pipeline.index))
+        XCTAssertTrue(spin(2) { self.isWhollyInView(list, edge) }, "row \(edge) is not in view")
+        stepPastTheEdge(viewer, list, .next, to: edge + 1)
+        XCTAssertTrue(list.table.holdsMargin)
+        // Every photo is unflagged: the filter keeps them all, a set of its own.
+        let reloads = list.reloadCount
+        viewer.perform(.filter("unflagged"))
+        XCTAssertEqual(list.reloadCount, reloads + 1, "the filter did not reload the rows")
+        XCTAssertFalse(list.table.holdsMargin, "the reload's turn made rows beyond the rows on screen")
+        XCTAssertTrue(isWhollyInView(list, edge + 1))
+        stepPastTheEdge(viewer, list, .next, to: edge + 2)
+    }
+
+    /// A click right after a step at the edge of the rows in view, before the clip view made the scroll the layers show,
+    /// shows the image of the row drawn under the pointer.
+    func testAClickRightAfterAStepAtTheEdgeShowsTheRowUnderThePointer() throws {
+        let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker)
+        let urls = writeSequence(60, width: 320, height: 240)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        let edge = rowsOnScreen(list).upperBound - 1
+        viewer.perform(.jump(edge - viewer.pipeline.index))
+        XCTAssertTrue(spin(2) { self.isWhollyInView(list, edge) && list.shift == 0 }, "row \(edge) is not in view")
+        display(viewer)
+        viewer.perform(.next)
+        XCTAssertNotEqual(list.shift, 0, "the step did not scroll by the layers")
+        // Where the user sees row `edge - 2`: its layer as Core Animation draws it, in the window.
+        let row = edge - 2
+        let drawn = try XCTUnwrap(drawnFrame(list, row))
+        let point = list.scrollView.convert(NSPoint(x: drawn.midX, y: drawn.midY), to: nil)
+        try click(list, at: point, in: viewer)
+        XCTAssertEqual(viewer.pipeline.index, row, "the click showed another row's image than the one under the pointer")
+        XCTAssertEqual(list.selectedRow, row)
+        XCTAssertEqual(list.shift, 0)
+    }
+
+    /// The table holds the row beyond each edge of the rows on screen only once the image on screen is next to that
+    /// edge. A far jump (End, here, and a jump up past the rows in view) makes no row in the turns after its own while
+    /// its image decodes: the list follows it with a screenful of its own once the image is sharp, which would throw
+    /// away a row made beyond the rows where the list was. Nor does a reload while the user has scrolled the rows away
+    /// from the image on screen. Once the list followed the jump into the middle of the set, the turn after holds the
+    /// row beyond the edge, and the next step past it moves layers alone.
+    func testOnlyTheImageOnScreenAtAnEdgeMakesTheRowBeyondIt() throws {
+        let decoder = RecordingDecoder()
+        // Every decode of the viewer's takes as long as a large photo's: a far jump's image decodes for a while.
+        decoder.laneDelay = 0.5
+        let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker, decoder: decoder)
+        viewer.titleQuietTime = 0.2
+        let urls = writeSequence(100, width: 320, height: 240)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        drainMainQueue()
+        XCTAssertFalse(list.table.holdsMargin, "the first row, at the top: no row beyond the rows on screen")
+        func farJump(_ action: Action, to row: Int, line: UInt = #line) {
+            XCTAssertFalse(isOnScreen(list, row), line: line)
+            let clip = list.scrollView.contentView.bounds, cells = list.cellRequests
+            viewer.perform(action)
+            display(viewer)
+            XCTAssertEqual(list.selectedRow, row, line: line)
+            XCTAssertTrue(list.thumbnails.isPaused, "row \(row)'s image is not decoding", line: line)
+            spin(0.1)
+            XCTAssertTrue(list.thumbnails.isPaused, "row \(row)'s image is decoded already", line: line)
+            XCTAssertEqual(list.cellRequests, cells, "a row was made before the list followed the jump to row \(row)",
+                           line: line)
+            XCTAssertFalse(list.table.holdsMargin, line: line)
+            XCTAssertEqual(list.scrollView.contentView.bounds, clip, line: line)
+            XCTAssertTrue(spin(5) { !list.thumbnails.isPaused && self.isOnScreen(list, row) },
+                          "the list did not follow the jump to row \(row)", line: line)
+            drainMainQueue(line: line)
+        }
+        farJump(.last, to: 99)
+        XCTAssertFalse(list.table.holdsMargin, "the last row: no row beyond the bottom edge, and the top edge is far")
+        farJump(.jump(-50), to: 49)
+        XCTAssertTrue(list.table.holdsMargin, "row 49 at the top edge of the rows in view: the row above was not made")
+        stepPastTheEdge(viewer, list, .previous, to: 48)
+        // The user scrolls the rows away from the image on screen, below it and then above it; another set (every photo
+        // unflagged: the filter keeps them all, then all photos again) reloads them where they are.
+        for away in [95, 0] {
+            list.table.scrollRowToVisible(away)
+            display(viewer)
+            XCTAssertFalse(isOnScreen(list, 48))
+            let reloads = list.reloadCount
+            viewer.perform(.filter("unflagged"))
+            display(viewer)
+            XCTAssertEqual(list.reloadCount, reloads + 1, "the filter did not reload the rows")
+            XCTAssertFalse(isOnScreen(list, 48), "the reload scrolled to the image on screen")
+            let cells = list.cellRequests
+            drainMainQueue()
+            spin(0.1)
+            XCTAssertEqual(list.cellRequests, cells, "the turn after the reload made a row beyond the rows on screen, "
+                           + "row \(away) in view")
+            XCTAssertFalse(list.table.holdsMargin)
+        }
     }
 
     /// In the picks-only view the list shows the picks (with the photo on screen while it stays); flags follow P and U.
@@ -454,9 +662,9 @@ final class ImageListTests: ViewerTestCase {
         display(viewer)
         XCTAssertEqual(list.files.map(\.name), ["img02.jpg", "img05.jpg", "img07.jpg"])
         XCTAssertEqual(list.table.numberOfRows, 3)
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         viewer.perform(.next)
-        XCTAssertEqual(list.table.selectedRow, 1)
+        XCTAssertEqual(list.selectedRow, 1)
         viewer.perform(.flag("none"))
         display(viewer)
         XCTAssertEqual(flagged(), ["img02.jpg", "img07.jpg"], "the un-picked photo still shows its flag")
@@ -467,14 +675,14 @@ final class ImageListTests: ViewerTestCase {
         display(viewer)
         XCTAssertEqual(list.files.map(\.name), ["img02.jpg", "img07.jpg"])
         XCTAssertEqual(list.table.numberOfRows, 2)
-        XCTAssertEqual(list.table.selectedRow, 1)
+        XCTAssertEqual(list.selectedRow, 1)
         XCTAssertEqual(list.reloadCount, reloads, "moving on from an un-picked photo made every row anew")
         XCTAssertEqual(cells(list).compactMap { $0.file?.name }.sorted(), ["img02.jpg", "img07.jpg"])
 
         viewer.perform(.picksOnly)
         display(viewer)
         XCTAssertEqual(list.table.numberOfRows, 10)
-        XCTAssertEqual(list.table.selectedRow, 7)
+        XCTAssertEqual(list.selectedRow, 7)
         viewer.perform(.previous)
         viewer.perform(.flag("pick"))
         XCTAssertEqual(flagged(), ["img02.jpg", "img06.jpg", "img07.jpg"], "P flags the row in the same turn")
@@ -531,6 +739,43 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(try XCTUnwrap(row(), "the row left the table").isPick, false, "the row out of view kept its old flag")
     }
 
+    /// A change of image looks up no row's pick (it looked up every row's, at every step): the rows' flags are looked up
+    /// anew, in the same turn, only when the picks change (P, U), not when the tags read for the photos shown and their
+    /// neighbours find what was known.
+    func testAStepLooksUpNoPick() throws {
+        let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker)
+        let urls = writeSequence(30, width: 320, height: 240)
+        try FileOperations().setTags(FileOperations.flag("pick", in: FileOperations.tags(of: urls[3])), of: urls[3])
+        guard FileOperations.isPicked(urls[3]) else { throw XCTSkip("volume does not store Finder tags") }
+        openAndWait(viewer, [urls[0]])
+        XCTAssertTrue(spin(10) {
+            let picks: PickSet? = self.property(viewer, "picks")
+            return picks?.isReading == false && picks?.count == 1
+        }, "the picks were not read")
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        let flagged = { Set(self.cells(list).filter(\.isPick).compactMap { $0.file?.name }) }
+        XCTAssertEqual(flagged(), ["img03.jpg"])
+        let refreshes = list.pickRefreshes
+        for _ in 0..<6 {
+            viewer.perform(.next)
+            // The tags of the photo shown and of its neighbours are read, off the main thread, and land.
+            spin(0.2)
+        }
+        XCTAssertEqual(viewer.pipeline.index, 6)
+        XCTAssertEqual(list.pickRefreshes, refreshes, "a step looked up the rows' picks")
+        viewer.perform(.flag("pick"))
+        XCTAssertEqual(list.pickRefreshes, refreshes + 1)
+        XCTAssertEqual(flagged(), ["img03.jpg", "img06.jpg"], "P flags the row in the same turn")
+        viewer.perform(.flag("none"))
+        XCTAssertEqual(flagged(), ["img03.jpg"], "U clears the flag in the same turn")
+        XCTAssertEqual(list.pickRefreshes, refreshes + 2)
+        spin(0.3)
+        viewer.perform(.previous)
+        XCTAssertEqual(list.pickRefreshes, refreshes + 2, "a step looked up the rows' picks")
+    }
+
     /// The rows follow a file operation, its undo, files another app adds, and a file saved anew (its thumbnail is made
     /// again, for its new version).
     func testRowsFollowFileOperationsAndRescans() throws {
@@ -548,13 +793,13 @@ final class ImageListTests: ViewerTestCase {
         display(viewer)
         XCTAssertEqual(names(), ["img00.jpg", "img02.jpg", "img03.jpg", "img04.jpg", "img05.jpg"])
         XCTAssertEqual(list.table.numberOfRows, 5)
-        XCTAssertEqual(list.table.selectedRow, 1)
+        XCTAssertEqual(list.selectedRow, 1)
         XCTAssertEqual(Set(cells(list).compactMap { $0.file?.name }), Set(names()), "rows of files that left remain")
         viewer.perform(.undo)
         display(viewer)
         XCTAssertEqual(names(), (0..<6).map { String(format: "img%02d.jpg", $0) })
         XCTAssertEqual(list.table.numberOfRows, 6)
-        XCTAssertEqual(list.table.selectedRow, 1)
+        XCTAssertEqual(list.selectedRow, 1)
         XCTAssertEqual(list.reloadCount, reloads, "a file operation or its undo made every row anew")
         for row in rowsOnScreen(list) {
             XCTAssertEqual((list.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageListCell)?.file?.name,
@@ -641,7 +886,7 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(topName(), before, "the list jumped back to the image on screen")
         rescan(adding: "IMG_0005a.jpg")
         XCTAssertEqual(topName(), before, "a file above the rows in view moved them")
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         XCTAssertEqual(viewer.pipeline.index, 0)
         XCTAssertFalse(isOnScreen(list, 0))
 
@@ -674,8 +919,8 @@ final class ImageListTests: ViewerTestCase {
         // Two new sets in one turn, without a layout between them: the first reload left no rows to read.
         let shownTop = topName()
         let revision = viewer.pipeline.filesRevision
-        list.update(revision: revision &+ 1000, index: viewer.pipeline.index, viewerBusy: false)
-        list.update(revision: revision &+ 1001, index: viewer.pipeline.index, viewerBusy: false)
+        list.update(revision: revision &+ 1000, index: viewer.pipeline.index, viewerBusy: false, picks: 0)
+        list.update(revision: revision &+ 1001, index: viewer.pipeline.index, viewerBusy: false, picks: 0)
         display(viewer)
         XCTAssertEqual(topName(), shownTop, "a second reload before a layout jumped back to the image on screen")
         XCTAssertFalse(isOnScreen(list, 0))
@@ -683,11 +928,11 @@ final class ImageListTests: ViewerTestCase {
         // The image on screen in view: it stays in view, the rows with it.
         viewer.perform(.jump(205))
         display(viewer)
-        let selected = list.table.selectedRow
+        let selected = list.selectedRow
         XCTAssertTrue(isOnScreen(list, selected))
         let shown = topName()
         rescan(adding: "IMG_0010a.jpg")
-        XCTAssertEqual(list.table.selectedRow, selected + 1)
+        XCTAssertEqual(list.selectedRow, selected + 1)
         XCTAssertTrue(isOnScreen(list, selected + 1), "the selected row left the view")
         XCTAssertEqual(topName(), shown)
     }
@@ -723,13 +968,13 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(list.table.numberOfRows, 79)
         XCTAssertEqual(place(), offset, "the rows in view moved when a row above them left")
         XCTAssertEqual(list.files[0].name, "img01.jpg")
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         rowsShowTheirFiles("after the move")
         viewer.perform(.undo)
         display(viewer)
         XCTAssertEqual(list.table.numberOfRows, 80)
         XCTAssertEqual(place(), offset, "the rows in view moved when a row above them came back")
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         rowsShowTheirFiles("after the undo")
         // The photo back on screen is far from the rows in view: the list follows once it is sharp.
         XCTAssertTrue(spin(5) { self.isOnScreen(list, 0) }, "the list did not follow the photo on screen")
@@ -743,13 +988,13 @@ final class ImageListTests: ViewerTestCase {
         viewer.perform(.move("./_out"))
         display(viewer)
         XCTAssertEqual(list.files[5].name, "img06.jpg")
-        XCTAssertEqual(list.table.selectedRow, 5)
+        XCTAssertEqual(list.selectedRow, 5)
         XCTAssertEqual(top(), y, "the list scrolled")
         rowsShowTheirFiles("after a move in view")
         viewer.perform(.undo)
         display(viewer)
         XCTAssertEqual(list.files[5].name, "img05.jpg")
-        XCTAssertEqual(list.table.selectedRow, 5)
+        XCTAssertEqual(list.selectedRow, 5)
         XCTAssertEqual(top(), y, "the list scrolled")
         rowsShowTheirFiles("after its undo")
         XCTAssertEqual(list.reloadCount, reloads, "a file operation or its undo made every row anew")
@@ -781,14 +1026,14 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(list.table.numberOfRows, 30, "the rows were made in the turn of the first frame")
         XCTAssertEqual(list.reloadCount, reloads)
         display(viewer)
-        XCTAssertEqual(list.table.selectedRow, 0, "a row of the folder before was selected")
+        XCTAssertEqual(list.selectedRow, 0, "a row of the folder before was selected")
         try click(list, row: 5, in: viewer)
         XCTAssertEqual(viewer.pipeline.index, 0, "a click on a row of the folder before navigated")
         XCTAssertTrue(spin(5) { list.table.numberOfRows == 8 }, "the rows never followed the opened folder")
         XCTAssertTrue(viewer.shownTierForTests.map { $0 >= .screen } ?? false, "the rows were made before the image was sharp")
         XCTAssertEqual(list.reloadCount, reloads + 1)
         display(viewer)
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         XCTAssertEqual(Set(cells(list).compactMap { $0.file?.name }), Set((0..<8).map { String(format: "o%02d.jpg", $0) }))
         try click(list, row: 5, in: viewer)
         XCTAssertEqual(viewer.pipeline.index, 5)
@@ -806,7 +1051,7 @@ final class ImageListTests: ViewerTestCase {
         spin(0.3)
         XCTAssertLessThanOrEqual(list.reloadCount, reloads + 2, "the rows were made anew for every set the open went through")
         display(viewer)
-        XCTAssertEqual(list.table.selectedRow, 20)
+        XCTAssertEqual(list.selectedRow, 20)
         XCTAssertTrue(isOnScreen(list, 20))
     }
 
@@ -835,7 +1080,7 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertTrue(spin(5) { list.files.count == 201 }, "the new file was not listed")
         try XCTSkipUnless(list.thumbnails.isPaused, "\(last)'s sharp tier came before the new set")
         display(viewer)
-        XCTAssertEqual(list.table.selectedRow, 200)
+        XCTAssertEqual(list.selectedRow, 200)
         XCTAssertFalse(isOnScreen(list, 200), "the new set scrolled to the photo on screen before it was sharp")
         XCTAssertTrue(spin(5) { self.isOnScreen(list, 200) }, "the list never followed the far jump")
 
@@ -851,7 +1096,7 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertTrue(spin(5) { viewer.pipeline.files.count == 202 }, "the new file was not listed")
         viewer.perform(.imageList)
         display(viewer)
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         XCTAssertTrue(isOnScreen(list, 0), "opened again, the list did not show the photo on screen")
     }
 
@@ -915,7 +1160,7 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertEqual(viewerView(viewer).frame.width, root.bounds.width - ImageListPanel.width)
         XCTAssertEqual(list.scrollView.contentInsets.top, 0, "a gap where the title bar was")
         viewer.perform(.next)
-        XCTAssertEqual(list.table.selectedRow, 1)
+        XCTAssertEqual(list.selectedRow, 1)
         viewer.perform(.fullscreen)
         display(viewer)
         XCTAssertTrue(window.styleMask.contains(.titled))
@@ -926,8 +1171,9 @@ final class ImageListTests: ViewerTestCase {
 
     // MARK: Thumbnails
 
-    /// Thumbnails are made off the main thread, two at a time at most, for the rows on screen only; rows that leave
-    /// before theirs started take it with them, and those made are not made again.
+    /// Thumbnails are made off the main thread, two at a time at most, for the rows on screen only (the table holds no
+    /// row beyond them while the image on screen is not next to their edge); rows that leave before theirs started take
+    /// it with them, and those made are not made again.
     func testThumbnailsAreMadeOffTheMainThreadForTheRowsOnScreen() throws {
         let thumbnails = ThumbnailRecorder(delay: 0.02)
         let viewer = try makeViewer(thumbnailMaker: thumbnails.maker)
@@ -1284,12 +1530,12 @@ final class ImageListTests: ViewerTestCase {
 
     // MARK: Speed
 
-    /// Rule #1: with the list open a change of image costs the main thread what it costs without it. A step selects one
-    /// row; one at the edge of the rows in view (most steps of a run forward) scrolls one row in the next main-queue turn.
-    /// A far jump (End and Home, `]` and `[` beyond the rows in view) only selects its row, and the list follows once the
-    /// image is sharp, in a turn of its own. A file operation on the photo on screen, its undo, and a step on from an
-    /// un-picked photo in the picks-only view move one row. Measured with the window's layout and display pass and the
-    /// Core Animation commit.
+    /// Rule #1: with the list open a change of image costs the main thread what it costs without it. A step changes two
+    /// rows' highlight layers; one at the edge of the rows in view (most steps of a run forward) scrolls one row with the
+    /// clip view's layer, and the clip view follows in the next turn (`stepPastTheEdge`). A far jump (End and Home, `]`
+    /// and `[` beyond the rows in view) only selects its row, and the list follows once the image is sharp, in a turn of
+    /// its own. A file operation on the photo on screen, its undo, and a step on from an un-picked photo in the picks-only
+    /// view move one row. Measured with the window's layout and display pass and the Core Animation commit.
     ///
     /// Measured so that a busy machine slows both sides alike (#153): in interleaved rounds, each action from the same
     /// settled state (`measureNavigation`). An action costs the best of its rounds in each of the two parts of the main
@@ -1297,7 +1543,8 @@ final class ImageListTests: ViewerTestCase {
     /// `BlockedTime`), bounded where a navigation without the list is hardly ever blocked. A thread that a busy runner
     /// keeps waiting to run is charged for neither (the wall time is printed beside them). And the turn of every action
     /// with the list open is counted: the table asks for no cell in it (a reload of any rows, or a scroll that tiles
-    /// rows, would ask for some), or for one in a one-row change.
+    /// rows, would ask for some), or for one in a one-row change, and the list looks up no row's pick (the picks did not
+    /// change).
     func testNavigationCostsTheSameWithTheListOpen() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(60, width: 1600, height: 1067)
@@ -1339,14 +1586,16 @@ final class ImageListTests: ViewerTestCase {
         viewer.perform(.imageList)
         guard !viewer.pipeline.holdsIdleWork else { return XCTFail("the closed list holds idle work") }
         func side(_ open: Int) { if viewer.isImageListOpen != (open == 1) { viewer.perform(.imageList) } }
-        // Counted in each action's turn: the cells the table asks for, and its reloads (none with the list closed).
+        // Counted in each action's turn: the cells the table asks for, its reloads, and the look-ups of the rows' picks
+        // (none with the list closed).
         guard let costs = measureNavigation(viewer, moves, sides: ("with the list closed", "with the list open"),
-                                            side: side, counters: { [list.cellRequests, list.reloadCount] }) else {
+                                            side: side, counters: { [list.cellRequests, list.reloadCount,
+                                                                     list.pickRefreshes] }) else {
             return
         }
         for (m, move) in moves.enumerated() {
             print(costs.report(m) + "; with the list open at most \(costs.most(0, m, 1)) cells asked for in a turn, "
-                  + "\(costs.total(1, m, 1)) reloads")
+                  + "\(costs.total(1, m, 1)) reloads, \(costs.total(2, m, 1)) look-ups of the rows' picks")
             // A row moved in or out (`removeRows` / `insertRows`, the rows' layout and the commit) costs about what the
             // navigation itself costs, on a slow machine as on a fast one: 1–2 ms of CPU time on an M4 Pro, 4 ms on its
             // efficiency cores. So a one-row change may cost 4× as much with the list open, or 4 ms more. The reload of
@@ -1355,6 +1604,8 @@ final class ImageListTests: ViewerTestCase {
             let oneRow = move.before != nil || move.actions.contains(.undo)
             costs.assertBounds(m, factor: oneRow ? 4 : 2, plus: oneRow ? 4 : 1)
             XCTAssertEqual(costs.total(1, m, 1), 0, "\(move.name): the list reloaded its rows in the turn of a navigation")
+            XCTAssertEqual(costs.total(2, m, 1), 0,
+                           "\(move.name): the list looked up its rows' picks in the turn of a navigation")
             XCTAssertLessThanOrEqual(costs.most(0, m, 1), oneRow ? 1 : 0,
                                      "\(move.name): the table asked for cells in the navigation's turn")
         }
@@ -1400,6 +1651,6 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertLessThan(firstMs, 250, "a regression guard: ~10 ms on an M4 Pro")
         XCTAssertLessThan(toggles.sorted()[toggles.count / 2], 100)
         XCTAssertLessThan(rowViews, 100)
-        XCTAssertEqual(list.table.selectedRow, 4999)
+        XCTAssertEqual(list.selectedRow, 4999)
     }
 }
