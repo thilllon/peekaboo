@@ -1,7 +1,7 @@
 import XCTest
 @testable import PeekabooCore
 
-/// Many files as one change (#109): `trashAll` and `moveAll` make a batch, recorded as one entry of the undo
+/// Many files as one change (#109): `trashAll`, `moveAll` and `copyAll` make a batch, recorded as one entry of the undo
 /// stack, whose undo puts every file back and whose redo does it again, each file with the checks of its own change. On
 /// temporary directories; the Trash is a folder of the test's (`FileOperations.trashFolder`).
 final class FileOperationsBatchTests: XCTestCase {
@@ -166,6 +166,47 @@ final class FileOperationsBatchTests: XCTestCase {
         XCTAssertNotNil(try ops.undo())
         XCTAssertEqual(listing("shoot/a"), ["_rejects", "a1.jpg", "a2.jpg"])
         XCTAssertEqual(listing("shoot/b"), ["_rejects", "b1.jpg"])
+    }
+
+    /// `copyAll`'s copies are one change too (copying every pick): its undo puts the copies away, never a file that
+    /// replaced one or the originals.
+    func testCopyAllRecordsItsCopiesAsOneChange() throws {
+        let photos = try (1...3).map { try make("shoot/c\($0).jpg", "c\($0)") }
+        try make("selects/c1.jpg", "another c1")
+        let result = FileOperations.copyAll(photos, toFolder: root.appendingPathComponent("selects"))
+        XCTAssertEqual(result.batch.count, 3)
+        XCTAssertEqual(result.renamed, 1)
+        let ops = FileOperations()
+        ops.trashesUndoneCopies = false
+        ops.record(result.batch)
+        try Data("edited".utf8).write(to: root.appendingPathComponent("selects/c3.jpg"))
+        let slow = try XCTUnwrap(ops.takeSlowUndo())
+        let done = performOffTheMainThread(slow)
+        XCTAssertEqual(done.failures, ["c3.jpg was replaced or edited since it was copied: left as it is"])
+        _ = try ops.finish(slow, with: done)
+        XCTAssertEqual(listing("selects"), ["c1.jpg", "c3.jpg"])
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("selects/c1.jpg"), encoding: .utf8), "another c1")
+        XCTAssertTrue(photos.allSatisfy(exists))
+    }
+
+    /// Copies on a volume without a Trash (a network share) can never be put away: the undo leaves each as it is, names
+    /// it, and drops the batch, so that the next undo goes on to the change before it (a flag, say) rather than failing
+    /// on the copies for the rest of the session.
+    func testCopiesOnAVolumeWithoutATrashLeaveTheUndoOfWhatCameBefore() throws {
+        let photos = try (1...2).map { try make("shoot/k\($0).jpg", "k\($0)") }
+        let ops = FileOperations()
+        // What `FileManager.trashItem` says on a volume without a Trash.
+        ops.trashCopy = { _ in throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError) }
+        let flagged = try ops.setTags(FileOperations.Tags(names: ["Pick"]), of: photos[0])
+        ops.record(FileOperations.copyAll(photos, toFolder: root.appendingPathComponent("share")).batch)
+        let slow = try XCTUnwrap(ops.takeSlowUndo())
+        let result = performOffTheMainThread(slow)
+        XCTAssertEqual(result.failures, ["Cannot move the copy k1.jpg to the Trash (its volume has none): left as it is",
+                                         "Cannot move the copy k2.jpg to the Trash (its volume has none): left as it is"])
+        XCTAssertEqual(try ops.finish(slow, with: result), .batch([]))
+        XCTAssertEqual(listing("share"), ["k1.jpg", "k2.jpg"], "the copies stay")
+        XCTAssertEqual(ops.undoStack, [flagged], "the next undo reaches the flag")
+        XCTAssertEqual(ops.redoStack, [])
     }
 
     /// A batch tells which of its files are in their folders as it ends (a set of files opened on their own looks at

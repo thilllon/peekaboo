@@ -426,7 +426,7 @@ viewer has nothing else to decode.
 
 | Id | Does |
 |---|---|
-| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rating, label, flag; every reject trashed or moved is one step) |
+| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rating, label, flag; every reject trashed or moved, or the picks copied, is one step) |
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
@@ -534,9 +534,11 @@ one while you browse backwards: the [direction of travel](#picks); so do `file.m
 ⌘Z puts it back where it was, for the whole session. Finder's "Put Back" may not know about files
 trashed by apps, so use ⌘Z. A volume without a Trash reports an error; nothing is deleted silently.
 If the Trash was emptied meanwhile, undo says so (`IMG_0042.jpg is no longer in the Trash`), and
-the next ⌘Z goes on to the change before it. Trashing or moving [every reject](#picks) is one step of undo: ⌘Z puts all
-of its files back in the background, each with these checks, and names the ones it could not put back; those that may
-still come back (a read-only folder, say) stay for the next ⌘Z.
+the next ⌘Z goes on to the change before it; so it does after undoing a copy on a volume without a Trash, which
+leaves the copy as it is (`Cannot move the copy IMG_0042.jpg to the Trash (its volume has none): left as it is`). An
+action on many files ([every reject](#picks), copying the picks) is one step of undo: ⌘Z puts all of its files back in
+the background, each with these checks, and names the ones it could not put back; those that may still come back (a
+read-only folder, say) stay for the next ⌘Z.
 
 ### Move and copy
 
@@ -625,8 +627,8 @@ copied under a number.
   a summary. It never replaces a file: a name that is taken gets a number (`IMG_0042 2.jpg`), and a pick the
   folder already holds is skipped (a copy made earlier: the same name, size and date; on a disk that keeps dates
   less precisely, such as a FAT or exFAT card, an HFS+ disk or a network share, also the same first and last
-  64 KB), so copying again after picking more adds only the new picks. Copies keep their tags. Copying is not
-  undone by ⌘Z (it only adds files): the summary says so.
+  64 KB), so copying again after picking more adds only the new picks. Copies keep their tags. One ⌘Z puts every copy
+  it made in the Trash (each only while it is the copy it made), and ⇧⌘Z copies them again.
 - **Every reject at once** (`file.trash_rejects`, `cmd+shift+backspace`, File › Move All Rejects to Trash…; and
   `file.move_rejects:<target>`, File › Move All Rejects to…). The first asks, naming how many (`Move 4210 rejects to the
   Trash?`), then moves every photo of the folder flagged Reject to the Trash; the second moves them to a slot, a path,

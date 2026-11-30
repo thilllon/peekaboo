@@ -13,8 +13,8 @@ import Foundation
 /// Not thread-safe: use it from one thread (the main thread in the app). Every operation is a
 /// rename, a copy or one `setxattr`, so it returns quickly on the same volume; what copies across
 /// volumes runs elsewhere through `transfer` + `record`, and `takeSlowUndo`/`takeSlowRedo` + `perform` +
-/// `finish`. So do the operations on many files (`trashAll`, `moveAll`), which are one change on the stack: one undo
-/// puts every file back, off the owning thread too.
+/// `finish`. So do the operations on many files (`trashAll`, `moveAll`, `copyAll`), which are one change on the
+/// stack: one undo puts every file back, off the owning thread too.
 public final class FileOperations {
     /// One undoable change.
     public enum Change: Equatable, Sendable {
@@ -22,7 +22,7 @@ public final class FileOperations {
         case moved(from: URL, to: URL)
         case copied(from: URL, to: URL)
         case tagged(URL, before: Tags, after: Tags)
-        /// Many files trashed, moved or copied by one action (every reject), in order: one undo puts them all
+        /// Many files trashed, moved or copied by one action (every reject, every pick), in order: one undo puts them all
         /// back and one redo does it again, each file with the checks of its own change.
         case batch([Change])
 
@@ -232,8 +232,8 @@ public final class FileOperations {
     /// undo stack. Call it right after the change: it notes the identity of the file the undo will touch.
     public func record(_ change: Change) {
         if case .batch(let changes) = change {
-            // Each file's identity is noted here, one `lstat` each: `trashAll` and `moveAll` note them as they go, off
-            // the owning thread (`record(_: Batch)`).
+            // Each file's identity is noted here, one `lstat` each: `trashAll`, `moveAll` and `copyAll` note them as they
+            // go, off the owning thread (`record(_: Batch)`).
             return push(Entry(batch: changes.map { Entry(change: $0, stamp: Self.stamp(undoing: $0)) }))
         }
         push(Entry(change: change, stamp: Self.stamp(undoing: change)))
@@ -243,8 +243,8 @@ public final class FileOperations {
     /// `record(_:since:)`.
     public var recordedChanges: Int { recordedCount }
 
-    /// Push a batch made elsewhere (`trashAll`, `moveAll`) onto the undo stack as one change, so that one undo puts
-    /// every file back; nothing when it changed no file. `since`: `recordedChanges` as the batch began. The changes
+    /// Push a batch made elsewhere (`trashAll`, `moveAll`, `copyAll`) onto the undo stack as one change, so that one undo
+    /// puts every file back; nothing when it changed no file. `since`: `recordedChanges` as the batch began. The changes
     /// recorded since (a photo trashed or flagged while it ran) came after it, and stay above it: the next undo reaches
     /// them first. (Nothing else changes the top of the stack meanwhile: undo and redo wait for the batch.) O(1) here:
     /// the identity of each file its undo touches was noted as the batch ran.
@@ -501,8 +501,8 @@ public final class FileOperations {
 
     // MARK: Many files at once
 
-    /// What `trashAll` or `moveAll` did to its files: a change for each file it trashed or moved, in their order, to
-    /// record as one change (`record(_:)`), whose undo puts every file back.
+    /// What `trashAll`, `moveAll` or `copyAll` did to its files: a change for each file it trashed, moved or copied, in
+    /// their order, to record as one change (`record(_:)`), whose undo puts every file back.
     public struct Batch: Equatable, Sendable {
         /// Each change with the identity of the item its undo acts on, read right after it.
         fileprivate var parts: [Entry] = []
@@ -582,14 +582,17 @@ public final class FileOperations {
         public var alreadyThere = 0
         /// Why each of the others could not be copied, e.g. `Cannot copy IMG_0042.jpg: Permission denied`.
         public var failures: [String] = []
+        /// The copies made, to record as one change (`record(_:)`): its undo puts them away as `copy(_:toFolder:)`'s does.
+        public var batch = Batch()
 
         public init() {}
     }
 
     /// Copy `urls` into `folder` (created if missing), one after another, with the rules of `transfer`: nothing is ever
     /// replaced (a taken name becomes "name 2.ext"), and a file the folder already holds (a copy made earlier, see
-    /// `holdsCopy`) is skipped, so copying the same set again adds only what is new. Not recorded for undo. Thread-safe:
-    /// run it off the main thread; `progress` gets the number of files done after each one, on the calling thread.
+    /// `holdsCopy`) is skipped, so copying the same set again adds only what is new. Not recorded: `record(_:)` its
+    /// `batch` on the owning thread. Thread-safe: run it off the main thread; `progress` gets the number of files done
+    /// after each one, on the calling thread.
     public static func copyAll(_ urls: [URL], toFolder folder: URL, progress: (Int) -> Void = { _ in }) -> BatchCopy {
         var result = BatchCopy()
         for (i, url) in urls.enumerated() {
@@ -599,7 +602,9 @@ public final class FileOperations {
                 continue
             }
             do {
-                switch try transfer(url, toFolder: folder, mode: .copy) {
+                let change = try transfer(url, toFolder: folder, mode: .copy)
+                result.batch.append(change)
+                switch change {
                 case .copied(_, let to) where to.lastPathComponent != url.lastPathComponent:
                     result.renamed += 1
                     if result.firstRenamed == nil { result.firstRenamed = to.lastPathComponent }
@@ -609,6 +614,7 @@ public final class FileOperations {
                 result.failures.append("\(error)")
             }
         }
+        result.batch.finish()
         return result
     }
 
@@ -710,8 +716,14 @@ public final class FileOperations {
                 do {
                     try removal.trash(url)
                 } catch {
-                    // Never delete it instead (a network share has no Trash): the copy may be the only one left.
-                    throw Failure("Cannot move the copy to the Trash: \(reason(error))")
+                    // Never delete it instead (a network share has no Trash): the copy may be the only one left. A volume
+                    // without a Trash never takes it, so trying again cannot succeed: the change is dropped, and the next
+                    // undo goes on to the change before it rather than failing here for the rest of the session.
+                    guard hasNoTrash(error) else {
+                        throw Failure("Cannot move the copy \(url.lastPathComponent) to the Trash: \(reason(error))")
+                    }
+                    throw Failure("Cannot move the copy \(url.lastPathComponent) to the Trash (its volume has none): left "
+                                  + "as it is", permanent: true)
                 }
             } else {
                 do {
@@ -724,6 +736,16 @@ public final class FileOperations {
             if locked { lchflags(url.path, flags) }
             throw error
         }
+    }
+
+    /// The Trash refused an item because its volume has none (a network share, some external disks): what
+    /// `FileManager.trashItem` says there (`NSFeatureUnsupportedError`), or `ENOTSUP`.
+    private static func hasNoTrash(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == NSFeatureUnsupportedError { return true }
+        if ns.domain == NSPOSIXErrorDomain, ns.code == Int(ENOTSUP) { return true }
+        guard let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+        return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOTSUP)
     }
 
     private static func reason(_ error: Error) -> String {

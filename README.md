@@ -68,8 +68,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   browse. A cull counter in the HUD (`★3+ 112 · ✗ 4210 · Picks 37/40`, against a target you set), a picks-only view
   (`v`), a filter by flag, rating and colour label (View › Filter; `shift+v` shows the photos with the label of the one
   on screen), one key to copy every pick to a folder (`shift+c`, never overwriting) and one to move every reject to the
-  Trash (⇧⌘⌫, after a confirmation; or to a slot such as `./_rejects`, File › Move All Rejects to…; one undo puts them
-  back), take a 5,000-photo shoot down to its keepers, over as many sittings as it takes: a folder opens again at the
+  Trash (⇧⌘⌫, after a confirmation; or to a slot such as `./_rejects`, File › Move All Rejects to…), each undone in one
+  step, take a 5,000-photo shoot down to its keepers, over as many sittings as it takes: a folder opens again at the
   photo you left it on, and File › Open Recent (and the Dock menu) lists the folders and files you opened.
 - An image list at the right edge (`t`): the thumbnail and name of every image, picks flagged, the image on screen
   selected; a click shows another. With it open, a change of image only selects one row (after a jump past the rows in

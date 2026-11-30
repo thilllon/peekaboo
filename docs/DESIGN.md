@@ -320,11 +320,13 @@ viewers score 21–26 dB and alias 10–25× more.
   switches are process-wide flags set once per config apply, never looked up per decode.
 - File actions: trash with ⌘Z undo, move/copy to slots with undo, reveal, copy path/name/image, open with;
   stars/labels/flags as Finder tags. An action on many files is one entry of the undo stack (`FileOperations.Batch`):
-  the file work (`trashAll`, `moveAll`) runs on a utility queue and notes each file's identity (`Stamp`, one
+  the file work (`trashAll`, `moveAll`, `copyAll`) runs on a utility queue and notes each file's identity (`Stamp`, one
   `lstat`) right after its change, so that recording it is O(1) on the main thread; its undo and redo are taken off the
   stack and run there too (`takeSlowUndo`, `perform`, `finish`), each file with the checks of its own change: one that
   can never come back is dropped and named, one that may (a read-only folder) stays on the stack as a smaller batch.
-  A batch's change goes below the changes recorded while it ran (`record(_:since:)`): those came after it.
+  A batch's change goes below the changes recorded while it ran (`record(_:since:)`): those came after it. A copy on a
+  volume without a Trash can never be put away: its undo leaves it and drops the change, which would otherwise stay on
+  top and fail every ⌘Z after it.
 - Picks (no database: the Finder tag `Pick` on the file): the folder's tags are read once per listing on a utility
   queue after the first frame (one `getxattr` per file, four lanes: ~40 ms for 5,000 files; a rescan reads only the
   files that are new, changed in size, date or inode, or back after the viewer moved them out) and kept current from
@@ -347,7 +349,8 @@ viewers score 21–26 dB and alias 10–25× more.
   the lookup notes the position that left, and nothing is hashed or checked again, where a new set of thousands of files
   cost the key press ~1 ms. Replaced lists are freed on a
   utility queue (their last release is 0.65 ms per 5,000 files on the main thread). Copying every pick reads the tags
-  again, then copies on a utility queue through the same never-overwrite placement as `file.copy`. Every reject at
+  again, then copies on a utility queue through the same never-overwrite placement as `file.copy`, and its copies are
+  one change of the undo stack. Every reject at
   once (#109, `file.trash_rejects` after a confirmation, or `file.move_rejects`) takes the rejects the viewer knows out
   of the browsing set in one pass and one `setFiles` (the files found by name, then URL; their marks cleared; the list
   of them kept for the next read, which hashes their URLs off the main thread): for 4,000 of 5,000 photos the turn of

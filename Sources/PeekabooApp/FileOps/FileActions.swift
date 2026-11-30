@@ -140,14 +140,13 @@ final class FileActions {
     /// and redos wait for it, so that the stacks stay in order.
     private var slowInFlight: FileOperations.SlowChange?
 
-    /// Why an undo or redo cannot start now: one runs (`slowInFlight`), or the rejects go, whose change joins the stack
-    /// once they are done (an undo now would reach the change before it). Copying the picks records nothing: undo and
-    /// redo go on meanwhile.
+    /// Why an undo or redo cannot start now: one runs (`slowInFlight`), or a batch whose change joins the stack once it
+    /// is done (an undo now would reach the change before it).
     private func busyResult() -> FileActionResult? {
         if let slow = slowInFlight {
             return FileActionResult(toast: "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish")
         }
-        if let job, job.changesFolders { return FileActionResult(toast: "Still \(job.busy): wait for it to finish") }
+        if let job { return FileActionResult(toast: "Still \(job.busy): wait for it to finish") }
         return nil
     }
 
@@ -566,8 +565,8 @@ final class FileActions {
         }
     }
 
-    /// The batch running in the background (copying the picks, trashing or moving the rejects): one at a time. Undo and
-    /// redo wait for the rejects, whose change joins the undo stack once they are done.
+    /// The batch running in the background (copying the picks, trashing or moving the rejects): one at a time, and undo
+    /// and redo wait for it, since its change joins the undo stack once it is done.
     private var job: ProgressJob?
     /// Seconds between progress toasts while a batch runs (they also keep the toast on screen).
     private static let progressInterval = 0.5
@@ -607,7 +606,7 @@ final class FileActions {
     /// already holds is skipped. It runs on a utility queue, so on a slow disk its reads yield to the viewer's decodes.
     /// The tags are read again first (≈ 40 ms for 5,000 files): another app may have changed them since the viewer
     /// read them, and what is copied is what the files say; `onRead` gets that read on the main thread. A toast shows
-    /// the progress, then a summary. Not undoable: it only adds copies (the summary says so).
+    /// the progress, then a summary. The copies join the undo stack as one change: ⌘Z puts them all in the Trash.
     func copy(_ photos: CopiedPhotos, of listing: [ImageFile], count: Int, to folder: URL,
               onRead: @escaping (PicksRead) -> Void) -> FileActionResult {
         lastDestination = folder
@@ -623,6 +622,8 @@ final class FileActions {
         let started = Trace.now()
         let star = config().starCharacter
         let filter = photos.filter
+        // The changes recorded while it copies (a photo flagged meanwhile) stay above its own: they came after it.
+        let since = operations.recordedChanges
         DispatchQueue.global(qos: .utility).async {
             let read = FileOperations.readPicks(of: listing, star: star)
             let chosen = read.marks.filter(listing, by: filter)
@@ -634,6 +635,7 @@ final class FileActions {
                 guard let actions = owner.value else { return }
                 actions.job = nil
                 defer { actions.ended() }
+                actions.operations.record(result.batch, since: since)
                 Trace.log(String(format: "copy %@: %d to %@ in %.1f ms: %d copied, %d renamed, %d already there, %d failed",
                                  photos.many, chosen.count, folderName, Trace.ms(since: started), result.copied,
                                  result.renamed, result.alreadyThere, result.failures.count))
@@ -646,7 +648,7 @@ final class FileActions {
     }
 
     /// The toast after copying the picks (or the photos the filter keeps), e.g. `Copied 37 picks to Selects · 1 saved
-    /// under a new name (IMG_0042 2.jpg) · ⌘Z won't remove the copies`.
+    /// under a new name (IMG_0042 2.jpg) · ⌘Z`.
     static func summary(of result: FileOperations.BatchCopy, total: Int, folder: String,
                         photos: CopiedPhotos = .picks) -> FileActionResult {
         let copied = result.copied + result.renamed
@@ -669,8 +671,8 @@ final class FileActions {
                 text += " · \(result.failures.count) failed: \(first)"
                     + (result.failures.count > 1 ? " (+\(result.failures.count - 1) more)" : "")
             }
-            // ⌘Z next would undo the change before this one (a flag, say), not the copy: say so before it is pressed.
-            if copied > 0 { text += " · ⌘Z won't remove the copies" }
+            // One undo puts every copy made in the Trash.
+            if copied > 0 { text += " · ⌘Z" }
         }
         return FileActionResult(toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6)
     }

@@ -333,26 +333,36 @@ final class FileOperationsSafetyTests: XCTestCase {
 
     func testUndoNeverDeletesACopyWhenTheTrashIsUnavailable() throws {
         let photo = try make("shoot/backup.jpg", "only copy")
+        let other = try make("shoot/other.jpg", "other")
         let share = root.appendingPathComponent("share")
         let ops = FileOperations()
-        // A network share without a Trash.
+        // A network share without a Trash: it never takes the copy, so the undo leaves it and goes on to the change
+        // before it next time.
         ops.trashCopy = { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) }
+        let flagged = try ops.setTags(FileOperations.Tags(names: ["Pick"]), of: other)
         try ops.copy(photo, toFolder: share)
         try fm.removeItem(at: photo) // the card is formatted: the copy is the only one left
         XCTAssertThrowsError(try ops.undo()) { error in
-            XCTAssertEqual("\(error)", "Cannot move the copy to the Trash: Operation not supported")
+            XCTAssertEqual("\(error)", "Cannot move the copy backup.jpg to the Trash (its volume has none): left as it is")
         }
         XCTAssertEqual(try String(contentsOf: share.appendingPathComponent("backup.jpg"), encoding: .utf8), "only copy")
-        XCTAssertEqual(ops.undoStack.count, 1, "the change stays for another try")
-        // Once the Trash can take it, undo goes ahead.
+        XCTAssertEqual(ops.undoStack, [flagged], "the next undo reaches the change before it")
+        // A Trash that refuses it for now (permissions) keeps the change for another try; once it takes it, undo goes
+        // ahead.
+        ops.trashCopy = { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)) }
+        try ops.copy(other, toFolder: share)
+        XCTAssertThrowsError(try ops.undo()) { error in
+            XCTAssertEqual("\(error)", "Cannot move the copy other.jpg to the Trash: Permission denied")
+        }
+        XCTAssertEqual(ops.undoStack.count, 2, "the change stays for another try")
         var trashed: [String] = []
         ops.trashCopy = { url in
             trashed.append(url.lastPathComponent)
             try FileManager.default.removeItem(at: url)
         }
         _ = try ops.undo()
-        XCTAssertEqual(trashed, ["backup.jpg"])
-        XCTAssertEqual(try listing("share"), [])
+        XCTAssertEqual(trashed, ["other.jpg"])
+        XCTAssertEqual(try listing("share"), ["backup.jpg"])
     }
 
     // MARK: Read-only folders and volumes
