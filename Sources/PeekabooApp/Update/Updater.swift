@@ -309,8 +309,10 @@ final class Updater {
         if let reason = UpdateInstaller.cannotReplaceReason(app) { return finish(.available(manifest, blocked: reason)) }
         if let failedInstall {
             // Fetching it again would fail again on quit, without a word: offer the download until the user asks
-            // for another try or a newer release comes out.
-            guard manualCheck || AppVersion(failedInstall.version) != manifest.version else {
+            // for another try or a newer release comes out. Not after the app was found in use: what ran it (another
+            // account's Peekaboo) may have quit by the next quit.
+            guard manualCheck || failedInstall.inUse == true
+                || AppVersion(failedInstall.version) != manifest.version else {
                 return finish(.available(manifest, blocked: "installing it failed (\(failedInstall.reason))"))
             }
             forgetFailedInstall()

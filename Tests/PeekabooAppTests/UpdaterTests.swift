@@ -173,6 +173,27 @@ final class UpdaterTests: XCTestCase {
         XCTAssertTrue(retry.contains { downloading($0.phase) }, "\(retry)")
         XCTAssertNil(UpdateInstaller.Failure.read(in: cache))
     }
+
+    /// The helper found the app in use behind the last quit (another account's Peekaboo ran it, #135) and tried
+    /// nothing: the next run says so once, but fetches that version again, as it may install at the next quit.
+    func testAnInstallThatFoundTheAppInUseIsToldOnceButNotHeldBack() throws {
+        let missing = root.appendingPathComponent("missing.zip").absoluteString
+        try publishManifest(in: root, version: releaseVersion(26), zip: missing)
+        let app = try fakeApp(releaseVersion(25))
+        let reason = "Peekaboo.app in Applications is open in another account"
+        UpdateInstaller.Failure(version: releaseVersion(26), target: app.bundleURL, reason: reason, inUse: true)
+            .write(in: cache)
+        var policy = UpdatePolicy()
+        policy.firstCheckDelay = 0
+        let updater = try XCTUnwrap(Updater(settings: AppConfig.Updates(), bundle: app, cache: cache, policy: policy))
+        let seen = phases(of: updater, until: { if case .downloading = $0 { return true } else { return false } }) {
+            updater.start()
+        }
+        XCTAssertEqual(seen.filter(\.shown).map(\.phase),
+                       [.failed("Peekaboo 20261126-000026 could not be installed: \(reason)")])
+        XCTAssertFalse(seen.contains { if case .available = $0.phase { return true } else { return false } }, "\(seen)")
+        XCTAssertNil(UpdateInstaller.Failure.read(in: cache), "forgotten")
+    }
 }
 
 /// A bundle in `root` that passes for Peekaboo.app `version` (unsigned: nothing may be installed from or over it).

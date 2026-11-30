@@ -776,6 +776,34 @@ final class AppInstallTests: XCTestCase {
         XCTAssertFalse(AppInstall.processes(runningFrom: runner).contains(getpid()), runner.path)
     }
 
+    func testTellsWhichAccountAProcessRunsAs() throws {
+        // The system's answer for any account's process, as it names their executables (`proc_pidinfo`): this process
+        // is this user's, launchd root's, and a process that has exited (`/usr/bin/true` at its own path: issue #87) is
+        // no one's.
+        XCTAssertEqual(AppInstall.owner(of: getpid()), getuid())
+        XCTAssertEqual(AppInstall.owner(of: 1), 0, "launchd")
+        let exited = Process()
+        exited.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try exited.run()
+        exited.waitUntilExit()
+        XCTAssertNil(AppInstall.owner(of: exited.processIdentifier))
+        XCTAssertFalse(AppInstall.includesAnotherAccount([]))
+        XCTAssertFalse(AppInstall.includesAnotherAccount([getpid(), exited.processIdentifier]))
+        XCTAssertEqual(AppInstall.includesAnotherAccount([getpid(), 1]), getuid() != 0, "root is another account (unless the tests run as root)")
+
+        // The user each process runs as, faked: another account logged in next to this one (#135).
+        let me = getuid(), other = Self.anotherUser
+        let owners: [pid_t: uid_t] = [4242: me, 4243: other]
+        func includes(_ pids: [pid_t], user: uid_t = getuid()) -> Bool {
+            AppInstall.includesAnotherAccount(pids, user: user) { owners[$0] }
+        }
+        XCTAssertFalse(includes([4242]), "this user's")
+        XCTAssertFalse(includes([4242, 4244]), "and one that has exited")
+        XCTAssertTrue(includes([4242, 4243]))
+        XCTAssertTrue(includes([4242], user: other), "the user given is the one compared")
+        XCTAssertFalse(includes([4243], user: other))
+    }
+
     func testMountedVolumesListTheStartupDisk() {
         // The listing reads the mount table only (no volume's files): the startup disk, mounted by the system (owner 0,
         // whoever runs the test), and no hidden volume (devfs is mounted `nobrowse` at /dev).

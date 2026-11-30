@@ -101,7 +101,8 @@ final class InstallationTests: ViewerTestCase {
         Installation.Hooks(find: { _, _ in XCTFail("looked at Applications"); return .nothing },
                            ask: { _, _ in XCTFail("asked") },
                            install: { _, _, _ in XCTFail("installed"); return .installed },
-                           isRunning: { _ in XCTFail("looked at the processes"); return false },
+                           runsHere: { _ in XCTFail("looked at this session's copies"); return false },
+                           runsInAnotherAccount: { _ in XCTFail("looked at the processes"); return false },
                            quit: { _ in XCTFail("quit a copy"); return false },
                            open: { _, _, _, _, _ in XCTFail("opened") }, terminate: { XCTFail("quit") })
     }
@@ -135,12 +136,13 @@ final class InstallationTests: ViewerTestCase {
     /// A delegate launched from a fake disk image, with the file `first` on the command line. It finds `found` in
     /// Applications (or fails with `findFailure`) and asks (`asked` sees the question), which the test answers with
     /// `answer` as an alert would, once it has closed (nil: later, through `unanswered`). Its installation reports
-    /// `outcomes` one after the other (or throws `failure`); `running` lists the bundles a copy runs, `quit` answers
-    /// the request to quit one, `opened` sees each hand-over (before it completes), and `calls` gets every hook's call.
+    /// `outcomes` one after the other (or throws `failure`); `running` lists the bundles a copy runs in this session,
+    /// `otherAccounts` those a process of another account runs, `quit` answers the request to quit one, `opened` sees
+    /// each hand-over (before it completes), and `calls` gets every hook's call.
     private func launchInstalling(_ outcomes: [AppInstall.Outcome] = [], found: AppInstall.Found = .nothing,
                                   findFailure: Error? = nil, answer: Installation.Choice? = .install,
-                                  failure: Error? = nil, running: Set<URL> = [], quit: Bool = true, openError: Error? = nil,
-                                  first: URL, calls: Calls,
+                                  failure: Error? = nil, running: Set<URL> = [], otherAccounts: Set<URL> = [],
+                                  quit: Bool = true, openError: Error? = nil, first: URL, calls: Calls,
                                   asked: @escaping (InstallAlert<Installation.Choice>) -> Void = { _ in },
                                   opened: @escaping (Opened) -> Void) throws -> AppDelegate {
         var outcomes = outcomes
@@ -166,10 +168,14 @@ final class InstallationTests: ViewerTestCase {
                 throw UpdateError.install("no install expected")
             }
             return outcomes.removeFirst()
-        }, isRunning: { app in
-            XCTAssertFalse(Thread.isMainThread, "the processes are looked at off the main thread")
-            record("running? \(app.path)")
+        }, runsHere: { app in
+            XCTAssertFalse(Thread.isMainThread, "this session's copies are looked at off the main thread")
+            record("runs here? \(app.path)")
             return running.contains(app)
+        }, runsInAnotherAccount: { app in
+            XCTAssertFalse(Thread.isMainThread, "the processes are looked at off the main thread")
+            record("another account? \(app.path)")
+            return otherAccounts.contains(app)
         }, quit: { target in
             XCTAssertFalse(Thread.isMainThread, "waiting for a copy to quit happens off the main thread")
             record("quit \(target.path)")
@@ -225,22 +231,29 @@ final class InstallationTests: ViewerTestCase {
         // Peekaboo looked): handed over as before.
         let a = writeImage(folder.appendingPathComponent("a.jpg"), width: 64, height: 48, gray: 0.3)
         let eject = "--eject-disk-images=\(getpid())"
-        for (outcome, expected) in [
+        let keptNewer = [eject, "--kept-newer"]
+        let cases: [(AppInstall.Outcome, Set<URL>, Opened)] = [
             // A newer build at the target: started, and told that nothing was installed.
-            (AppInstall.Outcome.kept(target, build: 27), Opened(urls: [a], app: target, newInstance: true, arguments: [eject, "--kept-newer"])),
+            (.kept(target, build: 27), [], Opened(urls: [a], app: target, newInstance: true, arguments: keptNewer)),
             // The same build in the other Applications folder: started; it is the one installed.
-            (.kept(other, build: 26), Opened(urls: [a], app: other, newInstance: true, arguments: [eject])),
-            // Running already (the same or a newer build): the files go to it, nothing is ejected.
-            (.running(target, build: 26), Opened(urls: [a], app: target, newInstance: false, arguments: [])),
-            (.running(other, build: 27), Opened(urls: [a], app: other, newInstance: false, arguments: [])),
-        ] {
+            (.kept(other, build: 26), [], Opened(urls: [a], app: other, newInstance: true, arguments: [eject])),
+            // Running here already (the same or a newer build): the files go to it, nothing is ejected.
+            (.running(target, build: 26), [target], Opened(urls: [a], app: target, newInstance: false, arguments: [])),
+            (.running(other, build: 27), [other], Opened(urls: [a], app: other, newInstance: false, arguments: [])),
+            // Running in another account only, whose process the install counts too (#135): NSWorkspace cannot hand it
+            // the files, and would start one here without the eject option. Started here as a kept copy is, instead.
+            (.running(target, build: 26), [], Opened(urls: [a], app: target, newInstance: true, arguments: [eject])),
+            (.running(other, build: 27), [], Opened(urls: [a], app: other, newInstance: true, arguments: keptNewer)),
+        ]
+        for (outcome, running, expected) in cases {
             let calls = Calls()
             var opened: [Opened] = []
-            let delegate = try launchInstalling([outcome], first: a, calls: calls, opened: { opened.append($0) })
+            let delegate = try launchInstalling([outcome], running: running, first: a, calls: calls,
+                                                opened: { opened.append($0) })
             launch(delegate)
             waitUntilQuit(calls, "\(outcome)")
             XCTAssertFalse(calls.all.contains { $0.hasPrefix("quit /") }, "\(outcome): nothing to quit")
-            XCTAssertEqual(opened, [expected], "\(outcome)")
+            XCTAssertEqual(opened, [expected], "\(outcome), running here: \(running)")
             XCTAssertNil(property(delegate, "viewer") as ViewerWindowController?)
         }
     }
@@ -256,8 +269,8 @@ final class InstallationTests: ViewerTestCase {
         launch(delegate)
         waitUntilQuit(calls)
         let install = "install Peekaboo.app \(releaseVersion(26)) at \(target.path)"
-        XCTAssertEqual(calls.all, ["find \(releaseVersion(26)) at \(target.path)", "ask",
-                                   install, "quit \(target.path)", install, "open a.jpg", "quit"])
+        XCTAssertEqual(calls.all, ["find \(releaseVersion(26)) at \(target.path)", "ask", install,
+                                   "another account? \(target.path)", "quit \(target.path)", install, "open a.jpg", "quit"])
         XCTAssertEqual(opened, [Opened(urls: [a], app: target, newInstance: true, arguments: ["--eject-disk-images=\(getpid())"])])
         delegate.installation = nil
 
@@ -296,6 +309,41 @@ final class InstallationTests: ViewerTestCase {
             XCTAssertNil(delegate.installation)
             XCTAssertFalse(calls.all.contains("quit"), "\(calls.all)")
             XCTAssertEqual(calls.all.contains("ask"), findFailure == nil, "\(calls.all)")
+            XCTAssertTrue(toastText(viewer)?.hasPrefix(toast) == true, toastText(viewer) ?? "no toast")
+            assertNothingOnScreen()
+            viewer.window?.close()
+            spin(0.05)
+        }
+    }
+
+    func testACopyThatAnotherAccountRunsIsNeitherQuitNorWaitedFor() throws {
+        // Another account runs the copy this one would replace (#135). This session cannot quit it, and the install
+        // waited the whole 10 s for it, then failed with "quit every Peekaboo", which this user cannot do. It fails at
+        // once now and says why, and a copy this session runs there too is not quit for nothing.
+        let a = writeImage(folder.appendingPathComponent("a.jpg"), width: 64, height: 48, gray: 0.4)
+        let toast = "Peekaboo could not be installed in Applications\n"
+            + "The Peekaboo there is open in another account: quit it there, then open this one again"
+        let find = "find \(releaseVersion(26)) at \(target.path)"
+        let install = "install Peekaboo.app \(releaseVersion(26)) at \(target.path)"
+        let older = AppInstall.Found.replaced(.init(app: target, build: 25, version: releaseVersion(25).name))
+        let same = AppInstall.Found.replaced(.init(app: target, build: 26, version: releaseVersion(26).name,
+                                                   isReplaceable: true))
+        let cases: [(Installation.Choice, AppInstall.Found, AppInstall.Outcome, Set<URL>)] = [
+            (.install, older, .running(target, build: 25), []),  // an older one, to replace
+            (.install, older, .running(target, build: 25), [target]),  // running in this session too
+            (.reinstall, same, .running(target, build: 26), []),  // the same build, to reinstall
+        ]
+        for (answer, found, outcome, running) in cases {
+            let calls = Calls()
+            let delegate = try launchInstalling([outcome], found: found, answer: answer, running: running,
+                                                otherAccounts: [target], first: a, calls: calls,
+                                                opened: { XCTFail("handed over: \($0)") })
+            launch(delegate)
+            XCTAssertTrue(spin(5) { (property(delegate, "viewer") as ViewerWindowController?)?.displayedFile?.name == "a.jpg" },
+                          "the file opens here: \(calls.all)")
+            let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
+            XCTAssertEqual(calls.all, [find, "ask", install, "another account? \(target.path)"],
+                           "\(answer), running here: \(running)")
             XCTAssertTrue(toastText(viewer)?.hasPrefix(toast) == true, toastText(viewer) ?? "no toast")
             assertNothingOnScreen()
             viewer.window?.close()
@@ -372,6 +420,17 @@ final class InstallationTests: ViewerTestCase {
                        "sleep runs from /bin")
     }
 
+    func testOnlyACopyInThisSessionCountsAsTheOneThatRuns() {
+        // The live hooks, asked of the system: nothing is started or quit. launchd runs from /sbin as root, another
+        // account as far as this one is concerned, and stands in for another account's Peekaboo: the process list names
+        // it, as it names every account's processes (#135), but it is no copy that runs in this session.
+        let sbin = URL(fileURLWithPath: "/sbin", isDirectory: true)
+        XCTAssertTrue(AppInstall.processes(runningFrom: sbin).contains(1), "launchd")
+        XCTAssertFalse(Installation.Hooks.live.runsHere(sbin), "no copy of Peekaboo in this session runs from /sbin")
+        XCTAssertEqual(Installation.Hooks.live.runsInAnotherAccount(sbin), getuid() != 0, "unless the tests run as root")
+        XCTAssertFalse(Installation.Hooks.live.runsInAnotherAccount(root), "nothing runs from the scratch folder")
+    }
+
     // MARK: Asking first
 
     func testEachStateAsksOneQuestionThatNamesTheVersions() {
@@ -432,13 +491,14 @@ final class InstallationTests: ViewerTestCase {
     }
 
     /// Launch with `found` in Applications, answer `answer`, and wait until the copy quits; the calls the hooks saw and
-    /// the hand-overs. `running`: the bundles a copy runs.
+    /// the hand-overs. `running`: the bundles a copy runs in this session; `otherAccounts`: those another account runs.
     private func answering(_ answer: Installation.Choice, found: AppInstall.Found, outcomes: [AppInstall.Outcome] = [],
-                           running: Set<URL> = [], file: URL,
+                           running: Set<URL> = [], otherAccounts: Set<URL> = [], file: URL,
                            line: UInt = #line) throws -> (calls: [String], opened: [Opened], asked: [String]) {
         let calls = Calls()
         var opened: [Opened] = [], asked: [String] = []
-        let delegate = try launchInstalling(outcomes, found: found, answer: answer, running: running, first: file,
+        let delegate = try launchInstalling(outcomes, found: found, answer: answer, running: running,
+                                            otherAccounts: otherAccounts, first: file,
                                             calls: calls, asked: { asked.append($0.message) },
                                             opened: { opened.append($0) })
         launch(delegate)
@@ -506,14 +566,14 @@ final class InstallationTests: ViewerTestCase {
         // Open: nothing is installed; the copy there gets the files (never told it is newer), the one asked about: a new
         // instance of it when it does not run, even while the other folder's copy does...
         let opened = try answering(.open, found: atTarget, running: [other], file: a)
-        XCTAssertEqual(opened.calls, [find, "ask", "running? \(target.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(opened.calls, [find, "ask", "runs here? \(target.path)", "open a.jpg", "quit"])
         XCTAssertEqual(opened.opened, [Opened(urls: [a], app: target, newInstance: true, arguments: [eject])])
         let openedThere = try answering(.open, found: inOther, running: [target], file: a)
-        XCTAssertEqual(openedThere.calls, [find, "ask", "running? \(other.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(openedThere.calls, [find, "ask", "runs here? \(other.path)", "open a.jpg", "quit"])
         XCTAssertEqual(openedThere.opened, [Opened(urls: [a], app: other, newInstance: true, arguments: [eject])])
         // ...and the copy that runs it when it does.
         let runningThere = try answering(.open, found: inOther, running: [other], file: a)
-        XCTAssertEqual(runningThere.calls, [find, "ask", "running? \(other.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(runningThere.calls, [find, "ask", "runs here? \(other.path)", "open a.jpg", "quit"])
         XCTAssertEqual(runningThere.opened, [Opened(urls: [a], app: other, newInstance: false, arguments: [])])
 
         // A copy this user may not replace is not offered a reinstall: Open, or Quit, which changes nothing.
@@ -523,6 +583,13 @@ final class InstallationTests: ViewerTestCase {
         XCTAssertEqual(left.opened, [])
         let openedNotMine = try answering(.open, found: notMine, file: a)
         XCTAssertEqual(openedNotMine.opened, [Opened(urls: [a], app: other, newInstance: true, arguments: [eject])])
+        // Such as another account's copy in /Applications, which that account runs (#135): started here all the same,
+        // so that it ejects this user's disk image. Taken for the copy that runs, it was handed the files, and
+        // NSWorkspace, which cannot give them to the other account's instance, started one here without the eject
+        // option.
+        let theirs = try answering(.open, found: notMine, otherAccounts: [other], file: a)
+        XCTAssertEqual(theirs.calls, [find, "ask", "runs here? \(other.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(theirs.opened, [Opened(urls: [a], app: other, newInstance: true, arguments: [eject])])
 
         // Reinstall: at the target, as an older build would be replaced...
         let reinstalled = try answering(.reinstall, found: atTarget, outcomes: [.installed], file: a)
@@ -530,7 +597,8 @@ final class InstallationTests: ViewerTestCase {
         XCTAssertEqual(reinstalled.opened, [Opened(urls: [a], app: target, newInstance: true, arguments: [eject])])
         // ...the copy of this build that runs there quit first (Install would hand it the files instead)...
         let quitFirst = try answering(.reinstall, found: atTarget, outcomes: [.running(target, build: 26), .installed], file: a)
-        XCTAssertEqual(quitFirst.calls, [find, "ask", install, "quit \(target.path)", install, "open a.jpg", "quit"])
+        XCTAssertEqual(quitFirst.calls, [find, "ask", install, "another account? \(target.path)", "quit \(target.path)",
+                                         install, "open a.jpg", "quit"])
         // ...and in the other folder where that copy is: installing at the target would make two.
         let elsewhere = try answering(.reinstall, found: inOther, outcomes: [.installed], file: a)
         XCTAssertEqual(elsewhere.calls, [find, "ask", "install Peekaboo.app \(releaseVersion(26)) at \(other.path)", "open a.jpg", "quit"])
@@ -544,16 +612,19 @@ final class InstallationTests: ViewerTestCase {
         let newer = AppInstall.Found.kept(.init(app: target, build: 27, version: releaseVersion(27).name))
         // Open It: the newer copy gets the files, told that nothing was installed; one that runs gets them as they are.
         let opened = try answering(.open, found: newer, file: a)
-        XCTAssertEqual(opened.calls, [find, "ask", "running? \(target.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(opened.calls, [find, "ask", "runs here? \(target.path)", "open a.jpg", "quit"])
         XCTAssertEqual(opened.opened, [Opened(urls: [a], app: target, newInstance: true, arguments: keptNewer)])
         // The newest in the other folder: that one is asked about and gets them, whichever copy runs.
         let inOther = AppInstall.Found.kept(.init(app: other, build: 28, version: nil))
         let running = try answering(.open, found: inOther, running: [other], file: a)
-        XCTAssertEqual(running.calls, [find, "ask", "running? \(other.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(running.calls, [find, "ask", "runs here? \(other.path)", "open a.jpg", "quit"])
         XCTAssertEqual(running.opened, [Opened(urls: [a], app: other, newInstance: false, arguments: [])])
         let started = try answering(.open, found: inOther, running: [target], file: a)
-        XCTAssertEqual(started.calls, [find, "ask", "running? \(other.path)", "open a.jpg", "quit"])
+        XCTAssertEqual(started.calls, [find, "ask", "runs here? \(other.path)", "open a.jpg", "quit"])
         XCTAssertEqual(started.opened, [Opened(urls: [a], app: other, newInstance: true, arguments: keptNewer)])
+        // One that another account runs is started here too (#135).
+        let theirs = try answering(.open, found: inOther, otherAccounts: [other], file: a)
+        XCTAssertEqual(theirs.opened, [Opened(urls: [a], app: other, newInstance: true, arguments: keptNewer)])
         // Quit.
         let quit = try answering(.quit, found: newer, file: a)
         XCTAssertEqual(quit.calls, [find, "ask", "quit"])

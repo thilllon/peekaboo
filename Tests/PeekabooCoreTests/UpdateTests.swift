@@ -356,6 +356,87 @@ final class UpdateTests: XCTestCase {
         XCTAssertFalse(failure.reported)
     }
 
+    /// Another process runs the target, another account's Peekaboo say (#135): the bundle it started from would be
+    /// gone, and every read by path in it would get the other build's files. The helper installs nothing, says why
+    /// without holding that version back, keeps the staged copy for the next attempt and relaunches the build that ran.
+    func testHelperInstallsNothingUnderACopyAnotherProcessRuns() throws {
+        let target = try makeApp(directory.appendingPathComponent("Applications/Peekaboo.app"), version: releaseVersion(25))
+        let staged = try makeApp(directory.appendingPathComponent("Updates/\(releaseVersion(26).token)/Peekaboo.app"),
+                                 version: releaseVersion(26))
+        let photo = directory.appendingPathComponent("a.jpg")
+        try Data("jpeg".utf8).write(to: photo)
+        let cache = directory.appendingPathComponent("cache")
+        let reason = "Peekaboo.app in Applications is open in another account"
+        var asked: [URL] = [], relaunches: [[String]] = []
+        func run(_ job: UpdateInstaller.Job, inUse: String?) -> Int32 {
+            UpdateInstaller.runHelper(job.arguments, requirement: adHoc, cache: cache, relaunch: {
+                relaunches.append($0)
+                return true
+            }, inUse: { target in
+                asked.append(target)
+                return inUse
+            })
+        }
+        let job = UpdateInstaller.Job(pid: try exitedProcess(), staged: staged, target: target, version: releaseVersion(26),
+                                      relaunch: true, reopen: photo, ejectDiskImages: true)
+        XCTAssertEqual(run(job, inUse: reason), 1)
+        XCTAssertEqual(asked.map(\.path), [target.path])
+        XCTAssertEqual(try version(of: target), releaseVersion(25), "nothing is swapped under it")
+        XCTAssertNoThrow(try UpdateInstaller.verify(staged, version: releaseVersion(26), requirement: adHoc), "the staged copy stays")
+        XCTAssertEqual(UpdateInstaller.Failure.read(in: cache),
+                       UpdateInstaller.Failure(version: releaseVersion(26), target: target, reason: reason, inUse: true))
+        XCTAssertEqual(relaunches, [["-a", target.path, photo.path]], "the build that ran, which has nothing to eject")
+
+        // Once nothing runs it, the same job installs.
+        asked = []
+        relaunches = []
+        XCTAssertEqual(run(job, inUse: nil), 0)
+        XCTAssertEqual(asked.map(\.path), [target.path])
+        XCTAssertEqual(try version(of: target), releaseVersion(26))
+        XCTAssertEqual(relaunches, [["-a", target.path, photo.path, "--args", "--eject-disk-images=\(getpid())"]])
+    }
+
+    func testTheTargetIsInUseWhileAnotherProcessRunsIt() throws {
+        // The processes that run the target and their users, faked: no test runs a copy of a system binary (issue #87).
+        let target = URL(fileURLWithPath: "/Applications/Peekaboo.app", isDirectory: true)
+        let me = getuid(), other: uid_t = me == 501 ? 502 : 501
+        var looks = 0
+        /// `inUse` of the target while `running(n)` runs it at the n-th look, as `owners` (none: it has exited).
+        func inUse(timeout: TimeInterval = 5, owners: [pid_t: uid_t] = [4242: me, 4243: other],
+                   running: @escaping (Int) -> [pid_t]) -> String? {
+            looks = 0
+            return UpdateInstaller.inUse(target, timeout: timeout, processes: { app in
+                XCTAssertEqual(app, target)
+                looks += 1
+                return running(looks)
+            }, owner: { owners[$0] })
+        }
+        let (otherAccount, stillRunning) = ("Peekaboo.app in Applications is open in another account",
+                                            "Peekaboo.app in Applications is still running")
+        XCTAssertNil(inUse { _ in [] }, "nothing runs it")
+        XCTAssertEqual(looks, 1)
+        // Another account's process: nothing here quits it, so it is not waited for.
+        let started = Date()
+        XCTAssertEqual(inUse { _ in [4242, 4243] }, otherAccount)
+        XCTAssertEqual(looks, 1)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+        // This account's (a second copy that quits, its update installer): waited for until it has exited...
+        XCTAssertNil(inUse { $0 < 4 ? [4242] : [] })
+        XCTAssertEqual(looks, 4)
+        XCTAssertNil(inUse(owners: [:]) { $0 < 2 ? [4244] : [] }, "one that exits between the two looks")
+        // ...or until the time is up.
+        let waited = Date()
+        XCTAssertEqual(inUse(timeout: 0.3) { _ in [4242] }, stillRunning)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(waited), 0.3)
+        XCTAssertGreaterThan(looks, 1, "it is looked at again while it runs")
+        // Another account's that starts meanwhile ends the wait.
+        XCTAssertEqual(inUse { $0 < 3 ? [4242] : [4242, 4243] }, otherAccount)
+        XCTAssertEqual(looks, 3)
+        // The default asks the system: no process runs a scratch bundle.
+        let scratch = try makeApp(directory.appendingPathComponent("Applications/Peekaboo.app"), version: releaseVersion(25), sign: false)
+        XCTAssertNil(UpdateInstaller.inUse(scratch, timeout: 0))
+    }
+
     func testFailureRecordRoundTrip() throws {
         let cache = directory.appendingPathComponent("cache")
         XCTAssertNil(UpdateInstaller.Failure.read(in: cache))
@@ -368,6 +449,20 @@ final class UpdateTests: XCTestCase {
         XCTAssertEqual(UpdateInstaller.Failure.read(in: cache)?.reported, true)
         UpdateInstaller.Failure.remove(in: cache)
         XCTAssertNil(UpdateInstaller.Failure.read(in: cache))
+        // One that found the app in use (#135) says so; the records of earlier builds, which have no such key, read as
+        // before, and the others are written as those builds wrote them.
+        let target = URL(fileURLWithPath: "/Applications/Peekaboo.app")
+        UpdateInstaller.Failure(version: releaseVersion(26), target: target, reason: "in use", inUse: true).write(in: cache)
+        XCTAssertEqual(UpdateInstaller.Failure.read(in: cache)?.inUse, true)
+        let record = cache.appendingPathComponent("InstallFailure.plist")
+        let earlier: [String: Any] = ["version": releaseVersion(26).token, "target": target.path, "reason": "Operation not supported",
+                                      "reported": false]
+        try PropertyListSerialization.data(fromPropertyList: earlier, format: .binary, options: 0).write(to: record)
+        XCTAssertEqual(UpdateInstaller.Failure.read(in: cache),
+                       UpdateInstaller.Failure(version: releaseVersion(26), target: target, reason: "Operation not supported"))
+        UpdateInstaller.Failure(version: releaseVersion(26), target: target, reason: "Operation not supported").write(in: cache)
+        let written = try PropertyListSerialization.propertyList(from: Data(contentsOf: record), format: nil) as? [String: Any]
+        XCTAssertEqual(written.map { Set($0.keys) }, Set(earlier.keys))
         XCTAssertEqual(UpdateInstaller.failureReason(UpdateError.install("Cross-device link")), "Cross-device link")
         XCTAssertEqual(UpdateInstaller.failureReason(UpdateError.verification("SHA-256 mismatch")),
                        "the download failed verification: SHA-256 mismatch")
