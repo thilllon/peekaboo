@@ -1,0 +1,131 @@
+name: Certificate expiry
+
+# Reminds the maintainer to renew the Developer ID Application certificate that signs the releases on their Mac (#55).
+# GitHub holds nothing of the signing identity, only the certificate's expiry: the repository secret
+# DEVELOPER_ID_CERT_NOT_AFTER, YYYY-MM-DDTHH:MM:SSZ (UTC). The date is never printed; the summary shows the days left.
+# Only the schedule and a manual run start it, never a pull request, so a fork never sees the secret.
+# GitHub turns the schedule off after 60 days without activity in the repository: keep a calendar reminder as well.
+on:
+  schedule:
+    - cron: '23 4 1 * *' # monthly, on the 1st; not on the hour, when GitHub may delay or drop scheduled runs
+  workflow_dispatch:
+    inputs:
+      threshold_days:
+        description: Open or update the renewal issue when this many days or fewer are left
+        type: number
+        default: 60
+
+permissions:
+  contents: read
+  issues: write
+
+# One run at a time, so that two runs never both find no issue and open one each. At most one more run waits: a newer
+# run cancels the waiting one and checks again.
+concurrency:
+  group: cert-expiry
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Developer ID certificate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The only step that reads the secret, and it has no token.
+      - name: Days left
+        id: days
+        shell: bash
+        env:
+          NOT_AFTER: ${{ secrets.DEVELOPER_ID_CERT_NOT_AFTER }}
+          THRESHOLD_DAYS: ${{ inputs.threshold_days }}
+        run: |
+          # GNU date also reads an empty string, "now" or a lone letter (a military time zone) as a date, so only
+          # YYYY-MM-DD, with or without THH:MM:SSZ, gets through; date's errors, which quote the value, are dropped.
+          iso='^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$'
+          if [[ ! $NOT_AFTER =~ $iso ]] || ! not_after="$(date -u -d "$NOT_AFTER" +%s 2>/dev/null)"; then
+            echo "::error::The secret DEVELOPER_ID_CERT_NOT_AFTER must be the certificate's expiry, YYYY-MM-DDTHH:MM:SSZ (UTC)."
+            exit 1
+          fi
+          threshold="${THRESHOLD_DAYS:-60}" # a scheduled run has no inputs
+          whole='^[0-9]+$'
+          if [[ ! $threshold =~ $whole ]]; then
+            echo "::error::threshold_days must be a whole number of days."
+            exit 1
+          fi
+          threshold=$((10#$threshold)) # 060 is 60, not octal
+          seconds_left=$((not_after - $(date -u +%s)))
+          days_left=$((seconds_left / 86400))
+          expired=false
+          remind=false
+          if ((seconds_left < 0)); then expired=true; fi
+          if ((days_left <= threshold)); then remind=true; fi
+          {
+            echo "days_left=$days_left"
+            echo "expired=$expired"
+            echo "remind=$remind"
+          } >>"$GITHUB_OUTPUT"
+          summary="Developer ID certificate: **$days_left** days left"
+          if [[ $expired == true ]]; then summary+=", **EXPIRED**"; fi
+          echo "$summary (reminder at $threshold days or fewer)." >>"$GITHUB_STEP_SUMMARY"
+
+      # Has the token, and only the day count.
+      - name: Open or update the renewal issue
+        if: steps.days.outputs.remind == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DAYS_LEFT: ${{ steps.days.outputs.days_left }}
+          EXPIRED: ${{ steps.days.outputs.expired }}
+        run: |
+          label=cert-renewal
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          days() { case $1 in 0) echo "less than a day" ;; 1) echo "1 day" ;; *) echo "$1 days" ;; esac; }
+          if [[ $EXPIRED == true ]]; then
+            title="EXPIRED: renew the Developer ID certificate"
+            status="**EXPIRED** $(days "$((-DAYS_LEFT))") ago"
+          else
+            title="Renew the Developer ID certificate before it expires"
+            status="expires in **$(days "$DAYS_LEFT")**"
+          fi
+          # The issues themselves, not gh issue list --label: that one searches, and the search index can miss an issue
+          # opened a moment ago, so the next run would open another.
+          open="$(gh api "repos/$GITHUB_REPOSITORY/issues?labels=$label&state=open&per_page=100" \
+            --jq 'map(select(has("pull_request") | not)) | min_by(.number) // empty | "\(.number)\t\(.title)"')"
+          if [[ -n $open ]]; then
+            IFS=$'\t' read -r number current <<<"$open"
+            if [[ $EXPIRED == true && $current != *EXPIRED* ]]; then
+              gh issue edit "$number" --title "$title"
+            fi
+            gh issue comment "$number" --body "The Developer ID certificate $status ([check]($run_url))."
+            echo "Commented on #$number." >>"$GITHUB_STEP_SUMMARY"
+          else
+            # The label is created the first time; an existing one is left as it is.
+            if ! gh api "repos/$GITHUB_REPOSITORY/labels/$label" --silent 2>/dev/null; then
+              gh label create "$label" --color B60205 --description "Renew the Developer ID certificate (cert-expiry.yml)"
+            fi
+            body="$RUNNER_TEMP/cert-renewal.md"
+            printf 'The Developer ID Application certificate that signs the releases %s.\n\n' "$status" >"$body"
+            cat >>"$body" <<'EOF'
+          Releases already shipped keep launching after it expires, since they carry a secure timestamp, but no new release can be signed without a new certificate, and only the Account Holder can create one.
+
+          ## Renewal runbook
+
+          - [ ] Keychain Access → Certificate Assistant → *Request a Certificate From a Certificate Authority* → Saved to disk (CSR).
+          - [ ] developer.apple.com → Certificates → `+` → **Developer ID Application** (G2 Sub-CA) → upload the CSR → download the `.cer` → install it into the **login** keychain.
+          - [ ] If `security find-identity -v -p codesigning` shows 0 valid identities, install the *Developer ID – G2* intermediate (apple.com/certificateauthority).
+          - [ ] Export the identity as `.p12` → back it up **outside the repo** (password manager).
+          - [ ] Update the local `.env.production` (`DEVELOPER_ID_SHA1`, `DEVELOPER_ID_CERT_NOT_AFTER`).
+          - [ ] `gh secret set DEVELOPER_ID_CERT_NOT_AFTER` with the new certificate's expiry, `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+          - [ ] Do one signed + notarized release to confirm it still passes.
+          - [ ] Delete the CSR and the `.cer` download.
+          - [ ] Revoke the old certificate only **after** the new one is in use (revoking can break already-shipped builds; expiry does not).
+
+          While this issue is open, the check (`.github/workflows/cert-expiry.yml`) comments here instead of opening another one: close it once the secret holds the new date.
+          EOF
+            printf '\nOpened by %s.\n' "$run_url" >>"$body"
+            # Assigned to the owner: GitHub notifies an assignee whatever they watch, and of every later comment.
+            url="$(gh issue create --title "$title" --label "$label" --body-file "$body" \
+              --assignee "$GITHUB_REPOSITORY_OWNER")"
+            echo "Opened $url." >>"$GITHUB_STEP_SUMMARY"
+          fi

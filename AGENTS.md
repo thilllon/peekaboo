@@ -117,6 +117,12 @@ One-time setup on the maintainer's Mac (never commit any of it):
    A locked screen locks notarytool's keychain item: notarization then uses the App Store Connect API key named there
    (`APP_STORE_CONNECT_API_KEY_PATH`, `…_KEY_ID`, `…_ISSUER_ID`), so a release also runs unattended.
 
+GitHub holds nothing of the signing identity but the certificate's expiry: the secret `DEVELOPER_ID_CERT_NOT_AFTER`
+(`YYYY-MM-DDTHH:MM:SSZ`, UTC), which `.github/workflows/cert-expiry.yml` reads monthly or by hand
+(`gh workflow run cert-expiry.yml -f threshold_days=<n>`, #55): from 60 days before, it opens one `cert-renewal` issue
+with the renewal runbook, assigned to the repository owner, or comments on the open one. GitHub turns the schedule off
+after 60 days without repository activity, so keep a calendar reminder too.
+
 `mise run release`, from a clean `main` in sync with `origin/main`:
 
 1. takes the version and build number of `HEAD`; stops if its tag exists or its build is not above the latest
