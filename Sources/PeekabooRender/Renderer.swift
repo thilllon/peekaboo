@@ -177,8 +177,11 @@ public final class RenderContext: @unchecked Sendable {
     }
 
     /// Made after the context is ready (`prewarm`'s thread, or the HUD's queue before it draws its first box of each kind:
-    /// `prepareOverlay`), so no first frame waits for them; any thread, once.
-    private let overlayLock = NSLock()
+    /// `prepareOverlay`), so no first frame waits for them; any thread, once. Each kind has its own lock, held while it
+    /// compiles (about 10 ms on a cold shader cache), so that a lookup of the white text's pipelines (the main thread's
+    /// first frame with a line) never waits for the colour ones a neighbour's emoji has the HUD's queue make.
+    let coverageLock = NSLock()
+    let colorLock = NSLock()
     private var coverageOverlay: OverlayPipelines?
     private var colorOverlay: OverlayPipelines?
 
@@ -193,11 +196,14 @@ public final class RenderContext: @unchecked Sendable {
     static func makeForTests() -> RenderContext { RenderContext() }
 
     /// The overlay's pipelines of that kind are made (tests).
-    func hasOverlayPipelines(color: Bool) -> Bool { overlayLock.withLock { (color ? colorOverlay : coverageOverlay) != nil } }
+    func hasOverlayPipelines(color: Bool) -> Bool {
+        color ? colorLock.withLock { colorOverlay != nil } : coverageLock.withLock { coverageOverlay != nil }
+    }
 
     func overlayPipelines(color: Bool) -> OverlayPipelines {
-        overlayLock.lock()
-        defer { overlayLock.unlock() }
+        let lock = color ? colorLock : coverageLock
+        lock.lock()
+        defer { lock.unlock() }
         if let made = color ? colorOverlay : coverageOverlay { return made }
         func make(_ format: MTLPixelFormat, _ fragment: String) -> MTLRenderPipelineState {
             let descriptor = MTLRenderPipelineDescriptor()

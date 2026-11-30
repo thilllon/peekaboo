@@ -506,6 +506,27 @@ final class PeekabooRenderTests: XCTestCase {
         }
     }
 
+    /// A lookup of the white text's pipelines never waits for a compile of the colour glyphs' ones (held here: about
+    /// 10 ms on a cold shader cache, which the HUD's queue spends when a neighbour's name has an emoji, while the main
+    /// thread's first frame with a line looks the white ones up), nor the other way round.
+    func testAnOverlayLookupNeverWaitsForTheOtherKindsCompile() {
+        let context = RenderContext.makeForTests()
+        context.prepareOverlay(color: true)
+        for (held, color) in [(context.colorLock, false), (context.coverageLock, true)] {
+            held.lock()
+            let looked = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = context.overlayPipelines(color: color)
+                looked.signal()
+            }
+            let result = looked.wait(timeout: .now() + 2)
+            held.unlock()
+            XCTAssertEqual(result, .success, "the \(color ? "colour" : "white text")'s lookup waited for the other kind's lock")
+            // Not to leave the lookup running past the test when it failed: it goes on once the lock is let go.
+            if result == .timedOut { _ = looked.wait(timeout: .now() + 2) }
+        }
+    }
+
     // MARK: Present latency
 
     /// Discrete updates present immediately (13.6 → 5.9 ms median present latency); gestures and animations keep
