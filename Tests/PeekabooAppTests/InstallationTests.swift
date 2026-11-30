@@ -113,18 +113,38 @@ final class InstallationTests: ViewerTestCase {
         var arguments: [String]
     }
 
+    /// The calls a launch's hooks make, in order. Applications, the install and the processes are looked at off the main
+    /// thread (the ejector's hooks run on its queue), so they are recorded under a lock. The test waits for the copy to
+    /// quit (`terminated`, the last call) before it reads them, rather than reading them while a hook still records (#158).
+    private final class Calls: @unchecked Sendable {
+        private let recorded = Locked<[String]>([])
+        /// Fulfilled when the copy quits (`Installation.Hooks.terminate`). Made with the initializer, unlike
+        /// `expectation(description:)`, so that a second quit, or one after the test has ended, does not raise.
+        let terminated = XCTestExpectation(description: "the copy quits")
+        var all: [String] { recorded.value }
+        func record(_ call: String) { recorded.mutate { $0.append(call) } }
+    }
+
+    /// Wait until the copy quits (on the main thread, after every hook that runs off it has returned): all its calls are
+    /// recorded by then.
+    private func waitUntilQuit(_ calls: Calls, _ context: String? = nil, line: UInt = #line) {
+        XCTAssertEqual(XCTWaiter.wait(for: [calls.terminated], timeout: 5), .completed,
+                       "\(context.map { "\($0): " } ?? "")\(calls.all)", line: line)
+    }
+
     /// A delegate launched from a fake disk image, with the file `first` on the command line. It finds `found` in
     /// Applications (or fails with `findFailure`) and asks (`asked` sees the question), which the test answers with
     /// `answer` as an alert would, once it has closed (nil: later, through `unanswered`). Its installation reports
     /// `outcomes` one after the other (or throws `failure`); `running` lists the bundles a copy runs, `quit` answers
-    /// the request to quit one, and `opened` sees each hand-over (before it completes).
+    /// the request to quit one, `opened` sees each hand-over (before it completes), and `calls` gets every hook's call.
     private func launchInstalling(_ outcomes: [AppInstall.Outcome] = [], found: AppInstall.Found = .nothing,
                                   findFailure: Error? = nil, answer: Installation.Choice? = .install,
                                   failure: Error? = nil, running: Set<URL> = [], quit: Bool = true, openError: Error? = nil,
-                                  first: URL, record: @escaping (String) -> Void,
+                                  first: URL, calls: Calls,
                                   asked: @escaping (InstallAlert<Installation.Choice>) -> Void = { _ in },
                                   opened: @escaping (Opened) -> Void) throws -> AppDelegate {
         var outcomes = outcomes
+        let record = calls.record
         let hooks = Installation.Hooks(find: { version, target in
             XCTAssertFalse(Thread.isMainThread, "Applications is looked at off the main thread")
             record("find \(version) at \(target.path)")
@@ -159,7 +179,10 @@ final class InstallationTests: ViewerTestCase {
             record("open \(urls.map(\.lastPathComponent).joined(separator: " "))")
             opened(Opened(urls: urls, app: app, newInstance: newInstance, arguments: arguments))
             DispatchQueue.global().async { done(openError) }
-        }, terminate: { record("quit") })
+        }, terminate: {
+            record("quit")
+            calls.terminated.fulfill()
+        })
         CommandLine.arguments = [savedArguments.first ?? "Peekaboo", first.path, "-NSDocumentRevisionsDebugMode", "YES"]
         let delegate = AppDelegate()
         delegate.presentation = .headless
@@ -177,9 +200,9 @@ final class InstallationTests: ViewerTestCase {
         let a = writeImage(folder.appendingPathComponent("a.jpg"), width: 64, height: 48, gray: 0.3)
         let b = writeImage(folder.appendingPathComponent("b.jpg"), width: 64, height: 48, gray: 0.5)
         let c = writeImage(folder.appendingPathComponent("c.jpg"), width: 64, height: 48, gray: 0.7)
-        var calls: [String] = []
+        let calls = Calls()
         var opened: [Opened] = []
-        let delegate = try launchInstalling([.installed], first: a, record: { calls.append($0) }, opened: { opened.append($0) })
+        let delegate = try launchInstalling([.installed], first: a, calls: calls, opened: { opened.append($0) })
         delegate.applicationWillFinishLaunching(Notification(name: NSApplication.willFinishLaunchingNotification))
         XCTAssertNil(property(delegate, "viewer") as ViewerWindowController?, "no window")
         // AppKit hands the command line's file over again, as an open-documents event.
@@ -187,9 +210,9 @@ final class InstallationTests: ViewerTestCase {
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         // A file opened while Peekaboo looks, asks or installs goes along too.
         delegate.application(NSApp, open: [c])
-        XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(calls)")
-        XCTAssertEqual(calls, ["find \(releaseVersion(26)) at \(target.path)", "ask",
-                               "install Peekaboo.app \(releaseVersion(26)) at \(target.path)", "open a.jpg b.jpg c.jpg", "quit"])
+        waitUntilQuit(calls)
+        XCTAssertEqual(calls.all, ["find \(releaseVersion(26)) at \(target.path)", "ask",
+                                   "install Peekaboo.app \(releaseVersion(26)) at \(target.path)", "open a.jpg b.jpg c.jpg", "quit"])
         XCTAssertEqual(opened, [Opened(urls: [a, b, c], app: target, newInstance: true, arguments: ["--eject-disk-images=\(getpid())"])],
                        "a new instance, while this copy still runs")
         XCTAssertNil(property(delegate, "viewer") as ViewerWindowController?, "still no window")
@@ -210,12 +233,12 @@ final class InstallationTests: ViewerTestCase {
             (.running(target, build: 26), Opened(urls: [a], app: target, newInstance: false, arguments: [])),
             (.running(other, build: 27), Opened(urls: [a], app: other, newInstance: false, arguments: [])),
         ] {
-            var calls: [String] = []
+            let calls = Calls()
             var opened: [Opened] = []
-            let delegate = try launchInstalling([outcome], first: a, record: { calls.append($0) }, opened: { opened.append($0) })
+            let delegate = try launchInstalling([outcome], first: a, calls: calls, opened: { opened.append($0) })
             launch(delegate)
-            XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(outcome): \(calls)")
-            XCTAssertFalse(calls.contains { $0.hasPrefix("quit /") }, "\(outcome): nothing to quit")
+            waitUntilQuit(calls, "\(outcome)")
+            XCTAssertFalse(calls.all.contains { $0.hasPrefix("quit /") }, "\(outcome): nothing to quit")
             XCTAssertEqual(opened, [expected], "\(outcome)")
             XCTAssertNil(property(delegate, "viewer") as ViewerWindowController?)
         }
@@ -224,26 +247,26 @@ final class InstallationTests: ViewerTestCase {
     func testAnOlderCopyRunningAtTheTargetIsQuitFirst() throws {
         // Peekaboo stays open after its last window closes: an older one usually runs when a newer disk image is opened.
         let a = writeImage(folder.appendingPathComponent("a.jpg"), width: 64, height: 48, gray: 0.3)
-        var calls: [String] = []
+        var calls = Calls()
         var opened: [Opened] = []
         let older = AppInstall.Found.replaced(.init(app: target, build: 25, version: releaseVersion(25).name))
         let delegate = try launchInstalling([.running(target, build: 25), .installed], found: older, answer: .install, first: a,
-                                            record: { calls.append($0) }, opened: { opened.append($0) })
+                                            calls: calls, opened: { opened.append($0) })
         launch(delegate)
-        XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(calls)")
+        waitUntilQuit(calls)
         let install = "install Peekaboo.app \(releaseVersion(26)) at \(target.path)"
-        XCTAssertEqual(calls, ["find \(releaseVersion(26)) at \(target.path)", "ask",
-                               install, "quit \(target.path)", install, "open a.jpg", "quit"])
+        XCTAssertEqual(calls.all, ["find \(releaseVersion(26)) at \(target.path)", "ask",
+                                   install, "quit \(target.path)", install, "open a.jpg", "quit"])
         XCTAssertEqual(opened, [Opened(urls: [a], app: target, newInstance: true, arguments: ["--eject-disk-images=\(getpid())"])])
         delegate.installation = nil
 
         // Its update installer may have put a newer build there meanwhile: that one is kept and started.
-        calls = []
+        calls = Calls()
         opened = []
         let again = try launchInstalling([.running(target, build: 25), .kept(target, build: 27)], found: older, first: a,
-                                         record: { calls.append($0) }, opened: { opened.append($0) })
+                                         calls: calls, opened: { opened.append($0) })
         launch(again)
-        XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(calls)")
+        waitUntilQuit(calls)
         XCTAssertEqual(opened.map(\.arguments), [["--eject-disk-images=\(getpid())", "--kept-newer"]])
     }
 
@@ -262,16 +285,16 @@ final class InstallationTests: ViewerTestCase {
             ([.running(target, build: 25)], nil, nil, false, nil, stillRunning),
             ([.running(target, build: 25), .running(target, build: 25)], nil, nil, true, nil, stillRunning),
         ] {
-            var calls: [String] = []
+            let calls = Calls()
             let delegate = try launchInstalling(outcomes, findFailure: findFailure, failure: failure, quit: quit,
-                                                openError: openError, first: a, record: { calls.append($0) }, opened: { _ in })
+                                                openError: openError, first: a, calls: calls, opened: { _ in })
             launch(delegate)
             XCTAssertTrue(spin(5) { (property(delegate, "viewer") as ViewerWindowController?)?.displayedFile?.name == "a.jpg" },
-                          "the file opens here after all: \(calls)")
+                          "the file opens here after all: \(calls.all)")
             let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
             XCTAssertNil(delegate.installation)
-            XCTAssertFalse(calls.contains("quit"), "\(calls)")
-            XCTAssertEqual(calls.contains("ask"), findFailure == nil, "\(calls)")
+            XCTAssertFalse(calls.all.contains("quit"), "\(calls.all)")
+            XCTAssertEqual(calls.all.contains("ask"), findFailure == nil, "\(calls.all)")
             XCTAssertTrue(toastText(viewer)?.hasPrefix(toast) == true, toastText(viewer) ?? "no toast")
             assertNothingOnScreen()
             viewer.window?.close()
@@ -284,10 +307,10 @@ final class InstallationTests: ViewerTestCase {
         let a = writeImage(folder.appendingPathComponent("a.jpg"), width: 64, height: 48, gray: 0.3)
         let b = writeImage(folder.appendingPathComponent("b.jpg"), width: 64, height: 48, gray: 0.5)
         let c = writeImage(folder.appendingPathComponent("c.jpg"), width: 64, height: 48, gray: 0.7)
-        var calls: [String] = []
+        let calls = Calls()
         var opened: [Opened] = []
         weak var weakDelegate: AppDelegate?
-        let delegate = try launchInstalling([.installed], first: a, record: { calls.append($0) }, opened: { handOver in
+        let delegate = try launchInstalling([.installed], first: a, calls: calls, opened: { handOver in
             opened.append(handOver)
             switch opened.count {
             case 1: weakDelegate?.application(NSApp, open: [b, a])  // b is new, a went along already
@@ -297,13 +320,13 @@ final class InstallationTests: ViewerTestCase {
         })
         weakDelegate = delegate
         launch(delegate)
-        XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(calls)")
+        waitUntilQuit(calls)
         let eject = "--eject-disk-images=\(getpid())"
         XCTAssertEqual(opened, [Opened(urls: [a], app: target, newInstance: true, arguments: [eject]),
                                 Opened(urls: [b], app: target, newInstance: false, arguments: []),
                                 Opened(urls: [c], app: target, newInstance: false, arguments: [])])
-        XCTAssertEqual(calls.filter { $0 == "quit" }.count, 1)
-        XCTAssertEqual(calls.last, "quit", "only once every file is there")
+        XCTAssertEqual(calls.all.filter { $0 == "quit" }.count, 1)
+        XCTAssertEqual(calls.all.last, "quit", "only once every file is there")
     }
 
     func testQuittingACopyWaitsUntilNoProcessRunsItsBundle() {
@@ -412,16 +435,17 @@ final class InstallationTests: ViewerTestCase {
     private func answering(_ answer: Installation.Choice, found: AppInstall.Found, outcomes: [AppInstall.Outcome] = [],
                            running: Set<URL> = [], file: URL,
                            line: UInt = #line) throws -> (calls: [String], opened: [Opened], asked: [String]) {
-        var calls: [String] = [], opened: [Opened] = [], asked: [String] = []
+        let calls = Calls()
+        var opened: [Opened] = [], asked: [String] = []
         let delegate = try launchInstalling(outcomes, found: found, answer: answer, running: running, first: file,
-                                            record: { calls.append($0) }, asked: { asked.append($0.message) },
+                                            calls: calls, asked: { asked.append($0.message) },
                                             opened: { opened.append($0) })
         launch(delegate)
-        XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(answer): \(calls)", line: line)
+        waitUntilQuit(calls, "\(answer)", line: line)
         spin(0.05)
         XCTAssertNil(property(delegate, "viewer") as ViewerWindowController?, "no window", line: line)
         delegate.installation = nil
-        return (calls, opened, asked)
+        return (calls.all, opened, asked)
     }
 
     func testNothingInstalledInstallsOrQuits() throws {
@@ -459,15 +483,14 @@ final class InstallationTests: ViewerTestCase {
 
         // Nor if Open came back all the same, which this question never offers (answered through `unanswered`, which skips
         // the fake's check of what is offered).
-        var calls: [String] = []
+        let calls = Calls()
         var opened: [Opened] = []
-        let delegate = try launchInstalling(found: older, answer: nil, first: a, record: { calls.append($0) },
-                                            opened: { opened.append($0) })
+        let delegate = try launchInstalling(found: older, answer: nil, first: a, calls: calls, opened: { opened.append($0) })
         launch(delegate)
-        XCTAssertTrue(spin(5) { self.unanswered != nil }, "\(calls)")
+        XCTAssertTrue(spin(5) { self.unanswered != nil }, "\(calls.all)")
         unanswered?(.open)
-        XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(calls)")
-        XCTAssertEqual(calls, [find, "ask", "quit"])
+        waitUntilQuit(calls)
+        XCTAssertEqual(calls.all, [find, "ask", "quit"])
         XCTAssertEqual(opened, [])
     }
 
@@ -539,19 +562,18 @@ final class InstallationTests: ViewerTestCase {
     func testNothingHappensUntilTheQuestionIsAnswered() throws {
         let a = writeImage(folder.appendingPathComponent("a.jpg"), width: 64, height: 48, gray: 0.3)
         let b = writeImage(folder.appendingPathComponent("b.jpg"), width: 64, height: 48, gray: 0.6)
-        var calls: [String] = []
+        let calls = Calls()
         var opened: [Opened] = []
-        let delegate = try launchInstalling([.installed], answer: nil, first: a, record: { calls.append($0) },
-                                            opened: { opened.append($0) })
+        let delegate = try launchInstalling([.installed], answer: nil, first: a, calls: calls, opened: { opened.append($0) })
         launch(delegate)
-        XCTAssertTrue(spin(5) { self.unanswered != nil }, "\(calls)")
+        XCTAssertTrue(spin(5) { self.unanswered != nil }, "\(calls.all)")
         // The user takes a while; Finder hands this copy another photo meanwhile.
         delegate.application(NSApp, open: [b])
         spin(0.2)
-        XCTAssertEqual(calls, ["find \(releaseVersion(26)) at \(target.path)", "ask"], "nothing before the answer")
+        XCTAssertEqual(calls.all, ["find \(releaseVersion(26)) at \(target.path)", "ask"], "nothing before the answer")
         XCTAssertNil(property(delegate, "viewer") as ViewerWindowController?)
         unanswered?(.install)
-        XCTAssertTrue(spin(5) { calls.last == "quit" }, "\(calls)")
+        waitUntilQuit(calls)
         XCTAssertEqual(opened, [Opened(urls: [a, b], app: target, newInstance: true, arguments: ["--eject-disk-images=\(getpid())"])])
     }
 
@@ -563,17 +585,17 @@ final class InstallationTests: ViewerTestCase {
         try installer.run()
         installer.waitUntilExit()
         CommandLine.arguments = [savedArguments.first ?? "Peekaboo", "\(AppInstall.ejectFlag)=\(installer.processIdentifier)"]
-        var calls: [String] = []
+        let calls = Calls()
         let delegate = AppDelegate()
         delegate.presentation = .headless
-        delegate.diskImageEjector = DiskImageEjector(hooks: .init(waitForExit: { _ in calls.append("wait"); return true },
-                                                                   diskImages: { _ in calls.append("list"); return [] },
-                                                                   quitCopies: { _ in calls.append("quit") },
-                                                                   eject: { _ in calls.append("eject") }))
+        delegate.diskImageEjector = DiskImageEjector(hooks: .init(waitForExit: { _ in calls.record("wait"); return true },
+                                                                   diskImages: { _ in calls.record("list"); return [] },
+                                                                   quitCopies: { _ in calls.record("quit") },
+                                                                   eject: { _ in calls.record("eject") }))
         self.delegate = delegate
         launch(delegate)
         spin(1.5)  // past the second after launch when the installed copy ejects
-        XCTAssertEqual(calls, [])
+        XCTAssertEqual(calls.all, [])
     }
 
     func testTheEjectorWaitsForTheInstallerQuitsOldCopiesThenEjectsEveryImage() throws {
