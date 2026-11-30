@@ -1,6 +1,7 @@
 .DS_Store
 .build/
-.deps/
+# the static libraries (mise run deps), or a worktree's link to the main checkout's
+.deps
 .swiftpm/
 DerivedData/
 *.xcodeproj/xcuserdata/
