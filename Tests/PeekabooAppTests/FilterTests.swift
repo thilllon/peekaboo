@@ -333,7 +333,7 @@ final class FilterTests: ViewerTestCase {
         display()
         XCTAssertEqual(list.files.map(\.name), ["img01.jpg", "img04.jpg", "img07.jpg"])
         XCTAssertEqual(list.table.numberOfRows, 3)
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         viewer.perform(.label("none"))
         display()
         XCTAssertEqual(list.table.numberOfRows, 3, "it stays until the user moves on")
@@ -342,12 +342,12 @@ final class FilterTests: ViewerTestCase {
         display()
         XCTAssertEqual(list.files.map(\.name), ["img04.jpg", "img07.jpg"])
         XCTAssertEqual(list.table.numberOfRows, 2)
-        XCTAssertEqual(list.table.selectedRow, 0)
+        XCTAssertEqual(list.selectedRow, 0)
         XCTAssertEqual(list.reloadCount, reloads, "moving on made every row anew")
         pressSameLabel(viewer)
         display()
         XCTAssertEqual(list.table.numberOfRows, 10)
-        XCTAssertEqual(list.table.selectedRow, 4)
+        XCTAssertEqual(list.selectedRow, 4)
     }
 
     // MARK: Copying
