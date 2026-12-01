@@ -195,7 +195,8 @@ final class GPUImage {
     /// the colour probe). Once the renderer has let go of the image, which it cancels in the same turn, the pyramid job
     /// and `Retire` drop their references on their own queues meanwhile, so the block's reference could be the last one
     /// and free the image on the main thread (#174: the hand-off of what a job built before it saw its image evicted).
-    /// `Retire` takes it then; otherwise the renderer still holds it.
+    /// `Retire` takes it then. Otherwise someone other than the block still holds it: the renderer, or the landing turn
+    /// of `Renderer.make`, which holds the image it made until it runs.
     fileprivate func retireIfLetGo() {
         if isCancelled { Retire.now(self) }
     }

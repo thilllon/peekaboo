@@ -132,6 +132,36 @@ final class PreparedNeighbourTests: XCTestCase {
         XCTAssertEqual(GPUImage.freedOnMainThread - freedOnMain, 0, "the hand-off freed the image on the main thread")
     }
 
+    /// A renderer freed while the pyramid of its image builds (its window closed, the end of a test) lets go of the
+    /// image as an eviction does: it cancels it, so the job stops at its next level and a hand-off that still finds the
+    /// image gives it to `Retire` instead of dropping the last reference on the main thread. The GPU holds the job in
+    /// its first level until the renderer is gone, so the renderer's release is not the last one either.
+    func testARendererFreedWhileItsPyramidBuildsLetsGoOfTheImageOffTheMainThread() throws {
+        let context = RenderContext.shared
+        let event = try XCTUnwrap(context.device.makeSharedEvent())
+        let gpuGate = try XCTUnwrap(context.queue.makeCommandBuffer())
+        defer { event.signaledValue = 1 }   // never leave the GPU waiting
+        let freedOnMain = GPUImage.freedOnMainThread
+        weak var pixels: PixelBuffer?
+        do {
+            var r: Renderer? = renderer()
+            let decoded = image(4096, 4096, shade: 70)
+            pixels = decoded.pixels
+            gpuGate.encodeWaitForEvent(event, value: 1)
+            gpuGate.commit()
+            r?.setImage(decoded, key: 0)
+            let g = try XCTUnwrap(r?.gpuImageForTests(decoded))
+            _ = spin(0.05) { false }   // meanwhile the job passes its first cancel check and waits for the GPU
+            r = nil
+            XCTAssertTrue(g.isCancelled, "the freed renderer did not let go of its image")
+            // The test lets go of its reference off the main thread too: a job that starts only now ends at once.
+            Retire.now(g)
+        }
+        event.signaledValue = 1
+        XCTAssertTrue(spin(10) { pixels == nil }, "the image was not freed")
+        XCTAssertEqual(GPUImage.freedOnMainThread - freedOnMain, 0, "a GPU image was freed on the main thread")
+    }
+
     /// The colour probe takes its GPU image from a weak reference on the main thread too, so one that lands after the
     /// image was let go of (evicted before its uncommon profile was probed) must not drop the last reference there either.
     /// The probe waits until the image was let go of, and `Retire` drops its reference only while the probe's block runs.
