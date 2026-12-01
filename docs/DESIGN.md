@@ -156,6 +156,15 @@ time-to-sharp equal to no-prefetch.
 - **Retention by ETA, not LRU**. Budgets for 48 GB: screen tier 2 GB (keep ETA ≤ 5 s or ±3), preview 256 MB
   (±64), full 1 GB (current + A/B partner). Memory pressure: `.warning` drops far tiers and halves budgets for 60 s;
   `.critical` keeps only the current image and nearby previews. `PixelBufferPool` recycles buffers.
+- **The cache follows the files, not the browsing set** (#149). A file that leaves the set with pixels (a filter or the
+  picks-only view begins, changes or ends, a photo leaves a filtered set, a removal) keeps its slot set aside: when it
+  comes back (`setFiles`: the same URL and file ID, the same size and date) it has its tiers, metadata and lanes again,
+  so ending the picks-only view finds the photos around the one on screen decoded, and the next photo is a cache hit
+  instead of a ~70 ms decode. What is set aside counts against the same budgets and goes first, before any tier of a
+  file of the set (the oldest change first, and of one change the files farthest from the photo on screen); the sweep
+  counts its previews as room, memory pressure drops it all, and another folder or set (`settingAside: false`) keeps
+  none of it. The slots of the files that held pixels, a few hundred at most: setting them aside and taking them back
+  are a sort and a name lookup each.
 - **Persistent cache**: none of our own (disk is scarce). The QuickLook thumbnail cache (`QLThumbnailGenerator`)
   answers in ~1.2 ms for previously seen files across launches: use it for the preview sweep and race it against the
   own preview decode. Re-evaluated for the slow formats: with PNG at ~150 ms and the progressive early rendition at
@@ -325,9 +334,12 @@ viewers score 21–26 dB and alias 10–25× more.
   the flags the app writes. The picks-only view is a browsing set of its own handed to the pipeline (`setFiles`), so
   navigation, prefetch and the HUD work on it unchanged; the full set waits beside it. Entering it finds the picks
   through the pipeline's lookup by name (O(picks), not a hash of every file), and every toggle restarts the
-  pipeline's navigation clock, so the new neighbours are prefetched however long the photo was looked at. It is the
-  filter `Picks` (#98): the filter, an AND of a flag, a rating and colours (`BrowseFilter`), is evaluated from the same
-  read, which keeps each marked file's colours with its flags and rating (16 bytes a file), and works the same way.
+  pipeline's navigation clock, so the new neighbours are prefetched however long the photo was looked at; the photos
+  it leaves out keep their tiers set aside in the pipeline (§3), so the ones decoded around the photo on screen are
+  there again when it ends (their GPU resources are prepared in the turn after the toggle's frame, which keeps that
+  turn as short as before). It is the filter `Picks` (#98): the filter, an AND of a flag, a rating and colours
+  (`BrowseFilter`), is evaluated from the same read, which keeps each marked file's colours with its flags and rating
+  (16 bytes a file), and works the same way.
   A file's colours are those of its tags and of its Finder label number, the colour bits of its Finder info, which is
   all a label set through `NSURLLabelNumberKey` (another app's, or an older system's) carries; the HUD shows it, and
   both reads count it.

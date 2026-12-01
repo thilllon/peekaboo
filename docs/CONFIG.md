@@ -609,7 +609,8 @@ copied under a number.
 - **Picks-only view** (`view.picks_only`, `v`, View › Filter › Picks). Only the picks, in the folder's
   order: next, previous, first, last, jumps and prefetching work within them, and the HUD counts within them
   (`Picks 12/37`, then the target on its own: `Target 40`). The photo on screen never changes when you switch the
-  view on or off. A photo on screen that is not a pick (you un-picked it, or the view began on it) stays until you
+  view on or off, and the photos decoded around it stay decoded: when the view ends, the next photo is on screen at
+  once. A photo on screen that is not a pick (you un-picked it, or the view began on it) stays until you
   move on, shown as `Not a pick · Picks 36`: → then goes to the next pick after it, ← to the one before. When no pick
   is left, the next move goes on among every photo. With no picks, the view does not start.
 - **Copy all picks** (`file.copy_picks:<target>`, `shift+c` for `ask`, File › Copy All Picks to…). Copies
@@ -663,7 +664,8 @@ It works as the picks-only view does, which is the filter `Picks`: next, previou
 go through the photos it keeps, in the folder's order (across every folder open together), and the HUD names it and
 counts within it: `IMG_0042.jpg · Yellow 12/120 · …` (the picks-only view: `Picks 12/37`), and a toast when it starts,
 `Filter: Yellow · 120`. The image list lists only those photos. The photo on screen never changes when the filter
-starts, changes or ends: one it does not keep (its marks changed there, or the filter began on it) stays, shown as
+starts, changes or ends, and the photos decoded around it stay decoded (when the filter ends, the next photo is on
+screen at once): one it does not keep (its marks changed there, or the filter began on it) stays, shown as
 `Filtered out · … · Yellow 119`, until you move on, and then leaves the filtered set; undo brings it back. A filter that
 keeps no photo does not start (`No photos match Blue`), and when the last photo it kept goes, the next move goes on
 among every photo.

@@ -1004,12 +1004,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Trace.log("opened \(pipeline.currentFile?.name ?? "?") within the browsed folder")
     }
 
-    /// Replace the whole browsing set. The pixels it drops are freed off the main thread, 250 ms later (after the new
-    /// set's first frames); an open image list makes its rows anew once the image on screen is sharp. `heading`: the way
-    /// browsing goes on from `index` (`ImagePipeline.setFiles`).
+    /// Replace the whole browsing set: another folder or set, whose files leave for good (nothing is set aside). The
+    /// pixels it drops are freed off the main thread, 250 ms later (after the new set's first frames); an open image
+    /// list makes its rows anew once the image on screen is sharp. `heading`: the way browsing goes on from `index`
+    /// (`ImagePipeline.setFiles`).
     private func replaceFiles(_ files: [ImageFile], index: Int, heading: Int? = nil) {
         let dropped = DeferredRelease(cachedImages())
-        pipeline.setFiles(files, index: index, heading: heading)
+        pipeline.setFiles(files, index: index, heading: heading, settingAside: false)
         if imageListOpen { imageList?.setReplaced(revision: pipeline.filesRevision) }
         dropped.release(after: 0.25)
     }
@@ -2099,10 +2100,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The browsing set changed around the photo on screen (a filter began, ended or changed): prefetch for its new
     /// neighbours as right after a key press. `setFiles` keeps the pipeline's navigation clock, so after a look at the
     /// photo longer than the prefetch horizon (2.5 s) the new neighbours would seem too far off to decode, and the next
-    /// key press would find nothing ready. A step of 0 keeps the direction and the rhythm.
+    /// key press would find nothing ready. A step of 0 keeps the direction and the rhythm. The neighbours the set kept
+    /// decoded (#149) are prepared in the next turn, after this one's frame: 0.28 ms on an efficiency core, long before
+    /// the next key press.
     private func restartPrefetch() {
         pipeline.navigate(to: pipeline.index, isRepeat: false)
-        prepareNeighbours()
+        DispatchQueue.main.async { [weak self] in self?.prepareNeighbours() }
     }
 
     /// The filtered set's newer stamps back in `allFiles` (`PickSet.merge`); returns where each of its entries is in it.

@@ -537,6 +537,28 @@ final class FilterTests: ViewerTestCase {
 
     // MARK: Speed
 
+    /// A filter that ends keeps what was decoded around the photo on screen (#149), as the picks-only view does: the
+    /// next photo of the folder, which the filter left out, is still decoded, and the next key press shows it in its
+    /// own frame.
+    func testEndingAFilterKeepsTheDecodedNeighbours() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(30, width: 600, height: 400)
+        for k in [0, 10, 20] { try mark(urls[k], label: "yellow") }
+        openAndWait(viewer, [urls[10]])
+        waitForTags(viewer)
+        let next = viewer.pipeline.files[11]
+        XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: next).contains(.screen) }, "the next photo was not prefetched")
+        viewer.perform(.filter("label:yellow"))
+        XCTAssertEqual(numbers(viewer), ["00", "10", "20"])
+        let nextYellow = viewer.pipeline.files[2]
+        XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: nextYellow).contains(.screen) }, "not prefetched")
+        viewer.perform(.filter("label:yellow"))
+        XCTAssertNil(filter(viewer))
+        XCTAssertTrue(viewer.pipeline.cachedTiers(for: next).contains(.screen), "the filter let the next photo go")
+        viewer.perform(.next)
+        XCTAssertEqual(viewer.displayedFile, next, "the next photo did not show in the frame of the key press")
+    }
+
     /// Rule #1: on 5,000 photos, starting and ending a filter costs the main thread what the picks-only view does (the
     /// whole action: the set, the pipeline's `setFiles`, the prefetch restart, the HUD and the toast). A filter that keeps
     /// a few photos costs what starting the picks-only view does; one that keeps most of the folder hands the pipeline a

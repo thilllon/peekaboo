@@ -339,7 +339,7 @@ final class PipelineTests: PipelineTestCase {
         // Delete image 0: image 1 becomes current at index 0 and must not be decoded again.
         let survivors = Array(files.dropFirst())
         pipeline.setFiles(survivors, index: 0)
-        XCTAssertTrue(pipeline.cachedTiers(for: files[0]).isEmpty, "removed files leave the cache")
+        XCTAssertTrue(pipeline.cachedTiers(for: files[0]).isEmpty, "removed files leave the set (set aside)")
         XCTAssertTrue(has(pipeline, files[1], .screen))
         XCTAssertEqual(pipeline.best(for: survivors[0])?.tier, .screen)
         spin(for: 0.1)
@@ -352,7 +352,7 @@ final class PipelineTests: PipelineTestCase {
     }
 
     /// What replacing the set may free, collected from the cached files alone: the best tier of every file that has
-    /// pixels, as looking each file of the set up gives it.
+    /// pixels, as looking each file of the set up gives it, and of every file set aside.
     func testCachedBestIsTheBestTierOfEveryCachedFile() {
         let pipeline = makePipeline(FakeDecoder())
         let files = makeFiles(40)
@@ -362,7 +362,9 @@ final class PipelineTests: PipelineTestCase {
         XCTAssertGreaterThan(looked.count, 1)
         XCTAssertEqual(Set(pipeline.cachedBest.map { ObjectIdentifier($0.pixels) }), Set(looked))
         XCTAssertEqual(pipeline.cachedBest.count, looked.count)
-        pipeline.setFiles([], index: 0)
+        pipeline.setFiles([files[0]], index: 0)
+        XCTAssertEqual(Set(pipeline.cachedBest.map { ObjectIdentifier($0.pixels) }), Set(looked), "set aside")
+        pipeline.setFiles([], index: 0, settingAside: false)
         XCTAssertTrue(pipeline.cachedBest.isEmpty)
     }
 
@@ -384,7 +386,7 @@ final class PipelineTests: PipelineTestCase {
         pipeline.setFiles([files[0], files[2]], index: 1)
         XCTAssertTrue(has(pipeline, files[0], .screen))
         XCTAssertTrue(has(pipeline, files[2], .screen))
-        XCTAssertTrue(pipeline.cachedTiers(for: files[1]).isEmpty, "a removed file's tiers are dropped")
+        XCTAssertTrue(pipeline.cachedTiers(for: files[1]).isEmpty, "a removed file leaves the set (set aside)")
         XCTAssertEqual(pipeline.currentFile?.url, files[2].url)
     }
 
@@ -411,8 +413,8 @@ final class PipelineTests: PipelineTestCase {
 
     /// `removeFile(at:)`, as the user moves on from a photo that left a filtered set: the set loses that file in place.
     /// The others keep their tiers (nothing is decoded again) and their places in the lookup, the file on screen stays
-    /// with the direction of travel, the removed file's pixels go, the byte counts and the cache's eviction follow the
-    /// moved indices, and a decode of the removed file that was running when it left is wasted.
+    /// with the direction of travel, the removed file's pixels are set aside, the byte counts and the cache's eviction
+    /// follow the moved indices, and a decode of the removed file that was running when it left is wasted.
     func testRemovingAFileInPlaceKeepsEveryOtherFile() {
         let decoder = FakeDecoder()
         // A file without pixels (it fails) makes a gap in the cache: the files after it are found only where they
@@ -440,9 +442,11 @@ final class PipelineTests: PipelineTestCase {
         func assertCache(_ expected: [ImageFile], line: UInt = #line) {
             XCTAssertEqual(pipeline.stats.cachedBytes, Tier.allCases.reduce(0) { $0 + pipeline.cachedBytes(for: $1) },
                            line: line)
-            XCTAssertEqual(Set(pipeline.cachedBest.map { ObjectIdentifier($0.pixels) }),
-                           Set(expected.compactMap { pipeline.best(for: $0) }.map { ObjectIdentifier($0.pixels) }),
-                           "the cached indices did not move with the files", line: line)
+            // The best tiers of the set's files, and one per file set aside.
+            let inSet = Set(expected.compactMap { pipeline.best(for: $0) }.map { ObjectIdentifier($0.pixels) })
+            let cached = pipeline.cachedBest.map { ObjectIdentifier($0.pixels) }
+            XCTAssertTrue(inSet.isSubset(of: cached), "the cached indices did not move with the files", line: line)
+            XCTAssertEqual(cached.count, inSet.count + pipeline.setAsideFiles.count, line: line)
         }
 
         // The photo left behind leaves; the one on screen moves down one place.
@@ -456,7 +460,8 @@ final class PipelineTests: PipelineTestCase {
         XCTAssertEqual(pipeline.navigation.direction, direction)
         XCTAssertEqual(pipeline.navigation.history, history)
         XCTAssertNotEqual(pipeline.filesRevision, revision)
-        XCTAssertTrue(pipeline.cachedTiers(for: files[4]).isEmpty, "the removed file's pixels go")
+        XCTAssertTrue(pipeline.cachedTiers(for: files[4]).isEmpty, "the removed file leaves the set")
+        XCTAssertFalse(pipeline.setAsideTiers(for: files[4]).isEmpty, "the removed file's pixels are not set aside")
         XCTAssertNil(pipeline.index(of: files[4].url))
         for (i, file) in expected.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), i, file.name) }
         for k in [3, 5, 7] { XCTAssertTrue(has(pipeline, files[k], .screen), files[k].name) }
