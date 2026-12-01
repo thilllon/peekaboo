@@ -8,9 +8,9 @@ import QuartzCore
 
 /// `peekaboo-bench render [image] [--frames N] [--size WxH] [--no-ar] [--png DIR]`
 ///
-/// GPU time per frame of the PPR renderer at fit / 0.5 / 1.0 / 2.5 / 5× (settle frame = pyramid level + residual
-/// Lanczos-3 into the canvas + present; canvas reuse = present only; gesture = trilinear), plus the pyramid build and
-/// the memory `Renderer.trim` gives back.
+/// GPU time per frame of the PPR renderer at fit / 0.5 / 1.0 / 2.5 / 5 / 8× (settle frame = pyramid level + residual
+/// Lanczos-3 into the canvas + present; canvas reuse = present only; gesture = trilinear; 5× and 8× = sharp bilinear,
+/// present only), the pixel grid at 8× off and on, plus the pyramid build and the memory `Renderer.trim` gives back.
 /// The default image is `$PEEKABOO_CORPUS/jpeg/jpeg_24mp_5947x3964.jpg`.
 func runRenderBench(_ args: ArraySlice<String>) throws {
     var path: String?
@@ -98,7 +98,8 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
     }
     // Warm up (GPU clocks ramp with load).
     for _ in 0..<30 { renderer.discardCanvas(); _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true) }
-    let zooms: [(String, ZoomMode)] = [("fit", .fit), ("0.5x", .scale(0.5)), ("1.0x", .scale(1)), ("2.5x", .scale(2.5)), ("5x", .scale(5))]
+    let zooms: [(String, ZoomMode)] = [("fit", .fit), ("0.5x", .scale(0.5)), ("1.0x", .scale(1)), ("2.5x", .scale(2.5)),
+                                       ("5x", .scale(5)), ("8x", .scale(8))]
     print("zoom   | settle frame ms | path       | next frame ms | path")
     for (name, mode) in zooms {
         renderer.setZoom(mode)
@@ -113,6 +114,28 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
               + String(format: " | %15.3f | ", settle) + settlePath.padding(toLength: 10, withPad: " ", startingAt: 0)
               + String(format: " | %13.3f | ", reuse) + reusePath)
     }
+    // The pixel grid (`[view] pixel_grid`): the sharp path's present pass draws it from 8×, never below. Frames
+    // alternate off and on, so that a change of the GPU clock hits both alike.
+    renderer.setZoom(.scale(8))
+    let grid = renderer.settings.pixelGrid
+    var gridOff: [Double] = [], gridOn: [Double] = []
+    for _ in 0..<frames {
+        for on in [false, true] {
+            renderer.settings.pixelGrid = on
+            _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+            if on { gridOn.append(renderer.lastFrameGPUms) } else { gridOff.append(renderer.lastFrameGPUms) }
+        }
+    }
+    print(String(format: "pixel grid at 8x: off %.3f ms, on %.3f ms (%@)", median(gridOff), median(gridOn), renderer.lastPath))
+    if let pngDir {
+        for on in [false, true] {
+            renderer.settings.pixelGrid = on
+            if let frame = renderer.renderOffscreen(format: .bgra8Unorm) {
+                savePNG(frame, to: "\(pngDir)/render-8x-grid-\(on ? "on" : "off").png")
+            }
+        }
+    }
+    renderer.settings.pixelGrid = grid
     // Gesture path: interaction in progress and the zoom just changed.
     renderer.settings.refineDelayMs = 1_000_000
     for (name, mode) in [("fit", ZoomMode.fit), ("0.5x", .scale(0.5)), ("2.5x", .scale(2.5))] {
