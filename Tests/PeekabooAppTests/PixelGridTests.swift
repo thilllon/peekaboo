@@ -6,8 +6,9 @@ import XCTest
 @testable import PeekabooRender
 
 /// The pixel grid (#112): `[view] pixel_grid` reaches the renderer, and `view.pixel_grid` (`'`, View › Show Pixel Grid)
-/// turns it on and off for the session without writing the file. Where the renderer draws it (from 800 %, at full
-/// resolution only) is `PeekabooRenderTests.testThePixelGridDrawsFrom800PercentOnly`.
+/// turns it on and off for the session without writing the file. Where the renderer draws it (from a zoom of 800 %, at
+/// full resolution only, never at fit or fill) is `PeekabooRenderTests.testThePixelGridDrawsFrom800PercentOnly` and
+/// `testThePixelGridIsNotDrawnAtFitOrFill`.
 final class PixelGridTests: ViewerTestCase {
     private var configURL: URL { root.appendingPathComponent("config.toml") }
 
@@ -39,7 +40,7 @@ final class PixelGridTests: ViewerTestCase {
         viewer.apply(config)
         viewer.perform(.pixelGrid)
         XCTAssertTrue(renderer(viewer).settings.pixelGrid)
-        XCTAssertEqual(toastText(viewer), "Pixel grid: on (from 800 %)")
+        XCTAssertEqual(toastText(viewer), "Pixel grid: on (from 800 %, not at fit or fill)")
         XCTAssertEqual(viewer.menuState(for: .pixelGrid), .on)
         viewer.apply(config)
         XCTAssertTrue(renderer(viewer).settings.pixelGrid, "an unchanged pixel_grid overrode the user's toggle")

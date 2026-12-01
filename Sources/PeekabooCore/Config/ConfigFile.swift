@@ -50,7 +50,8 @@ public enum ConfigFile {
             .bool($0.resume)
         },
         // Generation 9 (#112): full files written before get it appended once, at the end of [view].
-        Setting("view", "pixel_grid", "draw the pixel grid at 800 % and beyond (toggle: ')", generation: 9) {
+        Setting("view", "pixel_grid", "draw the pixel grid at 800 % and beyond, not at fit or fill (toggle: ')",
+                generation: 9) {
             .bool($0.pixelGrid)
         },
         Setting("fullscreen", "mode", "instant (borderless, no Space animation) | native (macOS Space)") {

@@ -114,8 +114,8 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
               + String(format: " | %15.3f | ", settle) + settlePath.padding(toLength: 10, withPad: " ", startingAt: 0)
               + String(format: " | %13.3f | ", reuse) + reusePath)
     }
-    // The pixel grid (`[view] pixel_grid`): the sharp path's present pass draws it from 8×, never below. Frames
-    // alternate off and on, so that a change of the GPU clock hits both alike.
+    // The pixel grid (`[view] pixel_grid`): the sharp path's present pass draws it at a zoom of 8× and beyond, never
+    // below and never at fit or fill. Frames alternate off and on, so that a change of the GPU clock hits both alike.
     renderer.setZoom(.scale(8))
     let grid = renderer.settings.pixelGrid
     var gridOff: [Double] = [], gridOn: [Double] = []

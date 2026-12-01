@@ -2633,10 +2633,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             renderFrame()
             hud.showToast("Background: \(next.rawValue)")
         case .pixelGrid:
-            // A flag of the session, read by the present pass from 800 %: nothing is written or rasterised again.
+            // A flag of the session, read by the present pass at a zoom of 800 % and beyond (not at fit or fill):
+            // nothing is written or rasterised again.
             renderer.settings.pixelGrid.toggle()
             renderFrame()
-            hud.showToast(renderer.settings.pixelGrid ? "Pixel grid: on (from 800 %)" : "Pixel grid: off")
+            hud.showToast(renderer.settings.pixelGrid ? "Pixel grid: on (from 800 %, not at fit or fill)"
+                                                      : "Pixel grid: off")
         case .hud:
             hud.hidesAll = false
             let all = AppConfig.HUDMode.allCases

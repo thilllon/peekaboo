@@ -308,9 +308,10 @@ final class PeekabooRenderTests: XCTestCase {
     // MARK: Pixel grid
 
     /// The pixel grid (`settings.pixelGrid`, the app's `[view] pixel_grid`, #112) is drawn by the sharp path's present
-    /// pass from 800 % of the full-resolution image only: below it (400 % to 799 %) the frame is the same with it on and
-    /// off, and so is a lower tier blown up as far (its texels are not the image's pixels). From 800 % the device pixels
-    /// within one pixel of a texel edge are mixed 35 % towards mid-gray, and every other pixel is as without it.
+    /// pass from a zoom of 800 % of the full-resolution image only: below it (400 % to 799 %) the frame is the same
+    /// with it on and off, and so is a lower tier blown up as far (its texels are not the image's pixels). From 800 %
+    /// the device pixels within one pixel of a texel edge are mixed 35 % towards mid-gray, and every other pixel is as
+    /// without it. Fit and fill never draw it (`testThePixelGridIsNotDrawnAtFitOrFill`).
     func testThePixelGridDrawsFrom800PercentOnly() {
         let r = makeRenderer(width: 320, height: 240)
         let light: (Int, Int) -> SIMD4<UInt8> = { _, _ in SIMD4(230, 230, 230, 255) }
@@ -359,6 +360,31 @@ final class PeekabooRenderTests: XCTestCase {
         let (off, on) = frames(8)
         XCTAssertNotEqual(r.lastPath, "sharp")
         XCTAssertEqual(differing(on, off), 0, "a grid on the screen tier")
+    }
+
+    /// Fit and fill enlarge a small image (an icon, an emoji, a sprite) to 800 % and beyond without being asked: there
+    /// the sharp path draws the same frame with the grid on and off, while the same scale set as a zoom has the grid.
+    func testThePixelGridIsNotDrawnAtFitOrFill() {
+        let r = makeRenderer(width: 320, height: 240)
+        let light: (Int, Int) -> SIMD4<UInt8> = { _, _ in SIMD4(230, 230, 230, 255) }
+        r.setImage(makeImage(width: 30, height: 20, fill: light), key: "icon")
+        func differing(_ mode: ZoomMode) -> Int {
+            r.setZoom(mode)
+            r.settings.pixelGrid = false
+            let off = render(r)
+            r.settings.pixelGrid = true
+            let on = render(r)
+            XCTAssertEqual(r.lastPath, "sharp", "\(mode)")
+            return zip(on.px, off.px).filter { $0 != $1 }.count
+        }
+        let fit = 320.0 / 30, fill = 240.0 / 20   // 1067 % and 1200 %
+        XCTAssertEqual(differing(.fit), 0, "a grid at fit")
+        XCTAssertEqual(r.effectiveScale, fit, accuracy: 1e-9)
+        XCTAssertEqual(differing(.fill), 0, "a grid at fill")
+        XCTAssertEqual(r.effectiveScale, fill, accuracy: 1e-9)
+        XCTAssertGreaterThan(differing(.scale(fit)), 320 * 240 / 5, "no grid at the fit scale set as a zoom")
+        XCTAssertGreaterThan(differing(.scale(fill)), 320 * 240 / 5, "no grid at the fill scale set as a zoom")
+        XCTAssertEqual(differing(.fit), 0, "a grid at fit after a zoom")
     }
 
     // MARK: Alpha

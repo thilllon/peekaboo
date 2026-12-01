@@ -246,9 +246,9 @@ viewers score 21–26 dB and alias 10–25× more.
 - **Per frame** (reduction f): level `L = ⌊log2 f⌋`, residual `r = f/2^L ∈ [1,2)` resampled by Lanczos-3 stretched by *r*
   (≤ 13 taps/axis, separable, per-row/column weight tables) → **constant cost ≤ 2.7–3.1 ms at 3456×2234**.
   Shrinking in linear light with anti-ringing 0.5; enlarging in sigmoidal light (centre 0.75, slope 6.5) with
-  anti-ringing 0.6; exactly 100 % with integer offset = exact copy; ≥ 400 % sharp-bilinear (+ pixel grid ≥ 800 % of the
-  full-resolution tier, `[view] pixel_grid`, on by default: a few ALU operations in the same present pass, 0.719 ms per
-  3456×2234 frame with or without it).
+  anti-ringing 0.6; exactly 100 % with integer offset = exact copy; ≥ 400 % sharp-bilinear (+ pixel grid at a zoom
+  ≥ 800 % of the full-resolution tier, never at fit or fill, `[view] pixel_grid`, on by default: a few ALU operations in
+  the same present pass, 0.719 ms per 3456×2234 frame with or without it).
 - **Interaction**: during pinch/zoom animation draw trilinear over the HQ pyramid (0.3–1.2 ms); **90 ms after the
   gesture settles re-rasterise once** with the HQ kernel into a canvas; panning at fixed zoom reuses the canvas.
   Neighbours get pre-rendered fit canvases (all three prepared ones, ±1 and +2), so next/prev is a ~0.4 ms present,

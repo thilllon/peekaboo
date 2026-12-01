@@ -765,7 +765,8 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
         XCTAssertGreaterThan(generation, 8)
         let resume = ConfigFile.commented("resume = true", "a folder opens at the photo last shown in it (a file opens as itself)")
-        let line = ConfigFile.commented("pixel_grid = true", "draw the pixel grid at 800 % and beyond (toggle: ')")
+        let line = ConfigFile.commented("pixel_grid = true",
+                                        "draw the pixel grid at 800 % and beyond, not at fit or fill (toggle: ')")
         XCTAssertTrue(ConfigFile.defaultText.contains(resume + "\n" + line + "\n"), "in [view], after resume")
         let key = "\"view.pixel_grid\" = \"'\""
         XCTAssertTrue(ConfigFile.defaultText.contains("\"view.image_list\" = \"t\"\n" + key + "\n"), "in the View group")

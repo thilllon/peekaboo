@@ -163,7 +163,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[view]` `zoom_step` | `1.25` | factor of one `zoom.in` / `zoom.out` step, 1.01–8 |
 | `[view]` `refine_delay_ms` | `90` | pause after a zoom gesture before the high-quality re-render, 0–2000 |
 | `[view]` `resume` | `true` | a folder opens at the photo last shown in it, a file as itself (see [resume](#resume)); `false`: at its first image, and nothing is remembered |
-| `[view]` `pixel_grid` | `true` | a grid between the image's pixels at 800 % and beyond (once the full-resolution image is on screen; never below 800 %); `false`: none. `'` (`view.pixel_grid`) turns it on and off for the session, without writing this file |
+| `[view]` `pixel_grid` | `true` | a grid between the image's pixels at a zoom of 800 % and beyond (once the full-resolution image is on screen; never below 800 %). Never at fit or fill, which also enlarge an image smaller than the window, such as an icon, that far: it opens without the grid, which appears when you zoom in; `false`: none. `'` (`view.pixel_grid`) turns it on and off for the session, without writing this file |
 | `[fullscreen]` `mode` | `"instant"` | `"instant"` (borderless, no Space animation) or `"native"` (macOS full-screen Space) |
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |
@@ -405,7 +405,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.fullscreen`, `view.fullscreen_native` | full screen (configured mode / native Space) |
 | `view.hud`, `view.hud_hide` | cycle the HUD / hide everything |
 | `view.background` | cycle black → gray → checker |
-| `view.pixel_grid` | turn the pixel grid (`[view] pixel_grid`: from 800 %) on or off for the session; nothing is written |
+| `view.pixel_grid` | turn the pixel grid (`[view] pixel_grid`: from a zoom of 800 %, not at fit or fill) on or off for the session; nothing is written |
 | `view.rotate_cw`, `view.rotate_ccw`, `view.flip_h`, `view.flip_v` | rotate / flip the view (the file is not changed) |
 | `view.play_pause` | play or pause an animation (GIF, APNG, WebP, HEIC / AVIF sequence); after its last loop, play again |
 | `view.frame_next`, `view.frame_prev` | pause the animation and step one frame (wraps around; hold to keep stepping) |

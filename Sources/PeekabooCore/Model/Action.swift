@@ -36,8 +36,8 @@ public enum Action: Hashable, Sendable {
     /// Show a camera RAW on screen at full resolution from its RAW data, or from the full-size JPEG the camera embedded
     /// in it again (`[decode] embedded_jpeg`, #97): camera sharpening can make focus look better than it is.
     case raw
-    /// Turn the pixel grid (`[view] pixel_grid`: lines between the image's pixels at 800 % and beyond) on or off for
-    /// the session. The config file is not written.
+    /// Turn the pixel grid (`[view] pixel_grid`: lines between the image's pixels at a zoom of 800 % and beyond, never
+    /// at fit or fill) on or off for the session. The config file is not written.
     case pixelGrid
     // file
     case trash, delete, reveal, copyPath, copyName, copyImage, openWithChooser
