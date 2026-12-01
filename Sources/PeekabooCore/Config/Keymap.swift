@@ -177,6 +177,9 @@ public struct Keymap: Sendable, Equatable {
                 n(.background, "b"),
                 // The image list at the right edge: generation 2 (#93), so a full file of generation 1 gets it once.
                 n(.imageList, "t").since(2),
+                // The pixel grid from 800 %, on graphics apps' grid key (#112): generation 9, so a full file of 1 to 8
+                // gets it once.
+                n(.pixelGrid, "'").since(9),
                 n(.rotateClockwise, "r", "cmd+r", ">"),
                 n(.rotateCounterClockwise, "shift+r", "cmd+l", "<"),
                 n(.flipHorizontal, "|"),

@@ -134,6 +134,8 @@ final class ViewerPane: SettingsForm, SettingsPane {
         section("Zoom")
         row("", checkbox("Keep zoom and position when moving to another image", "view", "keep_zoom", default: false))
         note("⇧Z toggles it while viewing.")
+        row("", checkbox("Show the pixel grid at 800 % and beyond", "view", "pixel_grid", default: true))
+        note("Thin lines between the image's pixels; the ' key toggles them while viewing.")
         row("Zoom step:", number("view", "zoom_step", default: 1.25, range: 1.01...8, step: 0.05, integer: false,
                                  unit: "× per zoom in / out"))
         row("Refine after:", number("view", "refine_delay_ms", default: 90, range: 0...2000, step: 10, integer: true,

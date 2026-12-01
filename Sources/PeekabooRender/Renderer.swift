@@ -44,8 +44,9 @@ public struct RenderSettings: Sendable, Equatable {
     public var sharpness: Double = 0
     /// Delay of the high-quality re-rasterisation after a gesture settles (0: every frame is high quality).
     public var refineDelayMs: Double = 90
-    /// Draw the texel grid at ≥ 800 %.
-    public var pixelGrid: Bool = false
+    /// Draw the texel grid at ≥ 800 % of the full-resolution tier (the present pass of the sharp path). On by default,
+    /// as the app's `[view] pixel_grid`, so that applying the default configuration changes nothing.
+    public var pixelGrid: Bool = true
     /// Libplacebo-style anti-ringing: 0.5 when shrinking, 0.6 when enlarging.
     public var antiRinging: Bool = true
     public init() {}

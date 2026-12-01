@@ -61,6 +61,7 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(actions(german, 24), [.zoomIn], "´ is =")
         // # is a shifted digit on US keyboards (it would rate 3 and advance): the US \ in its place.
         XCTAssertEqual(german.chord(keyCode: 42, modifiers: []), KeyChord(key: "\\"))
+        XCTAssertEqual(actions(german, 42, .shift), [.pixelGrid], "' is ⇧#")
         // With shift held, the shifted symbol counts: ⇧, types ; (unbound), not < (rotate).
         XCTAssertEqual(german.chord(keyCode: 43, modifiers: .shift), KeyChord(key: ";"))
         // Letters follow the layout; digits and option keep the physical key.
@@ -96,6 +97,9 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(actions(french, 30), [.jump(10)], "$ is ]")
         XCTAssertEqual(actions(french, 33), [.jump(-10)], "^ is [")
         XCTAssertNil(actions(french, 30, .shift), "⇧$ types *, which must not read as ⇧8")
+        // The key that types ' is the 4 key; ' is the US key in its place (ù).
+        XCTAssertEqual(actions(french, 21), [.rate(4)])
+        XCTAssertEqual(actions(french, 39), [.pixelGrid], "ù is '")
         XCTAssertEqual(actions(french, 13), [.zoomToggle], "z")
         XCTAssertEqual(actions(french, 0), [.close], "q")
     }
@@ -203,7 +207,7 @@ final class KeyboardLayoutTests: XCTestCase {
         let harmless: (Action) -> Bool = { action in
             switch action {
             case .jump, .zoomIn, .zoomOut, .zoomSet, .zoomFit, .zoomFill, .zoomActual, .help, .config, .rotateClockwise,
-                 .rotateCounterClockwise, .flipHorizontal, .flipVertical, .frameNext, .framePrevious:
+                 .rotateCounterClockwise, .flipHorizontal, .flipVertical, .frameNext, .framePrevious, .pixelGrid:
                 return true
             default:
                 return false
@@ -212,7 +216,7 @@ final class KeyboardLayoutTests: XCTestCase {
         let wanted: [[Action]] = [
             [.help], [.zoomIn], [.zoomOut], [.zoomActual], [.zoomFit], [.zoomFill], [.zoomSet(2)], [.zoomSet(4)],
             [.rate(1)], [.rate(1), .next], [.label("red")], [.move("1")], [.copy("1")], [.config], [.flipVertical],
-            [.rotateClockwise], [.rotateCounterClockwise], [.playPause], [.frameNext], [.framePrevious],
+            [.rotateClockwise], [.rotateCounterClockwise], [.playPause], [.frameNext], [.framePrevious], [.pixelGrid],
         ]
         for (name, installed) in found {
             var reached = Set<[Action]>()
@@ -221,8 +225,8 @@ final class KeyboardLayoutTests: XCTestCase {
                     guard let chord = installed.layout.chord(keyCode: code, modifiers: modifiers),
                           case .actions(let actions) = Keymap.default.resolve([chord], context: .normal) else { continue }
                     reached.insert(actions)
-                    // A symbol key (one that is not a letter or digit key) only ever zooms, jumps or turns the view:
-                    // never rates, labels, moves or closes (the risk of reading `*` as shift+8).
+                    // A symbol key (one that is not a letter or digit key) only ever zooms, jumps, turns the view or
+                    // shows its pixel grid: never rates, labels, moves or closes (the risk of reading `*` as shift+8).
                     let isLetterOrDigitKey = chord.key.count == 1 && (chord.key.first!.isLetter || chord.key.first!.isNumber)
                     if !isLetterOrDigitKey {
                         XCTAssertTrue(actions.allSatisfy(harmless),

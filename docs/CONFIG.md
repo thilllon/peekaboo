@@ -62,6 +62,7 @@ value it lists is the one in effect.
 | 6 | `[general] recursive = true` ([subfolders](#subfolders)); `"nav.next_folder" = "opt+down"` and `"nav.prev_folder" = "opt+up"` |
 | 7 | `"file.trash_rejects" = "cmd+shift+backspace"`, the key that moves [every reject](#picks) to the Trash |
 | 8 | `[decode] embedded_jpeg = true` ([RAW at 100 %](#raw-at-100-)); `"view.raw" = "j"`, the key that shows the photo's RAW decode (not added with the vim layer on, whose `j` it is) |
+| 9 | `[view] pixel_grid = true` and `"view.pixel_grid" = "'"`, the pixel grid's setting and key |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -162,6 +163,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[view]` `zoom_step` | `1.25` | factor of one `zoom.in` / `zoom.out` step, 1.01–8 |
 | `[view]` `refine_delay_ms` | `90` | pause after a zoom gesture before the high-quality re-render, 0–2000 |
 | `[view]` `resume` | `true` | a folder opens at the photo last shown in it, a file as itself (see [resume](#resume)); `false`: at its first image, and nothing is remembered |
+| `[view]` `pixel_grid` | `true` | a grid between the image's pixels at 800 % and beyond (once the full-resolution image is on screen; never below 800 %); `false`: none. `'` (`view.pixel_grid`) turns it on and off for the session, without writing this file |
 | `[fullscreen]` `mode` | `"instant"` | `"instant"` (borderless, no Space animation) or `"native"` (macOS full-screen Space) |
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |
@@ -173,7 +175,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`8` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`9` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -403,6 +405,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.fullscreen`, `view.fullscreen_native` | full screen (configured mode / native Space) |
 | `view.hud`, `view.hud_hide` | cycle the HUD / hide everything |
 | `view.background` | cycle black → gray → checker |
+| `view.pixel_grid` | turn the pixel grid (`[view] pixel_grid`: from 800 %) on or off for the session; nothing is written |
 | `view.rotate_cw`, `view.rotate_ccw`, `view.flip_h`, `view.flip_v` | rotate / flip the view (the file is not changed) |
 | `view.play_pause` | play or pause an animation (GIF, APNG, WebP, HEIC / AVIF sequence); after its last loop, play again |
 | `view.frame_next`, `view.frame_prev` | pause the animation and step one frame (wraps around; hold to keep stepping) |
@@ -492,6 +495,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.hud` / `view.hud_hide` | `i` / `tab` |
 | `view.background` | `b` |
 | `view.image_list` | `t` |
+| `view.pixel_grid` | `'` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

@@ -36,6 +36,9 @@ public enum Action: Hashable, Sendable {
     /// Show a camera RAW on screen at full resolution from its RAW data, or from the full-size JPEG the camera embedded
     /// in it again (`[decode] embedded_jpeg`, #97): camera sharpening can make focus look better than it is.
     case raw
+    /// Turn the pixel grid (`[view] pixel_grid`: lines between the image's pixels at 800 % and beyond) on or off for
+    /// the session. The config file is not written.
+    case pixelGrid
     // file
     case trash, delete, reveal, copyPath, copyName, copyImage, openWithChooser
     /// Move / copy the current file: a slot name, a path (`~` and `./relative` allowed), `ask` or `last`.
@@ -81,7 +84,8 @@ public enum Action: Hashable, Sendable {
         "view.rotate_cw": .rotateClockwise, "view.rotate_ccw": .rotateCounterClockwise,
         "view.flip_h": .flipHorizontal, "view.flip_v": .flipVertical,
         "view.play_pause": .playPause, "view.frame_next": .frameNext, "view.frame_prev": .framePrevious,
-        "view.picks_only": .picksOnly, "view.image_list": .imageList, "view.raw": .raw, "meta.auto_advance": .autoAdvance,
+        "view.picks_only": .picksOnly, "view.image_list": .imageList, "view.raw": .raw, "view.pixel_grid": .pixelGrid,
+        "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
         "file.trash_rejects": .trashRejects,

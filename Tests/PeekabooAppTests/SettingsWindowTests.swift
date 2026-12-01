@@ -488,6 +488,43 @@ final class SettingsWindowTests: ViewerTestCase {
         pane.cancelRecording()
     }
 
+    /// The pixel grid's action (#112) is listed under View with its built-in key, and that key is named when it is recorded
+    /// for another action.
+    func testThePixelGridActionIsListedWithItsKey() throws {
+        let controller = try makeController(toml: "")
+        let pane = shortcuts(controller)
+        let row = try XCTUnwrap(pane.rows().first { $0.actions == [.pixelGrid] })
+        XCTAssertEqual(row.group, "view")
+        XCTAssertEqual(row.title, "Show Pixel Grid")
+        XCTAssertEqual(row.id, "view.pixel_grid")
+        XCTAssertEqual(row.sequences, [try KeyChord.parseSequence("'")])
+        XCTAssertFalse(row.modified)
+        pane.record([.copyName])
+        pane.recorded(key(controller.window, kVK_ANSI_Quote, "'"))
+        XCTAssertTrue(pane.status.stringValue.contains("' is used by “Show Pixel Grid”"), pane.status.stringValue)
+        pane.cancelRecording()
+    }
+
+    /// Viewer › Zoom: `[view] pixel_grid` (#112), on by default; turned off it is written in place in the full file, and
+    /// a file of the generation before (no such line) gets it at the end of `[view]`.
+    func testThePixelGridCheckboxWritesItsSetting() throws {
+        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: ConfigFile.generation - 1)] {
+            let controller = try makeController(toml: text)
+            controller.select(.viewer)
+            let grid = try checkbox("Show the pixel grid at 800 % and beyond", in: controller.pane(.viewer).view)
+            XCTAssertEqual(grid.state, .on)
+            grid.performClick(nil)
+            XCTAssertTrue(spin(3) { !self.store.config.pixelGrid }, "the click was written and applied")
+            let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix("pixel_grid = ") }
+            XCTAssertEqual(lines.count, 1, fileText())
+            let line = try XCTUnwrap(lines.first)
+            XCTAssertTrue(line.hasPrefix("pixel_grid = false ") && line.contains("# draw the pixel grid at 800 % and beyond"), line)
+            XCTAssertTrue(fileText().contains("\nresume = true") && fileText().range(of: "\nresume = true")!.lowerBound
+                          < fileText().range(of: "\npixel_grid = false")!.lowerBound, "in [view], after resume")
+            controller.window?.close()
+        }
+    }
+
     /// Viewer › Folders: `[view] resume` (#100), on by default; turned off it is written in place in the full file.
     func testTheResumeCheckboxWritesItsSetting() throws {
         let controller = try makeController(toml: ConfigFile.defaultText)

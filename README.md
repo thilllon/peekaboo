@@ -82,7 +82,7 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   file is decoded for one only when the viewer has nothing else to decode.
 - Trash with undo, move/copy to configurable slots, reveal, copy path or image, open with your editor, shell templates.
 - Instant (non-animated) full screen that respects the notch; HDR/EDR photos on XDR displays.
-- Pinch/scroll zoom around the pointer, pixel-exact 100 %, pixel grid when you zoom far in.
+- Pinch/scroll zoom around the pointer, pixel-exact 100 %, and a pixel grid from 800 % (`'` turns it off and on).
 
 ## Install
 
@@ -132,6 +132,7 @@ File › Open Recent and the Dock menu list what you opened lately.
 | ⌥↓ · ⌥↑ | first photo of the next · previous folder |
 | `z` / double-click · ⌘0 · ⌘1 · ⌘2 | fit ↔ 100 % · fit · 100 % · 200 % |
 | `=` `-` · pinch · ⌘-scroll | zoom around the pointer |
+| `'` | pixel grid from 800 % (on by default) |
 | `f` / Return · Esc | instant full screen · leave |
 | `i` · Tab · `b` · `?` | HUD (minimal → EXIF) · hide overlays · background · all shortcuts |
 | `r` `shift+r` · `\|` `_` | rotate · flip |

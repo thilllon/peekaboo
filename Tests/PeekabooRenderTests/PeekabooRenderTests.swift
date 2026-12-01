@@ -305,6 +305,62 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertEqual(r.zoomMode, .fit)
     }
 
+    // MARK: Pixel grid
+
+    /// The pixel grid (`settings.pixelGrid`, the app's `[view] pixel_grid`, #112) is drawn by the sharp path's present
+    /// pass from 800 % of the full-resolution image only: below it (400 % to 799 %) the frame is the same with it on and
+    /// off, and so is a lower tier blown up as far (its texels are not the image's pixels). From 800 % the device pixels
+    /// within one pixel of a texel edge are mixed 35 % towards mid-gray, and every other pixel is as without it.
+    func testThePixelGridDrawsFrom800PercentOnly() {
+        let r = makeRenderer(width: 320, height: 240)
+        let light: (Int, Int) -> SIMD4<UInt8> = { _, _ in SIMD4(230, 230, 230, 255) }
+        r.setImage(makeImage(width: 40, height: 30, fill: light), key: "full")
+        func frames(_ scale: Double) -> (off: Img, on: Img) {
+            r.setZoom(.scale(scale))
+            r.settings.pixelGrid = false
+            let off = render(r)
+            r.settings.pixelGrid = true
+            return (off, render(r))
+        }
+        func differing(_ a: Img, _ b: Img) -> Int { zip(a.px, b.px).filter { $0 != $1 }.count }
+        for scale in [4.0, 6.0, 7.99] {
+            let (off, on) = frames(scale)
+            XCTAssertEqual(r.lastPath, "sharp", "\(scale)")
+            XCTAssertEqual(differing(on, off), 0, "a grid at \(scale * 100) %")
+        }
+        for scale in [8.0, 16.0] {
+            let (off, on) = frames(scale)
+            XCTAssertEqual(r.lastPath, "sharp", "\(scale)")
+            // The image is centred: its top-left corner in device pixels, and the grid's weight at a pixel from its
+            // distance to the nearest texel edge, as the shader has it.
+            let corner = (x: 160 - 20 * scale, y: 120 - 15 * scale)
+            func weight(_ p: Int, _ origin: Double) -> Double {
+                let g = ((Double(p) + 0.5 - origin) / scale).truncatingRemainder(dividingBy: 1)
+                return 1 - min(max(min(g, 1 - g) * scale - 0.5, 0), 1)
+            }
+            var lines = 0, wrong: [String] = []
+            for y in 0..<240 {
+                for x in 0..<320 {
+                    let line = max(weight(x, corner.x), weight(y, corner.y))
+                    let a = off[x: x, y: y], b = on[x: x, y: y]
+                    if line > 0 { lines += 1 }
+                    let expected = (0..<3).map { a[$0] + (0.5 - a[$0]) * 0.35 * line }
+                    if (0..<3).contains(where: { abs(b[$0] - expected[$0]) > 2e-3 }) || b.w != a.w {
+                        wrong.append("(\(x), \(y)) line \(line): \(a) -> \(b)")
+                    }
+                }
+            }
+            XCTAssertGreaterThan(lines, 320 * 240 / 5, "\(scale)")
+            XCTAssertLessThan(lines, 320 * 240 / 2, "\(scale)")
+            XCTAssertEqual(wrong.count, 0, "\(scale): \(wrong.prefix(5))")
+        }
+        let screen = makeImage(width: 20, height: 15, tier: .screen, fullWidth: 40, fullHeight: 30, fill: light)
+        r.setImage(screen, key: "screen")
+        let (off, on) = frames(8)
+        XCTAssertNotEqual(r.lastPath, "sharp")
+        XCTAssertEqual(differing(on, off), 0, "a grid on the screen tier")
+    }
+
     // MARK: Alpha
 
     func testAlphaCompositingOverBackground() {
