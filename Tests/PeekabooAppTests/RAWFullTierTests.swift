@@ -14,11 +14,18 @@ final class RAWFullTierTests: ViewerTestCase {
     final class CameraRAWDecoder: ImageDecoder, @unchecked Sendable {
         private let calls = Locked<[Bool]>([])
         var fullDecodes: [Bool] { calls.value }
-        /// How long a full tier takes (a NEF's full-size JPEG: ~0.12 s).
-        var fullDelay: TimeInterval = 0
+        /// How long a full tier takes (a NEF's full-size JPEG: ~0.12 s), and one from the RAW data more (a NEF's: ~0.58 s;
+        /// beyond 0.15 s the speculative full tier of a pause leaves it alone).
+        var fullDelay: TimeInterval = 0, rawDelay: TimeInterval = 0
+        /// The RAW's size (set before it is opened).
+        var size = (width: 6000, height: 4000)
+        /// The screen tier is the full-size JPEG, a whole tier, as a ProRAW DNG's on a large display.
+        var screenIsFullSize = false
+        /// No JPEG in the file covers even its screen tier (a Sony ARW): every tier is its RAW decode.
+        var withoutJPEG = false
 
         func probe(_ url: URL) throws -> ImageInfo {
-            ImageInfo(pixelWidth: 6000, pixelHeight: 4000, orientation: .up, typeIdentifier: "com.nikon.raw-image",
+            ImageInfo(pixelWidth: size.width, pixelHeight: size.height, orientation: .up, typeIdentifier: "com.nikon.raw-image",
                       hasAlpha: false, hasGainMap: false, frameCount: 1, colorProfileName: nil, exif: [:])
         }
 
@@ -30,15 +37,19 @@ final class RAWFullTierTests: ViewerTestCase {
                     fromRAW: Bool) throws -> DecodedImage {
             if tier == .full {
                 calls.mutate { $0.append(fromRAW) }
-                if fullDelay > 0 { Thread.sleep(forTimeInterval: fullDelay) }
+                let delay = fullDelay + (fromRAW || withoutJPEG ? rawDelay : 0)
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             }
-            // The full tier's pixels at half the size too: the tier, not its size, is what this test is about.
-            let width = tier == .preview ? 480 : 3000
-            guard let pixels = pool.make(width: width, height: width * 2 / 3, layout: .bgra8, alpha: .opaque,
-                                         colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) else { throw DecodeError.outOfMemory }
-            let source: RAWSource = tier == .full && fromRAW ? .raw : .jpeg
-            return DecodedImage(pixels: pixels, tier: tier, fullWidth: 6000, fullHeight: 4000, orientation: .up, isHDR: false,
-                                decodeNanos: 1_000_000, rawSource: source)
+            // The full tier's pixels at half the size too (unless the screen tier is full size): the tier, not its size, is
+            // what this test is about.
+            let width = tier == .preview ? min(480, size.width) : screenIsFullSize ? size.width : size.width / 2
+            guard let pixels = pool.make(width: width, height: width * size.height / size.width, layout: .bgra8,
+                                         alpha: .opaque, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) else {
+                throw DecodeError.outOfMemory
+            }
+            let source: RAWSource = withoutJPEG ? .rawOnly : tier == .full && fromRAW ? .raw : .jpeg
+            return DecodedImage(pixels: pixels, tier: tier, fullWidth: size.width, fullHeight: size.height, orientation: .up,
+                                isHDR: false, decodeNanos: 1_000_000, rawSource: source)
         }
     }
 
@@ -104,6 +115,92 @@ final class RAWFullTierTests: ViewerTestCase {
         viewer.apply(off)
         XCTAssertTrue(spin(5) { self.source(viewer) == .raw })
         XCTAssertEqual(decoder.fullDecodes, [true, false, true])
+    }
+
+    /// A RAW smaller than the view, whose screen tier is its full-size JPEG (a ProRAW DNG on a large display), with
+    /// `embedded_jpeg = false`: at 100 % and beyond, where its line names what is on screen, its RAW decode replaces the
+    /// JPEG; so at fit beyond 100 %, and at 100 %, where the whole image fits in the view.
+    func testASmallRAWShowsItsRAWDecodeAt100PercentWithTheSettingOff() throws {
+        // 12 MP: its RAW decode is not cheap enough for the speculative full tier before one is measured.
+        let decoder = CameraRAWDecoder()
+        decoder.size = (4032, 3024)
+        decoder.screenIsFullSize = true
+        let viewer = try makeViewer(toml: "[decode]\nembedded_jpeg = false\n", decoder: decoder)
+        // A view a little larger than the RAW in device pixels, whatever the backing scale.
+        let scale = viewer.window?.backingScaleFactor ?? 2
+        viewer.window?.setContentSize(NSSize(width: (4300 / scale).rounded(.up), height: (3300 / scale).rounded(.up)))
+        openAndWait(viewer, try writeRAWs())
+        XCTAssertGreaterThan(renderer(viewer).effectiveScale, 1.04, "fit, beyond 100 %")
+        XCTAssertFalse(renderer(viewer).isZoomedBeyondFit)
+        XCTAssertTrue(spin(5) { self.source(viewer) == .raw }, "the RAW decode replaced the full-size JPEG")
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("RAW") }, "\(hudParts(viewer))")
+        viewer.perform(.zoomActual)
+        XCTAssertFalse(renderer(viewer).isZoomedBeyondFit, "the image fits in the view at 100 %")
+        spin(0.2)
+        XCTAssertEqual(source(viewer), .raw)
+        XCTAssertTrue(hudParts(viewer).contains("RAW"), "\(hudParts(viewer))")
+        XCTAssertEqual(decoder.fullDecodes, [true])
+
+        // The setting on at 100 %: the full-size JPEG replaces the RAW decode, decoded as a full tier (the screen tier
+        // holds the same pixels, but the RAW decode stays on screen until a full tier replaces it).
+        viewer.apply(.default)
+        XCTAssertTrue(spin(5) { self.source(viewer) == .jpeg }, "the camera's JPEG again")
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("JPEG") }, "\(hudParts(viewer))")
+        XCTAssertEqual(decoder.fullDecodes, [true, false])
+        // j, and j again: the RAW decode, then the JPEG back on screen.
+        viewer.perform(.raw)
+        XCTAssertTrue(spin(5) { self.source(viewer) == .raw })
+        viewer.perform(.raw)
+        XCTAssertEqual(toastText(viewer), "Camera JPEG")
+        XCTAssertTrue(spin(5) { self.source(viewer) == .jpeg })
+        XCTAssertEqual(decoder.fullDecodes, [true, false, true, false])
+    }
+
+    /// With keep zoom on at 100 %, a photo whose cached full tier is of the other kind than the setting now asks for gets
+    /// the kind asked for when it is shown again: the setting turned off on the next photo, the first one comes back with
+    /// its camera JPEG, and its RAW decode replaces it.
+    func testAPhotoShownAgainGetsTheFullTierTheSettingNowAsksFor() throws {
+        let decoder = CameraRAWDecoder()
+        decoder.rawDelay = 0.2  // not decoded ahead: asked for
+        let viewer = try makeViewer(decoder: decoder)
+        openAndWait(viewer, try writeRAWs())
+        XCTAssertTrue(spin(5) { viewer.shownTierForTests == .screen })
+        viewer.perform(.zoomKeep)
+        viewer.perform(.zoomActual)
+        XCTAssertTrue(spin(5) { self.source(viewer) == .jpeg })
+        viewer.perform(.next)
+        XCTAssertTrue(spin(5) { viewer.displayedFile?.name == "b.nef" && self.source(viewer) == .jpeg })
+        var off = AppConfig.default
+        off.embeddedJPEG = false
+        viewer.apply(off)
+        XCTAssertTrue(spin(5) { self.source(viewer) == .raw })
+        viewer.perform(.previous)
+        XCTAssertEqual(viewer.displayedFile?.name, "a.nef")
+        XCTAssertTrue(spin(5) { self.source(viewer) == .raw }, "a.nef's RAW decode replaced its cached JPEG")
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("RAW") }, "\(hudParts(viewer))")
+        XCTAssertEqual(decoder.fullDecodes, [false, false, true, true])
+    }
+
+    /// A RAW whose screen tier already is its RAW decode (a Sony ARW: no JPEG in it covers even the screen) holds no
+    /// full-size JPEG: `j` says so and decodes nothing, at fit as at 100 %, and the View menu shows the RAW decode.
+    func testJOnARAWWithoutAFullSizeJPEGDecodesNothing() throws {
+        let decoder = CameraRAWDecoder()
+        decoder.withoutJPEG = true
+        let viewer = try makeViewer(decoder: decoder)
+        openAndWait(viewer, try writeRAWs())
+        XCTAssertTrue(spin(5) { viewer.shownTierForTests == .screen })
+        viewer.perform(.raw)
+        XCTAssertEqual(toastText(viewer), "RAW decode: no full-size JPEG in this file")
+        XCTAssertEqual(viewer.menuState(for: .raw), .on)
+        spin(0.3)
+        XCTAssertEqual(decoder.fullDecodes, [], "nothing decoded at fit")
+        viewer.perform(.zoomActual)
+        XCTAssertTrue(spin(5) { self.source(viewer) == .rawOnly })
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("RAW") }, "\(hudParts(viewer))")
+        viewer.perform(.raw)
+        XCTAssertEqual(toastText(viewer), "RAW decode: no full-size JPEG in this file")
+        spin(0.3)
+        XCTAssertEqual(decoder.fullDecodes, [false])
     }
 
     /// At 100 % the line names the screen tier on screen (the camera's JPEG, magnified) while the full tier decodes, so

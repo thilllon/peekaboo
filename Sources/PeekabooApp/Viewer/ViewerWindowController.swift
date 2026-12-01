@@ -1562,7 +1562,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A camera RAW at 100 % and beyond: what is on screen, the camera's JPEG (its preview while the full tier decodes,
         // then the full-size one) or the RAW decode (#97). It comes with the pixels and the zoom the line shows anyway, so
         // the neighbours' lines drawn ahead have it, and a full tier of the kind shown changes nothing.
-        if let source = onScreen?.rawSource, (zoom * 100).rounded() >= 100 {
+        if let source = onScreen?.rawSource, Self.isActualSizeOrBeyond(zoom) {
             parts.append(source == .jpeg ? "JPEG" : "RAW")
         }
         if let summary = tagSummaries[file.url], !summary.isEmpty { parts.append(summary) }
@@ -2531,8 +2531,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .imageList: return imageListOpen ? .on : .off
         case .autoAdvance: return autoAdvance ? .on : .off
         case .raw:
+            // On while the photo is set to its RAW decode, or holds nothing else (no full-size JPEG).
             guard let file = pipeline.currentFile, pipeline.info(for: file)?.isCameraRAW == true else { return .off }
-            return pipeline.decodesRAW(file) ? .on : .off
+            return pipeline.decodesRAW(file) || pipeline.holdsNoFullSizeJPEG(file) ? .on : .off
         default: return nil
         }
     }
@@ -3204,29 +3205,37 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Ask for `.full` only when the view shows more detail than the tier on screen holds — never when that tier
-    /// already is full resolution (small images: the screen tier is the whole image). A camera RAW zoomed in on its full
-    /// resolution asks as well: the pipeline decodes it anew when the full tier shown is of the other kind than the
-    /// photo's switch now asks for (`view.raw`, `[decode] embedded_jpeg`), and does nothing otherwise.
+    /// already is full resolution (small images: the screen tier is the whole image). A camera RAW on its full
+    /// resolution asks as well when zoomed in, or at 100 % and beyond where its HUD line names what is on screen (a RAW
+    /// smaller than the view, whose screen tier is its full-size JPEG): the pipeline decodes it anew when the tier shown
+    /// is of the other kind than the photo's switch now asks for (`view.raw`, `[decode] embedded_jpeg`), and returns at
+    /// its first guard otherwise.
     private func requestFullResolutionIfNeeded() {
         guard let image = renderer.image else { return }
         let full = Self.isFullResolution(image)
         if renderer.wantsFullResolution && !full
-            || image.rawSource != nil && (full || image.tier == .full) && renderer.isZoomedBeyondFit {
+            || image.rawSource != nil && (full || image.tier == .full)
+                && (renderer.isZoomedBeyondFit || Self.isActualSizeOrBeyond(renderer.effectiveScale)) {
             pipeline.requestFullResolution()
         }
     }
 
+    /// `zoom` (device pixels per image pixel) is 100 % or more as the HUD line rounds it: a camera RAW's line names what
+    /// is on screen there (`JPEG` / `RAW`), and its full tier follows the photo's switch there (#97).
+    static func isActualSizeOrBeyond(_ zoom: Double) -> Bool { (zoom * 100).rounded() >= 100 }
+
     /// `view.raw` (#97): the camera RAW on screen at full resolution from its RAW data, or from the full-size JPEG the
     /// camera embedded in it again, whatever `[decode] embedded_jpeg` says and at any zoom. The full tier shown stays
     /// until the other one lands, and the HUD names the one on screen. A RAW without a full-size JPEG (Sony ARW, Fujifilm
-    /// RAF) shows its RAW decode either way.
+    /// RAF) shows its RAW decode either way: once its tiers tell (an ARW's screen tier already is a RAW decode, a RAF's
+    /// full tier), the key says so and decodes nothing.
     private func switchRAW() {
         guard let file = pipeline.currentFile, let info = pipeline.info(for: file) else { return }
         guard info.isCameraRAW else { hud.showToast("Not a RAW file"); return }
+        guard !pipeline.holdsNoFullSizeJPEG(file) else { hud.showToast("RAW decode: no full-size JPEG in this file"); return }
         let raw = !pipeline.decodesRAW(file)
         pipeline.setDecodesRAW(raw, for: file)
-        let onlyRAW = isShowing(file) && shownTier == .full && shownRAWSource == .rawOnly
-        hud.showToast(onlyRAW ? "RAW decode: no full-size JPEG in this file" : raw ? "RAW decode" : "Camera JPEG")
+        hud.showToast(raw ? "RAW decode" : "Camera JPEG")
     }
 
     /// The tier holds every pixel of the image (`fullWidth`/`fullHeight` are oriented, the pixels may not be yet:

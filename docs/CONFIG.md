@@ -266,11 +266,14 @@ is read from its metadata, without decoding anything: Sony ARW (a 1616 × 1080 J
 
 The camera processed and sharpened its JPEG, which can make focus look better than it is. So at 100 % and beyond the
 HUD says which one is on screen, `JPEG` or `RAW` (`IMG_0042.NEF · 12/340 · 8256×5504 · Zoom 100% · JPEG`; while the full
-resolution decodes it names the lower tier shown magnified, such as the camera's preview; full mode's `Shown` row names
-it at every zoom), and `j` (`view.raw`, View › Show RAW Decode at 100 %) switches the photo on screen to its RAW decode, at
-any zoom (it decodes the full resolution), and pressed again back to the JPEG. The picture on screen stays until the
-other one is decoded, and the photo keeps its choice while you browse. A RAW without a full-size JPEG shows its RAW
-decode either way. With `embedded_jpeg = false` every RAW shows its RAW decode at 100 %, and `j` shows the photo's JPEG.
+resolution decodes it names the lower tier shown magnified, such as the camera's preview; a RAW smaller than the window
+is beyond 100 % at fit already; full mode's `Shown` row names it at every zoom), and `j` (`view.raw`, View › Show RAW
+Decode at 100 %) switches the photo on screen to its RAW decode, at any zoom (it decodes the full resolution), and
+pressed again back to the JPEG. The picture on screen stays until the other one is decoded, and the photo keeps its
+choice while you browse. A RAW without a full-size JPEG shows its RAW decode either way: once Peekaboo knows (a Sony
+ARW at once, as no JPEG in it covers even the screen; a Fujifilm RAF once its full resolution is decoded) `j` says so and
+decodes nothing. With `embedded_jpeg = false` every RAW shows its RAW decode at 100 % and beyond, and `j` shows the
+photo's JPEG.
 
 With the [vim layer](#vim-layer) on, `j` pans down while zoomed in (and with `defaults = true` goes to the next image):
 bind another key for `view.raw` if you use both.

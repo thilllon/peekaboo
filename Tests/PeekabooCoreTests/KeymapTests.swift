@@ -20,7 +20,7 @@ final class KeymapTests: XCTestCase {
             ("z", [.zoomToggle]), ("cmd+0", [.zoomFit]), ("cmd+9", [.zoomFit]),
             ("cmd+1", [.zoomActual]), ("cmd+2", [.zoomSet(2)]), ("cmd+4", [.zoomSet(4)]), ("cmd+shift+0", [.zoomFill]),
             ("=", [.zoomIn]), ("+", [.zoomIn]), ("cmd+=", [.zoomIn]), ("-", [.zoomOut]), ("cmd+-", [.zoomOut]),
-            ("shift+z", [.zoomKeep]), ("f", [.fullscreen]), ("return", [.fullscreen]), ("ctrl+cmd+f", [.fullscreen]),
+            ("shift+z", [.zoomKeep]), ("j", [.raw]), ("f", [.fullscreen]), ("return", [.fullscreen]), ("ctrl+cmd+f", [.fullscreen]),
             ("esc", [.escape]), ("i", [.hud]), ("tab", [.hudHide]), ("b", [.background]),
             ("r", [.rotateClockwise]), ("cmd+r", [.rotateClockwise]), (">", [.rotateClockwise]),
             ("shift+r", [.rotateCounterClockwise]), ("cmd+l", [.rotateCounterClockwise]), ("<", [.rotateCounterClockwise]),
