@@ -126,8 +126,10 @@ final class RAWFullTierTests: ViewerTestCase {
         decoder.size = (4032, 3024)
         decoder.screenIsFullSize = true
         let viewer = try makeViewer(toml: "[decode]\nembedded_jpeg = false\n", decoder: decoder)
-        // A view a little larger than the RAW in device pixels, whatever the backing scale.
+        // A view a little larger than the RAW in device pixels, whatever the backing scale. The viewer's frame is saved
+        // under its autosave name: this size must not become the next tests' windows'.
         let scale = viewer.window?.backingScaleFactor ?? 2
+        viewer.window?.setFrameAutosaveName("")
         viewer.window?.setContentSize(NSSize(width: (4300 / scale).rounded(.up), height: (3300 / scale).rounded(.up)))
         openAndWait(viewer, try writeRAWs())
         XCTAssertGreaterThan(renderer(viewer).effectiveScale, 1.04, "fit, beyond 100 %")
@@ -192,15 +194,24 @@ final class RAWFullTierTests: ViewerTestCase {
         viewer.perform(.raw)
         XCTAssertEqual(toastText(viewer), "RAW decode: no full-size JPEG in this file")
         XCTAssertEqual(viewer.menuState(for: .raw), .on)
-        spin(0.3)
+        waitUntilIdle(viewer)
         XCTAssertEqual(decoder.fullDecodes, [], "nothing decoded at fit")
         viewer.perform(.zoomActual)
         XCTAssertTrue(spin(5) { self.source(viewer) == .rawOnly })
         XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("RAW") }, "\(hudParts(viewer))")
         viewer.perform(.raw)
         XCTAssertEqual(toastText(viewer), "RAW decode: no full-size JPEG in this file")
-        spin(0.3)
+        waitUntilIdle(viewer)
         XCTAssertEqual(decoder.fullDecodes, [false])
+    }
+
+    /// Every decode asked for so far has landed, however slow the machine: the main queue drained (a plan queued there
+    /// is made), then the pipeline idle (`runWhenIdle`).
+    private func waitUntilIdle(_ viewer: ViewerWindowController, file: StaticString = #filePath, line: UInt = #line) {
+        drainMainQueue(file: file, line: line)
+        let idle = Locked(false)
+        viewer.pipeline.runWhenIdle(lane: .cpu) { idle.mutate { $0 = true } }
+        XCTAssertTrue(spin(10) { idle.value }, "the pipeline did not get idle", file: file, line: line)
     }
 
     /// At 100 % the line names the screen tier on screen (the camera's JPEG, magnified) while the full tier decodes, so
