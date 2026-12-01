@@ -473,6 +473,31 @@ final class PicksViewTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: next).contains(.screen) }, "the next photo was not prefetched")
     }
 
+    /// Leaving the view keeps what was decoded around the photo on screen (#149): the photo next to it in the folder,
+    /// which the view left out, is still decoded when the view ends, so the next key press shows it in its own frame.
+    func testLeavingTheViewKeepsTheDecodedNeighbours() throws {
+        let pressure = MemoryPressureEvents()
+        let viewer = try makeViewer()
+        let urls = writeSequence(40)
+        try pick(stride(from: 0, to: 40, by: 10).map { urls[$0] })
+        openAndWait(viewer, [urls[10]])
+        waitForPicks(viewer, 4)
+        let next = viewer.pipeline.files[11]
+        XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: next).contains(.screen) }, "the next photo was not prefetched")
+        viewer.perform(.picksOnly)
+        let nextPick = viewer.pipeline.files[2]
+        XCTAssertEqual(nextPick.name, "img20.jpg")
+        XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: nextPick).contains(.screen) }, "the next pick was not prefetched")
+        viewer.perform(.picksOnly)
+        XCTAssertFalse(viewer.isPicksOnly)
+        try pressure.skipIfAny(dropping: "what the view set aside")
+        XCTAssertTrue(viewer.pipeline.cachedTiers(for: next).contains(.screen), "the view let the next photo go")
+        let hits = viewer.pipeline.stats.hits
+        viewer.perform(.next)
+        XCTAssertEqual(viewer.displayedFile, next, "the next photo did not show in the frame of the key press")
+        XCTAssertEqual(viewer.pipeline.stats.hits, hits + 1)
+    }
+
     /// A copy's progress toasts never cover another toast, and stop once the user moves on to another photo (the
     /// summary still comes).
     func testProgressToastsNeverCoverAnotherToast() throws {

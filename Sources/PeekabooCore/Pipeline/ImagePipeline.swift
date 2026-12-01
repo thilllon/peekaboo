@@ -99,6 +99,9 @@ public struct PipelineStats: Sendable, Equatable {
 /// The cache follows the files on disk, not the listing: every decode is bracketed by `stat`, files written moments
 /// before they were decoded are rechecked until they settle, and the image navigated to is re-stat'ed on arrival
 /// (writes into an existing file raise no event on its folder). Dropped pixels are freed off the main thread.
+///
+/// It follows the files, not the browsing set either: the tiers of a file that leaves the set (as a filter or the
+/// picks-only view begins) are set aside, within the budgets and first to go, and come back with the file (`setFiles`).
 public final class ImagePipeline {
     public let decoder: ImageDecoder
     public let pool: PixelBufferPool
@@ -166,7 +169,38 @@ public final class ImagePipeline {
     private var slots: [Slot] = []
     /// Indices whose slot holds pixels (eviction and pressure scan only these).
     private var cachedIndices: Set<Int> = []
+    /// Bytes cached per tier, set aside included.
     private var tierBytes = [0, 0, 0]
+
+    /// The slot of a file that left the browsing set while it held pixels, with the file as it was in that set.
+    private struct SetAside {
+        let file: ImageFile
+        var slot: Slot
+
+        /// Tiers decoded where `stat` failed take the stamp of the listing the file leaves: what it comes back with is
+        /// compared with that. The slot is moved in, not copied.
+        init(_ file: ImageFile, _ slot: consuming Slot) {
+            self.file = file
+            self.slot = slot
+            if self.slot.stamp == nil { self.slot.stamp = FileStamp(file) }
+        }
+    }
+
+    /// The slots of files that left the browsing set while they held pixels (a filter began, changed or ended, a photo
+    /// left a filtered set, a removal), so that whatever stays near the photo on screen in the next set is still
+    /// decoded (#149): a file that comes back (`setFiles`) has its tiers, metadata and lanes again if it is the same
+    /// file (URL and file ID) and unchanged on disk. Their pixels count against the budgets and are the first to go
+    /// (`enforceBudgets`), from the front: the oldest set aside first, and of one change, the files farthest from the
+    /// photo on screen. The files that held pixels: the photo's neighbours and the sweep's previews, a few hundred at most.
+    /// An entry an eviction leaves without pixels stays in place, skipped, until such entries are half of them or the set
+    /// changes (`compactSetAside`).
+    private var setAside: [SetAside] = []
+    /// Bytes of `setAside`'s pixels per tier (part of `tierBytes`).
+    private var setAsideBytes = [0, 0, 0]
+    /// Entries of `setAside` that evictions or `redecode` left without pixels.
+    private var setAsideEmptied = 0
+    /// No entry of `setAside` before this one holds pixels: evictions, which go from the front, start here.
+    private var setAsideHead = 0
     /// Index of each file by name, checked against its URL on lookup: names are unique within a folder, and hashing
     /// them costs a fifth of hashing URLs (a trash or an undo rebuilds this for every file: 50k files, 6 → 1.2 ms).
     /// A name that occurs again (several folders, camera cards that each start at IMG_0001.JPG) is the last such file's
@@ -235,14 +269,20 @@ public final class ImagePipeline {
     public var currentFile: ImageFile? { files.indices.contains(index) ? files[index] : nil }
 
     /// Replace the browsing set (e.g. after the folder scan, a sort change or a deletion).
-    /// Cached tiers, metadata and running decodes of files that survive are kept. Another file on screen than before
-    /// is a navigation to it (a jump: the velocity starts over), unless `keepingDirection`: the set changed around the
-    /// user (the file on screen left it, or an undo brought one back), which is no step of theirs, so the direction of
-    /// travel and the rhythm stay (`NavModel.reposition`). `heading`: the way browsing goes on from such a jump
-    /// (`NavModel.navigate`), where the set alone would not tell: the first images of a tree whose subfolders are still
-    /// listing go on forwards from their last one, which is no end of the set.
-    public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil) {
+    /// Cached tiers, metadata and running decodes of files that survive are kept, and so are the tiers of files that
+    /// leave the set, set aside within the budgets (`setAside`): a file that comes back (a filter or the picks-only view
+    /// ends, an undo) is decoded already, unless it changed on disk. `settingAside` false: the files that leave will not
+    /// come back (another folder or set), and what they hold is released, with whatever was set aside before and does
+    /// not come back now. Another file on screen than before is a navigation to it (a jump: the velocity starts over),
+    /// unless `keepingDirection`: the set changed around the user (the file on screen left it, or an undo brought one
+    /// back), which is no step of theirs, so the direction of travel and the rhythm stay (`NavModel.reposition`).
+    /// `heading`: the way browsing goes on from such a jump (`NavModel.navigate`), where the set alone would not tell:
+    /// the first images of a tree whose subfolders are still listing go on forwards from their last one, which is no end
+    /// of the set.
+    public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil,
+                         settingAside: Bool = true) {
         let previous = currentFile
+        let previousIndex = self.index
         var oldFiles = self.files
         var oldSlots = self.slots
         self.files = files
@@ -252,30 +292,73 @@ public final class ImagePipeline {
         slots = [Slot](repeating: Slot(), count: files.count)
         cachedIndices.removeAll(keepingCapacity: true)
         tierBytes = [0, 0, 0]
+        // Slots are moved from one array to another, never copied: a copy retains and releases every reference in it.
+        // The files that leave with pixels: how far each was from the file on screen, and where (their slots stay in
+        // `oldSlots` until they are set aside below, in that order).
+        var leaving: [(distance: Int, i: Int)] = []
         for i in oldSlots.indices where oldSlots[i].hasState {
-            var slot = oldSlots[i]
-            oldSlots[i] = Slot()
-            guard let j = position(of: oldFiles[i].url, name: oldFiles[i].name) else {  // removed: pixels are released
-                release(slot)
-                continue
-            }
-            if let listed = FileStamp(files[j]) {
-                if let decoded = slot.stamp, decoded != listed {
-                    release(slot)
-                    slot = Slot()  // changed on disk: decode again
-                    stats.changedOnDisk += 1
-                } else if slot.stamp == nil, slot.hasPixels {
-                    slot.stamp = listed  // decoded where `stat` failed: the listing is all there is
-                }
-            }
-            slots[j] = slot
-            if slot.hasPixels {
-                cachedIndices.insert(j)
-                for tier in Tier.allCases { if let image = slot[tier] { tierBytes[tier.rawValue] += image.pixels.allocatedBytes } }
+            if let j = position(of: oldFiles[i].url, name: oldFiles[i].name) {
+                take(&oldSlots[i], at: j)
+            } else if settingAside, oldSlots[i].hasPixels {
+                leaving.append((abs(i - previousIndex), i))
+            } else {
+                release(oldSlots[i])  // removed: pixels are released
+                oldSlots[i] = Slot()
             }
         }
+        // Files set aside before that are back: their slot again if the set lists the same file (another file ID is
+        // another file under that name; the stamps are compared as for every file), else they stay set aside. The
+        // entries that leave `setAside` are emptied here and taken out in one pass, which keeps the others' order, with
+        // those that evictions emptied before.
+        var back = 0, emptied = false
+        for k in setAside.indices where setAside[k].slot.hasPixels {
+            guard let j = position(of: setAside[k].file.url, name: setAside[k].file.name) else {
+                guard !settingAside else { continue }
+                Self.count(setAside[k].slot, in: &setAsideBytes, -1)
+                release(setAside[k].slot)
+                setAside[k].slot = Slot()
+                emptied = true
+                continue
+            }
+            Self.count(setAside[k].slot, in: &setAsideBytes, -1)
+            emptied = true
+            let id = files[j].fileID
+            if !slots[j].hasState, setAside[k].file.fileID == id || setAside[k].file.fileID == 0 || id == 0 {
+                take(&setAside[k].slot, at: j)
+                // Still being written when it left: its recheck went meanwhile (`revalidate` looks in the set alone).
+                // It is looked at again now, so that a partial decode goes once the file is quiet, and the tiers
+                // deferred until then are planned again.
+                if slots[j].unsettled || slots[j].deferred != 0 { scheduleRecheck(files[j].url, afterMs: 0) }
+                back += 1
+                continue
+            }
+            // The set held the file meanwhile (`appendFiles`: its own state is newer), or it is another file now.
+            if !slots[j].hasState { stats.changedOnDisk += 1 }
+            release(setAside[k].slot)
+            setAside[k].slot = Slot()
+        }
+        if emptied || setAsideEmptied > 0 { setAside.removeAll { !$0.slot.hasPixels } }
+        setAsideEmptied = 0
+        setAsideHead = 0
+        // The newest go last, and of them the nearest to the file on screen last of all: what the next set may show
+        // first is what stays longest.
+        if !leaving.isEmpty {
+            leaving.sort { $0.distance > $1.distance }
+            setAside.reserveCapacity(setAside.count + leaving.count)
+        }
+        for (_, i) in leaving {
+            var slot = Slot()
+            swap(&slot, &oldSlots[i])
+            Self.count(slot, in: &setAsideBytes)
+            setAside.append(SetAside(oldFiles[i], consume slot))
+        }
+        for tier in Tier.allCases { tierBytes[tier.rawValue] += setAsideBytes[tier.rawValue] }
         if let url = fullRequested, position(of: url, name: url.lastPathComponent) == nil { fullRequested = nil }
         recountBytes()
+        if Trace.enabled, back > 0 || !leaving.isEmpty {
+            Trace.log("set: \(files.count) files, \(back) back with their tiers, \(leaving.count) set aside "
+                      + "(\(setAside.count) in all, \(setAsideBytes.reduce(0, +) >> 20) MB)")
+        }
         // The replaced arrays go with the batch: for a large folder freeing them is a millisecond of main-thread work.
         releaser.retire(oldSlots)
         releaser.retire(oldFiles)
@@ -300,17 +383,47 @@ public final class ImagePipeline {
         }
     }
 
+    /// Add the bytes of `slot`'s tiers to `bytes`, per tier, times `sign` (−1 takes them off), field by field: a copy of
+    /// the whole slot would retain and release every reference in it.
+    private static func count(_ slot: Slot, in bytes: inout [Int], _ sign: Int = 1) {
+        if let image = slot.preview { bytes[Tier.preview.rawValue] += sign * image.pixels.allocatedBytes }
+        if let image = slot.screen { bytes[Tier.screen.rawValue] += sign * image.pixels.allocatedBytes }
+        if let image = slot.full { bytes[Tier.full.rawValue] += sign * image.pixels.allocatedBytes }
+    }
+
+    /// `setFiles`: move `source`, the slot of a file of the set before or set aside, to `j` in the new set (it is left
+    /// empty); its tiers are dropped if the listing says the file changed since they were decoded.
+    private func take(_ source: inout Slot, at j: Int) {
+        var slot = Slot()
+        swap(&slot, &source)
+        if let listed = FileStamp(files[j]) {
+            if let decoded = slot.stamp, decoded != listed {
+                release(slot)
+                slot = Slot()  // changed on disk: decode again
+                stats.changedOnDisk += 1
+            } else if slot.stamp == nil, slot.hasPixels {
+                slot.stamp = listed  // decoded where `stat` failed: the listing is all there is
+            }
+        }
+        if slot.hasPixels {
+            cachedIndices.insert(j)
+            Self.count(slot, in: &tierBytes)
+        }
+        slots[j] = consume slot
+    }
+
     /// Take the file at `i` out of the browsing set in place, as the user moves on from a photo that left a filtered
     /// set: the other files keep their tiers, metadata and running decodes, and the file on screen stays on screen (one
     /// place lower when it came after `i`). The files and slots after `i` move down one place (memory moves), and so do
     /// the cached indices; the lookup notes the position that left (`removedPositions`) and takes it out of its name's
     /// chain, and nothing else is hashed or checked again. `setFiles` of the set without it would rebuild the lookup and check every slot that has state
-    /// against the listing: ~1 ms for 4,401 files on a swept pipeline. The removed file's pixels are freed off the main
-    /// thread, and the plan follows in the next turn. Not for the file on screen.
+    /// against the listing: ~1 ms for 4,401 files on a swept pipeline. The removed file's tiers are set aside, the
+    /// last to go of them (the filter may end on the photo next to it), and the plan follows in the next turn. Not for
+    /// the file on screen.
     public func removeFile(at i: Int) {
         guard files.indices.contains(i), i != index else { return }
         let file = files.remove(at: i)
-        var slot = slots.remove(at: i)
+        let slot = slots.remove(at: i)
         filesRevision &+= 1
         // Its position leaves the lookup and its name's chain (a name other folders share: a few positions compared).
         if !unlink(file, at: i) { rebuildPosition() }
@@ -319,17 +432,15 @@ public final class ImagePipeline {
             for j in cachedIndices where j != i { cached.insert(j > i ? j - 1 : j) }
             cachedIndices = cached
         }
-        for tier in Tier.allCases {
-            if let image = slot[tier] { tierBytes[tier.rawValue] -= image.pixels.allocatedBytes }
+        // Its bytes stay counted, as set aside.
+        if slot.hasPixels {
+            Self.count(slot, in: &setAsideBytes)
+            setAside.append(SetAside(file, slot))
         }
-        release(slot)
-        slot = Slot()  // the releaser holds the last references to its pixels
-        recountBytes()
         if fullRequested == file.url { fullRequested = nil }
         rechecks[file.url] = nil
         if i < index { index -= 1 }
         navigation.reindex(to: index)
-        flushReleases()
         scheduleReplan()
     }
 
@@ -420,10 +531,11 @@ public final class ImagePipeline {
         return slots[i].full ?? slots[i].screen ?? slots[i].preview
     }
 
-    /// The best tier of every file that has pixels, found from the cached slots alone (a few dozen), not by looking up
-    /// every file of the set (3,000 files: 2.5 ms).
+    /// The best tier of every file that has pixels, set aside or not, found from the cached slots (a few dozen) and the
+    /// entries set aside (a few hundred at most), not by looking up every file of the set (3,000 files: 2.5 ms).
     public var cachedBest: [DecodedImage] {
         cachedIndices.compactMap { slots[$0].full ?? slots[$0].screen ?? slots[$0].preview }
+            + setAside.compactMap { $0.slot.full ?? $0.slot.screen ?? $0.slot.preview }
     }
 
     /// Metadata of `file`, probed with its first decode (nil until that decode is delivered).
@@ -454,6 +566,19 @@ public final class ImagePipeline {
             }
             if !slots[j].hasPixels { cachedIndices.remove(j) }
         }
+        // Set aside too: they would come back in the old rendition.
+        for k in setAside.indices where setAside[k].slot.hasPixels {
+            guard let info = setAside[k].slot.info else { continue }
+            for tier in Tier.allCases {
+                guard let image = setAside[k].slot[tier], stale(info, tier) else { continue }
+                tierBytes[tier.rawValue] -= image.pixels.allocatedBytes
+                setAsideBytes[tier.rawValue] -= image.pixels.allocatedBytes
+                releaser.add(image)
+                setAside[k].slot[tier] = nil
+            }
+            if !setAside[k].slot.hasPixels { setAsideEmptied += 1 }
+        }
+        compactSetAside()
         recountBytes()
         // The view asks again once the new sharp tier is on screen. A full tier the change leaves alone stays requested
         // (a queued decode of it would otherwise be dropped, and nothing would ask again).
@@ -466,8 +591,14 @@ public final class ImagePipeline {
 
     /// Trim the cache. `.warning`: drop full resolution of other images, keep screen tiers within ±4 and previews
     /// within ±128, pause the sweep and halve the budgets for 60 s. `.critical`: keep only the current image's
-    /// sharp tiers and previews within ±32.
+    /// sharp tiers and previews within ±32. Either drops everything set aside.
     public func handleMemoryPressure(critical: Bool) {
+        for entry in setAside { release(entry.slot) }
+        for tier in Tier.allCases { tierBytes[tier.rawValue] -= setAsideBytes[tier.rawValue] }
+        setAside = []
+        setAsideBytes = [0, 0, 0]
+        setAsideEmptied = 0
+        setAsideHead = 0
         let partner = navigation.abPartner
         for i in Array(cachedIndices) {
             let distance = abs(i - index)
@@ -661,7 +792,8 @@ public final class ImagePipeline {
             if let i = position(of: key.url, name: key.url.lastPathComponent) { busyBits[i, default: 0] |= 1 << key.tier.rawValue }
         }
         let underPressure = now < pressureUntil
-        let previewHeadroom = budget(.preview) - tierBytes[Tier.preview.rawValue]
+        // Previews set aside are room: they go first as the sweep's land.
+        let previewHeadroom = budget(.preview) - (tierBytes[Tier.preview.rawValue] - setAsideBytes[Tier.preview.rawValue])
         let windowReserve = tuning.previewMaxAhead + tuning.previewBehind
         let sweepSlots = config.sweepLanes > 0 ? max(0, previewHeadroom / max(averagePreviewBytes, 1) - windowReserve) : 0
         let context = PlanContext(
@@ -997,6 +1129,25 @@ public final class ImagePipeline {
     /// `stat`s scheduled and not yet run (tests).
     var pendingRechecks: Int { rechecks.count }
 
+    /// The files set aside, in the order they go (tests).
+    var setAsideFiles: [ImageFile] { setAside.compactMap { $0.slot.hasPixels ? $0.file : nil } }
+
+    /// Entries of `setAside`, those evictions emptied included (tests).
+    var setAsideEntries: Int { setAside.count }
+
+    /// The bytes set aside as counted, and as their entries hold them (tests: the two agree).
+    var setAsideBytesCounted: (counted: Int, held: Int) {
+        var held = [0, 0, 0]
+        for entry in setAside { Self.count(entry.slot, in: &held) }
+        return (setAsideBytes.reduce(0, +), held.reduce(0, +))
+    }
+
+    /// Tiers of `file` set aside (tests).
+    func setAsideTiers(for file: ImageFile) -> [Tier] {
+        guard let entry = setAside.first(where: { $0.file.url == file.url && $0.slot.hasPixels }) else { return [] }
+        return Tier.allCases.filter { entry.slot[$0] != nil }
+    }
+
     // MARK: Cache
 
     private static func isFullResolution(_ image: DecodedImage) -> Bool {
@@ -1095,13 +1246,52 @@ public final class ImagePipeline {
             }
             return best.map { ($0.j, $0.tier) }
         }
+        // What is set aside goes first: no file of the set loses a tier to it.
         for tier in Tier.allCases {
             let limit = budget(tier)
+            while tierBytes[tier.rawValue] > limit, evictSetAside(tier) {}
             while tierBytes[tier.rawValue] > limit, let (j, t) = victim(tier) { evict(j, t) }
         }
         let total = totalBudget
+        while tierBytes.reduce(0, +) > total, evictSetAside(nil) {}
         while tierBytes.reduce(0, +) > total, let (j, t) = victim(nil) { evict(j, t) }
+        compactSetAside()
         recountBytes()
+    }
+
+    /// Evict a tier set aside: from the first entry of `setAside` (the oldest set aside, the farthest of its change)
+    /// that holds `tier`, or with nil any tier, its most expensive one. False when none does.
+    private func evictSetAside(_ tier: Tier?) -> Bool {
+        for k in setAsideHead..<setAside.count {
+            let held: Tier?
+            if let tier {
+                held = setAside[k].slot[tier] != nil ? tier : nil
+            } else {
+                held = Tier.allCases.last { setAside[k].slot[$0] != nil }
+            }
+            guard let t = held, let image = setAside[k].slot[t] else { continue }
+            tierBytes[t.rawValue] -= image.pixels.allocatedBytes
+            setAsideBytes[t.rawValue] -= image.pixels.allocatedBytes
+            releaser.add(image)
+            setAside[k].slot[t] = nil
+            if !setAside[k].slot.hasPixels {
+                setAsideEmptied += 1
+                while setAsideHead < setAside.count, !setAside[setAsideHead].slot.hasPixels { setAsideHead += 1 }
+            }
+            stats.evictions += 1
+            return true
+        }
+        return false
+    }
+
+    /// The entries set aside that evictions left without pixels go (their metadata alone is not kept), once they are
+    /// half of them: each taken out moves every entry after it, and the sweep's landings, as its previews take the place
+    /// of those set aside, empty one at a time. Until then evictions skip them from `setAsideHead`.
+    private func compactSetAside() {
+        guard setAsideEmptied > 0, setAsideEmptied * 2 >= setAside.count else { return }
+        setAside.removeAll { !$0.slot.hasPixels }
+        setAsideEmptied = 0
+        setAsideHead = 0
     }
 
     private func startPressureMonitoring() {

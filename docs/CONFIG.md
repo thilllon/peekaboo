@@ -619,9 +619,11 @@ copied under a number.
 - **Picks-only view** (`view.picks_only`, `v`, View › Filter › Picks). Only the picks, in the folder's
   order: next, previous, first, last, jumps and prefetching work within them, and the HUD counts within them
   (`Picks 12/37`, then the target on its own: `Target 40`). The photo on screen never changes when you switch the
-  view on or off. A photo on screen that is not a pick (you un-picked it, or the view began on it) stays until you
-  move on, shown as `Not a pick · Picks 36`: → then goes to the next pick after it, ← to the one before. When no pick
-  is left, the next move goes on among every photo. With no picks, the view does not start.
+  view on or off, and the photos decoded before it began stay in the cache while it is on, as far as the cache's budget
+  and free memory allow: a view that ends on the photo it began on shows the next photo at once. A photo on screen that
+  is not a pick (you un-picked it, or the view began on it) stays until you move on, shown as `Not a pick · Picks 36`:
+  → then goes to the next pick after it, ← to the one before. When no pick is left, the next move goes on among every
+  photo. With no picks, the view does not start.
 - **Copy all picks** (`file.copy_picks:<target>`, `shift+c` for `ask`, File › Copy All Picks to…). Copies
   every pick of the folder, in its order, to a slot, a path, the last destination (`last`) or a folder you
   choose (`ask`, the same picker as `file.copy:ask`). It reads the tags again first, so picks changed in Finder
@@ -689,9 +691,10 @@ go through the photos it keeps, in the folder's order (across every folder open 
 counts within it: `IMG_0042.jpg · Yellow 12/120 · …` (the picks-only view: `Picks 12/37`), and a toast when it starts,
 `Filter: Yellow · 120`. The image list lists only those photos. The photo on screen never changes when the filter
 starts, changes or ends: one it does not keep (its marks changed there, or the filter began on it) stays, shown as
-`Filtered out · … · Yellow 119`, until you move on, and then leaves the filtered set; undo brings it back. A filter that
-keeps no photo does not start (`No photos match Blue`), and when the last photo it kept goes, the next move goes on
-among every photo.
+`Filtered out · … · Yellow 119`, until you move on, and then leaves the filtered set; undo brings it back. The photos
+decoded before the filter started stay in the cache while it is on, as in the picks-only view: a filter that ends on
+the photo it started on shows the next photo at once. A filter that keeps no photo does not start
+(`No photos match Blue`), and when the last photo it kept goes, the next move goes on among every photo.
 
 File › Copy Filtered Photos to… (`file.copy_filtered:<target>`) copies the photos the filter keeps, as copying the
 picks does: in their order, never replacing a file, reading the tags again first.

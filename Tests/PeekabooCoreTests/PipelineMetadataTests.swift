@@ -88,8 +88,9 @@ final class PipelineMetadataTests: PipelineTestCase {
         XCTAssertEqual(infoAtFirstDelivery.filter { !$0.value }.keys.sorted(), [], "delivered without metadata")
     }
 
-    /// Metadata belongs to the browsing set: after switching folders (or showing nothing) none is kept for the files
-    /// that left it, so a resident app does not accumulate an entry per file ever opened.
+    /// Metadata belongs to the browsing set: after switching folders (or showing nothing, `settingAside: false` as the
+    /// viewer does) none is kept for the files that left it, so a resident app does not accumulate an entry per file ever
+    /// opened.
     func testMetadataOfFilesThatLeftTheSetIsReleased() {
         let pipeline = makePipeline(FakeDecoder(latencyMs: [.preview: 1, .screen: 2, .full: 3]))
         let first = makeFiles(8)
@@ -99,11 +100,14 @@ final class PipelineMetadataTests: PipelineTestCase {
             ImageFile(url: URL(fileURLWithPath: "/peekaboo-test/other/b\(i).jpg"), name: "b\(i).jpg", byteSize: 1000,
                       modified: 1, fileID: UInt64(100 + i))
         }
-        pipeline.setFiles(other, index: 0)
+        pipeline.setFiles(other, index: 0, settingAside: false)
         XCTAssertNil(pipeline.info(for: first[0]), "metadata kept for a file outside the browsing set")
         XCTAssertNil(pipeline.info(for: first[1]))
-        pipeline.setFiles([], index: 0)
+        XCTAssertEqual(pipeline.setAsideFiles, [], "another folder's files were set aside")
+        XCTAssertTrue(spin { pipeline.info(for: other[0]) != nil })
+        pipeline.setFiles([], index: 0, settingAside: false)
         XCTAssertNil(pipeline.info(for: other[0]))
+        XCTAssertEqual(pipeline.setAsideFiles, [])
     }
 
     /// Browsing a folder of progressive JPEGs at ~7 images/s: prefetch keeps more than two screen tiers decoding.
