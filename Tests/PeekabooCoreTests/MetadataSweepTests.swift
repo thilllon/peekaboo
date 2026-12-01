@@ -1,0 +1,320 @@
+import CoreGraphics
+import XCTest
+@testable import PeekabooCore
+
+/// Stands in for a file's properties (`CaptureMetadata.read`): a capture time from the file's number, after `delayMs`;
+/// records when each read began and ended. Thread-safe.
+final class MetadataReads: @unchecked Sendable {
+    struct Read {
+        let url: URL
+        let start: UInt64
+        let end: UInt64
+    }
+
+    private let lock = NSLock()
+    private var reads: [Read] = []
+    var delayMs: Double
+
+    init(delayMs: Double = 0.2) { self.delayMs = delayMs }
+
+    var all: [Read] { lock.withLock { reads } }
+    var count: Int { lock.withLock { reads.count } }
+    var urls: Set<URL> { Set(all.map(\.url)) }
+
+    /// The metadata the reader gives the file at `url`.
+    static func metadata(_ url: URL) -> CaptureMetadata {
+        let digits = url.deletingPathExtension().lastPathComponent.filter(\.isNumber)
+        return CaptureMetadata(time: CaptureTime(local: Double(Int(digits) ?? -1)), rating: 3)
+    }
+
+    var reader: MetadataSweep.Reader {
+        { [self] url in
+            let start = Trace.now()
+            if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
+            lock.withLock { reads.append(Read(url: url, start: start, end: Trace.now())) }
+            return Self.metadata(url)
+        }
+    }
+}
+
+/// `FakeDecoder` whose probe also finds capture metadata (a rating of 5), as `ImageIODecoder`'s does.
+final class CapturingDecoder: ImageDecoder, @unchecked Sendable {
+    let fake: FakeDecoder
+    static let probed = CaptureMetadata(rating: 5)
+
+    init(_ fake: FakeDecoder = FakeDecoder()) { self.fake = fake }
+
+    func probe(_ url: URL) throws -> ImageInfo {
+        let info = try fake.probe(url)
+        return ImageInfo(pixelWidth: info.pixelWidth, pixelHeight: info.pixelHeight, orientation: info.orientation,
+                         typeIdentifier: info.typeIdentifier, hasAlpha: false, hasGainMap: false, frameCount: 1,
+                         colorProfileName: nil, exif: [:], capture: Self.probed)
+    }
+
+    func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
+        try fake.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool)
+    }
+
+    func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane { fake.lane(for: url, info: info, tier: tier) }
+}
+
+/// The metadata sweep (#168): reads the whole set, in batches, never beside a decode, while skimming, before the image
+/// on screen is sharp or while held; reuses the decodes' probes and what it read for a set before.
+final class MetadataSweepTests: PipelineTestCase {
+    private func makePipeline(_ decoder: ImageDecoder, reads: MetadataReads,
+                              configure: (inout PipelineConfig) -> Void = { _ in }) -> ImagePipeline {
+        var config = PipelineConfig(screenLongSide: 1024, previewLongSide: 256, memoryBudget: 1 << 30)
+        config.readAhead = false
+        config.monitorsMemoryPressure = false
+        config.sweepLanes = 0
+        config.quickLookSweep = false
+        configure(&config)
+        return ImagePipeline(decoder: decoder, pool: PixelBufferPool(device: device), config: config,
+                             quickLook: DecodeScheduler.systemQuickLook, metadataReader: reads.reader)
+    }
+
+    /// Files the pipeline does not browse: the sweep's set may be larger (the viewer gives it every photo while a
+    /// filter is on).
+    private func makeOthers(_ count: Int, from start: Int = 1000) -> [ImageFile] {
+        (start..<start + count).map { i in
+            let name = String(format: "other%05d.jpg", i)
+            return ImageFile(url: URL(fileURLWithPath: "/peekaboo-test/\(name)"), name: name, byteSize: 1000, modified: 1,
+                             fileID: UInt64(i))
+        }
+    }
+
+    /// Every file of the set is read once (from the file on screen on), the decodes' probes are not read again, and the
+    /// results reach the main thread in a few batches: none per file.
+    func testReadsTheWholeSetOnceInBatches() {
+        let reads = MetadataReads(delayMs: 0.2)
+        let pipeline = makePipeline(CapturingDecoder(), reads: reads)
+        let files = makeFiles(400)
+        var batches = 0
+        pipeline.onCaptureMetadata = { batches += 1 }
+        pipeline.setFiles(files, index: 100)
+        XCTAssertTrue(spin { self.has(pipeline, files[100], .screen) })
+        let given = Trace.now()
+        pipeline.sweepMetadata(of: files)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+        let seconds = Double(Trace.now() &- given) / 1e9
+        let index = pipeline.captureIndex
+        XCTAssertEqual(index.count, files.count)
+        let probed = files.filter { index.metadata(of: $0) == CapturingDecoder.probed }
+        XCTAssertGreaterThan(probed.count, 0, "the image on screen and its neighbours were probed by their decodes")
+        XCTAssertEqual(reads.urls.intersection(probed.map(\.url)), [], "a file a decode probed was read again")
+        XCTAssertEqual(reads.count, files.count - probed.count, "each other file read once")
+        XCTAssertEqual(reads.urls.count, reads.count)
+        for file in files where !probed.contains(file) {
+            XCTAssertEqual(index.metadata(of: file), MetadataReads.metadata(file.url), file.name)
+        }
+        let firstUnprobed = files[101...].first { !probed.contains($0) }
+        XCTAssertEqual(reads.all.first?.url, firstUnprobed?.url, "the files after the one on screen come first")
+        XCTAssertEqual(pipeline.metadataPass.files, files.count)
+        XCTAssertEqual(pipeline.metadataPass.read, reads.count)
+        // The set's batch, one at most every 0.5 s (a loaded machine reads slower), the end's: never one per file.
+        XCTAssertLessThanOrEqual(batches, 3 + Int(seconds / 0.5), "\(batches) batches in \(seconds) s")
+        XCTAssertLessThan(batches * 10, reads.count, "\(batches) batches for \(reads.count) reads")
+    }
+
+    /// A set given again (a rescan, a filter) reads only its new and changed files; another folder's set lets the files
+    /// of the first one go.
+    func testASetGivenAgainReadsOnlyWhatIsNewOrChanged() {
+        let reads = MetadataReads(delayMs: 0)
+        let pipeline = makePipeline(FakeDecoder(), reads: reads)
+        let shown = makeFiles(3)
+        let set = makeOthers(200)
+        pipeline.setFiles(shown, index: 1)
+        XCTAssertTrue(spin { self.has(pipeline, shown[1], .screen) })
+        pipeline.sweepMetadata(of: set)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+        XCTAssertEqual(reads.count, 200)
+
+        // The same set again: nothing to read. Until its first batch lands, the pass is the new set's, not complete.
+        pipeline.sweepMetadata(of: set)
+        XCTAssertFalse(pipeline.isMetadataComplete, "complete before the sweep has looked at the set given")
+        XCTAssertTrue(pipeline.metadataPass == (200, 0, 0))
+        XCTAssertTrue(spin(timeout: 30) { pipeline.metadataPass == (200, 200, 0) && pipeline.isMetadataComplete })
+        XCTAssertEqual(reads.count, 200)
+
+        // One file written since (its size changed), one new: those two are read.
+        var next = set
+        next[7] = ImageFile(url: set[7].url, name: set[7].name, byteSize: 2000, modified: 2, fileID: set[7].fileID)
+        next.append(contentsOf: makeOthers(1, from: 5000))
+        XCTAssertNil(pipeline.captureIndex.metadata(of: next[7]), "the index answers for the version it read only")
+        pipeline.sweepMetadata(of: next)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.metadataPass == (201, 199, 2) && pipeline.isMetadataComplete })
+        XCTAssertEqual(reads.count, 202)
+        XCTAssertEqual(Set(reads.all.suffix(2).map(\.url)), [set[7].url, next[200].url])
+        XCTAssertNotNil(pipeline.captureIndex.metadata(of: next[7]))
+        XCTAssertNil(pipeline.captureIndex.metadata(of: set[7]), "the version read before is gone")
+
+        // Another folder: the first one's files are let go.
+        let other = makeOthers(50, from: 9000)
+        pipeline.sweepMetadata(of: other)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete && pipeline.captureIndex.count == 50 })
+        XCTAssertNil(pipeline.captureIndex.metadata(of: set[0]))
+        pipeline.sweepMetadata(of: [])
+        XCTAssertTrue(spin(timeout: 30) { pipeline.captureIndex.count == 0 })
+    }
+
+    /// A decode of the folder left lands after the next folder's set was given: its probe is no entry of the new index.
+    func testAProbeOfTheSetBeforeIsDropped() {
+        let reads = MetadataReads(delayMs: 0)
+        let fake = FakeDecoder()
+        let release = DispatchSemaphore(value: 0)
+        let files = makeFiles(6)
+        let held = files[1].url
+        fake.hold = { url, tier in
+            guard url == held, tier == .screen else { return false }
+            release.wait()
+            return true
+        }
+        let pipeline = makePipeline(CapturingDecoder(fake), reads: reads)
+        pipeline.setFiles(files, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, files[0], .screen) && fake.calls(.screen).contains { $0.url == held } })
+        pipeline.sweepMetadata(of: files)
+        let other = makeOthers(20)
+        pipeline.sweepMetadata(of: other)
+        spin(for: 0.1)
+        release.signal()  // its probe is noted as the decode ends, after the new set
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete && pipeline.metadataPass.files == 20 })
+        XCTAssertEqual(reads.count, 20)
+        XCTAssertEqual(pipeline.captureIndex.count, 20)
+        XCTAssertNil(pipeline.captureIndex.metadata(of: files[1]), "the probe of a file of the set before was kept")
+    }
+
+    /// No file is read while a decode is queued or running (one being read when a decode starts finishes): the sweep
+    /// never delays the image on screen or its neighbours, through a browse of steps that each decode.
+    func testNeverReadsBesideADecode() {
+        let reads = MetadataReads(delayMs: 1)
+        let decoder = FakeDecoder(latencyMs: [.preview: 4, .screen: 30, .full: 60])
+        let pipeline = makePipeline(decoder, reads: reads)
+        let files = makeFiles(40)
+        pipeline.setFiles(files, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, files[0], .screen) })
+        pipeline.sweepMetadata(of: makeOthers(3000))
+        XCTAssertTrue(spin(timeout: 30) { reads.count >= 10 })
+        for i in 1...12 {
+            pipeline.navigate(to: i, isRepeat: false)
+            spin(for: 0.18)
+        }
+        spin(for: 0.3)
+        let decodes = decoder.calls.filter { $0.tier != .preview }.compactMap { call in call.end.map { (call.start, $0) } }
+        XCTAssertGreaterThan(decodes.count, 12)
+        // A read that began while a sharp tier decoded (30–60 ms), past 10 ms of slack for a read that had passed the
+        // gate just before the decode started (its thread can be preempted in between on a loaded machine): without the
+        // gate, dozens.
+        let beside = reads.all.filter { read in decodes.contains { read.start > $0.0 + 10_000_000 && read.start < $0.1 } }
+        XCTAssertLessThanOrEqual(beside.count, 1, "\(beside.count) of \(reads.count) reads began beside a decode")
+        XCTAssertGreaterThan(reads.count, 30, "the sweep goes on between the steps")
+    }
+
+    /// While the user skims nothing is read, even with nothing to decode (the set's images are all sharp); the sweep
+    /// goes on when the skim ends.
+    func testPausesWhileSkimming() {
+        let reads = MetadataReads(delayMs: 2)
+        let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 3, .full: 4])
+        let pipeline = makePipeline(decoder, reads: reads) { $0.tuning.fullMaxCostMs = 0 }
+        let files = makeFiles(3)
+        pipeline.setFiles(files, index: 1)
+        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } }, "the three images are sharp")
+        pipeline.sweepMetadata(of: makeOthers(3000))
+        XCTAssertTrue(spin(timeout: 30) { reads.count >= 10 })
+        let calls = decoder.calls.count
+        var steps: [UInt64] = []
+        for step in 0..<24 {
+            steps.append(Trace.now())
+            pipeline.navigate(to: [2, 1, 0, 1][step % 4], isRepeat: true)
+            spin(for: 0.025)
+        }
+        steps.append(Trace.now())
+        XCTAssertEqual(decoder.calls.count, calls, "the skim decoded nothing: only the skim stops the sweep")
+        // Between two steps less than 100 ms apart the user skims (a loaded machine may leave a longer gap, which ends
+        // the skim); a read that passed the gate just before a step gets 3 ms.
+        let skims = zip(steps, steps.dropFirst()).filter { $1 &- $0 < 100_000_000 }
+        let during = reads.all.filter { read in skims.contains { read.start > $0.0 + 3_000_000 && read.start < $0.1 } }
+        XCTAssertGreaterThan(skims.count, 12)
+        XCTAssertEqual(during.count, 0, "\(during.count) reads while skimming")
+        let before = reads.count
+        XCTAssertTrue(spin(timeout: 30) { reads.count > before + 5 }, "the sweep goes on after the skim")
+    }
+
+    /// The gate follows the image on screen: closed until it is sharp, open once it is (or once it cannot be: a file that
+    /// fails), closed while held (the viewer's tag read) and while the window is closed.
+    func testWaitsForTheImageOnScreenAndWhileHeld() {
+        let reads = MetadataReads(delayMs: 0)
+        let decoder = FakeDecoder(latencyMs: [.preview: 2, .screen: 150, .full: 200])
+        decoder.failing = ["img0010.jpg"]
+        decoder.failingTiers = [.screen, .full]
+        let pipeline = makePipeline(decoder, reads: reads)
+        let files = makeFiles(20)
+        var sharpAt: UInt64?
+        pipeline.onDecoded = { file, image in
+            if file == files[0], image.tier == .screen, sharpAt == nil { sharpAt = Trace.now() }
+        }
+        pipeline.setFiles(files, index: 0)
+        pipeline.sweepMetadata(of: makeOthers(100))
+        XCTAssertFalse(pipeline.metadataGateOpen, "the image on screen is not sharp yet")
+        XCTAssertFalse(pipeline.metadataThreadStarted, "the sweep's thread started before the first sharp frame")
+        XCTAssertTrue(spin(timeout: 30) { reads.count > 0 })
+        XCTAssertNotNil(sharpAt)
+        XCTAssertGreaterThan(reads.all[0].start, sharpAt ?? .max, "read before the image on screen was sharp")
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+
+        // A jump to an image not decoded yet closes the gate at once; one that cannot be decoded opens it.
+        pipeline.navigate(to: 15, isRepeat: false)
+        XCTAssertFalse(pipeline.metadataGateOpen)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.metadataGateOpen })
+        pipeline.navigate(to: 10, isRepeat: false)
+        XCTAssertTrue(spin(timeout: 30) { !pipeline.awaitsSharpTier(files[10]) && pipeline.metadataGateOpen },
+                      "an image that cannot be decoded does not hold the sweep")
+
+        pipeline.holdsMetadataSweep = true
+        XCTAssertFalse(pipeline.metadataGateOpen)
+        let held = reads.count
+        pipeline.sweepMetadata(of: makeOthers(50, from: 7000))
+        spin(for: 0.3)
+        XCTAssertEqual(reads.count, held, "read while held")
+        pipeline.holdsMetadataSweep = false
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete && reads.count == held + 50 })
+
+        var closed = pipeline.config
+        closed.tuning.metadataSweep = false
+        pipeline.updateConfig(closed)
+        XCTAssertTrue(spin { !pipeline.metadataGateOpen })
+        pipeline.sweepMetadata(of: makeOthers(50, from: 8000))
+        spin(for: 0.3)
+        XCTAssertEqual(reads.count, held + 50, "read while the window is closed")
+    }
+
+    /// The sweep's thread ends with the pipeline: nothing is read once it is gone.
+    func testStopsWithThePipeline() {
+        let reads = MetadataReads(delayMs: 1)
+        var pipeline: ImagePipeline? = makePipeline(FakeDecoder(), reads: reads)
+        let files = makeFiles(2)
+        pipeline?.setFiles(files, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline!, files[0], .screen) })
+        pipeline?.sweepMetadata(of: makeOthers(5000))
+        XCTAssertTrue(spin(timeout: 30) { reads.count > 5 })
+        pipeline = nil
+        spin(for: 0.05)
+        let after = reads.count
+        spin(for: 0.2)
+        XCTAssertEqual(reads.count, after, "the sweep read on after its pipeline was gone")
+    }
+
+    /// Nothing starts before the first set is given: a pipeline that decodes without one has no sweep thread and reads
+    /// nothing.
+    func testNothingRunsBeforeASetIsGiven() {
+        let reads = MetadataReads(delayMs: 0)
+        let pipeline = makePipeline(FakeDecoder(), reads: reads)
+        let files = makeFiles(10)
+        pipeline.setFiles(files, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, files[1], .screen) })
+        pipeline.sweepMetadata(of: [])
+        spin(for: 0.2)
+        XCTAssertEqual(reads.count, 0)
+        XCTAssertFalse(pipeline.metadataGateOpen, "an empty set starts nothing")
+        XCTAssertFalse(pipeline.metadataThreadStarted)
+    }
+}

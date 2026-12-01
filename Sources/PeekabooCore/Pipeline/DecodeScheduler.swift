@@ -47,6 +47,8 @@ struct DecodeOutcome: Sendable {
     /// An early, approximate rendition delivered while the job still runs (`DecodedImage.isApproximate`); the job's
     /// own outcome follows.
     var partial = false
+    /// The worker probed the file for this job (`info` is the probe's): its capture metadata goes to the metadata sweep.
+    var probed = false
 }
 
 /// Lane limits (docs/DESIGN.md §3 "Lanes").
@@ -80,7 +82,9 @@ struct LaneLimits: Sendable, Equatable {
 ///   CPU fills the rest);
 /// - sweep jobs run on their own utility lanes only while no decode-lane work is queued or gated;
 /// - idle work from outside the pipeline (`submitIdle`) runs on a thread of its own only while no decode-lane work is
-///   queued or running, the plan after the last decode queued none and it is not held (`holdIdle`), one job at a time.
+///   queued or running, the plan after the last decode queued none and it is not held (`holdIdle`), one job at a time;
+/// - the metadata sweep (`MetadataSweep`, a thread of its own outside the scheduler) reads a file only while nothing
+///   at all is queued or running (`isIdle`).
 final class DecodeScheduler: @unchecked Sendable {
     private struct Active {
         var job: DecodeJob
@@ -119,6 +123,8 @@ final class DecodeScheduler: @unchecked Sendable {
     /// The idle-work thread waits on the condition (it is not running a job, nor between two): only then can a
     /// broadcast on its behalf start anything.
     private var idleThreadWaits = false
+    /// An idle job runs.
+    private var idleRunning = false
     private let limits: LaneLimits
     private let decoder: ImageDecoder
     private let pool: PixelBufferPool
@@ -216,6 +222,13 @@ final class DecodeScheduler: @unchecked Sendable {
 
     var queuedCount: Int { condition.lock(); defer { condition.unlock() }; return queued.count }
 
+    /// Nothing is queued or running (decodes, the preview sweep, idle work) and the plan after the last decode is made:
+    /// the metadata sweep may read a file on its thread now (#168). Asked from that thread before each file.
+    var isIdle: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return !stopped && planIsIdle && runningTotal == 0 && queued.isEmpty && idle.isEmpty && !idleRunning
+    }
+
     var debugState: String {
         condition.lock(); defer { condition.unlock() }
         let q = queued.values.map { "\($0.key.url.lastPathComponent):\($0.key.tier.rawValue):\($0.kind):\($0.lane)" }
@@ -296,10 +309,12 @@ final class DecodeScheduler: @unchecked Sendable {
             guard !stopped, let index = picked else { condition.unlock(); return }
             let job = idle.remove(at: index)
             sweepByLane[job.lane, default: 0] += 1
+            idleRunning = true
             condition.unlock()
             autoreleasepool { job.work() }
             condition.lock()
             sweepByLane[job.lane, default: 0] -= 1
+            idleRunning = false
             condition.broadcast()  // a sweep job may take the engine it held
             condition.unlock()
         }
@@ -388,8 +403,10 @@ final class DecodeScheduler: @unchecked Sendable {
         // the outcome carries it to the planner, and charge the job to the lane its decode path really takes. The
         // planner only knew the extension: a progressive JPEG decodes with libjpeg-turbo on a CPU lane, not on the
         // two hardware engines it would otherwise hold for 300 ms.
+        var probed = false
         if job.info == nil, let info = try? decoder.probe(url) {
             job.info = info
+            probed = true
             if !job.quickLook {
                 let lane = decoder.lane(for: url, info: info, tier: job.key.tier)
                 if lane != job.lane { recharge(&job, to: lane) }
@@ -429,7 +446,7 @@ final class DecodeScheduler: @unchecked Sendable {
         let after = FileStamp.read(url)
         return DecodeOutcome(job: job, result: result, info: job.info, stamp: before == after ? after : nil,
                              changedDuringDecode: before != after, stampedAt: Trace.now(), started: start, wallMs: wallMs,
-                             concurrency: concurrency)
+                             concurrency: concurrency, probed: probed)
     }
 
     /// The visible image's own decodes are queued or running. A QuickLook probe does not count: it waits on

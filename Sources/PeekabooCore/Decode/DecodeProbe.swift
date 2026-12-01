@@ -45,6 +45,10 @@ struct DecodeProbe {
 
     static let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
 
+    /// The HEIF family (HEIC, AVIF, …): hardware HEVC/AV1, and a primary image that need not be the first.
+    static let heifTypes: Set<String> = ["public.heic", "public.heif", "public.avif", "public.heics", "public.avci",
+                                         "public.avis"]
+
     /// A fresh source for a file whose metadata was already parsed (`CreateWithURL` reads nothing).
     init(source: CGImageSource, facts: Facts) {
         self.source = source
@@ -89,7 +93,7 @@ struct DecodeProbe {
                 kind = .jpeg(scan)
                 hasGainMap = scan.gainMapHint || (scan.hasMPF && Self.auxiliaryGainMap(source, index))
             }
-        } else if ["public.heic", "public.heif", "public.avif", "public.heics", "public.avci", "public.avis"].contains(type) {
+        } else if Self.heifTypes.contains(type) {
             kind = .heif
             nclxMatrix = bytes.map { HEIFColour.matrixCoefficients(file: $0) } ?? HEIFColour.matrixCoefficients(url: url)
             let container = Self.containerImage(source, index)
@@ -105,9 +109,12 @@ struct DecodeProbe {
 
         let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
         let exifProps = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let aux = props[kCGImagePropertyExifAuxDictionary] as? [CFString: Any] ?? [:]
         let profile = props[kCGImagePropertyProfileName] as? String
-        var exif = Self.exifSummary(tiff: tiff, exif: exifProps,
-                                    aux: props[kCGImagePropertyExifAuxDictionary] as? [CFString: Any] ?? [:])
+        var exif = Self.exifSummary(tiff: tiff, exif: exifProps, aux: aux)
+        // What the metadata sweep reads (#168), from the dictionaries at hand: the sweep does not read this file again.
+        let capture = CaptureMetadata(exif: exifProps, tiff: tiff, aux: aux,
+                                      iptc: props[kCGImagePropertyIPTCDictionary] as? [CFString: Any] ?? [:])
         if let profile { exif["profile"] = profile }
         exif["format"] = Self.formatName(kind: kind, type: type, make: tiff[kCGImagePropertyTIFFMake] as? String)
 
@@ -125,7 +132,7 @@ struct DecodeProbe {
         self.hasThumbnailItem = hasThumbnailItem
         info = ImageInfo(pixelWidth: width, pixelHeight: height, orientation: orientation, typeIdentifier: type,
                          hasAlpha: alpha, hasGainMap: hasGainMap, hdrTransfer: hdrTransfer,
-                         frameCount: CGImageSourceGetCount(source), colorProfileName: profile, exif: exif)
+                         frameCount: CGImageSourceGetCount(source), colorProfileName: profile, exif: exif, capture: capture)
     }
 
     /// Probe through `cache`: ImageIO's metadata parse (`CopyPropertiesAtIndex`, 0.1–3 ms on XMP-heavy
@@ -202,17 +209,23 @@ struct DecodeProbe {
         }
     }
 
+    /// The camera as the HUD names it: the model, after the make unless the model starts with it ("Canon EOS R5",
+    /// "NIKON CORPORATION NIKON Z 7" → "NIKON Z 7"). Nil when the file names neither.
+    static func cameraName(make: String?, model: String?) -> String? {
+        let make = make?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !make.isEmpty || !model.isEmpty else { return nil }
+        let firstWord = make.split(separator: " ").first.map(String.init) ?? make
+        if model.isEmpty { return make }
+        if make.isEmpty || model.lowercased().hasPrefix(firstWord.lowercased()) { return model }
+        return "\(make) \(model)"
+    }
+
     static func exifSummary(tiff: [CFString: Any], exif: [CFString: Any], aux: [CFString: Any]) -> [String: String] {
         var out: [String: String] = [:]
-        let make = (tiff[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let model = (tiff[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !make.isEmpty || !model.isEmpty {
-            let firstWord = make.split(separator: " ").first.map(String.init) ?? make
-            if model.isEmpty { out["camera"] = make } else if make.isEmpty || model.lowercased().hasPrefix(firstWord.lowercased()) {
-                out["camera"] = model
-            } else {
-                out["camera"] = "\(make) \(model)"
-            }
+        if let camera = cameraName(make: tiff[kCGImagePropertyTIFFMake] as? String,
+                                   model: tiff[kCGImagePropertyTIFFModel] as? String) {
+            out["camera"] = camera
         }
         if let lens = (exif[kCGImagePropertyExifLensModel] as? String) ?? (aux[kCGImagePropertyExifAuxLensModel] as? String),
            !lens.trimmingCharacters(in: .whitespaces).isEmpty {

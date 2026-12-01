@@ -57,10 +57,13 @@ public struct ImageInfo: Sendable {
     public let frameCount: Int
     public let colorProfileName: String?
     public let exif: [String: String]
+    /// Capture time, rating, subject area and camera, as the metadata sweep reads them (#168): the decode hands it to the
+    /// sweep, which then does not read the file again.
+    public let capture: CaptureMetadata
 
     public init(pixelWidth: Int, pixelHeight: Int, orientation: CGImagePropertyOrientation,
                 typeIdentifier: String, hasAlpha: Bool, hasGainMap: Bool, hdrTransfer: Bool = false, frameCount: Int,
-                colorProfileName: String?, exif: [String: String]) {
+                colorProfileName: String?, exif: [String: String], capture: CaptureMetadata = CaptureMetadata()) {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.orientation = orientation
@@ -71,6 +74,7 @@ public struct ImageInfo: Sendable {
         self.frameCount = frameCount
         self.colorProfileName = colorProfileName
         self.exif = exif
+        self.capture = capture
     }
 
     /// Whether HDR decoding (`[decode] hdr`) changes its `.screen` and `.full` tiers: a gain map, or PQ / HLG pixels.

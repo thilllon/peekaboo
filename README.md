@@ -166,14 +166,14 @@ mise run deps             # static libjpeg-turbo and libwebp (pinned, checksum-v
 mise run install          # build the release app into /Applications (replacing the copy there)
 ```
 
-`swift build`, `swift test`, `mise run app`, `mise run dmg`, `peekaboo-bench <anim|decode|picks|pipeline|render|thumbs>`. Releases:
+`swift build`, `swift test`, `mise run app`, `mise run dmg`, `peekaboo-bench <anim|decode|metadata|picks|pipeline|render|thumbs>`. Releases:
 `mise run release` (see [AGENTS.md](AGENTS.md#releases)).
 
 ## How it works
 
 | Module | Responsibility |
 |---|---|
-| `PeekabooCore` | decoding routes (ImageIO hardware paths, libjpeg-turbo lane, own PNG decoder, embedded previews), predictive prefetch scheduler, tiered cache, animation player, folder model, config & keymap |
+| `PeekabooCore` | decoding routes (ImageIO hardware paths, libjpeg-turbo lane, own PNG decoder, embedded previews), predictive prefetch scheduler, tiered cache, background metadata sweep (capture time, rating, subject area), animation player, folder model, config & keymap |
 | `CPeekabooDecode` | C decoders where ImageIO is slow: PNG (system zlib, two-thread pipeline), early renditions of progressive JPEGs |
 | `PeekabooRender` | Metal renderer: zero-copy textures, Lanczos-3 pyramid, residual resampler, colour management, settle-time refinement |
 | `PeekabooApp` | AppKit shell: window, input, HUD, full screen, file actions |

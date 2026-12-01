@@ -1065,6 +1065,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         stopAnimation()
         forgetPicks(replacingFiles: true)
         replaceFiles([], index: 0)
+        pipeline.sweepMetadata(of: [])  // the metadata of the set before is let go (nothing if no sweep ran yet)
         shownFile = nil
         shownTier = nil
         shownApproximate = false
@@ -1948,11 +1949,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Which files of the browsing set are picks, rejects, rated and coloured (the same tag read): read off the main thread
     /// (utility QoS) after this run-loop turn, so at launch after the first frame. Files of the listing read last keep
-    /// their known state while they are unchanged on disk; new, changed and returning files are read.
+    /// their known state while they are unchanged on disk; new, changed and returning files are read. The metadata sweep
+    /// (#168) waits for the read, then covers the same listing; without tags it starts in the next turn.
     private func readPicks() {
-        guard config.ratingStorage == .finderTags else { return }
+        guard config.ratingStorage == .finderTags, !browsingSet.isEmpty else { return sweepMetadataSoon() }
         let listing = browsingSet
-        guard !listing.isEmpty else { return }
         picksReadGeneration &+= 1
         let generation = picksReadGeneration
         let previous = picksListing
@@ -1961,6 +1962,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let forgottenBatches = picksForgottenBatches
         let star = config.starCharacter
         picks.beginRead()
+        pipeline.holdsMetadataSweep = true
         DispatchQueue.main.async { [weak self] in
             guard let self, generation == self.picksReadGeneration else {
                 Retired.release(listing, previous)  // possibly the last references to a replaced listing
@@ -1984,6 +1986,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
+    /// The metadata sweep over the browsing set without a tag read before it (`[rating] storage = "none"`, an empty set),
+    /// in the next main-queue turn: at launch after the first frame.
+    private func sweepMetadataSoon() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pipeline.sweepMetadata(of: self.browsingSet)
+        }
+    }
+
     private func finishReadingPicks(_ read: PicksRead, ms: Double) {
         let before = picks.urls
         let wasKnown = picksKnown
@@ -1993,6 +2004,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         picksRevision &+= 1
         Retired.release(picksListing)
         picksListing = read.listing
+        // The tags are read: the metadata sweep goes on over the same listing (the array `picksListing` keeps, so the
+        // sweep adds no reference to the pipeline's set).
+        pipeline.holdsMetadataSweep = false
+        pipeline.sweepMetadata(of: read.listing)
         Trace.log(String(format: "picks: %d of %d files, %d rejects, %d rated (%d read in %.1f ms)", picks.count,
                          read.listing.count, picks.rejectCount, picks.ratedCount(atLeast: 1), read.read, ms))
         if let filter {
@@ -2186,6 +2201,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         picksForgotten = []
         picksForgottenBatches = []
         picksReadGeneration &+= 1
+        pipeline.holdsMetadataSweep = false  // no tag read is in flight any more
         if replacingFiles {
             // A tag read of the previous folder's photo that lands late is not about this set.
             tagReadSerials.removeAll()
@@ -4647,8 +4663,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// with it (so a larger budget is not capped by the automatic tier sizes); no value restores the automatic sizes.
     ///
     /// `closed` (the window is closed, the app stays resident): keep the current image, the previews and a quarter
-    /// of the screen tiers (the nearest by ETA), no other full resolution, and decode nothing ahead until the window
-    /// opens again. Unlike memory pressure this leaves no 60 s penalty (halved budgets, paused sweep) for the next open.
+    /// of the screen tiers (the nearest by ETA), no other full resolution, and decode nothing ahead (nor read any
+    /// metadata) until the window opens again. Unlike memory pressure this leaves no 60 s penalty (halved budgets,
+    /// paused sweep) for the next open.
     static func pipelineConfig(_ config: AppConfig, base: PipelineConfig, closed: Bool = false) -> PipelineConfig {
         let automatic = PipelineConfig(screenLongSide: base.screenLongSide, previewLongSide: base.previewLongSide)
         var result = base
@@ -4673,6 +4690,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             result.tuning.previewHorizonMs = 0
             result.tuning.fullMaxCostMs = 0
             result.tuning.sweepEnabled = false
+            result.tuning.metadataSweep = false
         }
         return result
     }

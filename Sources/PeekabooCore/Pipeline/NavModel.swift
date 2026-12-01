@@ -44,6 +44,8 @@ public struct PrefetchTuning: Sendable, Equatable {
     /// The ring scan (up to 2×1024 files) is left out of the passes within this long after a navigation, so the key
     /// press does not wait for it; a wake runs it afterwards.
     public var sweepAfterNavMs = 20.0
+    /// The metadata sweep (`ImagePipeline.sweepMetadata(of:)`, #168) may read: off while the window is closed.
+    public var metadataSweep = true
     /// A preview counts as cheap (sweepable, worth decoding before the screen tier) when its estimate is at most
     /// this many ms or at most `cheapPreviewRatio` of the screen-tier estimate.
     public var cheapPreviewMs = 8.0
