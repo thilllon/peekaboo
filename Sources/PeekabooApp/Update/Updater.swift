@@ -76,7 +76,8 @@ final class Updater {
     /// A copy that `DiskImageUpdate` staged in the same folder: the clean-ups leave it.
     private var keptStaged: AppVersion?
     /// The helper could not install this version after an earlier quit: automatic checks offer it as a download
-    /// instead of fetching it again; a manual check or a newer release tries again.
+    /// instead of fetching it again; a manual check or a newer release tries again. Not when it found the app in use
+    /// (`UpdateInstaller.Failure.inUse`): that version is not held back, and the record stays, told.
     private var failedInstall: UpdateInstaller.Failure?
     /// The check in flight was asked for ("Check for Updates…", "Update", Settings), not automatic.
     private var manualCheck = false
@@ -308,12 +309,16 @@ final class Updater {
         }
         if let reason = UpdateInstaller.cannotReplaceReason(app) { return finish(.available(manifest, blocked: reason)) }
         if let failedInstall {
-            // Fetching it again would fail again on quit, without a word: offer the download until the user asks
-            // for another try or a newer release comes out.
-            guard manualCheck || AppVersion(failedInstall.version) != manifest.version else {
+            if manualCheck || AppVersion(failedInstall.version) != manifest.version {
+                forgetFailedInstall()
+            } else if failedInstall.inUse != true {
+                // Fetching it again would fail again on quit, without a word: offer the download until the user asks
+                // for another try or a newer release comes out.
                 return finish(.available(manifest, blocked: "installing it failed (\(failedInstall.reason))"))
             }
-            forgetFailedInstall()
+            // Otherwise the app was found in use, which holds nothing back: what ran it (another account's Peekaboo)
+            // may have quit by the next quit. Its record stays, told, so that a quit that finds the app in use again
+            // says nothing more.
         }
         if let staged, staged.manifest.version == manifest.version, FileManager.default.fileExists(atPath: staged.app.path) {
             return finish(.ready(manifest, app: staged.app))

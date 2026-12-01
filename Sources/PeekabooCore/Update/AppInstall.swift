@@ -98,7 +98,8 @@ public enum AppInstall {
         /// The Peekaboo at the URL is kept as it is, and the files open in it: a newer build (`build`) at the target
         /// or in the other Applications folder, or the same build there.
         case kept(URL, build: Int)
-        /// The Peekaboo at the URL (build `build`) runs: nothing may be swapped under a running app.
+        /// The Peekaboo at the URL (build `build`) runs, in this session or in another account (`isRunning`): nothing
+        /// may be swapped under a running app.
         case running(URL, build: Int)
     }
 
@@ -176,7 +177,8 @@ public enum AppInstall {
 
     /// Install the bundle `app` (Peekaboo `version`) at `target`, unless a newer Peekaboo is installed there or at one
     /// of `elsewhere` (the other Applications folder, where the same build counts too: installing it would make two),
-    /// or the target runs (`isRunning`): what `find` says.
+    /// or the target runs (`isRunning`: any process, another account's too, as `processes(runningFrom:)` lists them):
+    /// what `find` says. Which copy gets the files is for the caller to decide: only one in its own session can.
     ///
     /// An older or the same build at the target is replaced: `app` is copied into a new folder on the target's volume,
     /// its quarantine flag is removed (the running copy has passed Gatekeeper; the installed one must not be asked about
@@ -355,9 +357,9 @@ public enum AppInstall {
     // MARK: Processes
 
     /// The processes other than this one whose executable lies in the bundle at `app`: copies of the app (other users'
-    /// too, as far as the system tells), and the update installer a quitting copy starts (`--install-update`), which no
-    /// list of apps shows. 1–2 ms. `running` lists the processes (`runningExecutables`); it is asked only when `app`
-    /// exists.
+    /// too: with two accounts logged in, `proc_pidpath` named 240 of the other's 252 processes), and the update
+    /// installer a quitting copy starts (`--install-update`), which no list of apps shows. 1.8–2.7 ms. `running` lists
+    /// the processes (`runningExecutables`); it is asked only when `app` exists.
     public static func processes(runningFrom app: URL,
                                  among running: () -> [(pid: pid_t, executable: String)] = runningExecutables) -> [pid_t] {
         // The path as the kernel names an executable (`/private/var/…`, where `resolvingSymlinksInPath` drops `/private`).
@@ -381,6 +383,21 @@ public enum AppInstall {
             running.append((pid, String(cString: path)))
         }
         return running
+    }
+
+    /// The user process `pid` runs as: its short BSD info, which the system gives for every account's process, as it
+    /// gives their executables' paths (0.2–0.3 µs a call); nil once it has exited.
+    public static func owner(of pid: pid_t) -> uid_t? {
+        var info = proc_bsdshortinfo()
+        let size = Int32(MemoryLayout<proc_bsdshortinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, size) == size ? info.pbsi_uid : nil
+    }
+
+    /// One of `pids` runs as another user than `user` (`owner`; one that has exited is no one's): a process of another
+    /// account logged in at once, which nothing this account does quits (#135).
+    public static func includesAnotherAccount(_ pids: [pid_t], user: uid_t = getuid(),
+                                              owner: (pid_t) -> uid_t? = owner(of:)) -> Bool {
+        pids.contains { owner($0).map { $0 != user } ?? false }
     }
 
     // MARK: Eject

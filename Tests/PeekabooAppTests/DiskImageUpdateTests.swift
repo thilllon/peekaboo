@@ -387,6 +387,18 @@ final class DiskImageUpdateTests: ViewerTestCase {
         XCTAssertEqual(system.staged, [releaseVersion(27)])
     }
 
+    func testACopyThatFoundTheAppInUseIsStagedAgain() throws {
+        // The installer found this app in use (another account's Peekaboo ran it, #135) and tried nothing: the copy is
+        // staged again, to install when the app quits or the user answers, by when that Peekaboo may have quit.
+        let reason = "Peekaboo.app in Applications is open in another account"
+        UpdateInstaller.Failure(version: releaseVersion(26), target: running, reason: reason, inUse: true).write(in: cache)
+        let update = makeUpdate()
+        watch(update)
+        try mount("Peekaboo 26", releaseVersion(26))
+        XCTAssertTrue(spin(5) { update.pending?.version == releaseVersion(26) }, "\(system.staged)")
+        XCTAssertEqual(system.staged, [releaseVersion(26)])
+    }
+
     func testAnAppThatCannotReplaceItselfStagesNothing() throws {
         let folder = running.deletingLastPathComponent()
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)

@@ -24,10 +24,16 @@ final class Installation {
         var find: (_ version: AppVersion, _ target: URL) throws -> AppInstall.Found
         /// Ask `question` (main thread) and hand the choice to `answer`, on the main thread (`InstallAlert.show`).
         var ask: (_ question: InstallAlert<Choice>, _ answer: @escaping (Choice) -> Void) -> Void
-        /// Install the app at the target (`AppInstall.install`, which looks at the other Applications folder too).
+        /// Install the app at the target (`AppInstall.install`, which looks at the other Applications folder too, and
+        /// swaps nothing that a process of any account runs).
         var install: (_ app: URL, _ version: AppVersion, _ target: URL) throws -> AppInstall.Outcome
-        /// A process runs the bundle at the URL (`AppInstall.processes(runningFrom:)`); off the main thread.
-        var isRunning: (URL) -> Bool
+        /// A copy of Peekaboo in this session runs the bundle at the URL (`copies(of:)`): the one the files go to as
+        /// they are. Another account's copy is none, as NSWorkspace hands files only to an instance in this session
+        /// (#135); off the main thread.
+        var runsHere: (URL) -> Bool
+        /// A process of another account runs the bundle at the URL (`AppInstall.includesAnotherAccount`): this session
+        /// can neither quit it nor install under it; off the main thread.
+        var runsInAnotherAccount: (URL) -> Bool
         /// Quit the Peekaboo that runs at `target`, and wait until no process runs it (its update installer included);
         /// false when one still does.
         var quit: (_ target: URL) -> Bool
@@ -45,8 +51,9 @@ final class Installation {
             }
             return try AppInstall.install(app, version: version, at: target, elsewhere: AppInstall.locations().filter { $0 != target },
                                           requirement: requirement, isRunning: { !AppInstall.processes(runningFrom: $0).isEmpty })
-        }, isRunning: { !AppInstall.processes(runningFrom: $0).isEmpty }, quit: { Installation.quit($0, timeout: 10) },
-           open: Installation.open, terminate: { NSApp.terminate(nil) })
+        }, runsHere: { !Installation.copies(of: $0).isEmpty },
+           runsInAnotherAccount: { AppInstall.includesAnotherAccount(AppInstall.processes(runningFrom: $0)) },
+           quit: { Installation.quit($0, timeout: 10) }, open: Installation.open, terminate: { NSApp.terminate(nil) })
     }
 
     /// The running bundle (on the disk image, or translocated).
@@ -134,9 +141,9 @@ final class Installation {
             // Never offered without one, nor for an older build (`question`): it would eject the disk images of other
             // accounts too (20261126-6c7b06, 517cb0) or install this copy from the image still mounted (517cb0 and later).
             guard let installed, installed.build >= version.build else { return hooks.terminate() }
-            let isRunning = hooks.isRunning
+            let runsHere = hooks.runsHere
             DispatchQueue.global(qos: .userInitiated).async {
-                let running = isRunning(installed.app)
+                let running = runsHere(installed.app)
                 DispatchQueue.main.async { [self] in
                     handOver(running ? .running(installed.app, build: installed.build) : .kept(installed.app, build: installed.build),
                              installedAt: target, stay: stay)
@@ -173,17 +180,26 @@ final class Installation {
 
     /// `hooks.install`. Peekaboo stays open after its last window closes, so an older copy often runs at the target:
     /// a copy of build `quitting` or older (an older one to replace, the same one to reinstall) is quit first (with its
-    /// update installer, if it starts one), then the install is tried again.
+    /// update installer, if it starts one), then the install is tried again. One that another account runs is neither
+    /// quit nor waited for: the install fails at once. A copy kept that runs in another account only is started here,
+    /// as if it did not run: only a copy in this session can be handed the files (#135).
     private static func install(_ app: URL, _ version: AppVersion, at target: URL, quitting: Int,
                                 _ hooks: Hooks) throws -> AppInstall.Outcome {
-        let outcome = try hooks.install(app, version, target)
-        guard case .running(target, let build) = outcome, build <= quitting else { return outcome }
-        Trace.log("install: build \(build) runs at \(target.path); quitting it")
-        let stillRunning = UpdateError.install("The Peekaboo there is still running: quit every Peekaboo, then open this one again")
-        guard hooks.quit(target) else { throw stillRunning }
-        let again = try hooks.install(app, version, target)
-        if case .running(target, let build) = again, build <= quitting { throw stillRunning }
-        return again
+        var outcome = try hooks.install(app, version, target)
+        if case .running(target, let build) = outcome, build <= quitting {
+            guard !hooks.runsInAnotherAccount(target) else {
+                throw UpdateError.install("The Peekaboo there is open in another account: quit it there, "
+                                          + "then open this one again")
+            }
+            Trace.log("install: build \(build) runs at \(target.path); quitting it")
+            let stillRunning = UpdateError.install("The Peekaboo there is still running: quit every Peekaboo, "
+                                                   + "then open this one again")
+            guard hooks.quit(target) else { throw stillRunning }
+            outcome = try hooks.install(app, version, target)
+            if case .running(target, let build) = outcome, build <= quitting { throw stillRunning }
+        }
+        if case .running(let copy, let build) = outcome, !hooks.runsHere(copy) { return .kept(copy, build: build) }
+        return outcome
     }
 
     /// What the copy started from a disk image asks first, by what is installed (`found`, at `target` or in the other
@@ -228,10 +244,10 @@ final class Installation {
 
     /// Open the files in the installed copy, then quit: a new instance started with `--eject-disk-images=<this pid>`,
     /// so that it ejects the disk images once this copy has quit (`--kept-newer` too when it is newer and nothing was
-    /// installed), or the copy that already runs. Files that arrive meanwhile go after them once it runs. `location`:
-    /// where this copy was installed (the target, or for a reinstall where that copy was). The copy started is always
-    /// this build or a newer one (`answered`): it ejects only this user's disk images (#95), and this copy is no update
-    /// for it.
+    /// installed), or the copy that already runs in this session. Files that arrive meanwhile go after them once it
+    /// runs. `location`: where this copy was installed (the target, or for a reinstall where that copy was). The copy
+    /// started is always this build or a newer one (`answered`): it ejects only this user's disk images (#95), and this
+    /// copy is no update for it.
     private func handOver(_ outcome: AppInstall.Outcome, installedAt location: URL, stay: @escaping (String) -> Void) {
         let eject = "\(AppInstall.ejectFlag)=\(getpid())"
         let (destination, newInstance, arguments): (URL, Bool, [String])
@@ -295,11 +311,18 @@ final class Installation {
 
     /// Ask the copies of Peekaboo that run the bundle at `app` in this session to quit.
     private static func quitCopies(of app: URL) {
-        let path = app.resolvingSymlinksInPath().path
-        for copy in NSRunningApplication.runningApplications(withBundleIdentifier: CodeSignature.bundleIdentifier)
-        where copy.processIdentifier != getpid() && copy.bundleURL?.resolvingSymlinksInPath().path == path {
+        for copy in copies(of: app) {
             Trace.log("install: quitting process \(copy.processIdentifier)")
             copy.terminate()
+        }
+    }
+
+    /// The copies of Peekaboo but this one that run the bundle at `app` in this session, matched by bundle URL
+    /// (`NSRunningApplication` lists no other account's).
+    private static func copies(of app: URL) -> [NSRunningApplication] {
+        let path = app.resolvingSymlinksInPath().path
+        return NSRunningApplication.runningApplications(withBundleIdentifier: CodeSignature.bundleIdentifier).filter {
+            $0.processIdentifier != getpid() && $0.bundleURL?.resolvingSymlinksInPath().path == path
         }
     }
 

@@ -84,10 +84,10 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 1. Download `Peekaboo-<version>.dmg` from the [latest release](https://github.com/thilllon/peekaboo/releases/latest)
    (the volume is named after the version too, e.g. "Peekaboo 20261125-ab2342") and open Peekaboo on it. It asks
    first, then installs itself into Applications (`~/Applications` when you may not write to `/Applications`),
-   replacing an older copy if you agree (an older Peekaboo that is still open is quit first) but never a newer one,
-   opens your files from there and ejects the Peekaboo disk images. There is always one Peekaboo; only its version
-   changes. With an older Peekaboo open, opening the new one asks whether to replace it now (Peekaboo restarts on the
-   photo shown) or when you quit.
+   replacing an older copy if you agree (an older Peekaboo that is still open is quit first; one open in another
+   account is left as it is, and Peekaboo says so) but never a newer one, opens your files from there and ejects the
+   Peekaboo disk images. There is always one Peekaboo; only its version changes. With an older Peekaboo open, opening
+   the new one asks whether to replace it now (Peekaboo restarts on the photo shown) or when you quit.
 
    Or with Homebrew: `brew install --cask thilllon/tap/peekaboo`. Use the full name: homebrew/core has an unrelated
    `peekaboo` formula. With Peekaboo already installed from its disk image, add `--adopt`. The cask links the
@@ -107,9 +107,10 @@ Settings and `peekaboo --version` show it with the build number, e.g. `20261125-
 
 **Updates**: when it is online, Peekaboo looks for a newer release (10 s after launch at the earliest, then every 6 hours and
 when the network comes back; never while it launches or on the main thread). A new release is downloaded in the background,
-verified (SHA-256 and code signature) and installed when you quit, or at once with **Restart to Update**. Peekaboo › Check
-for Updates… (or Check Now in Settings › Updates, which shows the status) looks now. Turn either part off in
-Settings › Updates or under [`[updates]`](docs/CONFIG.md#updates).
+verified (SHA-256 and code signature) and installed when you quit, or at once with **Restart to Update** (while another
+account has the same Peekaboo open, at a later quit). Peekaboo › Check for Updates… (or Check Now in Settings › Updates,
+which shows the status) looks now. Turn either part off in Settings › Updates or under
+[`[updates]`](docs/CONFIG.md#updates).
 
 ## Usage
 

@@ -160,9 +160,12 @@ public enum UpdateInstaller {
 
     /// Put the verified bundle `staged` in place of `target` with one atomic swap. The old bundle lands at `staged`
     /// and is deleted once `target` reads as `version`; otherwise the swap is undone. A missing `target` (deleted
-    /// meanwhile) is simply replaced.
-    public static func install(_ staged: URL, over target: URL, version: AppVersion, requirement: String) throws {
+    /// meanwhile) is simply replaced. `beforeSwap` runs between the checks and the swap (the helper looks there for a
+    /// copy started during the signature check): when it throws, nothing is swapped.
+    public static func install(_ staged: URL, over target: URL, version: AppVersion, requirement: String,
+                               beforeSwap: () throws -> Void = {}) throws {
         try verify(staged, version: version, requirement: requirement)
+        try beforeSwap()
         try swap(staged, over: target, version: version)
     }
 
@@ -198,7 +201,8 @@ public enum UpdateInstaller {
     /// An install the helper could not finish (a volume without `RENAME_SWAP`, a bundle edited after it was
     /// checked, …), kept in `InstallFailure.plist` of the cache folder. The next run says so once, and automatic
     /// checks then offer that version as a download instead of fetching it again and failing on every quit; a
-    /// manual check or a newer release tries again.
+    /// manual check or a newer release tries again. One that found the app in use (`inUse`) holds nothing back, and is
+    /// told once per version.
     public struct Failure: Codable, Equatable, Sendable {
         /// The version that did not install (`AppVersion.token`).
         public var version: String
@@ -208,11 +212,18 @@ public enum UpdateInstaller {
         public var reason: String
         /// The user has been told (a toast, once).
         public var reported = false
+        /// Nothing was swapped: another process ran the target, another account's Peekaboo say
+        /// (`UpdateInstaller.inUse`). That version still installs automatically, as the process may have quit by the
+        /// next attempt. The record stays meanwhile (until that install, a manual check or a newer release), so that a
+        /// quit that finds the target in use again is not told again. Only true is written (records of earlier builds
+        /// have no such key).
+        public var inUse: Bool?
 
-        public init(version: AppVersion, target: URL, reason: String) {
+        public init(version: AppVersion, target: URL, reason: String, inUse: Bool = false) {
             self.version = version.token
             self.target = target.path
             self.reason = reason
+            self.inUse = inUse ? true : nil
         }
 
         /// The record in `cache` (`cacheFolder` in the app).
@@ -325,11 +336,16 @@ public enum UpdateInstaller {
     }
 
     /// Body of the helper process; returns its exit status. `requirement` defaults to the one for updates of the
-    /// running app (the helper is the quitting app's own executable); a failed install is recorded in `cache`. A
-    /// relaunch runs `/usr/bin/open` with `relaunchArguments` (`relaunch`, true when `open` succeeded; tests record the
-    /// arguments instead).
+    /// running app (the helper is the quitting app's own executable); a failed install is recorded in `cache`. The
+    /// bundle is swapped only while no other process runs it, whoever runs it, as `AppInstall.install` does: `inUse`
+    /// (`UpdateInstaller.inUse` with the timeout given) is asked before the signature check, giving this account's
+    /// processes 10 s to exit, and once more right before the swap, without waiting (0). A relaunch runs
+    /// `/usr/bin/open` with `relaunchArguments` (`relaunch`, true when `open` succeeded; tests record the arguments
+    /// instead).
     public static func runHelper(_ arguments: [String], requirement: String? = nil, cache: URL? = cacheFolder,
-                                 relaunch: ([String]) -> Bool = openApp) -> Int32 {
+                                 relaunch: ([String]) -> Bool = openApp,
+                                 inUse: (URL, TimeInterval) -> String? = { UpdateInstaller.inUse($0, timeout: $1) })
+        -> Int32 {
         guard let job = Job(arguments: arguments) else {
             FileHandle.standardError.write(Data(("usage: Peekaboo \(helperFlag) <pid> <staged app> <target app> <version>"
                                                  + " [--relaunch] [\(AppInstall.ejectFlag)] [--open <file>]\n").utf8))
@@ -341,22 +357,37 @@ public enum UpdateInstaller {
             return 1
         }
         var status: Int32 = 0
+        var keepStaged = false
         do {
+            // Nor under a copy another process runs: the bundle it started from would be gone, and every read by path
+            // in it would get the other build's files (#135). Looked at again right before the swap: the signature
+            // check takes 14–53 ms, and a copy started meanwhile keeps its bundle.
+            if let reason = inUse(job.target, 10) { throw InUse(reason: reason) }
             guard let requirement = requirement ?? CodeSignature.updateRequirementForRunningApp() else {
                 throw UpdateError.verification("malformed team identifier")
             }
-            try install(job.staged, over: job.target, version: job.version, requirement: requirement)
+            try install(job.staged, over: job.target, version: job.version, requirement: requirement) {
+                if let reason = inUse(job.target, 0) { throw InUse(reason: reason) }
+            }
             Trace.log("update: installed \(job.version) at \(job.target.path)")
+        } catch let busy as InUse {
+            // Nothing is swapped, and the staged copy (the verified download, as it was) stays for the next attempt.
+            Trace.log("update: \(busy.reason); nothing installed")
+            status = 1
+            keepStaged = true
+            if let cache { busy.record(job, in: cache) }
         } catch {
             Trace.log("update: \(error)")
             status = 1
             // Before the relaunch, so that the relaunched app can say so.
             if let cache { Failure(version: job.version, target: job.target, reason: failureReason(error)).write(in: cache) }
         }
-        // The staged app sat in a folder named after its version (`<staging root>/<token>/Peekaboo.app`); after
-        // the attempt it holds the old app or a download that failed its checks.
+        // The staged app sat in a folder named after its version (`<staging root>/<token>/Peekaboo.app`); after the
+        // attempt it holds the old app or a download that failed its checks.
         let folder = job.staged.deletingLastPathComponent()
-        if AppVersion(folder.lastPathComponent) == job.version { try? FileManager.default.removeItem(at: folder) }
+        if !keepStaged, AppVersion(folder.lastPathComponent) == job.version {
+            try? FileManager.default.removeItem(at: folder)
+        }
         if job.relaunch {
             let eject = job.ejectDiskImages && status == 0 ? getpid() : nil
             // `open` checks the file before it starts the app, and refuses one that no longer exists (the photo shown
@@ -378,6 +409,42 @@ public enum UpdateInstaller {
         if let file { arguments.append(file.path) }
         if let pid { arguments += ["--args", "\(AppInstall.ejectFlag)=\(pid)"] }
         return arguments
+    }
+
+    /// Why the bundle at `target` may not be swapped (nil: it may), for the user: a process of another account runs
+    /// it, which nothing here quits, so it is not waited for; or one of this account's (a second copy that quits, the
+    /// update installer it starts) still runs it after `timeout`. `processes` lists every account's but this one
+    /// (`AppInstall.processes(runningFrom:)`), `owner` names each one's user.
+    public static func inUse(_ target: URL, timeout: TimeInterval,
+                             processes: (URL) -> [pid_t] = { AppInstall.processes(runningFrom: $0) },
+                             owner: (pid_t) -> uid_t? = AppInstall.owner(of:)) -> String? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            let running = processes(target)
+            if running.isEmpty { return nil }
+            if AppInstall.includesAnotherAccount(running, owner: owner) {
+                return "\(AppInstall.describe(target)) is open in another account"
+            }
+            if Date() >= deadline { return "\(AppInstall.describe(target)) is still running" }
+            usleep(50_000)
+        }
+    }
+
+    /// The helper found the target in use (`inUse`, `reason`): nothing was swapped.
+    private struct InUse: Error {
+        var reason: String
+
+        /// Record it for `job` in `cache` (`Failure.inUse`), unless an install on quit finds this very record there,
+        /// told already (same version, target and reason): the user hears of it once per version, not at every launch
+        /// while another account keeps its Peekaboo open. A restart the user asked for (`relaunch`) says why every
+        /// time.
+        func record(_ job: Job, in cache: URL) {
+            let failure = Failure(version: job.version, target: job.target, reason: reason, inUse: true)
+            var told = failure
+            told.reported = true
+            guard job.relaunch || Failure.read(in: cache) != told else { return }
+            failure.write(in: cache)
+        }
     }
 
     /// Wait until process `pid` has exited (true) or `timeout` passed (false).
