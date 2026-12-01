@@ -182,9 +182,23 @@ final class GPUImage {
         if !colorReady {
             ColorTransform.probeQueue.async { [weak self] in
                 let resolved = ColorTransform.forSpace(space)
-                DispatchQueue.main.async { self?.applyColor(resolved, context: context) }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.applyColor(resolved, context: context)
+                    self.retireIfLetGo()
+                }
             }
         }
+    }
+
+    /// Main thread, at the end of a main-queue block that took this image from a weak reference (a pyramid hand-off,
+    /// the colour probe). Once the renderer has let go of the image, which it cancels in the same turn, the pyramid job
+    /// and `Retire` drop their references on their own queues meanwhile, so the block's reference could be the last one
+    /// and free the image on the main thread (#174: the hand-off of what a job built before it saw its image evicted).
+    /// `Retire` takes it then. Otherwise someone other than the block still holds it: the renderer, or the landing turn
+    /// of `Renderer.make`, which holds the image it made until it runs.
+    fileprivate func retireIfLetGo() {
+        if isCancelled { Retire.now(self) }
     }
 
     /// The transform's table, or the shared empty one, and its length.
@@ -394,15 +408,18 @@ private final class PyramidJob: @unchecked Sendable {
         // per 3456×2234 settle frame) and would cost 4 bytes per pixel.
         let levelZero = img.tileArray
         // Built levels not handed to the main thread yet: one main-queue turn when the level a view or a fit canvas
-        // waits for is built, one at the end (not one per level, #147). The image is held weakly there, so its last
-        // release never happens on the main thread; levels it no longer takes are freed off it.
+        // waits for is built, one at the end (not one per level, #147). The image is held weakly there, and one let go
+        // of meanwhile goes to `Retire` (`retireIfLetGo`), so its last release never happens on the main thread; levels
+        // it no longer takes are freed off it.
         var unpublished: [(level: Int, texture: MTLTexture)] = []
         var publishedUpTo = first - 1
         func hand(stats: (wallMs: Double, gpuMs: Double)?) {
             let built = unpublished
             unpublished = []
             DispatchQueue.main.async { [weak img] in
-                if let img { img.publish(built, stats: stats) } else { Retire.later(built.map(\.texture)) }
+                guard let img else { return Retire.later(built.map(\.texture)) }
+                img.publish(built, stats: stats)
+                img.retireIfLetGo()
             }
         }
         var cb: MTLCommandBuffer?
