@@ -445,6 +445,7 @@ final class PicksViewTests: ViewerTestCase {
     /// Leaving the view keeps what was decoded around the photo on screen (#149): the photo next to it in the folder,
     /// which the view left out, is still decoded when the view ends, so the next key press shows it in its own frame.
     func testLeavingTheViewKeepsTheDecodedNeighbours() throws {
+        let pressure = MemoryPressureEvents()
         let viewer = try makeViewer()
         let urls = writeSequence(40)
         try pick(stride(from: 0, to: 40, by: 10).map { urls[$0] })
@@ -458,6 +459,7 @@ final class PicksViewTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: nextPick).contains(.screen) }, "the next pick was not prefetched")
         viewer.perform(.picksOnly)
         XCTAssertFalse(viewer.isPicksOnly)
+        try pressure.skipIfAny(dropping: "what the view set aside")
         XCTAssertTrue(viewer.pipeline.cachedTiers(for: next).contains(.screen), "the view let the next photo go")
         let hits = viewer.pipeline.stats.hits
         viewer.perform(.next)

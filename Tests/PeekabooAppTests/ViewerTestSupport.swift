@@ -268,6 +268,26 @@ final class ResumeMemory: @unchecked Sendable {
     }
 }
 
+/// Counts the system's memory-pressure events from its creation on. A headless viewer's pipeline trims its cache on each
+/// as the app's does, and drops everything it set aside (`ImagePipeline.handleMemoryPressure`): a test that checks what
+/// was set aside skips when one came (most likely on a loaded machine).
+final class MemoryPressureEvents {
+    private(set) var count = 0
+    private let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+
+    init() {
+        source.setEventHandler { [weak self] in self?.count += 1 }
+        source.activate()
+    }
+
+    deinit { source.cancel() }
+
+    /// Skip the test if an event came: it dropped `what`.
+    func skipIfAny(dropping what: String) throws {
+        if count > 0 { throw XCTSkip("a memory-pressure event dropped \(what)") }
+    }
+}
+
 extension ViewerWindowController {
     var shownTierForTests: Tier? {
         Mirror(reflecting: self).children.first { $0.label == "shownTier" }?.value as? Tier

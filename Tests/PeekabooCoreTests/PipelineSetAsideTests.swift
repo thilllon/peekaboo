@@ -195,13 +195,16 @@ final class PipelineSetAsideTests: PipelineTestCase {
         let pixels = files.map { pipeline.best(for: $0).map { ObjectIdentifier($0.pixels) } }
         pipeline.setFiles([files[1]], index: 0)
         XCTAssertEqual(Set(pipeline.setAsideFiles.map(\.url)), [files[0].url, files[2].url])
+        assertBytesAddUp(pipeline)
         pipeline.setFiles([files[2], files[1]], index: 1)
         XCTAssertEqual(pipeline.best(for: files[2]).map { ObjectIdentifier($0.pixels) }, pixels[2])
         XCTAssertEqual(pipeline.setAsideFiles.map(\.url), [files[0].url])
+        assertBytesAddUp(pipeline)
         pipeline.setFiles(files, index: 1)
         for (i, file) in files.enumerated() {
             XCTAssertEqual(pipeline.best(for: file).map { ObjectIdentifier($0.pixels) }, pixels[i], file.url.path)
         }
+        assertBytesAddUp(pipeline)
     }
 
     /// The sweep counts the previews set aside as room (they go first as its own land), so the set it sweeps gets its
@@ -228,6 +231,54 @@ final class PipelineSetAsideTests: PipelineTestCase {
         spin(for: 0.3)
         XCTAssertLessThanOrEqual(pipeline.cachedBytes(for: .preview), 160 << 20)
         XCTAssertLessThan(pipeline.setAsideFiles.count, setAside, "the sweep's previews did not take the place of those set aside")
+        assertBytesAddUp(pipeline)
+    }
+
+    /// An eviction that leaves an entry set aside without pixels (as each of the sweep's previews that takes the place
+    /// of one does) leaves it in place: the entries so emptied are taken out together once they are half of them, so a
+    /// landing never pays a pass that moves every entry after the one it emptied. What goes next is still the next in
+    /// line, and the bytes add up throughout.
+    func testEntriesEmptiedByEvictionsAreTakenOutTogether() {
+        let pipeline = makePipeline(FakeDecoder(latencyMs: [.preview: 1, .screen: 5, .full: 10])) { config in
+            config.sweepLanes = 4
+            config.previewBudget = 160 << 20
+            config.tuning.cheapPreviewMs = .infinity  // as in `testPreviewsSetAsideMakeRoomForTheSweep`
+        }
+        let files = makeFiles(400)
+        pipeline.setFiles(files, index: 200)
+        XCTAssertTrue(spin(timeout: 15) { pipeline.stats.sweepDecodes >= 100 }, "sweep decodes: \(pipeline.stats.sweepDecodes)")
+        spin(for: 0.3)
+        enter(pipeline, [files[0], files[200], files[399]], at: 1)
+        XCTAssertTrue(spin { self.has(pipeline, files[0], .screen) && self.has(pipeline, files[399], .screen) },
+                      "the view's files were not prefetched")
+        spin(for: 0.6)  // and the speculative full resolution of the photo on screen
+        let order = pipeline.setAsideFiles
+        let tiers = order.map { pipeline.setAsideTiers(for: $0) }
+        let entries = pipeline.setAsideEntries
+        XCTAssertEqual(entries, order.count)
+        let fewerThanHalf = (entries - 1) / 2
+        // The farthest of the sweep's previews, in front of the neighbours' screen tiers.
+        XCTAssertTrue(order.prefix(fewerThanHalf + 1).allSatisfy { pipeline.setAsideTiers(for: $0) == [.preview] },
+                      "\(entries) set aside")
+        /// A preview budget `count` previews below what is cached: as many previews set aside go, one entry each.
+        func evictPreviews(_ count: Int) {
+            var config = pipeline.config
+            config.previewBudget = pipeline.cachedBytes(for: .preview) - count << 20
+            pipeline.updateConfig(config)
+        }
+        evictPreviews(fewerThanHalf)
+        XCTAssertEqual(pipeline.setAsideFiles, Array(order.dropFirst(fewerThanHalf)), "not the first in line went")
+        XCTAssertEqual(pipeline.setAsideEntries, entries, "emptied entries were taken out before half of them were")
+        assertBytesAddUp(pipeline)
+        evictPreviews(1)
+        XCTAssertEqual(pipeline.setAsideFiles, Array(order.dropFirst(fewerThanHalf + 1)), "not the next in line went")
+        XCTAssertEqual(pipeline.setAsideEntries, entries - fewerThanHalf - 1, "half of them emptied, still there")
+        assertBytesAddUp(pipeline)
+        pipeline.setFiles(files, index: 200)
+        XCTAssertEqual(pipeline.setAsideEntries, 0)
+        for (file, held) in zip(order, tiers).dropFirst(fewerThanHalf + 1) {
+            XCTAssertEqual(pipeline.cachedTiers(for: file), held, "\(file.name) did not come back with its tiers")
+        }
         assertBytesAddUp(pipeline)
     }
 }

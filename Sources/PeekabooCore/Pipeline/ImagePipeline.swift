@@ -192,11 +192,15 @@ public final class ImagePipeline {
     /// file (URL and file ID) and unchanged on disk. Their pixels count against the budgets and are the first to go
     /// (`enforceBudgets`), from the front: the oldest set aside first, and of one change, the files farthest from the
     /// photo on screen. The files that held pixels: the photo's neighbours and the sweep's previews, a few hundred at most.
+    /// An entry an eviction leaves without pixels stays in place, skipped, until such entries are half of them or the set
+    /// changes (`compactSetAside`).
     private var setAside: [SetAside] = []
     /// Bytes of `setAside`'s pixels per tier (part of `tierBytes`).
     private var setAsideBytes = [0, 0, 0]
-    /// An eviction left an entry of `setAside` without pixels: it goes with the next `compactSetAside` or `setFiles`.
-    private var setAsideEmptied = false
+    /// Entries of `setAside` that evictions or `redecode` left without pixels.
+    private var setAsideEmptied = 0
+    /// No entry of `setAside` before this one holds pixels: evictions, which go from the front, start here.
+    private var setAsideHead = 0
     /// Index of each file by name, checked against its URL on lookup: names are unique within a folder, and hashing
     /// them costs a fifth of hashing URLs (a trash or an undo rebuilds this for every file: 50k files, 6 → 1.2 ms).
     /// A name that occurs again (several folders, camera cards that each start at IMG_0001.JPG) is the last such file's
@@ -304,9 +308,10 @@ public final class ImagePipeline {
         }
         // Files set aside before that are back: their slot again if the set lists the same file (another file ID is
         // another file under that name; the stamps are compared as for every file), else they stay set aside. The
-        // entries that leave `setAside` are emptied here and taken out in one pass, which keeps the others' order.
+        // entries that leave `setAside` are emptied here and taken out in one pass, which keeps the others' order, with
+        // those that evictions emptied before.
         var back = 0, emptied = false
-        for k in setAside.indices {
+        for k in setAside.indices where setAside[k].slot.hasPixels {
             guard let j = position(of: setAside[k].file.url, name: setAside[k].file.name) else {
                 guard !settingAside else { continue }
                 Self.count(setAside[k].slot, in: &setAsideBytes, -1)
@@ -320,6 +325,10 @@ public final class ImagePipeline {
             let id = files[j].fileID
             if !slots[j].hasState, setAside[k].file.fileID == id || setAside[k].file.fileID == 0 || id == 0 {
                 take(&setAside[k].slot, at: j)
+                // Still being written when it left: its recheck went meanwhile (`revalidate` looks in the set alone).
+                // It is looked at again now, so that a partial decode goes once the file is quiet, and the tiers
+                // deferred until then are planned again.
+                if slots[j].unsettled || slots[j].deferred != 0 { scheduleRecheck(files[j].url, afterMs: 0) }
                 back += 1
                 continue
             }
@@ -328,8 +337,9 @@ public final class ImagePipeline {
             release(setAside[k].slot)
             setAside[k].slot = Slot()
         }
-        if emptied || setAsideEmptied { setAside.removeAll { !$0.slot.hasPixels } }
-        setAsideEmptied = false
+        if emptied || setAsideEmptied > 0 { setAside.removeAll { !$0.slot.hasPixels } }
+        setAsideEmptied = 0
+        setAsideHead = 0
         // The newest go last, and of them the nearest to the file on screen last of all: what the next set may show
         // first is what stays longest.
         if !leaving.isEmpty {
@@ -521,8 +531,8 @@ public final class ImagePipeline {
         return slots[i].full ?? slots[i].screen ?? slots[i].preview
     }
 
-    /// The best tier of every file that has pixels, set aside or not, found from the cached slots alone (a few dozen), not
-    /// by looking up every file of the set (3,000 files: 2.5 ms).
+    /// The best tier of every file that has pixels, set aside or not, found from the cached slots (a few dozen) and the
+    /// entries set aside (a few hundred at most), not by looking up every file of the set (3,000 files: 2.5 ms).
     public var cachedBest: [DecodedImage] {
         cachedIndices.compactMap { slots[$0].full ?? slots[$0].screen ?? slots[$0].preview }
             + setAside.compactMap { $0.slot.full ?? $0.slot.screen ?? $0.slot.preview }
@@ -557,7 +567,7 @@ public final class ImagePipeline {
             if !slots[j].hasPixels { cachedIndices.remove(j) }
         }
         // Set aside too: they would come back in the old rendition.
-        for k in setAside.indices {
+        for k in setAside.indices where setAside[k].slot.hasPixels {
             guard let info = setAside[k].slot.info else { continue }
             for tier in Tier.allCases {
                 guard let image = setAside[k].slot[tier], stale(info, tier) else { continue }
@@ -565,8 +575,8 @@ public final class ImagePipeline {
                 setAsideBytes[tier.rawValue] -= image.pixels.allocatedBytes
                 releaser.add(image)
                 setAside[k].slot[tier] = nil
-                if !setAside[k].slot.hasPixels { setAsideEmptied = true }
             }
+            if !setAside[k].slot.hasPixels { setAsideEmptied += 1 }
         }
         compactSetAside()
         recountBytes()
@@ -587,7 +597,8 @@ public final class ImagePipeline {
         for tier in Tier.allCases { tierBytes[tier.rawValue] -= setAsideBytes[tier.rawValue] }
         setAside = []
         setAsideBytes = [0, 0, 0]
-        setAsideEmptied = false
+        setAsideEmptied = 0
+        setAsideHead = 0
         let partner = navigation.abPartner
         for i in Array(cachedIndices) {
             let distance = abs(i - index)
@@ -1119,7 +1130,10 @@ public final class ImagePipeline {
     var pendingRechecks: Int { rechecks.count }
 
     /// The files set aside, in the order they go (tests).
-    var setAsideFiles: [ImageFile] { setAside.map(\.file) }
+    var setAsideFiles: [ImageFile] { setAside.compactMap { $0.slot.hasPixels ? $0.file : nil } }
+
+    /// Entries of `setAside`, those evictions emptied included (tests).
+    var setAsideEntries: Int { setAside.count }
 
     /// The bytes set aside as counted, and as their entries hold them (tests: the two agree).
     var setAsideBytesCounted: (counted: Int, held: Int) {
@@ -1130,7 +1144,7 @@ public final class ImagePipeline {
 
     /// Tiers of `file` set aside (tests).
     func setAsideTiers(for file: ImageFile) -> [Tier] {
-        guard let entry = setAside.first(where: { $0.file.url == file.url }) else { return [] }
+        guard let entry = setAside.first(where: { $0.file.url == file.url && $0.slot.hasPixels }) else { return [] }
         return Tier.allCases.filter { entry.slot[$0] != nil }
     }
 
@@ -1248,7 +1262,7 @@ public final class ImagePipeline {
     /// Evict a tier set aside: from the first entry of `setAside` (the oldest set aside, the farthest of its change)
     /// that holds `tier`, or with nil any tier, its most expensive one. False when none does.
     private func evictSetAside(_ tier: Tier?) -> Bool {
-        for k in setAside.indices {
+        for k in setAsideHead..<setAside.count {
             let held: Tier?
             if let tier {
                 held = setAside[k].slot[tier] != nil ? tier : nil
@@ -1260,18 +1274,24 @@ public final class ImagePipeline {
             setAsideBytes[t.rawValue] -= image.pixels.allocatedBytes
             releaser.add(image)
             setAside[k].slot[t] = nil
-            if !setAside[k].slot.hasPixels { setAsideEmptied = true }
+            if !setAside[k].slot.hasPixels {
+                setAsideEmptied += 1
+                while setAsideHead < setAside.count, !setAside[setAsideHead].slot.hasPixels { setAsideHead += 1 }
+            }
             stats.evictions += 1
             return true
         }
         return false
     }
 
-    /// The entries set aside that evictions left without pixels go (their metadata alone is not kept).
+    /// The entries set aside that evictions left without pixels go (their metadata alone is not kept), once they are
+    /// half of them: each taken out moves every entry after it, and the sweep's landings, as its previews take the place
+    /// of those set aside, empty one at a time. Until then evictions skip them from `setAsideHead`.
     private func compactSetAside() {
-        guard setAsideEmptied else { return }
-        setAsideEmptied = false
+        guard setAsideEmptied > 0, setAsideEmptied * 2 >= setAside.count else { return }
         setAside.removeAll { !$0.slot.hasPixels }
+        setAsideEmptied = 0
+        setAsideHead = 0
     }
 
     private func startPressureMonitoring() {

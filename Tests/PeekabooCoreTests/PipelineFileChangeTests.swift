@@ -31,6 +31,26 @@ final class FileContentDecoder: ImageDecoder, @unchecked Sendable {
     static func decodedBytes(_ image: DecodedImage?) -> Int64? { image?.pixels.baseAddress.load(as: Int64.self) }
 }
 
+/// `FileContentDecoder` whose first screen-tier decode of the files named fails, as on a file still being written.
+final class FirstScreenFailsDecoder: ImageDecoder, @unchecked Sendable {
+    private let base = FileContentDecoder()
+    private let names: Set<String>
+    private let lock = NSLock()
+    private var failed: Set<String> = []
+
+    init(names: Set<String>) { self.names = names }
+
+    func probe(_ url: URL) throws -> ImageInfo { try base.probe(url) }
+
+    func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
+        let name = url.lastPathComponent
+        if tier == .screen, names.contains(name), lock.withLock({ failed.insert(name).inserted }) {
+            throw DecodeError.unreadable(name)
+        }
+        return try base.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool)
+    }
+}
+
 /// The cache follows the file on disk, not the listing: a file being copied in, or rewritten in place, raises no
 /// event on its directory once it exists.
 final class PipelineFileChangeTests: PipelineTestCase {
@@ -157,6 +177,59 @@ final class PipelineFileChangeTests: PipelineTestCase {
         XCTAssertTrue(spin { self.has(pipeline, files[0], .screen) })
         spin(for: 0.1)
         XCTAssertEqual(pipeline.pendingRechecks, 0)
+    }
+
+    // MARK: Set aside (#149)
+
+    /// `testPartialFileIsDecodedAgainWhenTheCopyCompletes` with a view that leaves the file out while it is copied: it
+    /// is set aside with its partial decode, and its recheck, which finds it outside the set, goes. When the view ends it
+    /// comes back with that decode, still unsettled, and is rechecked at once: decoded again from the complete file,
+    /// without a directory event and without the user landing on it.
+    func testPartialFileSetAsideWhileItIsCopiedIsDecodedAgainWhenItComesBack() throws {
+        try write("a.jpg", bytes: 1000, age: 3600)
+        try write("b.jpg", bytes: 400)
+        try write("c.jpg", bytes: 1000, age: 3600)
+        let files = try FolderScanner.scan(directory)
+        let pipeline = makePipeline(FileContentDecoder())
+        pipeline.setFiles(files, index: 0)
+        XCTAssertTrue(spin { self.decodedBytes(pipeline, files[1]) == 400 }, "the partial file is prefetched")
+        let all = pipeline.files
+        // A view without it, entered and left as the viewer does (`setFiles`, then the prefetch clock restarted).
+        pipeline.setFiles([all[0], all[2]], index: 0)
+        pipeline.navigate(to: 0, isRepeat: false)
+        XCTAssertEqual(pipeline.setAsideFiles.map(\.url), [files[1].url])
+        try append("b.jpg", bytes: 600)
+        spin(for: 1.5)  // its recheck runs meanwhile, and the copy is quiet
+        pipeline.setFiles(all, index: 0)
+        pipeline.navigate(to: 0, isRepeat: false)
+        XCTAssertTrue(spin(timeout: 5) { self.decodedBytes(pipeline, files[1]) == 1000 },
+                      "still the partial decode: \(String(describing: decodedBytes(pipeline, files[1]))) bytes")
+    }
+
+    /// The same for a tier deferred while the file was written (its screen tier failed then, its preview decoded):
+    /// a deferred tier is not planned until a recheck finds the file quiet, so the file that comes back, unchanged, has
+    /// its screen tier prefetched only because it is rechecked then.
+    func testTierDeferredWhileSetAsideIsPrefetchedWhenTheFileComesBack() throws {
+        try write("a.jpg", bytes: 1000, age: 3600)
+        try write("b.jpg", bytes: 1000)
+        try write("c.jpg", bytes: 1000, age: 3600)
+        let files = try FolderScanner.scan(directory)
+        // Every preview counts as cheap, so the neighbour's is decoded beside its screen tier.
+        let pipeline = makePipeline(FirstScreenFailsDecoder(names: ["b.jpg"])) { $0.tuning.cheapPreviewMs = .infinity }
+        var failed: [String] = []
+        pipeline.onFailed = { file, _ in failed.append(file.name) }
+        pipeline.setFiles(files, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, files[1], .preview) && !pipeline.awaitsSharpTier(files[1]) },
+                      "the preview, and the screen tier deferred")
+        let all = pipeline.files
+        pipeline.setFiles([all[0], all[2]], index: 0)
+        pipeline.navigate(to: 0, isRepeat: false)
+        XCTAssertEqual(pipeline.setAsideFiles.map(\.url), [files[1].url])
+        spin(for: 1.0)  // its recheck runs meanwhile, and the file is quiet
+        pipeline.setFiles(all, index: 0)
+        pipeline.navigate(to: 0, isRepeat: false)
+        XCTAssertTrue(spin(timeout: 5) { self.has(pipeline, files[1], .screen) }, "the deferred screen tier was never planned")
+        XCTAssertEqual(failed, [], "reported as broken while it was being written")
     }
 
     // MARK: Real decoder

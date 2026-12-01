@@ -541,6 +541,7 @@ final class FilterTests: ViewerTestCase {
     /// next photo of the folder, which the filter left out, is still decoded, and the next key press shows it in its
     /// own frame.
     func testEndingAFilterKeepsTheDecodedNeighbours() throws {
+        let pressure = MemoryPressureEvents()
         let viewer = try makeViewer()
         let urls = writeSequence(30, width: 600, height: 400)
         for k in [0, 10, 20] { try mark(urls[k], label: "yellow") }
@@ -554,6 +555,7 @@ final class FilterTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: nextYellow).contains(.screen) }, "not prefetched")
         viewer.perform(.filter("label:yellow"))
         XCTAssertNil(filter(viewer))
+        try pressure.skipIfAny(dropping: "what the filter set aside")
         XCTAssertTrue(viewer.pipeline.cachedTiers(for: next).contains(.screen), "the filter let the next photo go")
         viewer.perform(.next)
         XCTAssertEqual(viewer.displayedFile, next, "the next photo did not show in the frame of the key press")
