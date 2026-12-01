@@ -172,6 +172,7 @@ private struct ConfigReader {
             case "keymap.generation": if let v = integer(entry, 1...1_000_000) { generation = v }
             case "decode.hdr": if let v = bool(entry) { config.decodeHDR = v }
             case "decode.fast_path": if let v = bool(entry) { config.fastPath = v }
+            case "decode.embedded_jpeg": if let v = bool(entry) { config.embeddedJPEG = v }
             case "debug.trace": if let v = bool(entry) { config.trace = v }
             case "updates.check": if let v = bool(entry) { config.updates.check = v }
             case "updates.auto_install": if let v = bool(entry) { config.updates.autoInstall = v }

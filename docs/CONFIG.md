@@ -61,6 +61,7 @@ value it lists is the one in effect.
 | 5 | `"view.filter:same" = "shift+v"`, the [filter](#filters)'s key: the photos with the label of the photo on screen |
 | 6 | `[general] recursive = true` ([subfolders](#subfolders)); `"nav.next_folder" = "opt+down"` and `"nav.prev_folder" = "opt+up"` |
 | 7 | `"file.trash_rejects" = "cmd+shift+backspace"`, the key that moves [every reject](#picks) to the Trash |
+| 8 | `[decode] embedded_jpeg = true` ([RAW at 100 %](#raw-at-100-)); `"view.raw" = "j"`, the key that shows the photo's RAW decode (not added with the vim layer on, whose `j` it is) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -116,8 +117,8 @@ errors. A key made of anything other than letters, digits, `_` and `-` must be q
 ⌘, opens it; it is built the first time you open it, so it costs nothing at launch. Its panes cover every
 key of this page: General (default viewer per image type, the config file, the version), Viewer, Keyboard,
 Files (move/copy slots, open-with apps, ratings, the cull counter's target and rating), Performance (memory, HDR
-decoding, the fast decode path, trace logging) and Updates (`[updates]`, **Check Now** and the updater's status line,
-the version).
+decoding, the fast decode path, the camera JPEG of RAWs at 100 %, trace logging) and Updates (`[updates]`, **Check Now**
+and the updater's status line, the version).
 
 The file stays the single source of truth. A change in the window is written at once as a minimal edit:
 only the changed line moves, your comments, order and spacing stay, and the value is replaced in place,
@@ -172,9 +173,10 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`7` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`8` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
+| `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
 | `[debug]` `trace` | `false` | timestamped trace lines on stderr (decode paths and times, scheduling, frames). `PEEKABOO_TRACE=1` turns it on regardless, from the first line of the launch |
 | `[updates]` `check` | `true` | look for a new release when online: 10 s after launch at the earliest, then every 6 h and when the network comes back, at most once an hour (see [updates](#updates)) |
 | `[updates]` `auto_install` | `true` | download a new release in the background, verify it and install it when Peekaboo quits; `false` only tells you about it |
@@ -251,6 +253,30 @@ opens at its first image and nothing is remembered; positions kept before stay f
 File › Open Recent lists the folders and files you opened lately (of several opened together, their folders), as
 do the Dock menu and Apple menu › Recent Items. macOS keeps the list; System Settings › Desktop & Dock › Recent
 documents, apps, and servers sets how long it is (of many folders opened together, the last ones it keeps).
+
+### RAW at 100 %
+
+Checking focus at 100 % is the step of a cull that repeats most, and a camera RAW takes 0.5–1 s to decode at 45–61 MP.
+Some cameras embed a full-size JPEG in the RAW: Nikon NEF, Canon CR3 (its track 1) and Apple ProRAW DNG among them.
+At 100 % and beyond (the full resolution), Peekaboo shows that JPEG when the file has one (`[decode] embedded_jpeg`, on
+by default; Settings › Performance): a 46 MP Nikon Z7 NEF in 0.13 s instead of 0.58 s for its RAW decode (sharp at
+100 % 0.14 s after the key instead of 0.5 s), an iPhone ProRAW DNG in 0.08 s instead of 0.18 s. Whether a file has one
+is read from its metadata, without decoding anything: Sony ARW (a 1616 × 1080 JPEG), Fujifilm RAF (4416 × 2944 for
+6240 × 4160) and a CR3 shot in HDR PQ (an HEVC rendition, no JPEG) decode their RAW as before.
+
+The camera processed and sharpened its JPEG, which can make focus look better than it is. So at 100 % and beyond the
+HUD says which one is on screen, `JPEG` or `RAW` (`IMG_0042.NEF · 12/340 · 8256×5504 · Zoom 100% · JPEG`; while the full
+resolution decodes it names the lower tier shown magnified, such as the camera's preview; a RAW smaller than the window
+is beyond 100 % at fit already; full mode's `Shown` row names it at every zoom), and `j` (`view.raw`, View › Show RAW
+Decode at 100 %) switches the photo on screen to its RAW decode, at any zoom (it decodes the full resolution), and
+pressed again back to the JPEG. The picture on screen stays until the other one is decoded, and the photo keeps its
+choice while you browse. A RAW without a full-size JPEG shows its RAW decode either way: once Peekaboo knows (a Sony
+ARW at once, as no JPEG in it covers even the screen; a Fujifilm RAF once its full resolution is decoded) `j` says so and
+decodes nothing. With `embedded_jpeg = false` every RAW shows its RAW decode at 100 % and beyond, and `j` shows the
+photo's JPEG.
+
+With the [vim layer](#vim-layer) on, `j` pans down while zoomed in (and with `defaults = true` goes to the next image):
+bind another key for `view.raw` if you use both.
 
 ### Updates
 
@@ -383,6 +409,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.picks_only` | browse only the photos flagged Pick, or every photo again (see [picks](#picks)); the [filter](#filters)'s criterion `Picks` |
 | `view.filter:<criterion>` | turn a criterion of the [filter](#filters) on or off: `unflagged`, `rejects`, `no_rejects`, `rating:1`…`rating:5` (that many stars or more), `unrated`, `label:<colour>`; `same` filters by the label of the photo on screen (its flag when it has none), and again shows every photo; `none` clears the filter |
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
+| `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again (see [RAW at 100 %](#raw-at-100-)) |
 | `view.help` | the key cheat sheet |
 
 The **image list** (`view.image_list`, `t`, View › Show Image List) shows every image being browsed at the right edge
@@ -458,6 +485,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `zoom.fill` | `cmd+shift+0` |
 | `zoom.in` / `zoom.out` | `=` `+` `cmd+=` `cmd+shift+=` / `-` `cmd+-` |
 | `zoom.keep` | `shift+z` |
+| `view.raw` | `j` |
 | `view.fullscreen` | `f` `return` `ctrl+cmd+f` |
 | `app.escape` | `esc` |
 | `view.hud` / `view.hud_hide` | `i` / `tab` |
@@ -521,9 +549,10 @@ keys for them if you use them:
 | zoomed: `pan.edge:left` `bottom` `top` `right` | `H` `J` `K` `L` |
 
 With `defaults = true` the vim layer goes on top of the built-in keymap, so its `k` replaces
-`view.play_pause`; bind another key for that if you use both (`"s" = "view.play_pause"`). In a file
-that lists the keymap (`defaults = false`) the vim layer goes under the file's lines: where the file
-binds a key, its line wins, so `"view.play_pause" = "k"` keeps `k`. Delete that line (or move the key,
+`view.play_pause` (and its `j`, `view.raw`); bind another key for that if you use both (`"s" = "view.play_pause"`). In a
+file that lists the keymap (`defaults = false`) the vim layer goes under the file's lines: where the file
+binds a key, its line wins, so `"view.play_pause" = "k"` keeps `k` (and `"view.raw" = "j"` keeps `j`, in `[keys]`: the
+vim layer's `j` still pans down while zoomed in). Delete that line (or move the key,
 `"view.play_pause" = "s"`) to give `k` to the previous image, and write `"d d" = "none"` to remove a
 key of the vim layer.
 

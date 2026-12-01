@@ -28,6 +28,9 @@ public struct PipelineConfig: Sendable, Equatable {
     public var quickLookSweep = true
     /// Listen to system memory pressure (`DispatchSource`) and trim automatically.
     public var monitorsMemoryPressure = true
+    /// `[decode] embedded_jpeg`: a camera RAW's full tier is the full-size JPEG embedded in it, when it has one
+    /// (`RAWSource`); false: its RAW decode. A file's own switch (`ImagePipeline.setDecodesRAW`) wins.
+    public var embeddedJPEG = true
     /// Scheduler constants (windows, skim threshold, dwell, horizons, sweep).
     public var tuning = PrefetchTuning()
 
@@ -136,6 +139,8 @@ public final class ImagePipeline {
         /// `CostModel.megapixels(info)`, kept apart so estimates do not copy `info`.
         var megapixels: Double?
         var family: CostModel.Family?
+        /// A camera RAW's extension and size bucket, made once (`rawKind(_:)`) and again with the metadata.
+        var rawKind: CostModel.RAWKind?
         /// Tiers that failed (bit per tier): not retried while the file is unchanged.
         var failed: UInt8 = 0
         /// Tiers waiting for the file to stop changing (it was written during their decode, or they failed while it
@@ -148,6 +153,13 @@ public final class ImagePipeline {
         /// QuickLook had no thumbnail: the sweep does not ask again.
         var quickLookMissed = false
         var lanes: [DecodeLane?] = [nil, nil, nil]
+        /// The file's own switch of a camera RAW's full tier (`setDecodesRAW`): its RAW decode (true) or its full-size
+        /// JPEG (false); nil: as `PipelineConfig.embeddedJPEG` says.
+        var raw: Bool?
+        /// Whether the file (a camera RAW) holds a full-size JPEG, as far as its tiers decoded so far tell: true once a
+        /// full tier came from one or was its RAW decode asked for beside one, false once a tier was its RAW decode for
+        /// want of a JPEG (`RAWSource.rawOnly`); nil: not known (`holdsNoFullSizeJPEG`, `expectsFullSizeJPEG`).
+        var fullSizeJPEG: Bool?
 
         subscript(tier: Tier) -> DecodedImage? {
             get { tier == .preview ? preview : tier == .screen ? screen : full }
@@ -163,7 +175,7 @@ public final class ImagePipeline {
         var hasPixels: Bool { preview != nil || screen != nil || full != nil }
         /// Something was decoded from the file (that a change on disk makes stale).
         var hasDecoded: Bool { hasPixels || failed != 0 || deferred != 0 }
-        var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 }
+        var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 || raw != nil }
     }
 
     private var slots: [Slot] = []
@@ -508,6 +520,31 @@ public final class ImagePipeline {
         replan()
     }
 
+    /// Whether a camera RAW's full tier comes from its RAW data: the file's own switch (`setDecodesRAW`), else
+    /// `PipelineConfig.embeddedJPEG` off. Only a RAW that holds a full-size JPEG has a choice (`RAWSource`).
+    public func decodesRAW(_ file: ImageFile) -> Bool {
+        slotIndex(of: file).map(wantsRAW) ?? !config.embeddedJPEG
+    }
+
+    /// `file` (a camera RAW) holds no full-size JPEG, as far as its tiers decoded so far tell (`RAWSource.rawOnly`: no
+    /// JPEG in it covers even its screen tier, or its full tier): its full tier is its RAW decode either way, and
+    /// `setDecodesRAW` would change nothing.
+    public func holdsNoFullSizeJPEG(_ file: ImageFile) -> Bool {
+        slotIndex(of: file).map { slots[$0].fullSizeJPEG == false } ?? false
+    }
+
+    /// Switch the full tier of `file` (a camera RAW) to its RAW decode (`raw`) or to its full-size JPEG, whatever
+    /// `PipelineConfig.embeddedJPEG` says, while the file stays as it is (`view.raw`). The image on screen gets that full
+    /// tier now, at any zoom: it is decoded next, and the tier shown stays until it lands. A full tier of the other
+    /// kind that lands later is dropped.
+    public func setDecodesRAW(_ raw: Bool, for file: ImageFile) {
+        guard let i = slotIndex(of: file) else { return }
+        slots[i].raw = raw
+        guard i == index else { return }
+        fullRequested = file.url
+        replan()
+    }
+
     /// Launch fast path: block the main thread for at most `timeout` until a tier of the current file is decoded and
     /// deliver it (with every other finished decode) synchronously through `onDecoded`, instead of waiting for a
     /// main-queue turn (during `NSApplication.finishLaunching` that turn comes ~70 ms late). Returns true when the
@@ -836,7 +873,8 @@ public final class ImagePipeline {
             jobs.append(DecodeJob(
                 key: JobKey(url: file.url, tier: planned.tier), file: file, prio: planned.prio, kind: planned.kind,
                 lane: planned.quickLook ? .general : lane(j, planned.tier), targetLongSide: target,
-                estimateMs: estimate(j, planned.tier), quickLook: planned.quickLook, info: slots[j].info))
+                estimateMs: estimate(j, planned.tier), quickLook: planned.quickLook, info: slots[j].info,
+                fromRAW: planned.tier == .full && wantsRAW(j)))
         }
         scheduler.submit(jobs, visible: visible, partial: partial)
         armWake(afterMs: plan.wakeAfterMs)
@@ -940,6 +978,7 @@ public final class ImagePipeline {
         if slots[i].info == nil, let info = outcome.info {
             slots[i].info = info
             slots[i].megapixels = CostModel.megapixels(info)
+            slots[i].rawKind = nil  // its size bucket
             slots[i].lanes = [nil, nil, nil]  // lanes may depend on the metadata
         }
         // Begun before a decoder setting changed this tier: the replan decodes it again.
@@ -951,13 +990,18 @@ public final class ImagePipeline {
         case .success(let image):
             stats.decodes += 1
             if outcome.job.kind == .sweep { stats.sweepDecodes += 1 }
-            // QuickLook's latency is not our decoder's cost: keep it out of the cost model.
+            // QuickLook's latency is not our decoder's cost: keep it out of the cost model. A RAW's full tier from its
+            // full-size JPEG is learnt apart from its RAW decode (`fullFamily`).
             if !outcome.job.quickLook {
-                costs.record(family: family(i), megapixels: slots[i].megapixels, tier: key.tier,
+                let jpeg = key.tier == .full && image.rawSource == .jpeg
+                costs.record(family: jpeg ? .rawJPEG : family(i), megapixels: slots[i].megapixels, tier: key.tier,
                              ms: outcome.wallMs, concurrency: outcome.concurrency)
             }
-            // A QuickLook preview that lands after a sharp tier is of no use, even for the image on screen.
-            guard keep(i, key.tier), !(outcome.job.quickLook && isCached(i, .screen)) else { stats.wasted += 1; return }
+            if let source = image.rawSource, key.tier == .full || source == .rawOnly { noteFullSizeJPEG(source, at: i) }
+            // A QuickLook preview that lands after a sharp tier is of no use, even for the image on screen; nor is a RAW's
+            // full tier of the other kind than its switch now asks for (`setDecodesRAW`, `embeddedJPEG`).
+            guard keep(i, key.tier), !(outcome.job.quickLook && isCached(i, .screen)),
+                  key.tier != .full || accepts(image.rawSource, at: i) else { stats.wasted += 1; return }
             if outcome.job.quickLook { stats.quickLookPreviews += 1 }
             insert(image, at: i, tier: key.tier)
             onDecoded?(file, image)
@@ -1154,16 +1198,35 @@ public final class ImagePipeline {
         max(image.pixels.width, image.pixels.height) >= max(image.fullWidth, image.fullHeight)
     }
 
-    /// `.screen` is satisfied by a cached `.full`, and `.full` by a screen tier that is already full resolution.
+    /// `.screen` is satisfied by a cached `.full`, and `.full` by a screen tier that is already full resolution, each as
+    /// far as a RAW's switch takes it (`accepts`): a full tier of the other kind stays on screen until its replacement
+    /// lands, but is decoded anew, also where the screen tier is the full-size JPEG asked for (`best(for:)` would keep
+    /// the full tier on screen).
     private func isCached(_ j: Int, _ tier: Tier) -> Bool {
         // Field by field: copying the whole slot retains and releases every reference in it (the planner asks this
         // thousands of times per pass on large folders).
         switch tier {
         case .preview: return slots[j].preview != nil
         case .screen: return slots[j].screen != nil || slots[j].full != nil
-        case .full: return slots[j].full != nil || slots[j].screen.map(Self.isFullResolution) == true
+        case .full:
+            if slots[j].full != nil { return accepts(slots[j].full?.rawSource, at: j) }
+            return slots[j].screen.map { Self.isFullResolution($0) && accepts($0.rawSource, at: j) } == true
         }
     }
+
+    /// Whether file `j`'s full tier may be pixels made from `source`: a RAW's full-size JPEG while its switch lets it
+    /// (`wantsRAW`), a RAW decode made on request while the switch asks for it, and anything else always (a RAW decode
+    /// of a file without a full-size JPEG is its only full tier either way).
+    private func accepts(_ source: RAWSource?, at j: Int) -> Bool {
+        switch source {
+        case .jpeg?: return !wantsRAW(j)
+        case .raw?: return wantsRAW(j)
+        case .rawOnly?, nil: return true
+        }
+    }
+
+    /// File `j`'s full tier comes from its RAW data: its own switch, else `PipelineConfig.embeddedJPEG` off.
+    private func wantsRAW(_ j: Int) -> Bool { slots[j].raw ?? !config.embeddedJPEG }
 
     private func isPinned(_ j: Int) -> Bool { j == index || j == navigation.abPartner }
 
@@ -1180,7 +1243,42 @@ public final class ImagePipeline {
     }
 
     private func estimate(_ j: Int, _ tier: Tier) -> Double {
-        costs.estimate(family: family(j), megapixels: slots[j].megapixels, tier: tier)
+        costs.estimate(family: tier == .full ? fullFamily(j) : family(j), megapixels: slots[j].megapixels, tier: tier)
+    }
+
+    /// The cost family of file `j`'s full tier: a camera RAW's full-size JPEG costs about what a JPEG file of its size
+    /// does, its RAW decode 4–8× more, so a RAW's full tier is estimated by the kind it is expected to be (#97). The
+    /// speculative full tier of a pause (`fullMaxCostMs`) then takes a NEF or a ProRAW DNG once the files of its camera
+    /// are known to hold one, never an ARW, a RAF or an HDR PQ CR3 on the strength of another file's JPEG.
+    private func fullFamily(_ j: Int) -> CostModel.Family {
+        let family = family(j)
+        return family == .raw && expectsFullSizeJPEG(j) ? .rawJPEG : family
+    }
+
+    /// Whether file `j`'s full tier is expected to come from a full-size JPEG in it: not when its switch asks for the RAW
+    /// decode, nor when its screen tier came from another rendition (a CR3's HEVC); else as its own tiers tell
+    /// (`Slot.fullSizeJPEG`), or, before they do, as the last full tier of a RAW of its extension and size did. No by
+    /// default.
+    private func expectsFullSizeJPEG(_ j: Int) -> Bool {
+        guard !wantsRAW(j) else { return false }
+        if let known = slots[j].fullSizeJPEG { return known }
+        if slots[j].screen != nil, slots[j].screen?.rawSource == nil { return false }
+        return costs.fullSizeJPEG(kind: rawKind(j)) ?? false
+    }
+
+    /// A tier of file `j` (a camera RAW) was made from `source` (its full tier, or a RAW decode below it): what that
+    /// tells about a full-size JPEG in it, for the file and for the RAWs of its extension and size.
+    private func noteFullSizeJPEG(_ source: RAWSource, at j: Int) {
+        let holds = source != .rawOnly
+        slots[j].fullSizeJPEG = holds
+        costs.noteFullSizeJPEG(holds, kind: rawKind(j))
+    }
+
+    private func rawKind(_ j: Int) -> CostModel.RAWKind {
+        if let kind = slots[j].rawKind { return kind }
+        let kind = CostModel.RAWKind(name: files[j].name, megapixels: slots[j].megapixels)
+        slots[j].rawKind = kind
+        return kind
     }
 
     private func isCheapPreview(_ j: Int) -> Bool {

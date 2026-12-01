@@ -12,7 +12,7 @@ import IOSurface
 /// | baseline JPEG | MPF large thumbnail, else EXIF thumbnail, else IOSurface SPI /≤4 | IOSurface SPI, power-of-two subsample (≤ 4) covering the target | IOSurface SPI |
 /// | progressive JPEG | MPF large thumbnail, else EXIF thumbnail, else ImageIO /8 (DC-only) | libjpeg-turbo, DCT scale covering the target; on screen, the first-pass scans first (approximate, beside it) | libjpeg-turbo (same early rendition when zoomed) |
 /// | HEIC / HEIF / AVIF | thumbnail item, else SPI native YCbCr → GPU /≤8 | SPI native YCbCr → GPU /≤8 | SPI native YCbCr → GPU |
-/// | camera RAW | embedded preview (CR3: own ISO-BMFF parse) | embedded preview at the target size if it covers it, else RAW decode /n | RAW decode (16-bit) |
+/// | camera RAW | embedded preview (CR3: own ISO-BMFF parse) | embedded preview at the target size if it covers it, else RAW decode /n | the full-size embedded JPEG if the file has one (CR3 track 1, NEF, ProRAW DNG), else or when asked (`fromRAW`) RAW decode (16-bit) |
 /// | PNG (RGB, RGBA, palette; not interlaced) | own decoder (`CPeekabooDecode`), box filter /n | own decoder, box filter /n covering the target | own decoder (16-bit stays 16-bit) |
 /// | other PNG, WebP, TIFF, … | thumbnail (`Always`) | IOSurface SPI /n | IOSurface SPI |
 ///
@@ -104,19 +104,24 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
 
     public func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?) throws
         -> DecodedImage {
+        try decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: partial, fromRAW: false)
+    }
+
+    public func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?,
+                       fromRAW: Bool) throws -> DecodedImage {
         let start = Trace.now()
         return try autoreleasepool {
             let probe = try DecodeProbe.make(url: url, cache: probes)
             let target = tier == .full ? 0 : max(16, targetLongSide)
             let early = tier == .preview ? nil : partial.map { EarlyRendition(sink: $0, url: url, tier: tier, start: start) }
             defer { early?.finish() }
-            let output = try decode(probe, url: url, tier: tier, target: target, pool: pool, early: early)
+            let output = try decode(probe, url: url, tier: tier, target: target, pool: pool, early: early, fromRAW: fromRAW)
             let nanos = Trace.now() - start
             Trace.log("decode \(url.lastPathComponent) \(tier) via \(output.path): \(output.pixels.width)x\(output.pixels.height) "
                       + "\(output.pixels.layout) \(String(format: "%.2f", Double(nanos) / 1e6)) ms")
             return DecodedImage(pixels: output.pixels, tier: tier, fullWidth: probe.info.orientedWidth,
                                 fullHeight: probe.info.orientedHeight, orientation: output.orientation,
-                                isHDR: output.isHDR, decodeNanos: nanos)
+                                isHDR: output.isHDR, decodeNanos: nanos, rawSource: output.rawSource)
         }
     }
 
@@ -149,11 +154,13 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         let pixels: PixelBuffer
         let orientation: CGImagePropertyOrientation
         var isHDR = false
-        let path: String
+        var path: String
+        /// A camera RAW's: what the pixels were made from (`DecodedImage.rawSource`).
+        var rawSource: RAWSource?
     }
 
     private func decode(_ probe: DecodeProbe, url: URL, tier: Tier, target: Int, pool: PixelBufferPool,
-                        early: EarlyRendition?) throws -> Output {
+                        early: EarlyRendition?, fromRAW: Bool) throws -> Output {
         let info = probe.info
         if Self.decodeHDR, info.hasHDRRendition, tier != .preview,
            let hdr = hdrDecode(probe, target: target, pool: pool) {
@@ -177,7 +184,7 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
             // 50 MP 65.6 / 71.7 / 72.7; AVIF 24 MP 39.2 / 45.0 / 46.2).
             return try surfaceOrPublic(probe, subsample: subsample(probe, target, maxFactor: 4), pool: pool)
         case .raw(let cr3):
-            return try decodeRAW(probe, cr3: cr3, url: url, tier: tier, target: target, pool: pool)
+            return try decodeRAW(probe, cr3: cr3, url: url, tier: tier, target: target, pool: pool, fromRAW: fromRAW)
         case .other:
             // PQ / HLG PNGs (16-bit, cICP or a BT.2100 profile) take ImageIO's tone-mapped SDR rendition below: the own
             // decoder would hand over the PQ / HLG code values, shown far too dark.
@@ -355,37 +362,136 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
 
     // MARK: RAW
 
-    private func decodeRAW(_ probe: DecodeProbe, cr3: Bool, url: URL, tier: Tier, target: Int,
-                           pool: PixelBufferPool) throws -> Output {
+    /// Below the full tier: the embedded rendition covering the target, else a RAW decode. At the full tier: the
+    /// full-size JPEG the camera embedded, when the file has one (`fullSizeJPEG`, found without decoding anything) and
+    /// the RAW data is not asked for (`fromRAW`), else the RAW decode. Measured (M4 Pro, macOS 26.6, `peekaboo-bench
+    /// decode`, medians of 4 interleaved rounds): Nikon Z7 NEF 8256 × 5504 in 126 ms instead of 576 ms for its RAW, iPhone
+    /// ProRAW DNG 4032 × 3024 in 76 ms instead of 175 ms; Sony ARW (1616 × 1080 JPEG), Fujifilm RAF (4416 × 2944 for
+    /// 6240 × 4160) and a CR3 shot in HDR PQ (its full-size rendition is HEVC) decode their RAW as before. Internal for
+    /// tests.
+    func decodeRAW(_ probe: DecodeProbe, cr3: Bool, url: URL, tier: Tier, target: Int, pool: PixelBufferPool,
+                   fromRAW: Bool) throws -> Output {
         let info = probe.info
         let long = max(info.pixelWidth, info.pixelHeight)
-        if tier != .full {
-            if cr3 {
-                // ImageIO exposes no CR3 preview (asking runs a RAW decode): use the container's JPEG / HEVC
-                // renditions (HDR PQ EOS R5 Mark II `.screen` from its HEVC tile grid: 48 ms vs 421 ms for the RAW).
-                if let output = cr3Preview(url: url, info: info, tier: tier, target: target, pool: pool) { return output }
-            } else {
-                // Without `…Always` ImageIO returns the camera's embedded JPEG, scaled to the target when it is
-                // larger (DCT scaling: NEF 8256 px preview → 3456 px in 93 ms and 48 MB instead of 127 ms and 180 MB
-                // at native size). A preview smaller than the screen target falls through to a RAW decode.
-                if let preview = embeddedThumbnail(probe, maxPixel: target, pool: pool),
-                   tier == .preview || max(preview.pixels.width, preview.pixels.height) >= min(target, long) {
-                    return preview
-                }
+        if tier == .full {
+            let jpeg = fullSizeJPEG(probe, cr3: cr3, url: url)
+            if !fromRAW, let jpeg, let output = decodeFullSize(jpeg, probe: probe, url: url, pool: pool) { return output }
+            var output = try rawDecode(probe, target: target, pool: pool)
+            if fromRAW, jpeg != nil { output.rawSource = .raw }
+            output.path += jpeg == nil ? ", no full-size JPEG" : fromRAW ? ", RAW asked for" : ", full-size JPEG failed"
+            return output
+        }
+        if cr3 {
+            // ImageIO exposes no CR3 preview (asking runs a RAW decode): use the container's JPEG / HEVC
+            // renditions (HDR PQ EOS R5 Mark II `.screen` from its HEVC tile grid: 48 ms vs 421 ms for the RAW).
+            if let output = cr3Preview(url: url, info: info, tier: tier, target: target, pool: pool) { return output }
+        } else {
+            // Without `…Always` ImageIO returns the camera's embedded JPEG, scaled to the target when it is
+            // larger (DCT scaling: NEF 8256 px preview → 3456 px in 93 ms and 48 MB instead of 127 ms and 180 MB
+            // at native size). A preview smaller than the screen target falls through to a RAW decode.
+            if var preview = embeddedThumbnail(probe, maxPixel: target, pool: pool),
+               tier == .preview || max(preview.pixels.width, preview.pixels.height) >= min(target, long) {
+                preview.rawSource = .jpeg
+                return preview
             }
         }
-        // RAW decode: the SPI declines full size (returns nil) but delivers 16-bit RGBA for /2…/8.
-        let factor = Self.coveringSubsample(long: long, target: target)
-        if factor > 1, let output = surface(probe, subsample: factor, pool: pool) { return output }
-        return try publicImage(probe, subsample: factor, pool: pool)
+        return try rawDecode(probe, target: target, pool: pool)
+    }
+
+    /// RAW decode at the power of two covering `target` (0: full size): the SPI declines full size (returns nil) but
+    /// delivers 16-bit RGBA for /2…/8.
+    private func rawDecode(_ probe: DecodeProbe, target: Int, pool: PixelBufferPool) throws -> Output {
+        let factor = subsample(probe, target)
+        var output: Output
+        if factor > 1, let surfaced = surface(probe, subsample: factor, pool: pool) {
+            output = surfaced
+        } else {
+            output = try publicImage(probe, subsample: factor, pool: pool)
+        }
+        output.rawSource = .rawOnly
+        return output
+    }
+
+    /// A RAW's full-size JPEG, located without decoding: track 1 of a CR3 (`CR3Preview`), or the largest JPEG
+    /// ImageIO lists in the file (`embeddedJPEGSizes`).
+    private enum FullSizeJPEG {
+        case cr3(CR3Preview.Candidate)
+        case listed
+    }
+
+    /// The RAW's full-size JPEG (`isFullSize`), nil when it has none: Sony ARW (1616 × 1080), Fujifilm RAF (4416 × 2944
+    /// for 6240 × 4160), a CR3 shot in HDR PQ (its track 1 is HEVC).
+    private func fullSizeJPEG(_ probe: DecodeProbe, cr3: Bool, url: URL) -> FullSizeJPEG? {
+        let info = probe.info
+        if cr3 {
+            // Smallest first: the last one that is full size.
+            return CR3Preview.candidates(url: url).last { !$0.isHEVC && Self.isFullSize($0.width, $0.height, of: info) }
+                .map(FullSizeJPEG.cr3)
+        }
+        let properties = CGImageSourceCopyProperties(probe.source, DecodeProbe.sourceOptions) as? [String: Any] ?? [:]
+        return Self.embeddedJPEGSizes(properties).contains { Self.isFullSize($0.width, $0.height, of: info) } ? .listed : nil
+    }
+
+    /// The full tier from `jpeg`, decoded like the RAW's lower tiers from the same JPEG: a CR3's like its screen tier
+    /// (IOSurface SPI, hardware), the others through ImageIO's embedded thumbnail at native size. Nil, for the RAW
+    /// decode to follow, when what came out is not full size (ImageIO chose another image) or did not decode.
+    private func decodeFullSize(_ jpeg: FullSizeJPEG, probe: DecodeProbe, url: URL, pool: PixelBufferPool) -> Output? {
+        let info = probe.info
+        let decoded: Output?
+        switch jpeg {
+        case .cr3(let candidate): decoded = cr3Rendition(candidate, url: url, info: info, tier: .full, target: 0, pool: pool)
+        case .listed: decoded = embeddedThumbnail(probe, maxPixel: max(info.pixelWidth, info.pixelHeight), pool: pool)
+        }
+        guard var output = decoded, Self.isFullSize(output.pixels.width, output.pixels.height, of: info) else { return nil }
+        output.rawSource = .jpeg
+        output.path = "full-size JPEG, " + output.path
+        return output
+    }
+
+    /// The pixel sizes of the JPEGs a RAW embeds, as ImageIO lists them in its file properties
+    /// (`CGImageSourceCopyProperties`: 1.2–3.9 ms, nothing decoded): the file contents' thumbnail images (a DNG's
+    /// preview), and the list ImageIO keeps under `{raw}` (undocumented; not `kCGImagePropertyRawDictionary`, which is
+    /// "{Raw}"), with each JPEG's offset and length: macOS 26.6 lists NEF 8256 × 5504, 1620 × 1080 and 640 × 424, ARW
+    /// 1616 × 1080 and 160 × 120, RAF 160 × 120 and 4416 × 2944, and a CR3's renditions without a size (`CR3Preview` finds
+    /// those). Entries without a size are left out; a system without the lists finds none (the RAW decode follows).
+    static func embeddedJPEGSizes(_ properties: [String: Any]) -> [(width: Int, height: Int)] {
+        var entries: [[String: Any]] = []
+        if let contents = properties[kCGImagePropertyFileContentsDictionary as String] as? [String: Any],
+           let images = contents[kCGImagePropertyImages as String] as? [[String: Any]] {
+            for image in images { entries += image[kCGImagePropertyThumbnailImages as String] as? [[String: Any]] ?? [] }
+        }
+        if let raw = properties["{raw}"] as? [String: Any] { entries += raw["Thumbnails"] as? [[String: Any]] ?? [] }
+        return entries.compactMap { entry in
+            guard let width = entry[kCGImagePropertyWidth as String] as? Int,
+                  let height = entry[kCGImagePropertyHeight as String] as? Int, width > 0, height > 0 else { return nil }
+            return (width, height)
+        }
+    }
+
+    /// An embedded image of `width` × `height` (either orientation) holds the full resolution of the RAW `info`
+    /// describes: its aspect ratio, and its long side, within `previewAspectTolerance` (a camera may leave a few pixels
+    /// of the RAW's crop out of its JPEG).
+    static func isFullSize(_ width: Int, _ height: Int, of info: ImageInfo) -> Bool {
+        let long = Double(max(width, height)), short = Double(min(width, height))
+        let rawLong = Double(max(info.pixelWidth, info.pixelHeight)), rawShort = Double(min(info.pixelWidth, info.pixelHeight))
+        guard short > 0, rawShort > 0 else { return false }
+        let ratio = rawLong / rawShort
+        return long >= rawLong * (1 - previewAspectTolerance) && abs(long / short - ratio) <= previewAspectTolerance * ratio
     }
 
     private func cr3Preview(url: URL, info: ImageInfo, tier: Tier, target: Int, pool: PixelBufferPool) -> Output? {
         let candidates = CR3Preview.candidates(url: url).filter { abs(aspect($0.width, $0.height) - aspect(info.pixelWidth, info.pixelHeight))
             <= Self.previewAspectTolerance * aspect(info.pixelWidth, info.pixelHeight) }
         let need = min(target, max(info.pixelWidth, info.pixelHeight))
-        guard let pick = candidates.first(where: { max($0.width, $0.height) >= need }) ?? (tier == .preview ? candidates.last : nil),
-              let data = CR3Preview.bytes(url: url, pick),
+        guard let pick = candidates.first(where: { max($0.width, $0.height) >= need }) ?? (tier == .preview ? candidates.last : nil)
+        else { return nil }
+        return cr3Rendition(pick, url: url, info: info, tier: tier, target: target, pool: pool)
+    }
+
+    /// One of a CR3's renditions: a JPEG decoded as a JPEG file would be, an HEVC one on the hardware HEVC path.
+    private func cr3Rendition(_ pick: CR3Preview.Candidate, url: URL, info: ImageInfo, tier: Tier, target: Int,
+                              pool: PixelBufferPool) -> Output? {
+        guard let data = CR3Preview.bytes(url: url, pick),
               let source = CGImageSourceCreateWithData(data as CFData, DecodeProbe.sourceOptions) else { return nil }
         guard let probe = try? data.withUnsafeBytes({ try DecodeProbe(source: source, url: url, bytes: $0) }) else {
             return nil
@@ -407,7 +513,7 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         guard let output = decoded else { return nil }
         // The embedded JPEG carries no orientation of its own; the RAW's EXIF orientation applies.
         return Output(pixels: output.pixels, orientation: output.orientation == .up ? info.orientation : output.orientation,
-                      path: "cr3 \(pick.width)x\(pick.height) " + output.path)
+                      path: "cr3 \(pick.width)x\(pick.height) " + output.path, rawSource: pick.isHEVC ? nil : .jpeg)
     }
 
     // MARK: - Paths

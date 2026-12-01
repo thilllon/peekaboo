@@ -77,6 +77,11 @@ public enum ConfigFile {
         Setting("decode", "fast_path", "ImageIO's private IOSurface path (false: public path only; PEEKABOO_NO_IOSURFACE_SPI=1)") {
             .bool($0.fastPath)
         },
+        // Generation 8 (#97): full files written before get it appended once, at the end of [decode].
+        Setting("decode", "embedded_jpeg", "a RAW at 100 % shows the camera's full-size JPEG when it has one (j: its RAW decode)",
+                generation: 8) {
+            .bool($0.embeddedJPEG)
+        },
         Setting("debug", "trace", "timestamped trace lines on stderr (PEEKABOO_TRACE=1 forces it)") { .bool($0.trace) },
         Setting("updates", "check", "look for a new release when online (never during launch, at most hourly)") {
             .bool($0.updates.check)
@@ -95,7 +100,8 @@ public enum ConfigFile {
     /// `view.resume` (#100). 4: the cull counter's `[cull]` (#99) and auto-advance's `a` (`meta.auto_advance`, #101). 5:
     /// the filter's `shift+v` (`view.filter:same`, #98). 6: `general.recursive` and the next and previous folder's
     /// `opt+down` / `opt+up` (#120). 7: every reject to the Trash's `cmd+shift+backspace` (`file.trash_rejects`, #109).
-    public static let generation = 7
+    /// 8: `decode.embedded_jpeg` and the RAW decode's `j` (`view.raw`, #97).
+    public static let generation = 8
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

@@ -44,7 +44,9 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   (XnView MP reads one image ahead). A prefetched image is a 0.3 ms GPU present, on glass ~6 ms later.
 - **Low quality first, then exact.** Each image arrives in tiers — embedded preview, screen-size decode, full resolution — all
   drawn in one coordinate system, so a sharper tier never shifts the picture. Camera previews come straight out of the file:
-  2–3 ms for JPEGs with an MPF preview, 10–34 ms for RAW (ARW, CR3, NEF, RAF, DNG).
+  2–3 ms for JPEGs with an MPF preview, 10–34 ms for RAW (ARW, CR3, NEF, RAF, DNG). At 100 %, a RAW that carries a
+  full-size JPEG (Nikon NEF, Canon CR3, ProRAW DNG) shows that instead of its RAW decode: a 46 MP NEF in 0.13 s
+  instead of 0.58 s.
 - **A custom renderer (PPR).** A linear-light Lanczos-3 pyramid plus a residual resample keeps zoomed-out images as sharp as an
   offline Lanczos resize (48–74 dB PSNR) at a constant ≤ 3 ms per frame, at any zoom. While you pinch it draws a cheap
   trilinear frame and re-rasterises 90 ms after you stop.
@@ -57,7 +59,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   cards, parts of the day), its own first: the first photo shows as soon as its folder is listed, and ⌥↓ / ⌥↑ go to
   the next and previous folder; JPEG, HEIC / HEIF (10-bit and HDR PQ / HLG camera files,
   grids, sequences, depth and Live Photo stills, `.hif`), AVIF, PNG, WebP, TIFF, GIF, JPEG XL, PSD, EXR and camera RAW
-  (embedded previews first).
+  (embedded previews first; at 100 % the camera's full-size JPEG when the file has one, with `JPEG` or `RAW` in the HUD
+  and `j` for the RAW decode, as camera sharpening can flatter focus).
 - Plays animated GIF, APNG, animated WebP and HEIC / AVIF sequences with their frame timing and loop counts: `k` pauses,
   `,` and `.` step a frame. Stills pay nothing for it.
 - Keyboard-first and fully remappable: record new keys in Settings (⌘,) — a key that is taken names its action, and

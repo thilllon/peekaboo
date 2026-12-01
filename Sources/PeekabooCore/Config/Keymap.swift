@@ -165,6 +165,9 @@ public struct Keymap: Sendable, Equatable {
                 n(.zoomIn, "=", "+", "cmd+=", "cmd+shift+="),
                 n(.zoomOut, "-", "cmd+-"),
                 n(.zoomKeep, "shift+z"),
+                // A RAW at 100 % from its RAW data rather than the camera's JPEG (#97, FastRawViewer's J): generation 8, so
+                // a full file of 1 to 7 gets it once.
+                n(.raw, "j").since(8),
             ]),
             DefaultGroup(title: "View", bindings: [
                 n(.fullscreen, "f", "return", "ctrl+cmd+f"),
