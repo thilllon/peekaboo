@@ -89,6 +89,7 @@ final class ConfigFileTests: XCTestCase {
         changed.cullMinRating = 4
         changed.decodeHDR = true
         changed.fastPath = false
+        changed.embeddedJPEG = false
         changed.trace = true
         changed.updates = AppConfig.Updates(check: false, autoInstall: false)
         changed.vimKeys = true
@@ -223,10 +224,12 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(keymap.resolve(seq("h"), context: .normal), .actions([.previous]))
         XCTAssertEqual(keymap.resolve(seq("g g"), context: .normal), .actions([.first]))
         XCTAssertEqual(keymap.resolve(seq("k"), context: .zoomed), .actions([.pan(.up)]))
+        XCTAssertEqual(keymap.resolve(seq("j"), context: .normal), .actions([.raw]), "and so does the RAW decode's")
         XCTAssertTrue(keymap.conflicts().isEmpty)
         // Everything else is the vim layer on the default keymap.
         var builtIn = Keymap.build(defaults: true, vim: true, autoAdvance: false)
         builtIn.bind(seq("k"), to: [.playPause])
+        builtIn.bind(seq("j"), to: [.raw])
         XCTAssertEqual(lines(keymap), lines(builtIn))
         // Deleting the line gives k to the vim layer; "none" removes a vim key.
         let free = text.replacingOccurrences(of: "\"view.play_pause\" = \"k\"\n", with: "")
@@ -431,7 +434,11 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertTrue(appendedKeys(upgraded).contains("\"view.image_list\" = \"t\""), upgraded)
             XCTAssertTrue(upgraded.contains(ConfigFile.commented("generation = \(ConfigFile.generation)", "the default keys and settings of later versions this file has")))
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
-            XCTAssertEqual(reading.config.keymap, Keymap.written(vim: vim, autoAdvance: false))
+            // The current file's keymap, but for a later key on a key of the vim layer (the RAW decode's j, #97): the
+            // vim layer keeps it in an older file.
+            var written = Keymap.written(vim: vim, autoAdvance: false)
+            if vim { written.bind(seq("j"), to: [.next]) }
+            XCTAssertEqual(reading.config.keymap, written)
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
         }
         // A file whose own line binds t (or unbinds it, or starts a sequence with it) keeps it: nothing is appended, and
@@ -696,6 +703,52 @@ final class ConfigFileTests: XCTestCase {
         let overrides = "[keys]\n\"\(key)\" = \"file.reveal\"\n"
         XCTAssertEqual(try AppConfig.read(toml: overrides).config.keymap.resolve(seq(key), context: .normal), .actions([.reveal]))
         XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
+    }
+
+    /// The generation of `[decode] embedded_jpeg` and the RAW decode's `j` (`view.raw`, #97): 8, after the trash-rejects
+    /// key's 7, or the number it got when another change took it first (the test reads it from the setting). A full file
+    /// of the generation before, as the version before wrote it, shows a RAW's full-size JPEG and has `j` at once, and
+    /// gets both once: the setting in `[decode]` after `fast_path`, as the file of this version has it, `j` at the end of
+    /// `[keys]` (not with the vim layer on, whose `j` it is); nothing changes in effect. A value the file sets already is
+    /// kept, and so is a line of its own on `j`.
+    func testAFileOfTheGenerationBeforeGetsEmbeddedJPEGAndTheRAWKey() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] })
+        let generation = setting.generation
+        XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.raw] }.map(\.generation), [generation])
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("embedded_jpeg"))
+        XCTAssertFalse(before.contains("view.raw"))
+        let fastPath = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "fast_path"] })
+        let after = ConfigFile.commented("fast_path = true", fastPath.comment) + "\n"
+            + ConfigFile.commented("embedded_jpeg = true", setting.comment) + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(after), "in [decode], after fast_path")
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertTrue(reading.config.embeddedJPEG, "the default, before the file has it")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("j"), context: .normal), .actions([vim ? .next : .raw]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), vim ? [] : [["j"]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertEqual(appendedKeys(upgraded).contains("\"view.raw\" = \"j\""), !vim, upgraded)
+            XCTAssertTrue(upgraded.contains(after), upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // The file's own j, and `embedded_jpeg = false` it sets already (by hand, a warning then): kept.
+        var editor = ConfigEditor(text: before)
+        try editor.set("embedded_jpeg", in: "decode", to: .bool(false))
+        let mine = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"j\" = \"file.trash\"\n\n[keys.zoomed]")
+        let reading = try AppConfig.read(toml: mine)
+        XCTAssertFalse(reading.config.embeddedJPEG)
+        XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [])
+        XCTAssertEqual(reading.config.keymap.resolve(seq("j"), context: .normal), .actions([.trash]))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
+        XCTAssertFalse(kept.contains("view.raw"))
+        XCTAssertFalse(try AppConfig.read(toml: kept).config.embeddedJPEG)
+        XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
     }
 
     // MARK: Upgrading the files of earlier versions

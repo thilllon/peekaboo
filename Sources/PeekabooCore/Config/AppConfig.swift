@@ -53,6 +53,9 @@ public struct AppConfig: Sendable, Equatable {
     /// `decode.fast_path`: decode through ImageIO's private IOSurface entry point. `PEEKABOO_NO_IOSURFACE_SPI=1` turns
     /// it off whatever this says.
     public var fastPath = true
+    /// `decode.embedded_jpeg`: at 100 % and beyond a camera RAW shows the full-size JPEG embedded in it, when it has one,
+    /// instead of its RAW decode (#97); `view.raw` switches the photo on screen.
+    public var embeddedJPEG = true
     /// `debug.trace`: timestamped trace lines on stderr. `PEEKABOO_TRACE=1` turns it on whatever this says.
     public var trace = false
     /// `[updates]`.

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 /// One image file of the folder being browsed.
 ///
@@ -75,6 +76,12 @@ public struct ImageInfo: Sendable {
     /// Whether HDR decoding (`[decode] hdr`) changes its `.screen` and `.full` tiers: a gain map, or PQ / HLG pixels.
     public var hasHDRRendition: Bool { hasGainMap || hdrTransfer }
 
+    /// A camera RAW (CR3, NEF, ARW, RAF, DNG, …): its full tier may come from a full-size JPEG embedded in the file
+    /// (`RAWSource`).
+    public var isCameraRAW: Bool {
+        typeIdentifier.hasSuffix("raw-image") || UTType(typeIdentifier)?.conforms(to: .rawImage) == true
+    }
+
     /// Whether the orientation swaps width and height (EXIF 5–8).
     public var swapsAxes: Bool { orientation.rawValue >= 5 && orientation.rawValue <= 8 }
     /// Displayed (oriented) size.
@@ -98,9 +105,13 @@ public struct DecodedImage: @unchecked Sendable {
     /// An early rendition of `tier` (same geometry, fewer bits: the first-pass scans of a progressive JPEG) delivered
     /// through a `PartialSink` while the exact decode continues. Never cached; the exact tier replaces it.
     public let isApproximate: Bool
+    /// What a camera RAW's pixels were made from: the camera's JPEG embedded in the file, or the RAW data (nil: not a
+    /// RAW, or another rendition of one, such as a CR3's HEVC).
+    public let rawSource: RAWSource?
 
     public init(pixels: PixelBuffer, tier: Tier, fullWidth: Int, fullHeight: Int,
-                orientation: CGImagePropertyOrientation, isHDR: Bool, decodeNanos: UInt64, isApproximate: Bool = false) {
+                orientation: CGImagePropertyOrientation, isHDR: Bool, decodeNanos: UInt64, isApproximate: Bool = false,
+                rawSource: RAWSource? = nil) {
         self.pixels = pixels
         self.tier = tier
         self.fullWidth = fullWidth
@@ -109,7 +120,21 @@ public struct DecodedImage: @unchecked Sendable {
         self.isHDR = isHDR
         self.decodeNanos = decodeNanos
         self.isApproximate = isApproximate
+        self.rawSource = rawSource
     }
+}
+
+/// What the pixels of a camera RAW's tier were made from (`DecodedImage.rawSource`). At the full tier (100 % and
+/// beyond) a RAW shows the full-size JPEG the camera embedded in it, when it has one (Canon CR3, Nikon NEF, Apple
+/// ProRAW DNG; not Sony ARW or Fujifilm RAF, whose JPEGs are smaller), unless its RAW decode is asked for:
+/// `PipelineConfig.embeddedJPEG` (`[decode] embedded_jpeg`) and `ImagePipeline.setDecodesRAW` (`view.raw`).
+public enum RAWSource: Sendable, Equatable {
+    /// The camera's JPEG: a preview, or at the full tier the full-size one.
+    case jpeg
+    /// The RAW data, asked for while the file holds a full-size JPEG.
+    case raw
+    /// The RAW data, because no JPEG in the file covers the tier: at the full tier, the file holds no full-size JPEG.
+    case rawOnly
 }
 
 /// Where a decoder hands an early, approximate rendition of the tier it is decoding (`DecodedImage.isApproximate`),
@@ -151,6 +176,10 @@ public protocol ImageDecoder: Sendable {
     /// `decode`, handing `partial` an early rendition first when the file allows a cheap one (progressive JPEG).
     func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?) throws
         -> DecodedImage
+    /// `decode(_:tier:targetLongSide:pool:partial:)`; `fromRAW`: a camera RAW's full tier comes from its RAW data even
+    /// when the file holds a full-size JPEG (`RAWSource`). Other tiers and files ignore it.
+    func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?,
+                fromRAW: Bool) throws -> DecodedImage
     /// The lane `decode` would use for this file and tier (cheap; `info` may be nil before probing).
     func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane
 }
@@ -161,5 +190,10 @@ public extension ImageDecoder {
     func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?) throws
         -> DecodedImage {
         try decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool)
+    }
+
+    func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?,
+                fromRAW: Bool) throws -> DecodedImage {
+        try decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: partial)
     }
 }

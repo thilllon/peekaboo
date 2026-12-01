@@ -332,6 +332,40 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([.trashRejects]))
     }
 
+    /// `j` (a RAW's RAW decode at 100 %, #97, FastRawViewer's J) is bound once, in the default layer, for the normal and
+    /// the zoomed context alike, and the keymaps of the generations before leave it free, so a full file of those gets
+    /// it; it came with generation 8 (read from the binding), after the trash-rejects key. The vim layer has its own `j`:
+    /// on top of the built-in keymap (`defaults = true`) the vim layer's wins, under the full file the file's line wins in
+    /// `[keys]` and the vim layer pans down when zoomed in (as with `k`). The full file lists it once, in the Zoom group.
+    func testTheRAWKeyIsFreeButForTheVimLayer() throws {
+        let j = seq("j")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.raw] })
+        XCTAssertEqual(binding.keys, ["j"])
+        XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+        XCTAssertGreaterThan(binding.generation, 7)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for autoAdvance in [false, true] {
+            let map = Keymap.build(defaults: true, vim: false, autoAdvance: autoAdvance)
+            XCTAssertEqual(map.resolve(j, context: .normal), .actions([.raw]))
+            XCTAssertEqual(map.resolve(j, context: .zoomed), .actions([.raw]), "at 100 % too")
+            XCTAssertNil(map.bindings[.zoomed]?[j])
+            let others = map.bindings.values.flatMap { $0 }.filter { $0.value != [.raw] && $0.key.contains(j[0]) }
+            XCTAssertTrue(others.isEmpty, "\(others.map { KeyChord.spec(of: $0.key) })")
+            XCTAssertTrue(map.conflicts().isEmpty)
+            XCTAssertTrue(Keymap.build(earlier, vim: false, autoAdvance: autoAdvance).leavesFree(j))
+            XCTAssertEqual(Keymap.written(vim: false, autoAdvance: autoAdvance).resolve(j, context: .normal), .actions([.raw]))
+            XCTAssertEqual(Keymap.build(defaults: true, vim: true, autoAdvance: autoAdvance).resolve(j, context: .normal),
+                           .actions([.next]))
+            let written = Keymap.written(vim: true, autoAdvance: autoAdvance)
+            XCTAssertEqual(written.resolve(j, context: .normal), .actions([.raw]))
+            XCTAssertEqual(written.resolve(j, context: .zoomed), .actions([.pan(.down)]))
+        }
+        XCTAssertFalse(Keymap.build(earlier, vim: true, autoAdvance: false).leavesFree(j))
+        XCTAssertEqual(Action(id: "view.raw"), .raw)
+        XCTAssertEqual(ConfigFile.defaultText.components(separatedBy: "\"j\"").count, 2, "the full file names j once")
+        XCTAssertTrue(ConfigFile.defaultText.contains("\n\"zoom.keep\" = \"shift+z\"\n\"view.raw\" = \"j\"\n"))
+    }
+
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
     /// every other key (shift+key, a moved culling action, navigation) runs what the keymap says.
     func testTheSessionAutoAdvanceChangesOnlyThePlainCullingKeys() throws {

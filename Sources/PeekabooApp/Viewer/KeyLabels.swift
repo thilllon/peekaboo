@@ -132,6 +132,7 @@ enum KeyLabels {
         case .filter("none"): return "Clear Filter"
         case .filter(let criterion): return "Filter: " + filterTitle(criterion)
         case .imageList: return "Show Image List"
+        case .raw: return "Show RAW Decode at 100 %"
         case .trash: return "Move to Trash"
         case .delete: return "Delete Immediately"
         case .reveal: return "Reveal in Finder"
@@ -201,7 +202,7 @@ enum KeyLabels {
     static func section(_ action: Action) -> Int {
         switch action {
         case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder: return 0
-        case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomSet: return 1
+        case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomSet, .raw: return 1
         case .pan, .panEdge, .panCenter: return 2
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,

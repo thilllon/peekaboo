@@ -388,6 +388,8 @@ final class PerformancePane: SettingsForm, SettingsPane {
         row("", fast)
         note(!ImageIODecoder.fastPathAvailable ? "Not available: PEEKABOO_NO_IOSURFACE_SPI is set, or this macOS lacks it."
             : "Decodes straight into GPU memory, on both hardware JPEG engines. Turn it off only to compare or to work around a decoding problem.")
+        row("", checkbox("Show a RAW's full-size camera JPEG at 100 %", "decode", "embedded_jpeg", default: true))
+        note("A Canon CR3, Nikon NEF or ProRAW DNG zoomed in shows the full-size JPEG the camera embedded in it: a 46 MP NEF in 0.13 s instead of 0.58 s for the RAW decode. The HUD says JPEG or RAW; J shows the photo's RAW decode, as camera sharpening can make focus look better than it is.")
 
         section("Diagnostics")
         row("", checkbox("Trace logging (timestamped lines on stderr)", "debug", "trace", default: false))

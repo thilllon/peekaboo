@@ -278,6 +278,54 @@ final class DecodeCR3Tests: XCTestCase {
         XCTAssertNil(CR3Preview.heif(hevc: Data(good), properties: [hvcC], width: 1 << 16, height: 250))
     }
 
+    // MARK: Full tier (#97)
+
+    /// A probe of the CR3 at `url` as ImageIO would give it for a RAW of `width` × `height` (ImageIO cannot read the
+    /// containers built here, so a RAW decode of one fails).
+    private func cr3Probe(_ url: URL, width: Int, height: Int) throws -> DecodeProbe {
+        let info = ImageInfo(pixelWidth: width, pixelHeight: height, orientation: .up, typeIdentifier: "com.canon.cr3-raw-image",
+                             hasAlpha: false, hasGainMap: false, frameCount: 1, colorProfileName: nil, exif: [:])
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        return DecodeProbe(source: source, facts: DecodeProbe.Facts(index: 0, kind: .raw(cr3: true), info: info,
+                                                                    hasThumbnailItem: false, bitDepth: 16, nclxMatrix: nil))
+    }
+
+    /// The full tier of a CR3 whose track 1 is a full-size JPEG is that JPEG, decoded as its screen tier is, not the RAW.
+    /// Asked for the RAW, or for a RAW larger than the JPEG, it decodes the RAW (which fails on this container).
+    func testTheFullTierIsTheFullSizeTrackJPEG() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let pool = PixelBufferPool(device: device)
+        let preview = try jpeg(width: 300, height: 200), track = try jpeg(width: 600, height: 400)
+        let url = try write(container(track: track, preview: preview), "full.cr3")
+        let decoder = ImageIODecoder()
+        let full = try decoder.decodeRAW(try cr3Probe(url, width: 600, height: 400), cr3: true, url: url, tier: .full,
+                                         target: 0, pool: pool, fromRAW: false)
+        XCTAssertEqual("\(full.pixels.width)x\(full.pixels.height)", "600x400")
+        XCTAssertEqual(full.rawSource, .jpeg)
+        XCTAssertTrue(full.path.hasPrefix("full-size JPEG, cr3 600x400"), full.path)
+        let screen = try decoder.decodeRAW(try cr3Probe(url, width: 600, height: 400), cr3: true, url: url, tier: .screen,
+                                           target: 512, pool: pool, fromRAW: false)
+        XCTAssertEqual(screen.rawSource, .jpeg)
+        XCTAssertThrowsError(try decoder.decodeRAW(try cr3Probe(url, width: 600, height: 400), cr3: true, url: url, tier: .full,
+                                                   target: 0, pool: pool, fromRAW: true), "the RAW, asked for")
+        XCTAssertThrowsError(try decoder.decodeRAW(try cr3Probe(url, width: 1200, height: 800), cr3: true, url: url,
+                                                   tier: .full, target: 0, pool: pool, fromRAW: false), "no full-size JPEG")
+    }
+
+    /// An HEVC track 1 (HDR PQ bodies) is no full-size JPEG: the full tier decodes the RAW, as before.
+    func testAnHEVCTrackIsNoFullSizeJPEG() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let colors: [(CGFloat, CGFloat, CGFloat)] = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
+        let tiles = try colors.map { try hevcTile(width: 256, height: 128, rgb: $0) }
+        let sample = tiles.flatMap { be32($0.bitstream.count) + $0.bitstream }
+        let url = try write(file({ self.hevcTrak(width: 500, height: 250, tile: (256, 128), properties: tiles[0].properties,
+                                                 chunk: $0, length: sample.count) }, sample: sample), "hevc-full.cr3")
+        XCTAssertEqual(CR3Preview.candidates(url: url).map(\.isHEVC), [true])
+        XCTAssertThrowsError(try ImageIODecoder().decodeRAW(try cr3Probe(url, width: 500, height: 250), cr3: true, url: url,
+                                                            tier: .full, target: 0, pool: PixelBufferPool(device: device),
+                                                            fromRAW: false))
+    }
+
     // MARK: Corpus
 
     private func corpusCR3() throws -> URL {

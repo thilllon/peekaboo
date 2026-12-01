@@ -121,6 +121,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var shownTier: Tier?
     /// The shown tier is an early rendition (`DecodedImage.isApproximate`): its exact decode replaces it.
     private var shownApproximate = false
+    /// What the shown tier of a camera RAW was made from: a full tier of the other kind replaces it (`view.raw`).
+    private var shownRAWSource: RAWSource?
     /// Version of the shown file's contents (nil = not known: opened before its folder was listed).
     private var shownVersion: ContentVersion?
     /// Bumped when the shown file's contents change on disk, so the renderer treats the new version as another image.
@@ -201,6 +203,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var lastAppliedHUDMode: AppConfig.HUDMode?
     private var lastAppliedBackground: String?
     private var lastAppliedKeepZoom: Bool?
+    private var lastAppliedEmbeddedJPEG: Bool?
     /// Re-lists the browsed folder when Finder (or anything else) adds, removes or renames files.
     private var folderWatcher: FolderWatcher?
 
@@ -428,6 +431,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if changed, config.ratingStorage == .finderTags { readPicks() } else if changed { forgetPicks() }
         }
         applyPipelineConfig(config)
+        if lastAppliedEmbeddedJPEG != config.embeddedJPEG {
+            // A RAW zoomed in on screen gets the other full tier; the one shown stays until it lands.
+            lastAppliedEmbeddedJPEG = config.embeddedJPEG
+            requestFullResolutionIfNeeded()
+        }
         if hud.isHelpVisible { hud.setHelp(KeyLabels.helpSections(config.keymap)) }
         if instantFullscreen != nil, let screen = window?.screen { rootView.topInset = notchInset(screen) }
         updateHUD()
@@ -1110,16 +1118,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         if hadFailed { hud.setMessage(nil) }
-        if isShowing(file), let shownTier, !Self.improves(image, on: shownTier, approximate: shownApproximate) {
+        if isShowing(file), let shownTier,
+           !Self.improves(image, on: shownTier, approximate: shownApproximate, rawSource: shownRAWSource) {
             updateHUD()
             return
         }
         show(image, for: file)
     }
 
-    /// Whether `image` is better than the shown tier: a higher tier, or the exact decode of an early rendition.
-    static func improves(_ image: DecodedImage, on tier: Tier, approximate: Bool) -> Bool {
+    /// Whether `image` is better than the shown tier: a higher tier, the exact decode of an early rendition, or a RAW's
+    /// full tier of the other kind (`rawSource`: the shown one's), which the pipeline delivers only once it is asked for
+    /// (`view.raw`, `[decode] embedded_jpeg`).
+    static func improves(_ image: DecodedImage, on tier: Tier, approximate: Bool, rawSource: RAWSource?) -> Bool {
         image.tier > tier || (image.tier == tier && approximate && !image.isApproximate)
+            || (image.tier == .full && tier == .full && image.rawSource != rawSource)
     }
 
     /// Version of `file`'s contents; nil when not known (a file opened before its folder was listed).
@@ -1146,6 +1158,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         shownFile = file
         shownTier = image?.tier
         shownApproximate = image?.isApproximate ?? false
+        shownRAWSource = image?.rawSource
         shownVersion = Self.knownVersion(file)
     }
 
@@ -1324,7 +1337,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func presentCurrent() {
         guard let file = pipeline.currentFile else { return }
         if let best = pipeline.best(for: file) {
-            if !isShowing(file) || shownTier.map({ Self.improves(best, on: $0, approximate: shownApproximate) }) ?? true {
+            if !isShowing(file)
+                || shownTier.map({ Self.improves(best, on: $0, approximate: shownApproximate, rawSource: shownRAWSource) }) ?? true {
                 show(best, for: file)
             }
         } else if let reason = failureReason(for: file) {
@@ -1545,6 +1559,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             parts.append("\(onScreen.fullWidth)×\(onScreen.fullHeight)")
         }
         if onScreen != nil { parts.append("Zoom \(KeyLabels.percent(zoom))%") }
+        // A camera RAW at 100 % and beyond: what is on screen, the camera's JPEG (its preview while the full tier decodes,
+        // then the full-size one) or the RAW decode (#97). It comes with the pixels and the zoom the line shows anyway, so
+        // the neighbours' lines drawn ahead have it, and a full tier of the kind shown changes nothing.
+        if let source = onScreen?.rawSource, (zoom * 100).rounded() >= 100 {
+            parts.append(source == .jpeg ? "JPEG" : "RAW")
+        }
         if let summary = tagSummaries[file.url], !summary.isEmpty { parts.append(summary) }
         if failureReason(for: file) != nil { parts.append("cannot open") }
         var content = HUDContent(line: parts.joined(separator: "  ·  "))
@@ -1821,7 +1841,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if file.byteSize > 0 { add("Size", ByteCountFormatter.string(fromByteCount: file.byteSize, countStyle: .file)) }
         if let image, let tier {
             add("Shown", "\(tier) \(image.pixels.width)×\(image.pixels.height)\(image.isHDR ? " HDR" : "")"
-                + (image.isApproximate ? " (first scans)" : ""))
+                + (image.isApproximate ? " (first scans)" : "")
+                + (image.rawSource.map { $0 == .jpeg ? " · camera JPEG" : " · RAW decode" } ?? ""))
         }
         return rows
     }
@@ -2509,6 +2530,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .filter(let criterion): return filter?.includes(criterion) == true ? .on : .off
         case .imageList: return imageListOpen ? .on : .off
         case .autoAdvance: return autoAdvance ? .on : .off
+        case .raw:
+            guard let file = pipeline.currentFile, pipeline.info(for: file)?.isCameraRAW == true else { return .off }
+            return pipeline.decodesRAW(file) ? .on : .off
         default: return nil
         }
     }
@@ -2559,6 +2583,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             renderer.keepZoom.toggle()
             hud.showToast(renderer.keepZoom ? "Keep zoom: on" : "Keep zoom: off")
             redrawNeighbourInfoIfStale()   // the neighbours open at the zoom kept, or at their fit
+        case .raw: switchRAW()
         case .pan(let direction): motion.tap(direction)
         case .panEdge(let edge): panToEdge(edge)
         case .panCenter: centerImage()
@@ -3179,10 +3204,29 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Ask for `.full` only when the view shows more detail than the tier on screen holds — never when that tier
-    /// already is full resolution (small images: the screen tier is the whole image).
+    /// already is full resolution (small images: the screen tier is the whole image). A camera RAW zoomed in on its full
+    /// resolution asks as well: the pipeline decodes it anew when the full tier shown is of the other kind than the
+    /// photo's switch now asks for (`view.raw`, `[decode] embedded_jpeg`), and does nothing otherwise.
     private func requestFullResolutionIfNeeded() {
-        guard renderer.wantsFullResolution, let image = renderer.image, !Self.isFullResolution(image) else { return }
-        pipeline.requestFullResolution()
+        guard let image = renderer.image else { return }
+        let full = Self.isFullResolution(image)
+        if renderer.wantsFullResolution && !full
+            || image.rawSource != nil && (full || image.tier == .full) && renderer.isZoomedBeyondFit {
+            pipeline.requestFullResolution()
+        }
+    }
+
+    /// `view.raw` (#97): the camera RAW on screen at full resolution from its RAW data, or from the full-size JPEG the
+    /// camera embedded in it again, whatever `[decode] embedded_jpeg` says and at any zoom. The full tier shown stays
+    /// until the other one lands, and the HUD names the one on screen. A RAW without a full-size JPEG (Sony ARW, Fujifilm
+    /// RAF) shows its RAW decode either way.
+    private func switchRAW() {
+        guard let file = pipeline.currentFile, let info = pipeline.info(for: file) else { return }
+        guard info.isCameraRAW else { hud.showToast("Not a RAW file"); return }
+        let raw = !pipeline.decodesRAW(file)
+        pipeline.setDecodesRAW(raw, for: file)
+        let onlyRAW = isShowing(file) && shownTier == .full && shownRAWSource == .rawOnly
+        hud.showToast(onlyRAW ? "RAW decode: no full-size JPEG in this file" : raw ? "RAW decode" : "Camera JPEG")
     }
 
     /// The tier holds every pixel of the image (`fullWidth`/`fullHeight` are oriented, the pixels may not be yet:
@@ -4599,6 +4643,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             result.previewBudget = Int(Double(automatic.previewBudget) * factor)
             result.fullBudget = Int(Double(automatic.fullBudget) * factor)
         }
+        result.embeddedJPEG = config.embeddedJPEG
         if closed {
             result.screenBudget /= 4
             result.fullBudget = 0  // the current image (pinned) keeps its own

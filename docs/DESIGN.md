@@ -34,6 +34,11 @@ ImageIO facts that drive the routing:
 - Thumbnails with `MaxPixelSize` and *without* `…Always` return embedded previews: JPEG EXIF thumb 0.3–0.5 ms,
   HEIC thumbnail item ~2 ms, RAW: ARW 1616×1080 in 11 ms, RAF 4416×2944 in 34 ms, NEF full-size in 94 ms,
   ProRAW DNG 4032×3024 in 42 ms. **CR3 exposes no preview** (parse the ISO-BMFF container for the embedded JPEG).
+- A RAW's file properties (`CGImageSourceCopyProperties`, 1.2–3.9 ms, nothing decoded) list its embedded JPEGs with their
+  size, offset and length under `{raw}` › `Thumbnails` (undocumented, and not `kCGImagePropertyRawDictionary`, "{Raw}"; a
+  DNG's preview is also among the file contents' `kCGImagePropertyThumbnailImages`): NEF 8256×5504, 1620×1080, 640×424;
+  ARW 1616×1080, 160×120; RAF 4416×2944, 160×120; a CR3's renditions with a size of 0. Whether a RAW holds a full-size
+  JPEG is known before anything is decoded.
 - Progressive JPEG is never HW-decoded (24 MP: 310 ms), but `SubsampleFactor 8` takes a DC-only path: 32 ms.
 - Baseline JPEG scale cliffs: `SubsampleFactor 4` is the cheapest reduced decode (24 MP 40 ms, 50–60 MP 90–101 ms);
   `SubsampleFactor 8` and thumbnails ≤ 1024 px are *slower* (they leave the hardware path).
@@ -112,7 +117,7 @@ take ImageIO's tone-mapped SDR rendition like PQ / HLG HEIF: the decoder would h
 | JPEG progressive | `Subsample 8` (DC-only, 32 ms @ 24 MP, 88 ms @ 101 MP) | libjpeg-turbo, DCT scale covering the screen (24 MP: full size, 300 ms); on screen the first-pass rendition first (76 ms) | libjpeg-turbo (290 ms @ 24 MP); when zoomed, the same early rendition |
 | JPEG baseline > 102 MP | embedded thumb, else `Subsample 4` | libjpeg-turbo, DCT scale covering the screen | libjpeg-turbo (tiles above 16384 px) |
 | HEIC / HEIF / AVIF | embedded thumbnail item (~2 ms); else native YCbCr at /1 reduced on the GPU (/≤8) | native YCbCr (SPI `'420f'`; 10-bit `'xf20'`; PQ / HLG: the SDR rendition) at /1 → one Metal pass, reduced to cover the screen → `bgra8` / `bgr10a2` | same, unreduced |
-| Camera RAW | embedded preview, thumbnail without `Always` (ARW 15, RAF 19, NEF 43 ms); CR3 via own BMFF parse | embedded preview at screen size if it covers the screen (RAF 70, NEF 93 ms), else RAW decode in the background | RAW decode (ProRAW 133 … ARW 61 MP 886 ms), only on zoom |
+| Camera RAW | embedded preview, thumbnail without `Always` (ARW 15, RAF 19, NEF 43 ms); CR3 via own BMFF parse | embedded preview at screen size if it covers the screen (RAF 70, NEF 93 ms), else RAW decode in the background | only on zoom: the full-size embedded JPEG when the file has one (NEF 46 MP 126 ms instead of 576 ms, ProRAW DNG 76 instead of 175 ms; a CR3's track-1 JPEG on the IOSurface path), else, or when asked (`view.raw`, `[decode] embedded_jpeg = false`), RAW decode (RAF 26 MP 470 ms … ARW 61 MP 1027 ms) |
 | PNG (RGB, RGBA, palette; not interlaced) | own decoder, box filter /8 (24 MP 143 ms) | own decoder, box filter covering the screen (24 MP 143 ms) | own decoder (16-bit stays 16-bit; 24 MP 145–154 ms) |
 | WebP / TIFF / GIF / JXL / PSD / EXR, other PNG (grayscale, Adam7, APNG, PQ / HLG) | thumbnail ≤ 512 (TIFF 23, AVIF 48, WebP 350 ms) | IOSurface SPI /n (lazy draw as fallback) | IOSurface SPI (lazy draw as fallback) |
 
@@ -120,6 +125,24 @@ HDR (gain-map HEIC/JPEG, PQ / HLG HEIF and PNG) with `[decode] hdr` on (Settings
 off by default, 10–15× the SDR decode): `kCGImageSourceDecodeRequest = DecodeToHDR` (half-float, extended-linear Display P3),
 displayed through the EDR path of the renderer. SDR otherwise (PQ / HLG: ImageIO's SDR rendition). Switching it decodes those
 images again (`ImagePipeline.redecode(where:)`, `ImageInfo.hasHDRRendition`); the one on screen swaps in place.
+
+A camera RAW's full tier (#97) is the full-size JPEG the camera embedded when the file has one (`[decode] embedded_jpeg`,
+on by default): the decode lane decides, from the file properties (above) or a CR3's container, and decodes it as the
+RAW's lower tiers decode the same JPEG (ImageIO's embedded thumbnail at native size; a CR3's track 1 on the IOSurface
+path), else the RAW; with `fromRAW` (the job's flag) always the RAW. Every RAW tier says what it was made from
+(`DecodedImage.rawSource`: the JPEG, the RAW asked for, or the RAW because no JPEG covers the tier). The pipeline holds a
+switch per file (`view.raw`, `ImagePipeline.setDecodesRAW`; else the setting) and counts a full tier as cached only in the
+kind the switch asks for: the other kind stays on screen until the replacement lands (same geometry, swapped in place),
+one of the other kind that lands late is dropped, and a RAW without a full-size JPEG keeps its one full tier both ways.
+At 100 % and beyond the HUD line of a RAW names what is on screen, `JPEG` (the camera's: its preview, magnified, while
+the full tier decodes, then the full-size one) or `RAW`. It follows from the pixels and the zoom the line shows anyway, so
+the lines drawn ahead for the neighbours have it, a step swaps it in, and a full tier of the kind on screen lands without
+a new line: stepping through NEFs at 100 %, the traced main thread does the same per photo as without the label (a
+swapped-in line, two frames, two pyramids, five plans). A line that changes when the full tier lands is drawn off the
+main thread and shown by a present-only frame (~0.07 ms of main thread): only a RAF (its screen tier is a JPEG, its full
+tier a RAW), an HDR PQ CR3 (an HEVC screen tier, no label) and a photo whose RAW decode is asked for take it. A full-size
+JPEG costs about what a JPEG file of its size does (NEF 46 MP 126 ms): once one has been decoded, the speculative full
+tier of a pause (estimated ≤ 150 ms) can take a NEF or a ProRAW DNG at fit, as it takes JPEGs.
 
 `main()` decodes a 16 px HEIC (`HEVCWarmUp`) while AppKit starts, at utility QoS, queued by the userInitiated thread
 that builds `FolderScanner.supportedExtensions` once that is done (ImageIO's one-time setup has run at userInitiated by

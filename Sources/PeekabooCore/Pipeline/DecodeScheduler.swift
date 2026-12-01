@@ -23,6 +23,8 @@ struct DecodeJob: Sendable {
     var quickLook = false
     /// Metadata the pipeline already holds for the file; nil before its first decode (the worker probes it).
     var info: ImageInfo?
+    /// A camera RAW's full tier from its RAW data, not from a full-size JPEG in the file (`ImageDecoder.decode`).
+    var fromRAW = false
 }
 
 struct DecodeOutcome: Sendable {
@@ -418,7 +420,7 @@ final class DecodeScheduler: @unchecked Sendable {
             result = Result {
                 try autoreleasepool {
                     try decoder.decode(url, tier: job.key.tier, targetLongSide: job.targetLongSide, pool: pool,
-                                       partial: partial)
+                                       partial: partial, fromRAW: job.fromRAW)
                 }
             }
         }

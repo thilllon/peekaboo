@@ -121,7 +121,7 @@ final class ConfigEditorTests: XCTestCase {
         let text = try edit("") { try $0.bind(seq("j"), to: [.pan(.down)], context: .zoomed) }
         XCTAssertEqual(text, "[keys.zoomed]\n\"j\" = \"pan.down\"\n")
         XCTAssertEqual(try resolve(text, "j", .zoomed), .actions([.pan(.down)]))
-        XCTAssertEqual(try resolve(text, "j", .normal), .unbound)
+        XCTAssertEqual(try resolve(text, "j", .normal), .actions([.raw]), "[keys] keeps its own j (the built-in view.raw)")
         // Turning off a built-in zoomed key lets it fall back to [keys].
         let fallback = try edit(text) { try $0.unbind(seq("left"), context: .zoomed) }
         XCTAssertEqual(fallback, text + "\"left\" = \"none\"\n")
