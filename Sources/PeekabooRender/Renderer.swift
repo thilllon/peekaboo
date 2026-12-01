@@ -500,7 +500,14 @@ public final class Renderer {
         }
     }
 
-    deinit { pressureSource?.cancel() }
+    deinit {
+        pressureSource?.cancel()
+        // Lets go of its images: a pyramid hand-off or colour probe still to come hands them to `Retire`
+        // (`GPUImage.retireIfLetGo`), and a pyramid still building stops.
+        for entry in prepared { entry.gpu.cancel() }
+        gpu?.cancel()
+        previousTier?.cancel()
+    }
 
     // MARK: Memory
 
@@ -666,9 +673,13 @@ public final class Renderer {
         Self.prepareQueue.async { [weak self] in
             let made = GPUImage(image: image, context: context)
             DispatchQueue.main.async {
-                guard let self else { return Retire.later(made) }
+                // Not taken: cancelled like every image the renderer lets go of (see `GPUImage.retireIfLetGo`).
+                guard let self else { made.cancel(); return Retire.later(made) }
                 if generation == self.prepareGeneration { self.preparing.remove(id) }
-                guard generation == self.prepareGeneration, self.knownGPUImage(image) == nil else { return Retire.later(made) }
+                guard generation == self.prepareGeneration, self.knownGPUImage(image) == nil else {
+                    made.cancel()
+                    return Retire.later(made)
+                }
                 self.preparedStats.made += 1
                 self.insert(made)
                 self.start(made)
