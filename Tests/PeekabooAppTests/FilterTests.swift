@@ -372,7 +372,7 @@ final class FilterTests: ViewerTestCase {
         try mark(urls[9], label: "yellow")
         viewer.perform(.copyFiltered("selects"))
         XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied") == true }, toastText(viewer) ?? "no toast")
-        XCTAssertEqual(toastText(viewer), "Copied 4 photos to selects · ⌘Z won't remove the copies")
+        XCTAssertEqual(toastText(viewer), "Copied 4 photos to selects · ⌘Z")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: selects.path).sorted(),
                        ["img01.jpg", "img04.jpg", "img07.jpg", "img09.jpg"])
         XCTAssertEqual(numbers(viewer), ["00", "01", "04", "07", "09"], "the filtered set follows the copy's read")
@@ -384,7 +384,7 @@ final class FilterTests: ViewerTestCase {
         viewer.perform(.picksOnly)
         viewer.perform(.copyFiltered("selects"))
         XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied") == true }, toastText(viewer) ?? "no toast")
-        XCTAssertEqual(toastText(viewer), "Copied 3 of 4 picks to selects · 1 already there · ⌘Z won't remove the copies")
+        XCTAssertEqual(toastText(viewer), "Copied 3 of 4 picks to selects · 1 already there · ⌘Z")
     }
 
     // MARK: The menu

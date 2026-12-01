@@ -26,7 +26,8 @@ final class KeymapTests: XCTestCase {
             ("shift+r", [.rotateCounterClockwise]), ("cmd+l", [.rotateCounterClockwise]), ("<", [.rotateCounterClockwise]),
             ("|", [.flipHorizontal]), ("_", [.flipVertical]),
             ("k", [.playPause]), (".", [.frameNext]), (",", [.framePrevious]),
-            ("cmd+backspace", [.trash]), ("forwarddelete", [.trash]), ("cmd+z", [.undo]), ("cmd+shift+z", [.redo]),
+            ("cmd+backspace", [.trash]), ("forwarddelete", [.trash]), ("cmd+shift+backspace", [.trashRejects]),
+            ("cmd+z", [.undo]), ("cmd+shift+z", [.redo]),
             ("m", [.move("ask")]), ("c", [.copy("ask")]), ("opt+1", [.move("1")]), ("opt+9", [.move("9")]),
             ("opt+shift+1", [.copy("1")]), ("opt+shift+9", [.copy("9")]),
             ("cmd+shift+r", [.reveal]), ("cmd+c", [.copyImage]), ("opt+cmd+c", [.copyPath]),
@@ -149,6 +150,16 @@ final class KeymapTests: XCTestCase {
         }
         let picks = try config("[slots]\nselects = \"~/Selects\"\n[keys]\n\"k\" = \"file.copy_picks:selects\"\n").keymap
         XCTAssertEqual(resolve(picks, "k"), .actions([.copyPicks("selects")]))
+        XCTAssertThrowsError(try config("[keys]\n\"k\" = \"file.move_rejects:rejects\"\n")) { error in
+            XCTAssertEqual((error as! ConfigError).messages, ["config.toml:2: unknown slot \"rejects\" (add it under [slots])"])
+        }
+        XCTAssertThrowsError(try config("[keys]\n\"k\" = \"file.move_reject:./_rejects\"\n")) { error in
+            XCTAssertEqual((error as! ConfigError).messages,
+                           ["config.toml:2: unknown action \"file.move_reject:./_rejects\" (did you mean \"file.move_rejects\"?)"])
+        }
+        let rejects = try config("[keys]\n\"k\" = \"file.move_rejects:./_rejects\"\n\"j\" = \"file.trash_rejects\"\n").keymap
+        XCTAssertEqual(resolve(rejects, "k"), .actions([.moveRejects("./_rejects")]))
+        XCTAssertEqual(resolve(rejects, "j"), .actions([.trashRejects]))
     }
 
     /// `t` (the image list) is bound once, in the default layer: no other layer or context uses it, alone or to start a
@@ -248,14 +259,14 @@ final class KeymapTests: XCTestCase {
 
     /// `opt+down` and `opt+up` (the next and previous folder of the set, #120) are bound once each, in the default layer:
     /// no other layer or context uses them (vim, auto-advance, the zoomed table, where the arrows pan and fall back to
-    /// these), and the keymaps of the generations before leave them free, so a full file of those gets them. They are
-    /// the newest generation, after the filter's `shift+v`. The full file lists each once, in the Navigate group.
+    /// these), and the keymaps of the generations before leave them free, so a full file of those gets them. They came
+    /// after the filter's `shift+v`. The full file lists each once, in the Navigate group.
     func testTheFolderKeysAreFreeInEveryLayer() throws {
         for (spec, action) in [("opt+down", Action.nextFolder), ("opt+up", .previousFolder)] {
             let key = seq(spec)
             let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [action] })
             XCTAssertEqual(binding.keys, [spec])
-            XCTAssertEqual(binding.generation, ConfigFile.generation)
+            XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
             XCTAssertGreaterThan(binding.generation, 5)
             let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
             for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -280,6 +291,45 @@ final class KeymapTests: XCTestCase {
         // The plain arrows keep navigating, and panning when zoomed in.
         XCTAssertEqual(resolve(Keymap.default, "down"), .actions([.next]))
         XCTAssertEqual(resolve(Keymap.default, "up", .zoomed), .actions([.pan(.up)]))
+    }
+
+    /// `cmd+shift+backspace` (every reject to the Trash, #109) is bound once, in the default layer: no other layer or
+    /// context uses it, alone or to start a sequence, it is no culling key that auto-advance steps on from, and the keymaps
+    /// of the generations before leave it free, so a full file of those gets it. It came with generation 7 (read from the
+    /// binding), after the folder keys. ⌘⌫ stays the photo on screen's, and moving every reject has no key of its own.
+    /// The full file lists it once, in the Files group.
+    func testTheTrashRejectsKeyIsFreeInEveryLayer() throws {
+        let key = seq("cmd+shift+backspace")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.trashRejects] })
+        XCTAssertEqual(binding.keys, ["cmd+shift+backspace"])
+        XCTAssertEqual(binding.context, .normal)
+        XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+        XCTAssertGreaterThan(binding.generation, 6)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+            let layer = "vim \(vim), auto-advance \(autoAdvance)"
+            XCTAssertEqual(map.resolve(key, context: .normal), .actions([.trashRejects]), layer)
+            XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([.trashRejects]), layer)
+            XCTAssertNil(map.bindings[.zoomed]?[key], layer)
+            let others = map.bindings.values.flatMap { $0 }.filter { $0.value != [.trashRejects] && $0.key.contains(key[0]) }
+            XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
+            XCTAssertEqual(map.sequences(for: .trashRejects), [key], layer)
+            XCTAssertEqual(map.autoAdvance([.trashRejects], of: key, context: .normal, on: !autoAdvance), [.trashRejects])
+            XCTAssertTrue(map.conflicts().isEmpty, layer)
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key), layer)
+            XCTAssertEqual(Keymap.written(vim: vim, autoAdvance: autoAdvance).resolve(key, context: .normal),
+                           .actions([.trashRejects]), layer)
+        }
+        XCTAssertEqual(resolve(Keymap.default, "cmd+backspace"), .actions([.trash]))
+        XCTAssertFalse(Keymap.defaultBindings.contains { binding in
+            binding.actions.contains { if case .moveRejects = $0 { return true } else { return false } }
+        })
+        let full = ConfigFile.defaultText
+        XCTAssertEqual(full.components(separatedBy: "\"cmd+shift+backspace\"").count, 2, "the full file names it once")
+        XCTAssertTrue(full.contains("\n\"file.trash\" = [\"cmd+backspace\", \"forwarddelete\"]\n"
+                                    + "\"file.trash_rejects\" = \"cmd+shift+backspace\"\n"), "in the Files group")
+        XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([.trashRejects]))
     }
 
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;

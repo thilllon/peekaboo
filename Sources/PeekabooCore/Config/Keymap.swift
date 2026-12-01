@@ -187,6 +187,8 @@ public struct Keymap: Sendable, Equatable {
             ]),
             DefaultGroup(title: "Files", bindings: [
                 n(.trash, "cmd+backspace", "forwarddelete"),
+                // Every reject to the Trash, after a confirmation (#109): generation 7, so a full file of 1 to 6 gets it once.
+                n(.trashRejects, "cmd+shift+backspace").since(7),
                 n(.undo, "cmd+z"),
                 n(.redo, "cmd+shift+z"),
                 n(.move("ask"), "m"),

@@ -456,11 +456,13 @@ final class SettingsWindowTests: ViewerTestCase {
         pane.cancelRecording()
     }
 
-    /// The picks actions (#76) are listed with their built-in keys: the view under View, copying every pick under Files.
+    /// The picks actions (#76) are listed with their built-in keys: the view under View, copying every pick and trashing
+    /// every reject (#109) under Files.
     func testPicksActionsAreListedWithTheirKeys() throws {
         let controller = try makeController(toml: "")
         let pane = shortcuts(controller)
-        for (action, group, key) in [(Action.picksOnly, "view", "v"), (.copyPicks("ask"), "file", "shift+c")] {
+        for (action, group, key) in [(Action.picksOnly, "view", "v"), (.copyPicks("ask"), "file", "shift+c"),
+                                     (.trashRejects, "file", "cmd+shift+backspace")] {
             let row = try XCTUnwrap(pane.rows().first { $0.actions == [action] }, action.id)
             XCTAssertEqual(row.group, group, action.id)
             XCTAssertEqual(row.title, KeyLabels.title(action))

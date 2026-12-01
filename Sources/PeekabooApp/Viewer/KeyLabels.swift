@@ -153,6 +153,13 @@ enum KeyLabels {
             case "last": return "Copy Filtered Photos to the Last Folder"
             default: return "Copy Filtered Photos to \(t)"
             }
+        case .trashRejects: return "Move All Rejects to Trash…"
+        case .moveRejects(let t):
+            switch t {
+            case "ask": return "Move All Rejects to…"
+            case "last": return "Move All Rejects to the Last Folder"
+            default: return "Move All Rejects to \(t)"
+            }
         case .openWith(let a): return "Open With \(a)"
         case .rate(let n): return n == 0 ? "Clear Rating" : "Rate " + String(repeating: "★", count: n)
         case .label(let c): return c == "none" ? "Clear Label" : "Label \(c.capitalized)"
@@ -200,7 +207,8 @@ enum KeyLabels {
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
              .playPause, .frameNext, .framePrevious, .imageList: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec: return 4
-        case .rate, .label, .flag, .autoAdvance, .picksOnly, .copyPicks, .filter, .copyFiltered: return 5
+        case .rate, .label, .flag, .autoAdvance, .picksOnly, .copyPicks, .filter, .copyFiltered, .trashRejects, .moveRejects:
+            return 5
         default: return 6
         }
     }

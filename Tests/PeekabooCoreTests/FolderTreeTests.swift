@@ -101,8 +101,8 @@ final class FolderTreeTests: XCTestCase {
     }
 
     /// The folders the file operations move and copy to are left out, at every level: a slot's or a binding's relative
-    /// path (`./_keep`, `../Selects`), an absolute one inside the tree, a folder a move made this session; letter case
-    /// does not count.
+    /// path (`./_keep`, `../Selects`, every reject's `./Dump`), an absolute one inside the tree, a folder a move made this
+    /// session; letter case does not count.
     func testTheFoldersOfTheFileOperationsAreLeftOut() throws {
         try folder("", ["a.jpg"])
         try folder("_keep", ["k.jpg"])
@@ -113,6 +113,7 @@ final class FolderTreeTests: XCTestCase {
         try folder("Picks/Selected", ["p.jpg"])
         try folder("Picks/Other", ["o.jpg"])
         try folder("Made", ["m.jpg"])
+        try folder("Dump", ["d.jpg"])
         var config = try AppConfig(toml: """
         [slots]
         1 = "./_keep"
@@ -120,6 +121,7 @@ final class FolderTreeTests: XCTestCase {
         [keys]
         "s" = "file.copy:../Selects"
         "shift+s" = "file.move:./Picks/./Selected"
+        "shift+d" = "file.move_rejects:./Dump"
         """)
         config.slots["3"] = "~/Pictures/Elsewhere"
         var made = FolderTree.Skips()
@@ -132,8 +134,8 @@ final class FolderTreeTests: XCTestCase {
             defer { free(real) }
             var resolved = FolderTree.Skips()
             resolved.add(String(cString: real) + "/Card A")
-            XCTAssertEqual(try list(skipping: resolved).folders, ["", "_keep", "Made", "Picks", "Picks/Other", "Picks/Selected",
-                                                                  "Selects"])
+            XCTAssertEqual(try list(skipping: resolved).folders, ["", "_keep", "Dump", "Made", "Picks", "Picks/Other",
+                                                                  "Picks/Selected", "Selects"])
         }
     }
 

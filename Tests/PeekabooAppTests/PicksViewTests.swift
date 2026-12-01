@@ -223,7 +223,7 @@ final class PicksViewTests: ViewerTestCase {
         viewer.perform(.copyPicks("selects"))
         XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied") == true }, toastText(viewer) ?? "no toast")
         XCTAssertEqual(toastText(viewer),
-                       "Copied 3 picks to selects · 1 saved under a new name (img03 2.jpg) · ⌘Z won't remove the copies")
+                       "Copied 3 picks to selects · 1 saved under a new name (img03 2.jpg) · ⌘Z")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: selects.path).sorted(),
                        ["img01.jpg", "img03 2.jpg", "img03.jpg", "img05.jpg"])
         XCTAssertEqual(try Data(contentsOf: other), otherBytes, "the photo that had the name was replaced")
@@ -237,7 +237,7 @@ final class PicksViewTests: ViewerTestCase {
         viewer.perform(.copyPicks("last"))
         XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied") == true }, toastText(viewer) ?? "no toast")
         XCTAssertEqual(toastText(viewer),
-                       "Copied 1 of 3 picks to selects · 2 already there · ⌘Z won't remove the copies")
+                       "Copied 1 of 3 picks to selects · 2 already there · ⌘Z")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: selects.path).sorted(),
                        ["img01.jpg", "img03 2.jpg", "img03.jpg", "img04.jpg", "img05.jpg"])
 
@@ -248,6 +248,37 @@ final class PicksViewTests: ViewerTestCase {
         viewer.perform(.copyPicks("selects"))
         XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("All") == true }, toastText(viewer) ?? "no toast")
         XCTAssertEqual(toastText(viewer), "All 2 picks are already in selects")
+    }
+
+    /// The copies of the picks are one change on the undo stack (#109): one ⌘Z puts them all in the Trash (a folder of
+    /// the test's here), off the main thread, and leaves the picks themselves as they are; ⇧⌘Z copies them again.
+    func testOneUndoPutsTheCopiesOfThePicksInTheTrash() throws {
+        let trash = root.appendingPathComponent("Trash")
+        FileOperations.trashFolder = trash
+        defer { FileOperations.trashFolder = nil }
+        let selects = root.appendingPathComponent("selects")
+        let viewer = try makeViewer(toml: "[slots]\nselects = \"\(selects.path)\"\n")
+        let urls = writeSequence(5)
+        try pick([urls[1], urls[3]])
+        openAndWait(viewer, [urls[0]])
+        waitForPicks(viewer, 2)
+        viewer.perform(.copyPicks("selects"))
+        XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied") == true }, toastText(viewer) ?? "no toast")
+        XCTAssertEqual(toastText(viewer), "Copied 2 picks to selects · ⌘Z")
+        XCTAssertTrue(spin(10) { !viewer.isRunningFileOperation })
+        viewer.perform(.undo)
+        XCTAssertEqual(toastText(viewer), "Undo: moving 2 copies to the Trash…")
+        XCTAssertTrue(spin(10) { !viewer.isRunningFileOperation }, "the undo did not end")
+        XCTAssertEqual(toastText(viewer), "Undo: Copy 2 photos to selects")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: selects.path), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: trash.path).sorted(), ["img01.jpg", "img03.jpg"])
+        XCTAssertTrue(urls.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }, "the picks stay")
+        XCTAssertTrue(FileOperations.isPicked(urls[1]))
+        viewer.perform(.redo)
+        XCTAssertEqual(toastText(viewer), "Redo: copying 2 photos to selects…")
+        XCTAssertTrue(spin(10) { !viewer.isRunningFileOperation }, "the redo did not end")
+        XCTAssertEqual(toastText(viewer), "Redo: Copy 2 photos to selects")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: selects.path).sorted(), ["img01.jpg", "img03.jpg"])
     }
 
     func testMovingTheLastPickAwayEndsThePicksOnlyView() throws {

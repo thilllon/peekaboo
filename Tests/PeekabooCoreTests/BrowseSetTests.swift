@@ -210,6 +210,25 @@ final class BrowseSetTests: XCTestCase {
         XCTAssertTrue(BrowseSet.sameFiles(listed[...], listed))
     }
 
+    /// A file opened on its own is listed again as it is now (one `stat`, the entry the set's listing made), or as
+    /// nothing once it is gone or no longer an image: what an undo that put it back, or a move that left it, looks at.
+    func testARescanListsAFileOpenedOnItsOwn() throws {
+        let other = try folder("Other", ["x.jpg", "y.png"])
+        let listing = BrowseSet.list([file(other, "x.jpg"), file(other, "y.png")])
+        XCTAssertTrue(listing.set.hasFileItems)
+        XCTAssertFalse(BrowseSet.list([other]).set.hasFileItems)
+        XCTAssertTrue(BrowseSet.sameFiles(listing.files[0..<1], try listing.set.list(0).get()))
+        try FileManager.default.removeItem(at: file(other, "x.jpg"))
+        XCTAssertEqual(try listing.set.list(0).get(), [])
+        try Data([1, 2, 3, 4]).write(to: file(other, "x.jpg"))
+        let back = try listing.set.list(0).get()
+        XCTAssertEqual(places(back), ["Other/x.jpg"])
+        XCTAssertEqual(back.first?.byteSize, 4)
+        try FileManager.default.removeItem(at: file(other, "y.png"))
+        try FileManager.default.createDirectory(at: file(other, "y.png"), withIntermediateDirectories: false)
+        XCTAssertEqual(try listing.set.list(1).get(), [], "no longer an image")
+    }
+
     /// A file that came with a folder Peekaboo could not list keeps its own place once the folder lists.
     func testAFileOfAFolderThatListsLaterKeepsItsPlace() throws {
         let a = try folder("A", ["a1.jpg"])

@@ -41,6 +41,11 @@ public enum Action: Hashable, Sendable {
     case copyPicks(String)
     /// Copy every photo of the browsing set the filter keeps to a folder (the targets of `copy`).
     case copyFiltered(String)
+    /// Move every photo of the browsing set flagged Reject to the Trash, after a confirmation that says how many
+    /// (`trashRejects`), or to a folder (`moveRejects`: the targets of `move`, a relative one next to each photo): one
+    /// undo puts them all back.
+    case trashRejects
+    case moveRejects(String)
     /// Open with an app slot, bundle id, app name or path.
     case openWith(String)
     // meta (stored as Finder tags)
@@ -76,6 +81,7 @@ public enum Action: Hashable, Sendable {
         "view.picks_only": .picksOnly, "view.image_list": .imageList, "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
+        "file.trash_rejects": .trashRejects,
         "app.undo": .undo, "app.redo": .redo, "app.config": .config, "app.config_file": .configFile,
         "app.reload_config": .reloadConfig,
         "app.escape": .escape, "app.close": .close, "app.quit": .quit, "app.open": .open,
@@ -113,6 +119,7 @@ public enum Action: Hashable, Sendable {
         case "file.copy": self = .copy(arg)
         case "file.copy_picks": self = .copyPicks(arg)
         case "file.copy_filtered": self = .copyFiltered(arg)
+        case "file.move_rejects": self = .moveRejects(arg)
         case "view.filter":
             guard Action.filters.contains(arg) else { return nil }
             self = .filter(arg)
@@ -156,6 +163,7 @@ public enum Action: Hashable, Sendable {
         case .copy(let target): return "file.copy:\(target)"
         case .copyPicks(let target): return "file.copy_picks:\(target)"
         case .copyFiltered(let target): return "file.copy_filtered:\(target)"
+        case .moveRejects(let target): return "file.move_rejects:\(target)"
         case .filter(let criterion): return "view.filter:\(criterion)"
         case .openWith(let app): return "file.open_with:\(app)"
         case .rate(let n): return "meta.rate:\(n)"

@@ -195,6 +195,10 @@ public struct BrowseSet: Sendable {
         return files
     }
 
+    /// The set has image files opened on their own (file items), which no folder listing shows: a rescan that must find
+    /// them as they are now lists them one by one (`list(_:)`). O(1).
+    public var hasFileItems: Bool { !fileItems.isEmpty }
+
     /// The folder items, by item.
     public var folders: [(item: Int, url: URL)] {
         items.enumerated().compactMap { k, item in
@@ -298,10 +302,40 @@ public struct BrowseSet: Sendable {
         }
     }
 
-    /// List folder item `k` as the set browses it (a rescan): its images, without the files that are items of their
-    /// own. File-system access: never on the main thread.
+    /// List item `k` as the set browses it (a rescan): a folder's images, without the files that are items of their own;
+    /// a file item's file as it is now (one `stat`, as the set's listing found it), or nothing once it is gone or no
+    /// longer an image. File-system access: never on the main thread.
     public func list(_ k: Int) -> Result<[ImageFile], Error> {
-        Result { try FolderScanner.scan(items[k].url) }.map { browsed(k, $0) }
+        switch items[k] {
+        case .folder(let url): return Result { try FolderScanner.scan(url) }.map { browsed(k, $0) }
+        case .file(let url): return Self.listFile(url)
+        }
+    }
+
+    /// The image file at `url` now: none when nothing is there or it is no image, a failure when it cannot be looked at
+    /// (macOS privacy protection, say: the set keeps it as it was). One `stat`, which follows a symbolic link.
+    static func listFile(_ url: URL) -> Result<[ImageFile], Error> {
+        var info = stat()
+        var code: Int32 = 0
+        let found = url.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            if stat(path, &info) == 0 { return true }
+            code = errno
+            return false
+        }
+        guard found else {
+            guard code != 0, code != ENOENT, code != ENOTDIR else { return .success([]) }
+            return .failure(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO))
+        }
+        let name = url.lastPathComponent
+        guard info.st_mode & S_IFMT == S_IFREG, FolderScanner.isSupported(name: name) else { return .success([]) }
+        return .success([imageFile(url, name: name, info)])
+    }
+
+    /// The set's entry of the image file at `url`, of the status `info`.
+    fileprivate static func imageFile(_ url: URL, name: String, _ info: stat) -> ImageFile {
+        ImageFile(url: url, name: name, byteSize: Int64(info.st_size), modified: FolderScanner.seconds(info.st_mtimespec),
+                  fileID: UInt64(info.st_ino))
     }
 
     private func browsed(_ k: Int, _ listed: [ImageFile]) -> [ImageFile] {
@@ -529,8 +563,7 @@ extension BrowseSet {
             case S_IFREG:
                 let name = url.lastPathComponent
                 guard FolderScanner.isSupported(name: name) else { return .skipped }
-                return .file(ImageFile(url: url, name: name, byteSize: Int64(info.st_size),
-                                       modified: FolderScanner.seconds(info.st_mtimespec), fileID: UInt64(info.st_ino)))
+                return .file(BrowseSet.imageFile(url, name: name, info))
             default:
                 return .skipped
             }

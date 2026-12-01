@@ -60,6 +60,7 @@ value it lists is the one in effect.
 | 4 | `[cull]` `target` and `min_rating`, the [cull counter](#picks)'s; `"meta.auto_advance" = "a"`, the key that turns [auto-advance](#picks) on and off |
 | 5 | `"view.filter:same" = "shift+v"`, the [filter](#filters)'s key: the photos with the label of the photo on screen |
 | 6 | `[general] recursive = true` ([subfolders](#subfolders)); `"nav.next_folder" = "opt+down"` and `"nav.prev_folder" = "opt+up"` |
+| 7 | `"file.trash_rejects" = "cmd+shift+backspace"`, the key that moves [every reject](#picks) to the Trash |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -171,7 +172,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`6` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`7` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[debug]` `trace` | `false` | timestamped trace lines on stderr (decode paths and times, scheduling, frames). `PEEKABOO_TRACE=1` turns it on regardless, from the first line of the launch |
@@ -406,6 +407,8 @@ viewer has nothing else to decode.
 | `file.move:<target>`, `file.copy:<target>` | move / copy to a slot, a path, `ask` (picker) or `last` (previous destination); undoable |
 | `file.copy_picks:<target>` | copy every photo of the folder flagged Pick to a slot, a path, `ask` or `last` (see [picks](#picks)) |
 | `file.copy_filtered:<target>` | copy every photo the [filter](#filters) keeps, in the same way |
+| `file.trash_rejects` | move every photo of the folder flagged Reject to the Trash, after a confirmation that says how many (see [picks](#picks)); one undo puts them all back |
+| `file.move_rejects:<target>` | move every photo of the folder flagged Reject to a slot, a path, `ask` or `last`; a relative one (`./_rejects`) is a folder next to each photo |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -425,7 +428,7 @@ viewer has nothing else to decode.
 
 | Id | Does |
 |---|---|
-| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rating, label, flag) |
+| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rating, label, flag; every reject trashed or moved, or the picks copied, is one step) |
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
@@ -464,6 +467,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |
 | `file.trash` | `cmd+backspace` `forwarddelete` (fn+⌫) |
+| `file.trash_rejects` | `cmd+shift+backspace` |
 | `app.undo` / `app.redo` | `cmd+z` / `cmd+shift+z` |
 | `file.move:ask` / `file.copy:ask` | `m` / `c` |
 | `file.move:1`…`9` / `file.copy:1`…`9` | `opt+1`…`opt+9` / `opt+shift+1`…`opt+shift+9` |
@@ -532,7 +536,11 @@ one while you browse backwards: the [direction of travel](#picks); so do `file.m
 ⌘Z puts it back where it was, for the whole session. Finder's "Put Back" may not know about files
 trashed by apps, so use ⌘Z. A volume without a Trash reports an error; nothing is deleted silently.
 If the Trash was emptied meanwhile, undo says so (`IMG_0042.jpg is no longer in the Trash`), and
-the next ⌘Z goes on to the change before it.
+the next ⌘Z goes on to the change before it; so it does after undoing a copy on a volume without a Trash, which
+leaves the copy as it is (`Cannot move the copy IMG_0042.jpg to the Trash (its volume has none): left as it is`). An
+action on many files ([every reject](#picks), copying the picks) is one step of undo: ⌘Z puts all of its files back in
+the background, each with these checks, and names the ones it could not put back; those that may still come back (a
+read-only folder, say) stay for the next ⌘Z.
 
 ### Move and copy
 
@@ -621,8 +629,23 @@ copied under a number.
   a summary. It never replaces a file: a name that is taken gets a number (`IMG_0042 2.jpg`), and a pick the
   folder already holds is skipped (a copy made earlier: the same name, size and date; on a disk that keeps dates
   less precisely, such as a FAT or exFAT card, an HFS+ disk or a network share, also the same first and last
-  64 KB), so copying again after picking more adds only the new picks. Copies keep their tags. Copying is not
-  undone by ⌘Z (it only adds files): the summary says so.
+  64 KB), so copying again after picking more adds only the new picks. Copies keep their tags. One ⌘Z puts every copy
+  it made in the Trash (each only while it is the copy it made), and ⇧⌘Z copies them again.
+- **Every reject at once** (`file.trash_rejects`, `cmd+shift+backspace`, File › Move All Rejects to Trash…; and
+  `file.move_rejects:<target>`, File › Move All Rejects to…). The first asks, naming how many (`Move 4210 rejects to the
+  Trash?`), then moves every photo of the folder flagged Reject to the Trash; the second moves them to a slot, a path,
+  the last destination or a folder you choose (`ask`), without asking, and a relative target (`./_rejects`, also as a
+  slot chosen in the `ask` picker) is a folder next to each photo, as moving that photo alone would make it (in a folder
+  with its [subfolders](#subfolders), each folder's rejects go to its own `_rejects`, which the set leaves out). The
+  rejects leave the browsing set at once, the photo on screen giving way to the next one in the
+  [direction of travel](#picks); their files go in the background, with a progress toast and a summary (`Moved 4210
+  rejects to the Trash · ⌘Z`), each only while it is still flagged Reject: a photo that another app unflagged meanwhile
+  stays where it is and comes back into the set, and so does one that cannot move (locked, say), named in the summary.
+  The rejects are those Peekaboo knows (the folder's read and every mark since): a Reject set in Finder on a photo that
+  is already listed counts after the next read, as for the picks. One ⌘Z puts them all back, ⇧⌘Z does it again;
+  meanwhile another ⌘Z, or another batch, waits for the one that runs. You can go on culling while the files go: a
+  photo trashed or flagged meanwhile came after the batch, so ⌘Z undoes that first. With the Rejects filter on, the
+  filtered set ends with them: every photo again.
 - **Auto-advance** (`meta.auto_advance`, `a`, Edit › Auto-Advance After Marking) turns `[rating] auto_advance` on or
   off for the session: plain `0`–`9`, `p`, `x` and `u` then also go on to the next photo, or no longer do, on the keys
   the setting would change (not the keys of a file that only overrides the built-in keymap, nor a list of yours that

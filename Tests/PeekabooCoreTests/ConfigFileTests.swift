@@ -609,7 +609,7 @@ final class ConfigFileTests: XCTestCase {
         let generation = setting.generation
         XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.nextFolder] || $0.actions == [.previousFolder] }
             .map(\.generation), [generation, generation])
-        XCTAssertEqual(ConfigFile.generation, generation, "the newest generation")
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
         let before = ConfigFile.text(.current, generation: generation - 1)
         XCTAssertFalse(before.contains("[general]"))
         XCTAssertFalse(before.contains("nav.next_folder"))
@@ -647,6 +647,55 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(kept.contains("\"nav.prev_folder\" = \"opt+up\""))
         XCTAssertFalse(try AppConfig.read(toml: kept).config.recursive)
         XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
+    }
+
+    /// The generation of every reject to the Trash's `cmd+shift+backspace` (`file.trash_rejects`, #109), read from the
+    /// binding: a full file of the generation before, as the version before wrote it, loads with the key at once and gets
+    /// it once, at the end of `[keys]`, with the vim layer on or off; nothing changes in effect. A file whose own line uses
+    /// the key (or starts a sequence with it) keeps it, also with the built-in keymap under it; and so does a file of
+    /// overrides.
+    func testAFileOfTheGenerationBeforeGetsTheTrashRejectsKey() throws {
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.trashRejects] })
+        let generation = binding.generation
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let key = "cmd+shift+backspace"
+        let line = "\"file.trash_rejects\" = \"\(key)\"\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"file.trash\" = [\"cmd+backspace\", \"forwarddelete\"]\n" + line),
+                      "in its group")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("file.trash_rejects"))
+        XCTAssertTrue(before.contains(ConfigFile.commented("generation = \(generation - 1)", "the default keys and settings of later versions this file has")))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.generation, generation - 1)
+            XCTAssertEqual(reading.config.keymap.resolve(seq(key), context: .normal), .actions([.trashRejects]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [[key]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(appendedKeys(upgraded).contains(String(line.dropLast())), upgraded)
+            XCTAssertEqual(upgraded.components(separatedBy: "\"\(key)\"").count, 2)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        for defaults in [false, true] {
+            var editor = ConfigEditor(text: before)
+            try editor.set("defaults", in: "keymap", to: .bool(defaults))
+            for mine in ["\"\(key)\" = \"file.reveal\"", "\"\(key)\" = \"none\"", "\"\(key) x\" = \"file.reveal\""] {
+                let label = "\(mine), defaults = \(defaults)"
+                let text = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(mine)\n\n[keys.zoomed]")
+                let reading = try AppConfig.read(toml: text)
+                XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [], label)
+                XCTAssertNotEqual(reading.config.keymap.resolve(seq(key), context: .normal), .actions([.trashRejects]), label)
+                let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(text), label)
+                XCTAssertFalse(kept.contains("file.trash_rejects"), label)
+                XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config, label)
+            }
+        }
+        let overrides = "[keys]\n\"\(key)\" = \"file.reveal\"\n"
+        XCTAssertEqual(try AppConfig.read(toml: overrides).config.keymap.resolve(seq(key), context: .normal), .actions([.reveal]))
+        XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
     }
 
     // MARK: Upgrading the files of earlier versions

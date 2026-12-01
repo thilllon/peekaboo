@@ -56,15 +56,15 @@ public enum FolderTree {
 
         public init() {}
 
-        /// The destinations of `config`'s slots and of its `file.move:`, `file.copy:` and `file.copy_picks:` bindings
-        /// that name a path. A few dozen bindings: on the listing's thread.
+        /// The destinations of `config`'s slots and of its `file.move:`, `file.copy:`, `file.copy_picks:` and
+        /// `file.move_rejects:` bindings that name a path. A few dozen bindings: on the listing's thread.
         public init(_ config: AppConfig) {
             for target in config.slots.values { add(target) }
             for table in config.keymap.bindings.values {
                 for actions in table.values {
                     for action in actions {
                         switch action {
-                        case .move(let target), .copy(let target), .copyPicks(let target):
+                        case .move(let target), .copy(let target), .copyPicks(let target), .moveRejects(let target):
                             if FileOperations.isPathLike(target) { add(target) }
                         default:
                             continue

@@ -13,7 +13,8 @@ import Foundation
 /// Not thread-safe: use it from one thread (the main thread in the app). Every operation is a
 /// rename, a copy or one `setxattr`, so it returns quickly on the same volume; what copies across
 /// volumes runs elsewhere through `transfer` + `record`, and `takeSlowUndo`/`takeSlowRedo` + `perform` +
-/// `finish`.
+/// `finish`. So do the operations on many files (`trashAll`, `moveAll`, `copyAll`), which are one change on the
+/// stack: one undo puts every file back, off the owning thread too.
 public final class FileOperations {
     /// One undoable change.
     public enum Change: Equatable, Sendable {
@@ -21,6 +22,14 @@ public final class FileOperations {
         case moved(from: URL, to: URL)
         case copied(from: URL, to: URL)
         case tagged(URL, before: Tags, after: Tags)
+        /// Many files trashed, moved or copied by one action (every reject, every pick), in order: one undo puts them all
+        /// back and one redo does it again, each file with the checks of its own change.
+        case batch([Change])
+
+        public var isBatch: Bool {
+            if case .batch = self { return true }
+            return false
+        }
     }
 
     /// Finder tag names plus the colour label number (0 none, 1 gray, 2 green, 3 purple, 4 blue,
@@ -56,19 +65,50 @@ public final class FileOperations {
     /// Undoing a copy moves the copy to the Trash, as Finder does; false deletes it (tests).
     public var trashesUndoneCopies = true
     /// How undo puts a copy in the Trash (tests stand in a volume without one).
-    var trashCopy: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    var trashCopy: (URL) throws -> Void = { url in
+        if FileOperations.trashFolder != nil {
+            _ = try FileOperations.performTrash(url)
+        } else {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        }
+    }
     /// Tests: runs right after a move across volumes copied `source`, before the original is checked and
     /// removed (stands in for another app saving the file meanwhile).
     nonisolated(unsafe) static var afterCopyingForMove: ((_ source: URL) -> Void)?
     /// Tests: every move, undo and redo included, copies and then deletes, as across volumes.
     nonisolated(unsafe) static var movesByCopying = false
-    private let fm = FileManager.default
+    /// Tests: trashing moves the item into this folder instead of the Trash (under a free name, as the Trash keeps it),
+    /// so that no test fills the user's Trash.
+    nonisolated(unsafe) static var trashFolder: URL?
+
+    /// How an undo puts a copy away (`trashesUndoneCopies`, `trashCopy`), taken along by an undo that runs elsewhere.
+    fileprivate struct CopyRemoval: @unchecked Sendable {
+        let trashes: Bool
+        let trash: (URL) throws -> Void
+    }
+
+    private var copyRemoval: CopyRemoval { CopyRemoval(trashes: trashesUndoneCopies, trash: trashCopy) }
 
     /// A change plus the identity of the item that its undo (or redo) acts on, so that neither touches a
-    /// file that was replaced or edited since.
-    fileprivate struct Entry: Sendable {
+    /// file that was replaced or edited since. A batch holds one such entry per file.
+    fileprivate struct Entry: Equatable, Sendable {
         let change: Change
         let stamp: Stamp?
+        /// A batch's changes, each with its stamp (`change` is `.batch` of theirs).
+        private(set) var parts: [Entry] = []
+
+        init(change: Change, stamp: Stamp?) {
+            self.change = change
+            self.stamp = stamp
+        }
+
+        init(batch parts: [Entry]) {
+            change = .batch(parts.map(\.change))
+            stamp = nil
+            self.parts = parts
+        }
+
+        var isBatch: Bool { change.isBatch }
     }
 
     private var undoEntries: [Entry] = []
@@ -83,7 +123,7 @@ public final class FileOperations {
     /// Move to the Trash (undo moves it back). A symbolic link is trashed itself, never its target.
     @discardableResult
     public func trash(_ url: URL) throws -> Change {
-        let change = try performTrash(url)
+        let change = try Self.performTrash(url)
         record(change)
         return change
     }
@@ -118,59 +158,110 @@ public final class FileOperations {
     /// restored location (a "name 2.ext" if the old name was taken meanwhile); nil when there is nothing
     /// to undo. Throws when it cannot: a change whose item is gone (e.g. the Trash was emptied) or was
     /// replaced or edited since the action is dropped, so that the next undo reaches the older changes;
-    /// any other failure (a read-only folder, a full disk) keeps it for another try.
+    /// any other failure (a read-only folder, a full disk) keeps it for another try. A batch is undone here too, file
+    /// after file (`takeSlowUndo` runs it off the owning thread instead): each file follows those rules, and the batch
+    /// throws only when it put none back (`SlowResult.failures` says why for each file).
     public func undo() throws -> Change? {
+        if let entry = undoEntries.last, entry.isBatch, let slow = takeSlowUndo() { return try settleNow(slow) }
         guard let entry = undoEntries.popLast() else { return nil }
-        let result = Result<Entry, Error> {
-            let redo: Change
-            switch entry.change {
-            case .trashed(let original, let trashed):
-                try Self.check(entry.stamp, at: trashed, name: original.lastPathComponent,
-                               missing: "is no longer in the Trash", since: "trashed")
-                let restored = try Self.restore(trashed, to: original)
-                redo = .trashed(original: restored, trashed: trashed)
-            case .moved(let from, let to):
-                redo = try Self.undoMove(from: from, to: to, stamp: entry.stamp)
-            case .copied(let from, let to):
-                try removeCopy(to, stamp: entry.stamp)
-                redo = .copied(from: from, to: to)
-            case .tagged(let url, let before, let after):
-                try Self.requireItem(url)
-                try Self.write(before, to: url)
-                redo = .tagged(url, before: before, after: after)
-            }
-            return Entry(change: redo, stamp: Self.stamp(redoing: redo))
-        }
-        return try settle(entry, undo: true, result)
+        let removal = copyRemoval
+        return try settle(entry, undo: true, Result { try Self.undone(entry, removal) })
     }
 
     /// Redo the most recently undone change; returns the change as redone. Throws when it cannot, dropping
     /// the change when its file is gone or was replaced or edited since it was put back (as `undo()` does).
     public func redo() throws -> Change? {
+        if let entry = redoEntries.last, entry.isBatch, let slow = takeSlowRedo() { return try settleNow(slow) }
         guard let entry = redoEntries.popLast() else { return nil }
-        let result = Result<Entry, Error> {
-            let redone: Change
-            switch entry.change {
-            case .trashed(let original, _):
-                try Self.check(entry.stamp, at: original, missing: "is no longer there", since: "put back")
-                redone = try performTrash(original)
-            case .moved, .copied:
-                redone = try Self.redoTransfer(entry.change, stamp: entry.stamp)
-            case .tagged(let url, let before, let after):
-                try Self.requireItem(url)
-                try Self.write(after, to: url)
-                redone = .tagged(url, before: before, after: after)
-            }
-            return Entry(change: redone, stamp: Self.stamp(undoing: redone))
+        return try settle(entry, undo: false, Result { try Self.redone(entry) })
+    }
+
+    /// A batch taken off its stack, undone or redone on this thread.
+    private func settleNow(_ slow: SlowChange) throws -> Change {
+        let result = Self.perform(slow)
+        let change = try finish(slow, with: result)
+        if case .batch(let done) = change, done.isEmpty, let first = result.failures.first { throw Failure(first) }
+        return change
+    }
+
+    /// The file work of undoing one change (thread-safe: no stacks): the entry of its redo, with the identity of the item
+    /// the redo acts on.
+    private static func undone(_ entry: Entry, _ removal: CopyRemoval) throws -> Entry {
+        let redo: Change
+        switch entry.change {
+        case .trashed(let original, let trashed):
+            try check(entry.stamp, at: trashed, name: original.lastPathComponent,
+                      missing: "is no longer in the Trash", since: "trashed")
+            let restored = try restore(trashed, to: original)
+            redo = .trashed(original: restored, trashed: trashed)
+        case .moved(let from, let to):
+            redo = try undoMove(from: from, to: to, stamp: entry.stamp)
+        case .copied(let from, let to):
+            try removeCopy(to, stamp: entry.stamp, removal)
+            redo = .copied(from: from, to: to)
+        case .tagged(let url, let before, let after):
+            try requireItem(url)
+            try write(before, to: url)
+            redo = .tagged(url, before: before, after: after)
+        case .batch:
+            throw Failure("Cannot undo this change here")
         }
-        return try settle(entry, undo: false, result)
+        return Entry(change: redo, stamp: stamp(redoing: redo))
+    }
+
+    /// The file work of redoing one change (thread-safe: no stacks): the entry of its undo.
+    private static func redone(_ entry: Entry) throws -> Entry {
+        let redone: Change
+        switch entry.change {
+        case .trashed(let original, _):
+            try check(entry.stamp, at: original, missing: "is no longer there", since: "put back")
+            redone = try performTrash(original)
+        case .moved, .copied:
+            redone = try redoTransfer(entry.change, stamp: entry.stamp)
+        case .tagged(let url, let before, let after):
+            try requireItem(url)
+            try write(after, to: url)
+            redone = .tagged(url, before: before, after: after)
+        case .batch:
+            throw Failure("Cannot redo this change here")
+        }
+        return Entry(change: redone, stamp: stamp(undoing: redone))
     }
 
     /// Push a change made elsewhere (e.g. a cross-volume move finished on a background queue) onto the
     /// undo stack. Call it right after the change: it notes the identity of the file the undo will touch.
     public func record(_ change: Change) {
-        undoEntries.append(Entry(change: change, stamp: Self.stamp(undoing: change)))
-        redoEntries.removeAll()
+        if case .batch(let changes) = change {
+            // Each file's identity is noted here, one `lstat` each: `trashAll`, `moveAll` and `copyAll` note them as they
+            // go, off the owning thread (`record(_: Batch)`).
+            return push(Entry(batch: changes.map { Entry(change: $0, stamp: Self.stamp(undoing: $0)) }))
+        }
+        push(Entry(change: change, stamp: Self.stamp(undoing: change)))
+    }
+
+    /// How many changes have been recorded so far: a batch that runs elsewhere notes it as it begins, for
+    /// `record(_:since:)`.
+    public var recordedChanges: Int { recordedCount }
+
+    /// Push a batch made elsewhere (`trashAll`, `moveAll`, `copyAll`) onto the undo stack as one change, so that one undo
+    /// puts every file back; nothing when it changed no file. `since`: `recordedChanges` as the batch began. The changes
+    /// recorded since (a photo trashed or flagged while it ran) came after it, and stay above it: the next undo reaches
+    /// them first. (Nothing else changes the top of the stack meanwhile: undo and redo wait for the batch.) O(1) here:
+    /// the identity of each file its undo touches was noted as the batch ran.
+    public func record(_ batch: Batch, since: Int? = nil) {
+        guard !batch.parts.isEmpty else { return }
+        push(batch.entry ?? Entry(batch: batch.parts), below: since.map { recordedCount - $0 } ?? 0)
+    }
+
+    /// Push `entry` onto the undo stack, below the `recordedSince` changes on top of it.
+    private func push(_ entry: Entry, below recordedSince: Int = 0) {
+        undoEntries.insert(entry, at: max(0, undoEntries.count - recordedSince))
+        if !redoEntries.isEmpty {
+            // The changes that can no longer be redone may hold thousands of files (a batch): freed off this thread.
+            let dropped = redoEntries
+            redoEntries = []
+            DispatchQueue.global(qos: .utility).async { withExtendedLifetime(dropped) {} }
+        }
         recordedCount += 1
     }
 
@@ -189,7 +280,7 @@ public final class FileOperations {
             return try transfer(from, toFolder: to.deletingLastPathComponent(), copy: false)
         case .copied(let from, let to):
             return try transfer(from, toFolder: to.deletingLastPathComponent(), copy: true)
-        case .trashed, .tagged:
+        case .trashed, .tagged, .batch:
             throw Failure("Cannot redo this change here")
         }
     }
@@ -203,92 +294,163 @@ public final class FileOperations {
     private func settle(_ entry: Entry, undo: Bool, _ result: Result<Entry, Error>, recordedSince: Int = 0) throws -> Change {
         switch result {
         case .success(let done):
-            if !undo {
-                undoEntries.insert(done, at: max(0, undoEntries.count - recordedSince))
-            } else if recordedSince == 0 {
-                redoEntries.append(done)
-            }
+            place(done, done: true, undo: undo, recordedSince: recordedSince)
             return done.change
         case .failure(let error):
             if let failure = error as? Failure, failure.permanent { throw failure }
-            if undo {
-                undoEntries.insert(entry, at: max(0, undoEntries.count - recordedSince))
-            } else if recordedSince == 0 {
-                redoEntries.append(entry)
-            }
+            place(entry, done: false, undo: undo, recordedSince: recordedSince)
             throw error
+        }
+    }
+
+    /// Put an entry after its undo (`undo`) or redo: the result of the work (`done`) on the other stack, else the entry
+    /// back on its own, below the `recordedSince` changes recorded while the work ran. An undo then can no longer be
+    /// redone, nor a redo that failed be tried again.
+    private func place(_ entry: Entry, done: Bool, undo: Bool, recordedSince: Int) {
+        if done != undo {
+            undoEntries.insert(entry, at: max(0, undoEntries.count - recordedSince))
+        } else if recordedSince == 0 {
+            redoEntries.append(entry)
         }
     }
 
     // MARK: Undo and redo off the main thread
 
     /// An undo or redo that copies a file across volumes (seconds for a large file on a card or a network
-    /// share), taken off its stack so that it can run off the main thread: `perform(_:)` it on any thread,
-    /// then hand the result to `finish(_:with:)` on the owning one.
+    /// share), or that of a batch (thousands of files), taken off its stack so that it can run off the main thread:
+    /// `perform(_:)` it on any thread, then hand the result to `finish(_:with:)` on the owning one.
     public struct SlowChange: Sendable {
         fileprivate let entry: Entry
         public let isUndo: Bool
         fileprivate let recordedBefore: Int
+        /// How an undone copy is put away (the stack owner's settings).
+        fileprivate let removal: CopyRemoval
         /// The change as it stood on its stack.
         public var change: Change { entry.change }
     }
 
-    /// Take the next undo off the stack if it copies the file back across volumes; nil when the next
-    /// undo is quick (use `undo()`) or there is none.
+    /// Take the next undo off the stack if it copies the file back across volumes, or if it is a batch; nil when the
+    /// next undo is quick (use `undo()`) or there is none.
     public func takeSlowUndo() -> SlowChange? {
-        guard let entry = undoEntries.last, case .moved(let from, let to) = entry.change,
-              Self.movesByCopying || Self.crossesVolumes(to, from.deletingLastPathComponent()) else { return nil }
+        guard let entry = undoEntries.last else { return nil }
+        switch entry.change {
+        case .moved(let from, let to):
+            guard Self.movesByCopying || Self.crossesVolumes(to, from.deletingLastPathComponent()) else { return nil }
+        case .batch: break
+        case .trashed, .copied, .tagged: return nil
+        }
         undoEntries.removeLast()
-        return SlowChange(entry: entry, isUndo: true, recordedBefore: recordedCount)
+        return SlowChange(entry: entry, isUndo: true, recordedBefore: recordedCount, removal: copyRemoval)
     }
 
-    /// Take the next redo off the stack if it copies (a move across volumes, or a copy); nil otherwise.
+    /// Take the next redo off the stack if it copies (a move across volumes, or a copy), or if it is a batch; nil
+    /// otherwise.
     public func takeSlowRedo() -> SlowChange? {
         guard let entry = redoEntries.last else { return nil }
         switch entry.change {
         case .moved(let from, let to):
             guard Self.movesByCopying || Self.crossesVolumes(from, to.deletingLastPathComponent()) else { return nil }
-        case .copied: break
+        case .copied, .batch: break
         case .trashed, .tagged: return nil
         }
         redoEntries.removeLast()
-        return SlowChange(entry: entry, isUndo: false, recordedBefore: recordedCount)
+        return SlowChange(entry: entry, isUndo: false, recordedBefore: recordedCount, removal: copyRemoval)
     }
 
     /// What `perform(_:)` did, for `finish(_:with:)`.
     public struct SlowResult: Sendable {
         /// The entry for the other stack, with the identity of the item that its next undo or redo acts on,
-        /// read off the main thread too (a lookup on a card or a share can take milliseconds).
+        /// read off the main thread too (a lookup on a card or a share can take milliseconds). A batch's holds the files
+        /// it did.
         fileprivate let result: Result<Entry, Error>
+        /// A batch's files that failed in a way that may pass (a read-only folder, a full disk): they stay on their
+        /// stack, for another try.
+        fileprivate var kept: [Entry] = []
+        /// A batch's: why each file it did not do failed (`IMG_0042.jpg is no longer in the Trash`), in its order.
+        public private(set) var failures: [String] = []
+        /// A batch's trashed or moved files that are in their own folders as it ends, as named there: those its undo put
+        /// back, and those its redo left where they were (a few may be gone). The rest of each batch is elsewhere.
+        public private(set) var inPlace: [URL] = []
     }
 
-    /// The file work of a taken undo or redo. Thread-safe: it touches no stack.
-    public static func perform(_ slow: SlowChange) -> SlowResult {
-        SlowResult(result: Result {
-            if slow.isUndo, case .moved(let from, let to) = slow.entry.change {
-                let redo = try undoMove(from: from, to: to, stamp: slow.entry.stamp)
-                return Entry(change: redo, stamp: stamp(redoing: redo))
+    /// The file work of a taken undo or redo. Thread-safe: it touches no stack. A batch's files go one after another (in
+    /// reverse for an undo), each with the checks of its own change; `progress` gets the number done after each one.
+    public static func perform(_ slow: SlowChange, progress: (Int) -> Void = { _ in }) -> SlowResult {
+        guard slow.entry.isBatch else {
+            return SlowResult(result: Result { slow.isUndo ? try undone(slow.entry, slow.removal) : try redone(slow.entry) })
+        }
+        var done: [Entry] = [], kept: [Entry] = [], failures: [String] = [], inPlace: [URL] = []
+        done.reserveCapacity(slow.entry.parts.count)
+        let parts = slow.isUndo ? Array(slow.entry.parts.reversed()) : slow.entry.parts
+        for (i, part) in parts.enumerated() {
+            defer { progress(i + 1) }
+            do {
+                let entry = slow.isUndo ? try undone(part, slow.removal) : try redone(part)
+                done.append(entry)
+                // Put back: the redo's change names where.
+                if slow.isUndo, let url = ownPlace(entry.change) { inPlace.append(url) }
+            } catch {
+                failures.append("\(error)")
+                // Left where it was, for a redo.
+                if !slow.isUndo, let url = ownPlace(part.change) { inPlace.append(url) }
+                // Gone, or replaced or edited since: dropped, as one change would be.
+                if let failure = error as? Failure, failure.permanent { continue }
+                kept.append(part)
             }
-            let redone = try redoTransfer(slow.entry.change, stamp: slow.entry.stamp)
-            return Entry(change: redone, stamp: stamp(undoing: redone))
-        })
+        }
+        if slow.isUndo {
+            done.reverse()
+            kept.reverse()
+            failures.reverse()
+            inPlace.reverse()
+        }
+        return SlowResult(result: .success(Entry(batch: done)), kept: kept, failures: failures, inPlace: inPlace)
+    }
+
+    /// Where the file of a trash or a move is when that change is not in effect: its own folder.
+    private static func ownPlace(_ change: Change) -> URL? {
+        switch change {
+        case .trashed(let original, _): return original
+        case .moved(let from, _): return from
+        case .copied, .tagged, .batch: return nil
+        }
     }
 
     /// Settle a taken undo or redo as `undo()` and `redo()` do, on the owning thread. Changes recorded while
-    /// it ran stay above it on the undo stack.
+    /// it ran stay above it on the undo stack. A batch never throws: the files it did go on the other stack as one
+    /// batch (returned), those that may pass later back on their own, and `SlowResult.failures` says why each other
+    /// one failed.
     @discardableResult
     public func finish(_ slow: SlowChange, with done: SlowResult) throws -> Change {
-        try settle(slow.entry, undo: slow.isUndo, done.result, recordedSince: recordedCount - slow.recordedBefore)
+        let recordedSince = recordedCount - slow.recordedBefore
+        guard slow.entry.isBatch, case .success(let entry) = done.result else {
+            return try settle(slow.entry, undo: slow.isUndo, done.result, recordedSince: recordedSince)
+        }
+        if !entry.parts.isEmpty { place(entry, done: true, undo: slow.isUndo, recordedSince: recordedSince) }
+        if !done.kept.isEmpty { place(Entry(batch: done.kept), done: false, undo: slow.isUndo, recordedSince: recordedSince) }
+        return entry.change
     }
 
-    private func performTrash(_ url: URL) throws -> Change {
-        try Self.requireItem(url)
+    /// Move `url` to the Trash without recording it (thread-safe).
+    private static func performTrash(_ url: URL) throws -> Change {
+        try requireItem(url)
+        if let folder = trashFolder {
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                guard case .moved(let trashed) = try place(url, as: url.lastPathComponent, in: folder, mode: .move) else {
+                    throw Failure("The Trash did not return a location")
+                }
+                return .trashed(original: url, trashed: trashed)
+            } catch let failure as PlaceFailure {
+                throw Failure("Cannot move \(url.lastPathComponent) to the Trash: \(failure.reason)")
+            }
+        }
         var resulting: NSURL?
         do {
             // Moves the directory entry itself: a symbolic link goes to the Trash, its target stays.
-            try fm.trashItem(at: url, resultingItemURL: &resulting)
+            try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
         } catch {
-            throw Failure("Cannot move \(url.lastPathComponent) to the Trash: \(Self.reason(error))")
+            throw Failure("Cannot move \(url.lastPathComponent) to the Trash: \(reason(error))")
         }
         guard let trashed = resulting as URL? else { throw Failure("The Trash did not return a location") }
         return .trashed(original: url, trashed: trashed)
@@ -337,6 +499,76 @@ public final class FileOperations {
         }
     }
 
+    // MARK: Many files at once
+
+    /// What `trashAll`, `moveAll` or `copyAll` did to its files: a change for each file it trashed, moved or copied, in
+    /// their order, to record as one change (`record(_:)`), whose undo puts every file back.
+    public struct Batch: Equatable, Sendable {
+        /// Each change with the identity of the item its undo acts on, read right after it.
+        fileprivate var parts: [Entry] = []
+        /// The entry of the undo stack, made where the batch ran (`finish()`), so that recording it is O(1).
+        fileprivate var entry: Entry?
+        /// Files left as they are because `skipping` said so when their turn came (no longer flagged Reject, say).
+        public internal(set) var skipped = 0
+        /// Why each file that was not skipped and not done failed, e.g. `Cannot move IMG_0042.jpg to the Trash:
+        /// Operation not permitted (it is locked)`.
+        public internal(set) var failures: [String] = []
+        /// `trashAll` and `moveAll`: the files it left where they were, skipped or failed (a few may be gone), in order.
+        public internal(set) var inPlace: [URL] = []
+
+        public init() {}
+
+        /// The files trashed, moved or copied.
+        public var count: Int { parts.count }
+        /// What was done to each, in order.
+        public var changes: [Change] { parts.map(\.change) }
+
+        fileprivate mutating func append(_ change: Change) {
+            parts.append(Entry(change: change, stamp: FileOperations.stamp(undoing: change)))
+        }
+
+        fileprivate mutating func finish() { entry = Entry(batch: parts) }
+    }
+
+    /// Move each of `urls` to the Trash, one after another, as `trash(_:)` does, and return what it did as one batch (not
+    /// recorded: `record(_:)` it on the owning thread). `skipping` is asked right before each file that is still there:
+    /// true leaves it as it is (it no longer is what the batch is for); one that is gone fails as such. Thread-safe: run it
+    /// off the main thread; `progress` gets the number of files done after each one, on the calling thread.
+    public static func trashAll(_ urls: [URL], skipping: (URL) -> Bool = { _ in false },
+                                progress: (Int) -> Void = { _ in }) -> Batch {
+        batch(urls, skipping: skipping, progress: progress) { try performTrash($0) }
+    }
+
+    /// Move each of `urls` into its folder (`folder(url)`, created if missing), one after another, as `move(_:toFolder:)`
+    /// does (a taken name becomes "name 2.ext"; across volumes, the original goes once its copy is complete), and return
+    /// what it did as one batch, as `trashAll` does.
+    public static func moveAll(_ urls: [URL], toFolder folder: (URL) -> URL, skipping: (URL) -> Bool = { _ in false },
+                               progress: (Int) -> Void = { _ in }) -> Batch {
+        batch(urls, skipping: skipping, progress: progress) { try transfer($0, toFolder: folder($0), mode: .move) }
+    }
+
+    private static func batch(_ urls: [URL], skipping: (URL) -> Bool, progress: (Int) -> Void,
+                              _ work: (URL) throws -> Change) -> Batch {
+        var batch = Batch()
+        batch.parts.reserveCapacity(urls.count)
+        for (i, url) in urls.enumerated() {
+            defer { progress(i + 1) }
+            if itemExists(url), skipping(url) {
+                batch.skipped += 1
+                batch.inPlace.append(url)
+                continue
+            }
+            do {
+                batch.append(try work(url))
+            } catch {
+                batch.failures.append("\(error)")
+                batch.inPlace.append(url)
+            }
+        }
+        batch.finish()
+        return batch
+    }
+
     /// What `copyAll` did.
     public struct BatchCopy: Equatable, Sendable {
         /// Files copied under their own name.
@@ -350,14 +582,17 @@ public final class FileOperations {
         public var alreadyThere = 0
         /// Why each of the others could not be copied, e.g. `Cannot copy IMG_0042.jpg: Permission denied`.
         public var failures: [String] = []
+        /// The copies made, to record as one change (`record(_:)`): its undo puts them away as `copy(_:toFolder:)`'s does.
+        public var batch = Batch()
 
         public init() {}
     }
 
     /// Copy `urls` into `folder` (created if missing), one after another, with the rules of `transfer`: nothing is ever
     /// replaced (a taken name becomes "name 2.ext"), and a file the folder already holds (a copy made earlier, see
-    /// `holdsCopy`) is skipped, so copying the same set again adds only what is new. Not recorded for undo. Thread-safe:
-    /// run it off the main thread; `progress` gets the number of files done after each one, on the calling thread.
+    /// `holdsCopy`) is skipped, so copying the same set again adds only what is new. Not recorded: `record(_:)` its
+    /// `batch` on the owning thread. Thread-safe: run it off the main thread; `progress` gets the number of files done
+    /// after each one, on the calling thread.
     public static func copyAll(_ urls: [URL], toFolder folder: URL, progress: (Int) -> Void = { _ in }) -> BatchCopy {
         var result = BatchCopy()
         for (i, url) in urls.enumerated() {
@@ -367,7 +602,9 @@ public final class FileOperations {
                 continue
             }
             do {
-                switch try transfer(url, toFolder: folder, mode: .copy) {
+                let change = try transfer(url, toFolder: folder, mode: .copy)
+                result.batch.append(change)
+                switch change {
                 case .copied(_, let to) where to.lastPathComponent != url.lastPathComponent:
                     result.renamed += 1
                     if result.firstRenamed == nil { result.firstRenamed = to.lastPathComponent }
@@ -377,6 +614,7 @@ public final class FileOperations {
                 result.failures.append("\(error)")
             }
         }
+        result.batch.finish()
         return result
     }
 
@@ -464,29 +702,50 @@ public final class FileOperations {
         }
     }
 
-    private func removeCopy(_ url: URL, stamp: Stamp?) throws {
-        guard Self.itemExists(url) else { return }
+    /// Put away the copy at `url` as `removal` says (thread-safe).
+    private static func removeCopy(_ url: URL, stamp: Stamp?, _ removal: CopyRemoval) throws {
+        guard itemExists(url) else { return }
         // Never trash or delete a file that replaced the copy, or the copy after it was edited.
-        try Self.check(stamp, at: url, missing: "is no longer there", since: "copied")
+        try check(stamp, at: url, missing: "is no longer there", since: "copied")
         // The copy of a locked file is locked too: unlock it to remove it, and lock it again if that fails.
-        let flags = Self.flags(url) ?? 0
-        let locked = flags & Self.lockFlags != 0
-        if locked { lchflags(url.path, flags & ~Self.lockFlags) }
+        let flags = flags(url) ?? 0
+        let locked = flags & lockFlags != 0
+        if locked { lchflags(url.path, flags & ~lockFlags) }
         do {
-            if trashesUndoneCopies {
+            if removal.trashes {
                 do {
-                    try trashCopy(url)
+                    try removal.trash(url)
                 } catch {
-                    // Never delete it instead (a network share has no Trash): the copy may be the only one left.
-                    throw Failure("Cannot move the copy to the Trash: \(Self.reason(error))")
+                    // Never delete it instead (a network share has no Trash): the copy may be the only one left. A volume
+                    // without a Trash never takes it, so trying again cannot succeed: the change is dropped, and the next
+                    // undo goes on to the change before it rather than failing here for the rest of the session.
+                    guard hasNoTrash(error) else {
+                        throw Failure("Cannot move the copy \(url.lastPathComponent) to the Trash: \(reason(error))")
+                    }
+                    throw Failure("Cannot move the copy \(url.lastPathComponent) to the Trash (its volume has none): left "
+                                  + "as it is", permanent: true)
                 }
             } else {
-                do { try fm.removeItem(at: url) } catch { throw Failure("Cannot remove the copy: \(Self.reason(error))") }
+                do {
+                    try FileManager.default.removeItem(at: url)
+                } catch {
+                    throw Failure("Cannot remove the copy: \(reason(error))")
+                }
             }
         } catch {
             if locked { lchflags(url.path, flags) }
             throw error
         }
+    }
+
+    /// The Trash refused an item because its volume has none (a network share, some external disks): what
+    /// `FileManager.trashItem` says there (`NSFeatureUnsupportedError`), or `ENOTSUP`.
+    private static func hasNoTrash(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == NSFeatureUnsupportedError { return true }
+        if ns.domain == NSPOSIXErrorDomain, ns.code == Int(ENOTSUP) { return true }
+        guard let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+        return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOTSUP)
     }
 
     private static func reason(_ error: Error) -> String {
@@ -697,12 +956,12 @@ public final class FileOperations {
         }
     }
 
-    /// The item an undo of `change` acts on.
+    /// The item an undo of `change` acts on (a batch's are its files').
     private static func stamp(undoing change: Change) -> Stamp? {
         switch change {
         case .trashed(_, let trashed): return Stamp(trashed)
         case .moved(_, let to), .copied(_, let to): return Stamp(to)
-        case .tagged: return nil
+        case .tagged, .batch: return nil
         }
     }
 
@@ -711,7 +970,7 @@ public final class FileOperations {
         switch change {
         case .trashed(let original, _): return Stamp(original)
         case .moved(let from, _): return Stamp(from)
-        case .copied, .tagged: return nil
+        case .copied, .tagged, .batch: return nil
         }
     }
 
@@ -754,9 +1013,9 @@ public final class FileOperations {
         target.contains("/") || target.hasPrefix("~") || target.hasPrefix(".")
     }
 
-    /// A `file.move:` / `file.copy:` / `file.copy_picks:` / `file.copy_filtered:` target a binding may name: a path,
-    /// `ask`, `last`, a slot of `slots`, or one of the slots 1…9, which the default keys (opt+N, opt+shift+N) name whether
-    /// set or not (unset, using one says so). Any other name is a typo of a slot.
+    /// A `file.move:` / `file.copy:` / `file.copy_picks:` / `file.copy_filtered:` / `file.move_rejects:` target a binding
+    /// may name: a path, `ask`, `last`, a slot of `slots`, or one of the slots 1…9, which the default keys (opt+N,
+    /// opt+shift+N) name whether set or not (unset, using one says so). Any other name is a typo of a slot.
     public static func isKnownTarget(_ target: String, slots: [String: String]) -> Bool {
         isPathLike(target) || target == "ask" || target == "last" || slots[target] != nil || numberedSlots.contains(target)
     }
@@ -896,6 +1155,11 @@ public final class FileOperations {
     /// Whether the item at `url` carries the tag "Pick" (`meta.flag:pick`).
     public static func isPicked(_ url: URL) -> Bool {
         tagEntries(atPath: url.path).map { marks(ofTags: $0, star: "★").pick } ?? false
+    }
+
+    /// Whether the item at `url` carries the tag "Reject" (`meta.flag:reject`): one `getxattr`.
+    public static func isRejected(_ url: URL) -> Bool {
+        tagEntries(atPath: url.path).map { marks(ofTags: $0, star: "★").reject } ?? false
     }
 
     /// What the cull counter and the filter read in tag names (`"name"`, or an attribute entry `"name\n<colour>"`): the
