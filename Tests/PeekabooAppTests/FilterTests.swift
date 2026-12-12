@@ -562,12 +562,37 @@ final class FilterTests: ViewerTestCase {
     }
 
     /// Rule #1: on 5,000 photos, starting and ending a filter costs the main thread what the picks-only view does (the
-    /// whole action: the set, the pipeline's `setFiles`, the prefetch restart, the HUD and the toast). A filter that keeps
-    /// a few photos costs what starting the picks-only view does; one that keeps most of the folder hands the pipeline a
-    /// set as large as the folder, which costs what ending it does. The marks: a pick on 1 in 50 photos, a colour on 1 in
-    /// 20, a reject on 1 in 10, a rating on 1 in 4 (`peekaboo-bench picks` has the same).
+    /// whole action: the set, the pipeline's `setFiles`, the prefetch restart, the HUD and the toast). A set change
+    /// costs for the set it leaves and for the one it takes (the pipeline looks up in the new set every file that has
+    /// state, and builds the new set's lookup): starting the picks-only view leaves the folder for its 100 photos, and
+    /// ending it takes the folder back. So starting a filter that keeps k of the photos may cost what starting the
+    /// picks-only view does and k / 5,000 of what ending it does, twice over or 1 ms more; ending it, the reverse. The
+    /// marks: a pick on 1 in 50 photos, a colour on 1 in 20, a reject on 1 in 10, a rating on 1 in 4
+    /// (`peekaboo-bench picks` has the same).
+    ///
+    /// Measured as the navigation costs are, so that a busy machine slows every action alike (#178): in rounds, each of
+    /// which starts and ends every filter in the same order, so that an action finds the same pipeline in every round,
+    /// once it has settled (`settleNavigation`, then the preview sweep done: it tries again the files a set change
+    /// brought back, whose state the change before dropped), and from a main thread kept busy for 40 ms, which puts it
+    /// on a performance core where there is one. Each action is measured in main-thread CPU time and in the time
+    /// blocked (`measureTurn`). Its CPU time is held to the bound that the picks-only view's actions of the same round
+    /// set, and the median of those rounds decides: a slow stretch of a busy machine slows the actions of a round alike,
+    /// and one lucky round of the picks-only view does not set the bound for all. (The best of each action's rounds
+    /// against the picks-only view's best put the start of a filter that keeps a quarter or more of the folder past its
+    /// bound in 2 runs of 8 on efficiency cores under load: there one round of the picks-only view could come in at 0.7
+    /// of its others, and a longer action seldom gets a round as lucky as that.) When an action's median of 9 rounds
+    /// breaks its bound, 9 more rounds of every action follow, and the median of all 18 decides. The time blocked, the
+    /// best of the rounds, may be 1 ms longer than the picks-only view's, where that one waits for next to nothing
+    /// itself (not on CI's virtual machine). And counted in every action's turn: one set handed to the pipeline and one
+    /// lookup of it built, never one per file, and as many info lines as the picks-only view draws (the photo's and its
+    /// neighbours').
     func testStartingAndEndingAFilterCostsWhatThePicksOnlyViewDoes() throws {
         let viewer = try makeViewer()
+        // Every preview counts as cheap, whatever this machine measures: the sweep tries the files itself, as on a
+        // quiet machine. On a busy one the cost model hands them to QuickLook, which takes minutes for thousands.
+        var config = viewer.pipeline.config
+        config.tuning.cheapPreviewMs = .infinity
+        viewer.pipeline.updateConfig(config)
         let photo = writeImage(folder.appendingPathComponent("IMG_02500.jpg"), width: 600, height: 400, gray: 0.4)
         try mark(photo, flag: "pick")
         let ops = FileOperations()
@@ -584,52 +609,145 @@ final class FilterTests: ViewerTestCase {
         }
         openAndWait(viewer, [photo])
         waitForTags(viewer)
-        XCTAssertEqual(viewer.pipeline.files.count, 5000)
-        // Once the pipeline is idle (its sweep has tried every file), so that every round meets the same pipeline.
-        let idle = Locked(false)
-        viewer.pipeline.runWhenIdle(lane: .cpu) { idle.mutate { $0 = true } }
-        XCTAssertTrue(spin(60) { idle.value }, "the pipeline never became idle")
-        func time(_ action: Action) -> Double {
-            spin(0.1)
-            let started = Trace.now()
-            viewer.perform(action)
-            return Trace.ms(since: started)
-        }
+        let photos = viewer.pipeline.files.count
+        XCTAssertEqual(photos, 5000)
+        let window = try XCTUnwrap(viewer.window)
         let filters: [(name: String, action: Action)] = [
             ("Picks", .picksOnly), ("Yellow", .filter("label:yellow")), ("★3+", .filter("rating:3")),
             ("Unflagged", .filter("unflagged")), ("Not rejected", .filter("no_rejects")),
         ]
-        var enter = [[Double]](repeating: [], count: filters.count), leave = enter
-        var counts = [Int](repeating: 0, count: filters.count)
-        var change: [Double] = []
-        // Round after round of every filter, each round in the same state of the pipeline.
-        for _ in 0..<9 {
-            for (i, filter) in filters.enumerated() {
-                enter[i].append(time(filter.action))
-                counts[i] = viewer.pipeline.files.count
-                XCTAssertEqual(self.filter(viewer)?.name, filter.name)
-                leave[i].append(time(filter.action))
-                XCTAssertNil(self.filter(viewer))
+        let rounds = 9
+        // Each filter's start (action 2f) and end (2f + 1), then the change from Yellow to Not rejected, Yellow: the
+        // samples by action, part and round, in ms, and how much each counter grew, by action and round.
+        let actions = 2 * filters.count + 1
+        var samples = [[[Double]]](repeating: Array(repeating: [], count: NavigationCosts.Part.allCases.count),
+                                   count: actions)
+        var counts = [[[Int]]](repeating: [], count: actions)
+        var kept = [Int](repeating: 0, count: filters.count)
+        let meter = BlockedTime()
+        defer { meter.stop() }
+        // The sets handed to the pipeline, the lookups of a whole set it built, and the info lines built.
+        func counters() -> [Int] {
+            [viewer.pipeline.filesRevision, viewer.pipeline.stats.positionRebuilds, viewer.linesBuilt]
+        }
+        // Until no sweep job is queued or running and the sweep tried nothing more, twice in a row across a drain of
+        // the main queue (where its outcomes, and the plans after them, are handled). False, with the failure
+        // recorded, when that never came about.
+        func sweepEnded(_ point: String) -> Bool {
+            var tried = -1, quiet = 0
+            let deadline = Date().addingTimeInterval(60)
+            while quiet < 2 {
+                guard Date() < deadline else {
+                    XCTFail("the sweep did not end, \(point): \(viewer.pipeline.schedulerState)")
+                    return false
+                }
+                drainMainQueue()
+                let state = viewer.pipeline.schedulerState, stats = viewer.pipeline.stats
+                let now = stats.failures + stats.sweepDecodes + stats.quickLookPreviews + stats.wasted
+                quiet = now == tried && !state.contains(":sweep:") && state.contains(" sweep=0") ? quiet + 1 : 0
+                tried = now
+                spin(0.005)
             }
-            viewer.perform(.filter("label:yellow"))
-            change.append(time(.filter("no_rejects")))
-            viewer.perform(.filter("none"))
+            return true
         }
-        func median(_ times: [Double]) -> Double { times.sorted()[times.count / 2] }
-        for (i, filter) in filters.enumerated() {
-            print(String(format: "filter %@ on 5000 photos (%d kept): main thread %.2f ms to start, %.2f ms to end "
-                         + "(medians; best %.2f, %.2f)", filter.name, counts[i], median(enter[i]), median(leave[i]),
-                         enter[i].min()!, leave[i].min()!))
+        // Settles, then measures `action` as action `a` of `round` (-1: a first round, not measured, in which the code
+        // and the pipeline warm up). The first settle waits 120 ms after the last action, by when the plan that queues
+        // the sweep has run (20 ms after it); the one after the sweep is quick. Then 40 ms of the main thread's own
+        // work, so that every action runs on a performance core where there is one: a thread that has waited starts on
+        // an efficiency core as often as not (an M4 Pro, idle or busy), where a turn costs 2–4× the CPU time, and moves
+        // only after some tens of ms of work (5 ms were not enough). Without it, the actions after a long sweep (most
+        // starts) ran on performance cores, and the others (the ends) on either.
+        func measure(_ action: Action, _ a: Int, _ round: Int, _ place: String) -> Bool {
+            let point = "before \(place), round \(round)"
+            guard settleNavigation(viewer, step: true, point), sweepEnded(point),
+                  settleNavigation(viewer, step: true, point) else { return false }
+            let warm = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) + 40_000_000
+            while clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) < warm {}
+            let counted = counters()
+            let parts = measureTurn(window, meter) { viewer.perform(action) }
+            if round >= 0 {
+                for part in NavigationCosts.Part.allCases { samples[a][part.rawValue].append(parts[part.rawValue]) }
+                counts[a].append(zip(counters(), counted).map { $0 - $1 })
+            }
+            return true
         }
-        print(String(format: "filter Yellow → Not rejected, Yellow: main thread %.2f ms (median; best %.2f)", median(change),
-                     change.min()!))
-        // Generous for a debug build on a loaded machine: the numbers of a release build are in the pull request.
-        let picksEnter = median(enter[0]), picksLeave = median(leave[0])
-        for i in filters.indices.dropFirst() {
-            // A set of most of the folder costs the pipeline what the whole folder does.
-            let bar = counts[i] < 2500 ? picksEnter : picksLeave
-            XCTAssertLessThan(median(enter[i]), max(3 * bar, bar + 2), "starting \(filters[i].name)")
-            XCTAssertLessThan(median(leave[i]), max(3 * picksLeave, picksLeave + 2), "ending \(filters[i].name)")
+        // Every filter started and ended, then the change, in each of `rounds`. False when an action did not settle.
+        func play(_ rounds: Range<Int>) -> Bool {
+            for round in rounds {
+                for (f, filter) in filters.enumerated() {
+                    guard measure(filter.action, 2 * f, round, "starting \(filter.name)") else { return false }
+                    XCTAssertEqual(self.filter(viewer)?.name, filter.name)
+                    kept[f] = viewer.pipeline.files.count
+                    guard measure(filter.action, 2 * f + 1, round, "ending \(filter.name)") else { return false }
+                    XCTAssertNil(self.filter(viewer))
+                }
+                viewer.perform(.filter("label:yellow"))
+                guard measure(.filter("no_rejects"), actions - 1, round, "changing Yellow") else { return false }
+                XCTAssertEqual(filter(viewer)?.name, "Not rejected, Yellow")
+                viewer.perform(.filter("none"))
+            }
+            return true
+        }
+        func best(_ a: Int, _ part: NavigationCosts.Part) -> Double { samples[a][part.rawValue].min() ?? .infinity }
+        func name(_ a: Int) -> String {
+            a == actions - 1 ? "changing Yellow" : "\(a % 2 == 0 ? "starting" : "ending") \(filters[a / 2].name)"
+        }
+        // A filter's action's CPU time as a fraction of what it may cost, round by round: for a start, what starting
+        // the picks-only view and `share` of what ending it cost in the same round, twice over or 1 ms more; for an end,
+        // the reverse. The median of the rounds (of an even number, the higher of the middle two). Debug builds: a
+        // release build's numbers are in the pull requests.
+        func fraction(_ a: Int) -> Double {
+            let share = Double(kept[a / 2]) / Double(photos)
+            let cpu = NavigationCosts.Part.cpu.rawValue
+            let start = samples[0][cpu], end = samples[1][cpu], own = a % 2 == 0 ? start : end
+            let other = a % 2 == 0 ? end : start
+            let fractions = samples[a][cpu].indices.map { round -> Double in
+                let bar = own[round] + share * other[round]
+                return samples[a][cpu][round] / max(2 * bar, bar + 1)
+            }.sorted()
+            return fractions.isEmpty ? .infinity : fractions[fractions.count / 2]
+        }
+        let filterActions = 2..<actions - 1
+        guard play(-1..<rounds) else { return }
+        if filterActions.contains(where: { fraction($0) >= 1 }) {
+            print("filter: an action's median of \(rounds) rounds broke its bound: \(rounds) rounds more")
+            guard play(rounds..<2 * rounds) else { return }
+        }
+        let measured = samples[0][NavigationCosts.Part.cpu.rawValue].count
+        func report(_ a: Int) -> String {
+            let bound = filterActions.contains(a) ? String(format: " (median %.2f of its bound)", fraction(a)) : ""
+            return String(format: "%.3f ms CPU%@, blocked %.3f ms (wall %.3f ms)", best(a, .cpu), bound,
+                          best(a, .blocked), best(a, .wall))
+        }
+        for (f, filter) in filters.enumerated() {
+            print("filter \(filter.name) on \(photos) photos (\(kept[f]) kept), main thread, best of \(measured) "
+                  + "rounds: start \(report(2 * f)); end \(report(2 * f + 1))")
+        }
+        print("filter Yellow → Not rejected, Yellow, main thread, best of \(measured) rounds: \(report(actions - 1))")
+        // One set and one lookup in every turn, and the info lines of starting the picks-only view.
+        let lines = counts[0].first?[2] ?? 0
+        for a in 0..<actions {
+            // The first round that counted otherwise, if any, for each counter.
+            for (k, expected) in [1, 1, lines].enumerated() {
+                guard let round = counts[a].firstIndex(where: { $0[k] != expected }) else { continue }
+                let count = counts[a][round][k]
+                XCTFail("\(name(a)), round \(round): " + ["handed the pipeline \(count) sets",
+                        "built \(count) lookups of a whole set",
+                        "built \(count) info lines, the picks-only view \(lines)"][k])
+            }
+        }
+        let blockedPicks = max(best(0, .blocked), best(1, .blocked))
+        for a in filterActions {
+            XCTAssertLessThan(fraction(a), 1, "\(name(a)) costs more than the picks-only view")
+            // A wait (a lock or a queue it shares with another thread, a sleep) costs no CPU time and holds the frame
+            // back all the same.
+            if blockedPicks < 0.5 {
+                XCTAssertLessThan(best(a, .blocked), best(a % 2, .blocked) + 1, "\(name(a)) waits longer")
+            }
+        }
+        if blockedPicks >= 0.5 {
+            print(String(format: "filter: the picks-only view is blocked %.3f ms here: the time blocked is not bounded",
+                         blockedPicks))
         }
     }
 

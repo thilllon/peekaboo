@@ -237,6 +237,24 @@ extension ViewerTestCase {
         return true
     }
 
+    /// What `action` costs the main thread in its turn, with the window's layout and display pass and the Core
+    /// Animation commit after it, in ms by `NavigationCosts.Part`: its CPU time (`CLOCK_THREAD_CPUTIME_ID`), its wall
+    /// time, and the time it was blocked (`meter`), in all and in each of the action, the display pass and the commit.
+    func measureTurn(_ window: NSWindow, _ meter: BlockedTime, _ action: () -> Void) -> [Double] {
+        var cpuMs = 0.0, wallMs = 0.0
+        let blockedMs = meter.measure { split in
+            let started = Trace.now(), startedCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            action()
+            split()
+            window.displayIfNeeded()
+            split()
+            CATransaction.flush()
+            cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startedCPU) / 1e6
+            wallMs = Trace.ms(since: started)
+        }
+        return [cpuMs, wallMs, blockedMs.reduce(0, +)] + blockedMs
+    }
+
     /// What the actions of `moves` cost the main thread on two sides of a comparison (`side` puts the viewer on side 0
     /// or 1: the image list closed or open, the whole folder or a filter on), measured so that a busy machine slows
     /// both sides alike (#153, #160): in rounds, each of which makes every move on both sides back to back (the order
@@ -247,8 +265,9 @@ extension ViewerTestCase {
     /// settles: what puts the viewer in the same state there on both sides. With `steps`, every action comes at a
     /// user's pace (`settleNavigation`), so that the pipeline takes a navigation for a step, never a skim, whatever
     /// `arrive` did: an action after which it skims all the same fails the test. Each action is measured with the
-    /// window's layout and display pass and the Core Animation commit; `counters` are read before and after it, outside
-    /// the measurement. Nil, with the failure recorded, when an action did not settle or, with `steps`, was a skim.
+    /// window's layout and display pass and the Core Animation commit (`measureTurn`); `counters` are read before and
+    /// after it, outside the measurement. Nil, with the failure recorded, when an action did not settle or, with
+    /// `steps`, was a skim.
     func measureNavigation(_ viewer: ViewerWindowController, _ moves: [NavigationMove], sides: (String, String),
                            steps: Bool = false, side: (Int) -> Void, arrive: () -> Void = {},
                            counters: () -> [Int] = { [] }) -> NavigationCosts? {
@@ -277,25 +296,13 @@ extension ViewerTestCase {
                             }
                         }
                         let counted = counters()
-                        var cpuMs = 0.0, wallMs = 0.0
-                        // Blocked in the navigation, the display pass and the commit.
-                        let blockedMs = meter.measure { split in
-                            let started = Trace.now(), startedCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-                            viewer.perform(action)
-                            split()
-                            window.displayIfNeeded()
-                            split()
-                            CATransaction.flush()
-                            cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startedCPU) / 1e6
-                            wallMs = Trace.ms(since: started)
-                        }
+                        let parts = measureTurn(window, meter) { viewer.perform(action) }
                         guard !steps || !viewer.pipeline.isSkimming else {
                             let average = Int(viewer.pipeline.navigation.emaIntervalMs.rounded())
                             XCTFail("action \(k) of \(place) was a skim (average interval \(average) ms)")
                             return nil
                         }
                         if round >= 0 {
-                            let parts = [cpuMs, wallMs, blockedMs.reduce(0, +)] + blockedMs
                             for part in NavigationCosts.Part.allCases {
                                 costs.samples[part.rawValue][m][s][k].append(parts[part.rawValue])
                             }
