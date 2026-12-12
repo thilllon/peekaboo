@@ -421,8 +421,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let showsFit = renderer.zoomMode == renderer.fit
             renderer.fit = fit
             // The photo on screen at the fit before takes the new one; the neighbours open at it (`updateHUD` below
-            // draws their lines again).
-            if showsFit, renderer.image != nil { zoom(fit) }
+            // draws their lines again). Before the first photo too: with `keep_zoom` the first one opens at the zoom
+            // mode the renderer holds, which must then be this fit.
+            if showsFit {
+                if renderer.image != nil { zoom(fit) } else { renderer.setZoom(fit) }
+            }
         }
         if lastAppliedBackground != config.background {
             lastAppliedBackground = config.background

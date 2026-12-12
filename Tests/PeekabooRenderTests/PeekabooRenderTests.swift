@@ -421,6 +421,29 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertEqual(r.toggledZoom, .scale(1))
         r.setZoom(.scale(1))
         XCTAssertEqual(r.toggledZoom, .shrinkToFit)
+
+        // Odd and even sizes in each axis: centred, an image whose size differs in parity from the view's sits half a
+        // pixel off; it is still the exact 1:1 copy, snapped to whole pixels with its edges, the same frame as a zoom of
+        // 100 %, and needs no canvas.
+        for (w, h) in [(41, 31), (41, 30), (40, 31)] {
+            r.setImage(coordinateImage(width: w, height: h), key: "\(w)x\(h)")
+            XCTAssertEqual(r.zoomMode, .shrinkToFit)
+            let shrunk = render(r)
+            XCTAssertEqual(r.lastPath, "exact", "\(w)×\(h)")
+            let corner = SIMD2(Int((100 - Double(w) / 2).rounded()), Int((75 - Double(h) / 2).rounded()))
+            XCTAssertEqual(sourcePixel(shrunk, x: corner.x, y: corner.y), SIMD2(0, 0), "\(w)×\(h)")
+            XCTAssertEqual(sourcePixel(shrunk, x: corner.x + w - 1, y: corner.y + h - 1), SIMD2(w - 1, h - 1), "\(w)×\(h)")
+            // Whole pixels at the edges: the background right outside, no half-covered texel.
+            let background = shrunk[x: 0, y: 0]
+            for (x, y) in [(corner.x - 1, corner.y + 5), (corner.x + w, corner.y + 5), (corner.x + 5, corner.y - 1),
+                           (corner.x + 5, corner.y + h)] {
+                XCTAssertEqual(shrunk[x: x, y: y], background, "\(w)×\(h) at (\(x), \(y))")
+            }
+            r.setZoom(.scale(1))
+            let actual = render(r)
+            XCTAssertEqual(r.lastPath, "exact")
+            XCTAssertEqual(shrunk.px, actual.px, "\(w)×\(h): the frame of 100 %")
+        }
     }
 
     // MARK: Alpha

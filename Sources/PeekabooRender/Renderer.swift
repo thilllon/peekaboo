@@ -1047,7 +1047,9 @@ public final class Renderer {
             let exactScale = abs(f * ts.x - 1) < 1e-6 && abs(f * ts.y - 1) < 1e-6
             let tReal = SIMD2(At.0.x * 0.5 + At.0.y * 0.5, At.1.x * 0.5 + At.1.y * 0.5) + bt - 0.5
             let tRound = SIMD2(tReal.x.rounded(), tReal.y.rounded())
-            let snapAllowed = g.isFullResolution && zoomMode == .scale(1)
+            // 100 % of the full-resolution image snaps to whole device pixels: a zoom of 100 %, and a fit at 100 % (the
+            // shrink-only fit of a photo smaller than the view, #113), whose centred odd-sized image sits half a pixel off.
+            let snapAllowed = g.isFullResolution && (zoomMode == .scale(1) || zoomMode.isFit)
             let integral = abs(tReal.x - tRound.x) < 0.01 && abs(tReal.y - tRound.y) < 0.01
 
             if !visible {
@@ -1055,6 +1057,10 @@ public final class Renderer {
             } else if exactScale && (integral || snapAllowed) {
                 mode = .exact
                 q.t = SIMD2(Int32(tRound.x), Int32(tRound.y))
+                // The edges move with the snapped texels, so that the copy has whole pixels at its edges too, not a
+                // half-covered texel outside the image at each side.
+                let shift = m.apply(tReal - tRound)
+                q.imageRect += SIMD4(Float(shift.x), Float(shift.y), Float(shift.x), Float(shift.y))
             } else if g.isFullResolution && s >= 4 {
                 mode = .sharp
                 // Only at a zoom the user set: fit and fill also enlarge a small image (an icon, a sprite) this far.

@@ -77,4 +77,22 @@ final class ConfigReloadTests: ViewerTestCase {
         XCTAssertEqual(r.zoomMode, .fit)
         XCTAssertGreaterThan(r.effectiveScale, 1)
     }
+
+    /// With `keep_zoom = true`, a photo opens at the zoom mode on screen, so the first one of a launch with `fit =
+    /// "shrink"` in the file must open at the shrink-only fit too (the config applies before any photo is open): a small
+    /// photo shows at 100 %, and so does the next one.
+    func testShrinkOnlyFitAppliesBeforeTheFirstPhotoUnderKeepZoom() throws {
+        let viewer = try makeViewer(toml: "[view]\nfit = \"shrink\"\nkeep_zoom = true\n")
+        let first = writeImage(folder.appendingPathComponent("a.jpg"), width: 48, height: 32, gray: 0.4)
+        writeImage(folder.appendingPathComponent("b.jpg"), width: 40, height: 30, gray: 0.6)
+        openAndWait(viewer, [first])
+        let r = renderer(viewer)
+        XCTAssertTrue(r.keepZoom)
+        XCTAssertEqual(r.zoomMode, .shrinkToFit)
+        XCTAssertEqual(r.effectiveScale, 1)
+        viewer.perform(.next)
+        XCTAssertTrue(spin(10) { viewer.displayedFile?.name == "b.jpg" && viewer.shownTierForTests != nil })
+        XCTAssertEqual(r.zoomMode, .shrinkToFit)
+        XCTAssertEqual(r.effectiveScale, 1)
+    }
 }
