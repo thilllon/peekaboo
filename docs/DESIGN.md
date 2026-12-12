@@ -198,8 +198,9 @@ time-to-sharp equal to no-prefetch.
   paused while skimming, and one more for the metadata sweep, which reads only while nothing else runs (below).
   Generation counters cancel queued work instantly; running decodes cannot be aborted.
 - **Retention by ETA, not LRU**. Budgets for 48 GB: screen tier 2 GB (keep ETA ≤ 5 s or ±3), preview 256 MB
-  (±64), full 1 GB (current + A/B partner). Memory pressure: `.warning` drops far tiers and halves budgets for 60 s;
-  `.critical` keeps only the current image and nearby previews. `PixelBufferPool` recycles buffers.
+  (±64), full 1 GB (current + A/B partner). Memory pressure: `.warning` drops far tiers and halves budgets for 60 s
+  (the sweeps pause; its end plans again, without a step); `.critical` keeps only the current image and nearby
+  previews. `PixelBufferPool` recycles buffers.
 - **The cache follows the files, not the browsing set** (#149). A file that leaves the set with pixels (a filter or the
   picks-only view begins, changes or ends, a photo leaves a filtered set, a removal) keeps its slot set aside: when it
   comes back (`setFiles`: the same URL and file ID, the same size and date) it has its tiers, metadata and lanes again.

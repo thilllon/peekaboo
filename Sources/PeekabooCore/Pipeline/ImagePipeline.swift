@@ -251,6 +251,8 @@ public final class ImagePipeline {
     private var pressureSource: DispatchSourceMemoryPressure?
     /// Budgets are halved and the sweep paused until this time (`Trace.now()` nanos).
     private var pressureUntil: UInt64 = 0
+    /// How long a memory-pressure warning halves the budgets and pauses the sweeps (ns; tests shorten it).
+    var pressureHold: UInt64 = 60_000_000_000
     private var replanQueued = false
     private var averagePreviewBytes = 1 << 20
     /// Finished decodes waiting for the main thread (drained by a main-queue hop, or synchronously by `waitForCurrent`).
@@ -307,7 +309,9 @@ public final class ImagePipeline {
             DispatchQueue.main.async { box.pipeline?.drainInbox() }
         }
         let scheduler = self.scheduler!
-        sweep.isIdle = { scheduler.isIdle }
+        // Weak: the scheduler's delivery holds the sweep, so a strong reference back would keep both (and the decoder
+        // and the pool with its buffers) alive after the pipeline.
+        sweep.isIdle = { [weak scheduler] in scheduler?.isIdle ?? false }
         box.pipeline = self
         if config.monitorsMemoryPressure { startPressureMonitoring() }
     }
@@ -669,8 +673,8 @@ public final class ImagePipeline {
     }
 
     /// Trim the cache. `.warning`: drop full resolution of other images, keep screen tiers within ±4 and previews
-    /// within ±128, pause the sweep and halve the budgets for 60 s. `.critical`: keep only the current image's
-    /// sharp tiers and previews within ±32. Either drops everything set aside.
+    /// within ±128, pause the sweeps and halve the budgets for 60 s (`pressureHold`; its end plans again). `.critical`:
+    /// keep only the current image's sharp tiers and previews within ±32. Either drops everything set aside.
     public func handleMemoryPressure(critical: Bool) {
         for entry in setAside { release(entry.slot) }
         for tier in Tier.allCases { tierBytes[tier.rawValue] -= setAsideBytes[tier.rawValue] }
@@ -693,7 +697,7 @@ public final class ImagePipeline {
                 if !keep { evict(i, tier) }
             }
         }
-        pressureUntil = Trace.now() + 60_000_000_000
+        pressureUntil = Trace.now() + pressureHold
         enforceBudgets()
         flushReleases(drainPool: true)
         Trace.log("memory pressure \(critical ? "critical" : "warning"): cached \(stats.cachedBytes >> 20) MB")
@@ -987,7 +991,13 @@ public final class ImagePipeline {
                 fromRAW: planned.tier == .full && wantsRAW(j)))
         }
         scheduler.submit(jobs, visible: visible, partial: partial)
-        armWake(afterMs: plan.wakeAfterMs)
+        // The end of a pressure window plans again: the budgets and the sweeps come back without a step.
+        var wake = plan.wakeAfterMs
+        if underPressure {
+            let left = Double(pressureUntil - now) / 1e6
+            wake = min(wake ?? left, left)
+        }
+        armWake(afterMs: wake)
         let skimming = navigation.isSkimming(now: now, tuning: tuning)
         updateMetadataGate(skimming: skimming)
         if config.readAhead { issueReadAhead(plan, skimming: skimming) }

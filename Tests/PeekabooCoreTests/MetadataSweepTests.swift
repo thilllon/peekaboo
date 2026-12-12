@@ -317,4 +317,44 @@ final class MetadataSweepTests: PipelineTestCase {
         XCTAssertFalse(pipeline.metadataGateOpen, "an empty set starts nothing")
         XCTAssertFalse(pipeline.metadataThreadStarted)
     }
+
+    /// A pipeline that swept lets go of its scheduler, decoder and pool when it is freed: the sweep and the scheduler
+    /// hold each other only weakly.
+    func testThePipelineIsFreedWithItsDecoder() {
+        let reads = MetadataReads(delayMs: 0)
+        weak var weakDecoder: FakeDecoder?
+        weak var weakPool: PixelBufferPool?
+        var pipeline: ImagePipeline? = {
+            let decoder = FakeDecoder()
+            weakDecoder = decoder
+            let pipeline = makePipeline(decoder, reads: reads)
+            weakPool = pipeline.pool
+            return pipeline
+        }()
+        let files = makeFiles(5)
+        pipeline?.setFiles(files, index: 0)
+        pipeline?.sweepMetadata(of: makeOthers(20))
+        XCTAssertTrue(spin(timeout: 30) { pipeline!.isMetadataComplete })
+        pipeline = nil
+        XCTAssertTrue(spin(timeout: 5) { weakDecoder == nil && weakPool == nil },
+                      "the decoder or the pool outlived its pipeline")
+    }
+
+    /// A memory-pressure warning closes the gate, and its end opens it again without a step.
+    func testPressureClosesTheGateUntilItEnds() {
+        let reads = MetadataReads(delayMs: 0)
+        // No full-resolution dwell: nothing but the pressure's end would plan again.
+        let pipeline = makePipeline(FakeDecoder(), reads: reads) { $0.tuning.fullMaxCostMs = 0 }
+        pipeline.pressureHold = 300_000_000
+        let files = makeFiles(5)
+        pipeline.setFiles(files, index: 0)
+        pipeline.sweepMetadata(of: makeOthers(20))
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete && pipeline.metadataGateOpen })
+        spin(for: 0.3)
+        let start = Trace.now()
+        pipeline.handleMemoryPressure(critical: false)
+        XCTAssertTrue(spin { !pipeline.metadataGateOpen }, "pressure left the gate open")
+        XCTAssertTrue(spin(timeout: 5) { pipeline.metadataGateOpen }, "the gate stayed closed after the pressure")
+        XCTAssertGreaterThanOrEqual(Trace.ms(since: start), 290, "the gate opened before the pressure ended")
+    }
 }
