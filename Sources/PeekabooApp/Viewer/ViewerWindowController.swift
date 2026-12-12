@@ -324,6 +324,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var isClosed = false
     private var observers: [NSObjectProtocol] = []
 
+    /// The name the window's frame is saved and restored under: none when headless, so that no test's resize sizes
+    /// the next tests' windows (#182).
+    static func frameAutosaveName(for presentation: Presentation) -> String {
+        presentation == .headless ? "" : "PeekabooViewer"
+    }
+
     /// `uiState`: where window state is kept across launches; by default the app's defaults, in memory when headless.
     /// `resumeStore`: where each folder's position is kept (nil: nowhere). `thumbnailMaker`: how the image list makes its
     /// thumbnails, and `decoder` the pipeline's decoder (tests pass their own).
@@ -349,7 +355,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         window.animationBehavior = .none
         window.acceptsMouseMovedEvents = true
         window.collectionBehavior.insert(.fullScreenPrimary)
-        window.setFrameAutosaveName("PeekabooViewer")
+        window.setFrameAutosaveName(Self.frameAutosaveName(for: presentation))
         if window.frame.origin == .zero { window.center() }
         window.staysOffScreen = presentation == .headless
 
@@ -3356,7 +3362,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.setFrame(saved.frame, display: reorder)
-        window.setFrameAutosaveName("PeekabooViewer")
+        window.setFrameAutosaveName(Self.frameAutosaveName(for: presentation))
         rootView.topInset = 0
         if reorder {
             makeKeyAndOrderFront()

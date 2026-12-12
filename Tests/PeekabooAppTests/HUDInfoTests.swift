@@ -153,10 +153,6 @@ final class HUDInfoTests: ViewerTestCase {
         XCTAssertTrue(content(viewer).line.contains("Zoom"), content(viewer).line)
         settle(viewer)
         let window = try XCTUnwrap(viewer.window)
-        // The viewer's frame is saved under its autosave name: this size must not become the next tests' windows'.
-        window.setFrameAutosaveName("")
-        let size = try XCTUnwrap(window.contentView?.bounds.size)
-        defer { window.setContentSize(size) }
         window.setContentSize(NSSize(width: 700, height: 500))
         settle(viewer)
         let frame = try XCTUnwrap(hud(viewer).shownFrames.line)
@@ -290,10 +286,6 @@ final class HUDInfoTests: ViewerTestCase {
         openAndWait(viewer, [urls[0]])
         waitForTheTags(viewer)
         let window = try XCTUnwrap(viewer.window)
-        // The viewer's frame is saved under its autosave name: these sizes must not become the next tests' windows'.
-        window.setFrameAutosaveName("")
-        let size = try XCTUnwrap(window.contentView?.bounds.size)
-        defer { window.setContentSize(size) }
         let log = frameLog(viewer)
         for width in [230.0, 640.0, 250.0, 640.0, 210.0, 640.0] {
             window.setContentSize(NSSize(width: width, height: 400))
@@ -313,9 +305,7 @@ final class HUDInfoTests: ViewerTestCase {
         waitForTheTags(viewer)
         waitForTheNeighboursLines(viewer)
         let window = try XCTUnwrap(viewer.window)
-        window.setFrameAutosaveName("")
         let size = try XCTUnwrap(window.contentView?.bounds.size)
-        defer { window.setContentSize(size) }
         window.setContentSize(NSSize(width: size.width * 0.6, height: size.height * 0.6))
         settle(viewer)
         waitForTheNeighboursLines(viewer)

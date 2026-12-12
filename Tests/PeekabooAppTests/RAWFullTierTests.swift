@@ -126,10 +126,8 @@ final class RAWFullTierTests: ViewerTestCase {
         decoder.size = (4032, 3024)
         decoder.screenIsFullSize = true
         let viewer = try makeViewer(toml: "[decode]\nembedded_jpeg = false\n", decoder: decoder)
-        // A view a little larger than the RAW in device pixels, whatever the backing scale. The viewer's frame is saved
-        // under its autosave name: this size must not become the next tests' windows'.
+        // A view a little larger than the RAW in device pixels, whatever the backing scale.
         let scale = viewer.window?.backingScaleFactor ?? 2
-        viewer.window?.setFrameAutosaveName("")
         viewer.window?.setContentSize(NSSize(width: (4300 / scale).rounded(.up), height: (3300 / scale).rounded(.up)))
         openAndWait(viewer, try writeRAWs())
         XCTAssertGreaterThan(renderer(viewer).effectiveScale, 1.04, "fit, beyond 100 %")
