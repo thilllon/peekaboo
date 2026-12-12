@@ -90,7 +90,8 @@ public struct PipelineStats: Sendable, Equatable {
     public init() {}
 }
 
-/// Decodes, caches and prefetches the images of one browsing session.
+/// Decodes, caches and prefetches the images of one browsing session, and reads the capture metadata of its browsing set
+/// in the background (`sweepMetadata(of:)`).
 ///
 /// Threading contract: every public member is main-thread only; decoding runs on
 /// background lanes and results are delivered through `onDecoded` on the main thread.
@@ -124,6 +125,23 @@ public final class ImagePipeline {
     public var onDecoded: ((ImageFile, DecodedImage) -> Void)?
     /// Decoding `file` failed (main thread).
     public var onFailed: ((ImageFile, Error) -> Void)?
+
+    /// The capture metadata of the set given to `sweepMetadata(of:)` as far as the sweep and the decodes' probes have
+    /// read it (#168). Replaced, never changed in place, as batches land: a value other threads may take.
+    public private(set) var captureIndex = CaptureIndex()
+    /// How far the metadata sweep has come through the set given last: the set's files, those known before it reached
+    /// them (read for a set before, or probed by a decode) and those it read, as of its last batch.
+    public private(set) var metadataPass = (files: 0, known: 0, read: 0)
+    /// The sweep has read every file of the set given last (`captureIndex` holds them all, as listed).
+    public var isMetadataComplete: Bool { metadataTaken == metadataGeneration && captureIndex.isComplete }
+    /// A batch of the metadata sweep landed and `captureIndex` changed (main thread): when a set is given, at most every
+    /// 0.5 s while it reads, and when it has read the whole set (`isMetadataComplete`). Never per file.
+    public var onCaptureMetadata: (() -> Void)?
+    /// While true the metadata sweep reads nothing (one file being read finishes): the viewer holds it while it reads the
+    /// tags, which must not wait for it.
+    public var holdsMetadataSweep = false {
+        didSet { if holdsMetadataSweep != oldValue { updateMetadataGate() } }
+    }
 
     /// Per-file state, parallel to `files` (index-based so planning never hashes URLs).
     private struct Slot {
@@ -233,6 +251,8 @@ public final class ImagePipeline {
     private var pressureSource: DispatchSourceMemoryPressure?
     /// Budgets are halved and the sweep paused until this time (`Trace.now()` nanos).
     private var pressureUntil: UInt64 = 0
+    /// How long a memory-pressure warning halves the budgets and pauses the sweeps (ns; tests shorten it).
+    var pressureHold: UInt64 = 60_000_000_000
     private var replanQueued = false
     private var averagePreviewBytes = 1 << 20
     /// Finished decodes waiting for the main thread (drained by a main-queue hop, or synchronously by `waitForCurrent`).
@@ -249,30 +269,56 @@ public final class ImagePipeline {
     private static let statQueue = DispatchQueue(label: "peekaboo.recheck", qos: .userInitiated)
     /// Reaches the pipeline from other threads without keeping it alive.
     private let weakSelf = WeakPipeline()
+    /// Reads the capture metadata of the browsing set on a thread of its own (#168), which starts once a set is given and
+    /// the image on screen is sharp.
+    private let metadata: MetadataSweep
+    /// `sweepMetadata(of:)` was called: the plans keep the sweep's gate up to date.
+    private var metadataStarted = false
+    /// Counts the sets given to the sweep (a batch of a set given before the last one is not taken), and the set of the
+    /// last batch taken.
+    private var metadataGeneration = 0
+    private var metadataTaken = 0
 
     public convenience init(decoder: ImageDecoder, pool: PixelBufferPool, config: PipelineConfig = PipelineConfig()) {
         self.init(decoder: decoder, pool: pool, config: config, quickLook: DecodeScheduler.systemQuickLook)
     }
 
-    /// `quickLook`: where QuickLook previews come from (tests substitute it).
+    /// `quickLook`: where QuickLook previews come from; `metadataReader`: how the metadata sweep reads a file (tests
+    /// substitute them).
     init(decoder: ImageDecoder, pool: PixelBufferPool, config: PipelineConfig,
-         quickLook: @escaping DecodeScheduler.QuickLookSource) {
+         quickLook: @escaping DecodeScheduler.QuickLookSource,
+         metadataReader: @escaping MetadataSweep.Reader = MetadataSweep.fileReader) {
         self.decoder = decoder
         self.pool = pool
         self.config = config
         costs.alpha = config.tuning.alpha
         let box = weakSelf
         let inbox = self.inbox
+        let sweep = MetadataSweep(reader: metadataReader) { batch in
+            DispatchQueue.main.async { box.pipeline?.receiveMetadata(batch) }
+        }
+        metadata = sweep
         scheduler = DecodeScheduler(decoder: decoder, pool: pool, limits: config.laneLimits, quickLook: quickLook) { outcome in
+            // The probe of a first decode read what the metadata sweep reads: the sweep takes it rather than read the
+            // file again (a file `stat` could not see goes by its listing).
+            if outcome.probed, !outcome.changedDuringDecode, let info = outcome.info,
+               let stamp = outcome.stamp ?? FileStamp(outcome.job.file) {
+                sweep.note(outcome.job.key.url, stamp: stamp, metadata: info.capture)
+            }
             inbox.push(outcome)
             DispatchQueue.main.async { box.pipeline?.drainInbox() }
         }
+        let scheduler = self.scheduler!
+        // Weak: the scheduler's delivery holds the sweep, so a strong reference back would keep both (and the decoder
+        // and the pool with its buffers) alive after the pipeline.
+        sweep.isIdle = { [weak scheduler] in scheduler?.isIdle ?? false }
         box.pipeline = self
         if config.monitorsMemoryPressure { startPressureMonitoring() }
     }
 
     deinit {
         scheduler.stop()
+        metadata.stop()
         wakeTimer?.cancel()
         recheckTimer?.cancel()
         pressureSource?.cancel()
@@ -627,8 +673,8 @@ public final class ImagePipeline {
     }
 
     /// Trim the cache. `.warning`: drop full resolution of other images, keep screen tiers within ±4 and previews
-    /// within ±128, pause the sweep and halve the budgets for 60 s. `.critical`: keep only the current image's
-    /// sharp tiers and previews within ±32. Either drops everything set aside.
+    /// within ±128, pause the sweeps and halve the budgets for 60 s (`pressureHold`; its end plans again). `.critical`:
+    /// keep only the current image's sharp tiers and previews within ±32. Either drops everything set aside.
     public func handleMemoryPressure(critical: Bool) {
         for entry in setAside { release(entry.slot) }
         for tier in Tier.allCases { tierBytes[tier.rawValue] -= setAsideBytes[tier.rawValue] }
@@ -651,7 +697,7 @@ public final class ImagePipeline {
                 if !keep { evict(i, tier) }
             }
         }
-        pressureUntil = Trace.now() + 60_000_000_000
+        pressureUntil = Trace.now() + pressureHold
         enforceBudgets()
         flushReleases(drainPool: true)
         Trace.log("memory pressure \(critical ? "critical" : "warning"): cached \(stats.cachedBytes >> 20) MB")
@@ -675,6 +721,11 @@ public final class ImagePipeline {
     /// preview then stays on screen), and for a file outside the browsing set.
     public func awaitsSharpTier(_ file: ImageFile) -> Bool {
         guard let i = slotIndex(of: file) else { return false }
+        return awaitsSharp(i)
+    }
+
+    private func awaitsSharp(_ i: Int) -> Bool {
+        guard slots.indices.contains(i) else { return false }
         let screen: UInt8 = 1 << Tier.screen.rawValue
         return !isCached(i, .screen) && (slots[i].failed | slots[i].deferred) & screen == 0
     }
@@ -732,6 +783,65 @@ public final class ImagePipeline {
     /// leaves gaps in. Setting it takes the scheduler's lock once.
     public var holdsIdleWork = false {
         didSet { if holdsIdleWork != oldValue { scheduler.holdIdle(holdsIdleWork) } }
+    }
+
+    // MARK: Metadata sweep
+
+    /// Read the capture metadata of `files` (`CaptureMetadata`: capture time, rating, subject area, camera) in the
+    /// background (#168), into `captureIndex`: from the file on screen onwards, then the files before it, on a thread of
+    /// its own, one file at a time from its properties (no pixels), and only while nothing decodes (prefetch, the preview
+    /// sweep and the image list's idle work included), the user does not skim, the image on screen is sharp (or cannot
+    /// be) and `holdsMetadataSweep` is off. Files a decode has probed and files read for a set given before, unchanged
+    /// since, are not read again; files outside `files` are forgotten. The sweep's thread starts once the image on screen
+    /// is sharp: never before the first frame.
+    public func sweepMetadata(of files: [ImageFile]) {
+        guard metadataStarted || !files.isEmpty else { return }
+        metadataStarted = true
+        metadataGeneration += 1
+        metadataPass = (files.count, 0, 0)
+        if let replaced = metadata.sweep(files, from: currentFile, generation: metadataGeneration) {
+            releaser.retire(replaced)  // possibly the last reference to a listing: freed off the main thread
+            flushReleases()
+        }
+        updateMetadataGate()
+    }
+
+    /// Whether the metadata sweep may read now: once started, after every plan (the end of a skim and of the decodes
+    /// that follow a step each come with one). `skimming`: the plan's.
+    private func updateMetadataGate(skimming: Bool? = nil) {
+        guard metadataStarted else { return }
+        let now = Trace.now()
+        let allowed = config.tuning.metadataSweep && !holdsMetadataSweep && files.indices.contains(index)
+            && now >= pressureUntil && !(skimming ?? navigation.isSkimming(now: now, tuning: config.tuning))
+            && !awaitsSharp(index)
+        metadata.setAllowed(allowed)
+    }
+
+    /// The metadata sweep may read now (tests).
+    var metadataGateOpen: Bool { metadata.isAllowed }
+
+    /// The metadata sweep's thread was started (tests).
+    var metadataThreadStarted: Bool { metadata.hasStarted }
+
+    /// A batch of the sweep (main thread): the index replaces the one before, which is freed off the main thread. A batch
+    /// of a set given before the last is dropped (freed off the main thread too): `isMetadataComplete` and `metadataPass`
+    /// speak of the set given last.
+    private func receiveMetadata(_ batch: MetadataSweep.Batch) {
+        guard batch.generation == metadataGeneration else {
+            releaser.retire(batch)
+            flushReleases()
+            return
+        }
+        releaser.retire(captureIndex)
+        captureIndex = batch.index
+        metadataTaken = batch.generation
+        metadataPass = (batch.files, batch.known, batch.read)
+        flushReleases()
+        onCaptureMetadata?()
+        guard Trace.enabled, batch.isComplete else { return }
+        let found = batch.found.map { ", \($0.times) with a capture time, \($0.ratings) rated, \($0.areas) subject areas" } ?? ""
+        Trace.log(String(format: "metadata: %d files, %d read in %.0f ms, %d known before (decoded or read)%@",
+                         batch.files, batch.read, batch.ms, batch.known, found))
     }
 
     // MARK: Planning
@@ -819,7 +929,11 @@ public final class ImagePipeline {
 
     private func replan() {
         replanQueued = false
-        guard !files.isEmpty else { scheduler.submit([], visible: []); return }
+        guard !files.isEmpty else {
+            scheduler.submit([], visible: [])
+            updateMetadataGate()
+            return
+        }
         let now = Trace.now()
         let tuning = config.tuning
         let snapshot = scheduler.snapshot()
@@ -877,8 +991,16 @@ public final class ImagePipeline {
                 fromRAW: planned.tier == .full && wantsRAW(j)))
         }
         scheduler.submit(jobs, visible: visible, partial: partial)
-        armWake(afterMs: plan.wakeAfterMs)
-        if config.readAhead { issueReadAhead(plan, skimming: navigation.isSkimming(now: now, tuning: tuning)) }
+        // The end of a pressure window plans again: the budgets and the sweeps come back without a step.
+        var wake = plan.wakeAfterMs
+        if underPressure {
+            let left = Double(pressureUntil - now) / 1e6
+            wake = min(wake ?? left, left)
+        }
+        armWake(afterMs: wake)
+        let skimming = navigation.isSkimming(now: now, tuning: tuning)
+        updateMetadataGate(skimming: skimming)
+        if config.readAhead { issueReadAhead(plan, skimming: skimming) }
         if Trace.enabled {
             Trace.log("plan cursor=\(index) skim=\(navigation.isSkimming(now: now, tuning: tuning)) jobs=\(jobs.count) "
                       + "visible=\(plan.jobs.filter { $0.kind == .visible }.map { $0.tier.rawValue }) "

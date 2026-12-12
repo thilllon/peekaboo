@@ -3,12 +3,14 @@ import Metal
 import PeekabooCore
 
 /// `peekaboo-bench pipeline [--corpus DIR] [--trace steady|burst|ab|random|all] [--screen PX] [--quick] [--cold]
-/// [--all-previews]`
+/// [--all-previews] [--metadata]`
 ///
 /// `--cold` starts each trace right after the first image is sharp, without the background preview sweep (as when
 /// the user starts browsing a folder at once): first-pixel latency is then measured instead of hidden by a warm
 /// preview cache. `--all-previews` restores the old planner rule that also prefetched expensive previews inside the
-/// screen-tier window (A/B against the default).
+/// screen-tier window (A/B against the default). `--metadata` gives the folder to the metadata sweep (#168) as the
+/// trace starts, as the viewer does once a folder's tags are read: with a large folder it reads all along the trace
+/// (one arm per run: A/B against a run without it; the lines end with the files it read during the trace).
 ///
 /// Replays navigation traces against the real decoder and reports, per trace, the share of navigations that found
 /// the sharp tier cached (hit rate), time-to-first-pixel, time-to-early (the first screen-or-better tier, an early
@@ -32,6 +34,7 @@ func runPipelineBench(_ args: ArraySlice<String>) throws {
         case "--quick": quick = true
         case "--cold": options.cold = true
         case "--all-previews": options.allPreviews = true
+        case "--metadata": options.metadata = true
         case "--listing": listing = Int(rest.popFirst() ?? "") ?? 10_000
         default: throw BenchError.usage("unknown option \(arg)")
         }
@@ -55,7 +58,8 @@ func runPipelineBench(_ args: ArraySlice<String>) throws {
     }
     guard files.count >= 8 else { throw BenchError.usage("need at least 8 images in \(folder.lastPathComponent)") }
     print("pipeline bench: \(files.count) files, screen \(screen) px, scan median \(fmt(median(scanTimes))) ms"
-          + (options.cold ? ", cold (no sweep, no settle)" : "") + (options.allPreviews ? ", all previews" : ""))
+          + (options.cold ? ", cold (no sweep, no settle)" : "") + (options.allPreviews ? ", all previews" : "")
+          + (options.metadata ? ", metadata sweep" : ""))
 
     let traces = makeTraces(count: files.count, quick: quick).filter { traceName == "all" || $0.name == traceName }
     guard !traces.isEmpty else { throw BenchError.usage("unknown trace \(traceName)") }
@@ -137,6 +141,10 @@ private struct ReplayResult {
     var navigateMicros: [Double] = []
     /// Main-thread busy time of every run-loop iteration during the trace (ms).
     var mainBusy: [Double] = []
+    /// Files the metadata sweep read while the trace played, as far as its batches had landed (they come at most 0.5 s
+    /// apart: the last one can be that far behind); what it read while the first image settled is not counted (nil: no
+    /// sweep).
+    var metadataRead: Int?
 
     func line(_ name: String) -> String {
         func pct(_ values: [Double]) -> String {
@@ -153,12 +161,14 @@ private struct ReplayResult {
             + String(format: "%7d %6d  ", decodes, wasted)
             + "\(fmt(percentile(navigateMicros, 0.5)))/\(fmt(percentile(navigateMicros, 0.99)))".padding(toLength: 16, withPad: " ", startingAt: 0)
             + String(format: "  %.2f %.2f", events == 0 ? 0 : mainBusy.reduce(0, +) / Double(events), mainBusy.max() ?? 0)
+            + (metadataRead.map { "  sweep read \($0)" } ?? "")
     }
 }
 
 private struct ReplayOptions {
     var cold = false
     var allPreviews = false
+    var metadata = false
 }
 
 private func replay(_ trace: NavTrace, files: [ImageFile], device: MTLDevice, screen: Int,
@@ -200,9 +210,11 @@ private func replay(_ trace: NavTrace, files: [ImageFile], device: MTLDevice, sc
     let startIndex = max(0, (trace.events.first?.index ?? 1) - 1)
     pipeline.setFiles(files, index: trace.name == "ab" ? trace.events[0].index : startIndex)
     let current = pipeline.currentFile!
+    if options.metadata { pipeline.sweepMetadata(of: files) }
     spinRunLoop(until: Date().addingTimeInterval(5)) { pipeline.best(for: current).map { $0.tier >= .screen } == true }
     if !options.cold { spinRunLoop(until: Date().addingTimeInterval(0.8)) { false } }
     let decodesBefore = pipeline.stats.decodes, wastedBefore = pipeline.stats.wasted
+    let metadataBefore = pipeline.metadataPass.read
 
     // Busy time of each main run-loop iteration (woken → about to sleep) while the trace plays.
     let busy = BusyMeter()
@@ -247,6 +259,7 @@ private func replay(_ trace: NavTrace, files: [ImageFile], device: MTLDevice, sc
     result.decodes = pipeline.stats.decodes - decodesBefore
     result.wasted = pipeline.stats.wasted - wastedBefore
     result.mainBusy = busy.iterations
+    if options.metadata { result.metadataRead = pipeline.metadataPass.read - metadataBefore }
     return result
 }
 

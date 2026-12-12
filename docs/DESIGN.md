@@ -195,10 +195,12 @@ time-to-sharp equal to no-prefetch.
 - **Foreground gate**: while the visible image's decode is queued or running, no new prefetch starts.
 - **Lanes**: 6 decode lanes (one reserved for the visible image), routed by decode path (HW JPEG engine: ≤ 2 in flight;
   CPU/libjpeg-turbo; ImageIO other). 4 background lanes (QoS utility → E-cores) for the folder-wide preview sweep,
-  paused while skimming. Generation counters cancel queued work instantly; running decodes cannot be aborted.
+  paused while skimming, and one more for the metadata sweep, which reads only while nothing else runs (below).
+  Generation counters cancel queued work instantly; running decodes cannot be aborted.
 - **Retention by ETA, not LRU**. Budgets for 48 GB: screen tier 2 GB (keep ETA ≤ 5 s or ±3), preview 256 MB
-  (±64), full 1 GB (current + A/B partner). Memory pressure: `.warning` drops far tiers and halves budgets for 60 s;
-  `.critical` keeps only the current image and nearby previews. `PixelBufferPool` recycles buffers.
+  (±64), full 1 GB (current + A/B partner). Memory pressure: `.warning` drops far tiers and halves budgets for 60 s
+  (the sweeps pause; its end plans again, without a step); `.critical` keeps only the current image and nearby
+  previews. `PixelBufferPool` recycles buffers.
 - **The cache follows the files, not the browsing set** (#149). A file that leaves the set with pixels (a filter or the
   picks-only view begins, changes or ends, a photo leaves a filtered set, a removal) keeps its slot set aside: when it
   comes back (`setFiles`: the same URL and file ID, the same size and date) it has its tiers, metadata and lanes again.
@@ -231,6 +233,31 @@ time-to-sharp equal to no-prefetch.
   pipeline's `setFiles`, the HUD). A file action during the listing makes it stale: it lists again. A batch of many
   files (every reject, its undo) holds the rescans until it ends, then lists the folder once.
 - `F_RDADVISE` read-ahead when a file enters a prefetch window.
+- **Metadata sweep** (#168): the capture metadata of the whole browsing set (`CaptureMetadata`: `DateTimeOriginal` with
+  `SubSecTimeOriginal` and `OffsetTimeOriginal`; the rating, `xmp:Rating` as ImageIO reports it in IPTC `StarRating`,
+  the in-camera ratings of Canon, Nikon and Sony bodies included; `SubjectArea` / `SubjectLocation`, all ImageIO exposes
+  of the AF point; make, model and serial number) for bursts by capture-time gaps (#106), in-camera and XMP ratings
+  (#108), the AF point (#117) and the capture-time order with a clock offset per camera (#119), into a `CaptureIndex`
+  value keyed by file version (`FileStamp`). One thread of its own (QoS utility; at QoS background the same reads take
+  5–7× as long), one file at a time from its properties (`CGImageSourceCopyPropertiesAtIndex`, no pixels, nothing
+  cached), cold from the internal SSD: RAW 1.5–2.7 ms a file (48–750 KB read; 1.1–2.5 ms warm), HEIC 0.8–0.9 ms (128 KB),
+  JPEG 0.3–2.7 ms (32–128 KB); a folder of 5,000 RAW files takes 14.4 s cold and 9.3 s warm (HEIC 4.1 and 2.9 s, JPEG
+  6.9 and 5.9 s), and the main thread 0.1–0.6 ms in all (7–30 batches, none over 0.08 ms). Of the first image: asking a
+  RAW file for its primary image (`CGImageSourceGetPrimaryImageIndex`, which the decoder's probe does) makes ImageIO
+  read its embedded previews, 0.5–14 MB a file cold (a CR3 14 MB and 23 ms), so only HEIF asks. It reads only while the
+  decode scheduler has nothing at all queued or running (prefetch, the preview sweep, idle work; asked before every
+  file), the user does not skim, the image on screen is sharp (or cannot be), the window is open and the viewer's tag
+  read is done: it never delays a decode, a prefetch or the tag read (a file being read when that changes finishes: 3 ms
+  at most). The viewer hands it the browsing set once the tags are read (the whole folder while a filter is on), so
+  nothing runs before the first frame; its thread starts the first time the image on screen is sharp. A file a decode
+  probed is not read again (the worker hands the probe's `ImageInfo.capture` over), nor one known from a set given
+  before and unchanged (a rescan, a filter): only new and changed files are read; another folder's are let go. Results
+  reach the main thread as a new `CaptureIndex` at most every 0.5 s, when a set is given and when a pass ends, never per
+  file: the main thread swaps a value (the index it replaces is freed off it). Navigation does not pay for it: the
+  self-test's steps (40 at 3 Hz, 20 at 30 Hz) through a 5,000-file folder of fresh clones while it reads all along
+  (~2,100 files in 17 s, 28 batches), interleaved with runs without it, take 0.21 ms of main thread per step (median of
+  runs; 0.22 ms without), 2.0 ms of main-thread CPU from one step to the next (2.1 ms without), no step is stale and the
+  hit rate is 96 % (95 % without); a batch costs the main thread 20–80 µs, in a turn of its own.
 
 ## 4. Renderer — PPR (Peekaboo Progressive Resampler)
 
