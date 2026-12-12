@@ -416,6 +416,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             lastAppliedKeepZoom = config.keepZoom
             renderer.keepZoom = config.keepZoom
         }
+        let fit: ZoomMode = config.fit == .shrink ? .shrinkToFit : .fit
+        if renderer.fit != fit {
+            let showsFit = renderer.zoomMode == renderer.fit
+            renderer.fit = fit
+            // The photo on screen at the fit before takes the new one; the neighbours open at it (`updateHUD` below
+            // draws their lines again).
+            if showsFit, renderer.image != nil { zoom(fit) }
+        }
         if lastAppliedBackground != config.background {
             lastAppliedBackground = config.background
             renderer.settings.background = Background(rawValue: config.background) ?? .black
@@ -1620,7 +1628,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                         rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
                         target: configStore.config.cullTarget, minRating: minRating, autoAdvance: autoAdvance, mode: hud.mode,
                         drawable: viewerView.metalLayer.drawableSize, keepZoom: renderer.keepZoom,
-                        zoom: renderer.keepZoom ? renderer.zoomMode : .fit,
+                        zoom: renderer.keepZoom ? renderer.zoomMode : renderer.fit,
                         leaves: filter != nil && pipeline.currentFile.map { !matches($0) } == true)
     }
 
@@ -2608,13 +2616,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .first: navigate(to: 0, isRepeat: false, heading: 1)
         case .last: navigate(to: pipeline.files.count - 1, isRepeat: false, heading: -1)
         case .jump(let n): navigate(to: pipeline.index + n, isRepeat: isRepeat, heading: n.signum())
-        case .zoomFit: zoom(.fit)
+        case .zoomFit: zoom(renderer.fit)
         case .zoomFill: zoom(.fill)
         case .zoomActual: zoom(.scale(1), anchor: mouseInView())
         case .zoomSet(let factor): zoom(.scale(min(factor, Self.maximumZoom)), anchor: mouseInView())
         case .zoomIn: zoomStep(Self.zoomFactor(config.zoomStep))
         case .zoomOut: zoomStep(1 / Self.zoomFactor(config.zoomStep))
-        case .zoomToggle: zoom(renderer.zoomMode == .fit ? .scale(1) : .fit, anchor: mouseInView())
+        case .zoomToggle: zoom(renderer.toggledZoom, anchor: mouseInView())
         case .zoomKeep:
             renderer.keepZoom.toggle()
             hud.showToast(renderer.keepZoom ? "Keep zoom: on" : "Keep zoom: off")
@@ -4658,11 +4666,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     func viewer(_: ViewerView, doubleClickAt point: CGPoint) {
-        zoom(renderer.zoomMode == .fit ? .scale(1) : .fit, anchor: point)
+        zoom(renderer.toggledZoom, anchor: point)
     }
 
     func viewerSmartMagnify(_: ViewerView, at point: CGPoint) {
-        zoom(renderer.zoomMode == .fit ? .scale(1) : .fit, anchor: point)
+        zoom(renderer.toggledZoom, anchor: point)
     }
 
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool {

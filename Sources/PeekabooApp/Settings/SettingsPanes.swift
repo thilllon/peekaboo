@@ -132,6 +132,9 @@ final class ViewerPane: SettingsForm, SettingsPane {
         row("", checkbox("Keep the image below the camera housing on notched displays", "fullscreen", "avoid_notch",
                          default: true))
         section("Zoom")
+        row("Fit:", popup([("Every photo to the window", "always"), ("Shrink larger photos only", "shrink")],
+                          "view", "fit", default: "always"))
+        note("Shrink: a photo smaller than the window opens at 100 %; z enlarges it to the window.")
         row("", checkbox("Keep zoom and position when moving to another image", "view", "keep_zoom", default: false))
         note("⇧Z toggles it while viewing.")
         row("", checkbox("Show the pixel grid at 800 % and beyond", "view", "pixel_grid", default: true))

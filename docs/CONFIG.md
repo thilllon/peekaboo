@@ -63,6 +63,7 @@ value it lists is the one in effect.
 | 7 | `"file.trash_rejects" = "cmd+shift+backspace"`, the key that moves [every reject](#picks) to the Trash |
 | 8 | `[decode] embedded_jpeg = true` ([RAW at 100 %](#raw-at-100-)); `"view.raw" = "j"`, the key that shows the photo's RAW decode (not added with the vim layer on, whose `j` it is) |
 | 9 | `[view] pixel_grid = true` and `"view.pixel_grid" = "'"`, the pixel grid's setting and key |
+| 10 | `[view] fit = "always"`, the [fit](#settings) that enlarges a photo smaller than the window (`"shrink"` shows it at 100 %) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -97,7 +98,7 @@ Unknown tables and unknown keys (a typo, or a setting from a newer version) are 
 skipped, the rest of the file is applied, and a toast names them with their line numbers:
 
 ```
-config.toml:3: ignored unknown key "view.fit" (+1 more)
+config.toml:3: ignored unknown key "view.upscale_filter" (+1 more)
 ```
 
 The file names the settings that are planned but not read yet (such as `[general]` `sort`) only in
@@ -164,6 +165,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[view]` `refine_delay_ms` | `90` | pause after a zoom gesture before the high-quality re-render, 0–2000 |
 | `[view]` `resume` | `true` | a folder opens at the photo last shown in it, a file as itself (see [resume](#resume)); `false`: at its first image, and nothing is remembered |
 | `[view]` `pixel_grid` | `true` | a grid between the image's pixels at a zoom of 800 % and beyond (once the full-resolution image is on screen; never below 800 %). Never at fit or fill, which also enlarge an image smaller than the window, such as an icon, that far: it opens without the grid, which appears when you zoom in; `false`: none. `'` (`view.pixel_grid`) turns it on and off for the session, without writing this file |
+| `[view]` `fit` | `"always"` | the fit a photo opens at and `zoom.fit` goes to: `"always"` fits every photo to the window, enlarging a smaller one; `"shrink"` shrinks a larger photo to the window and shows a smaller one at 100 % (`zoom.toggle` then enlarges it to the window, and back) |
 | `[fullscreen]` `mode` | `"instant"` | `"instant"` (borderless, no Space animation) or `"native"` (macOS full-screen Space) |
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |
@@ -175,7 +177,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`9` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`10` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -393,11 +395,11 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `nav.first`, `nav.last` | first / last image |
 | `nav.jump:±N` | jump N images, e.g. `nav.jump:+10`, `nav.jump:-10` |
 | `nav.next_folder`, `nav.prev_folder` | the first image of the next / previous folder: a [subfolder](#subfolders), or another folder opened with it |
-| `zoom.fit`, `zoom.fill` | fit the window / fill it |
+| `zoom.fit`, `zoom.fill` | fit the window (as `[view]` `fit` says) / fill it |
 | `zoom.actual` | 100 %: one image pixel per device pixel |
 | `zoom.set:<factor>` | absolute zoom, e.g. `zoom.set:2` |
 | `zoom.in`, `zoom.out` | one `zoom_step` |
-| `zoom.toggle` | fit ↔ 100 % at the pointer |
+| `zoom.toggle` | fit ↔ 100 % at the pointer; a photo a shrink-only fit shows at 100 % already: 100 % ↔ the window |
 | `zoom.keep` | toggle keeping zoom and pan across images |
 | `pan.left`, `pan.right`, `pan.up`, `pan.down` | pan by 10 % of the window |
 | `pan.edge:left`, `pan.edge:right`, `pan.edge:top`, `pan.edge:bottom` | pan to an edge |

@@ -279,7 +279,8 @@ viewers score 21–26 dB and alias 10–25× more.
 - **Interaction**: during pinch/zoom animation draw trilinear over the HQ pyramid (0.3–1.2 ms); **90 ms after the
   gesture settles re-rasterise once** with the HQ kernel into a canvas; panning at fixed zoom reuses the canvas.
   Neighbours get pre-rendered fit canvases (all three prepared ones, ±1 and +2), so next/prev is a ~0.4 ms present,
-  a step back too; each is the drawable's size in `rgba16Float` (7 MB at 1280×730, 155 MB at 6016×3384), released
+  a step back too, at either fit (`ZoomMode.fit`, or `.shrinkToFit` for `[view] fit = "shrink"`: `min(fit, 1)`, so a
+  photo smaller than the view opens as the exact 1:1 copy and needs no canvas); each is the drawable's size in `rgba16Float` (7 MB at 1280×730, 155 MB at 6016×3384), released
   under memory pressure and when the window closes.
 - **Colour**: working space linear Display P3; source → working conversion on the GPU (3×3 matrix + transfer function),
   never on the CPU. SDR: `bgra8Unorm` drawable tagged Display P3, sRGB-curve encode + TPDF ±1 LSB dither in the present

@@ -54,6 +54,11 @@ public enum ConfigFile {
                 generation: 9) {
             .bool($0.pixelGrid)
         },
+        // Generation 10 (#113): full files written before get it appended once, at the end of [view].
+        Setting("view", "fit", "always (smaller photos are enlarged to the window) | shrink (they show at 100 %)",
+                generation: 10) {
+            .string($0.fit.rawValue)
+        },
         Setting("fullscreen", "mode", "instant (borderless, no Space animation) | native (macOS Space)") {
             .string($0.fullscreen.rawValue)
         },
@@ -106,8 +111,8 @@ public enum ConfigFile {
     /// the filter's `shift+v` (`view.filter:same`, #98). 6: `general.recursive` and the next and previous folder's
     /// `opt+down` / `opt+up` (#120). 7: every reject to the Trash's `cmd+shift+backspace` (`file.trash_rejects`, #109).
     /// 8: `decode.embedded_jpeg` and the RAW decode's `j` (`view.raw`, #97).
-    /// 9: the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112).
-    public static let generation = 9
+    /// 9: the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112). 10: `view.fit` (#113).
+    public static let generation = 10
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
@@ -174,7 +179,7 @@ public enum ConfigFile {
         "#",
         "# Planned, not read yet (skipped with a warning if set): general.sort, general.wrap,",
         "# general.include_hidden, general.open_multiple, general.keep_running, general.escape,",
-        "# the [loading] table, view.fit, view.actual, view.upscale_filter, fullscreen.hide_cursor_ms,",
+        "# the [loading] table, view.actual, view.upscale_filter, fullscreen.hide_cursor_ms,",
         "# hud.position, hud.autohide_ms, hud.font_size, hud.toast_ms, cache.prefetch_ahead,",
         "# cache.prefetch_behind and cache.preview_count.",
     ]

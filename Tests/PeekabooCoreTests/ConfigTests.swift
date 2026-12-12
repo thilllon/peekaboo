@@ -40,6 +40,7 @@ final class ConfigTests: XCTestCase {
         keep_zoom = true
         zoom_step = 1.5
         refine_delay_ms = 120
+        fit = "shrink"
         [fullscreen]
         mode = "native"
         avoid_notch = false
@@ -64,6 +65,9 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(config.keepZoom)
         XCTAssertEqual(config.zoomStep, 1.5)
         XCTAssertEqual(config.refineDelayMs, 120)
+        XCTAssertEqual(config.fit, .shrink)
+        XCTAssertEqual(AppConfig.default.fit, .always, "fit enlarges by default, as before #113")
+        XCTAssertEqual(errors("[view]\nfit = \"contain\"\n").count, 1, "fit is always or shrink")
         XCTAssertEqual(config.fullscreen, .native)
         XCTAssertFalse(config.avoidNotch)
         XCTAssertEqual(config.hud, .full)
@@ -109,7 +113,7 @@ final class ConfigTests: XCTestCase {
         let messages = errors("""
         [view]
         background = "pink"
-        fit = "fill"
+        upscale_filter = "lanczos"
         keep_zoom = "yes"
         [loading]
         [keys]
@@ -125,7 +129,7 @@ final class ConfigTests: XCTestCase {
         """)
         XCTAssertEqual(messages, [
             "config.toml:2: view.background must be one of \"black\", \"gray\", \"checker\"",
-            "config.toml:3: unknown key \"view.fit\"",
+            "config.toml:3: unknown key \"view.upscale_filter\"",
             "config.toml:4: view.keep_zoom must be true or false, got string",
             "config.toml:5: unknown table [loading]",
             "config.toml:7: unknown action \"nav.nxt\" (did you mean \"nav.next\"?)",
@@ -152,7 +156,7 @@ final class ConfigTests: XCTestCase {
         sort = "name"
         [view]
         background = "gray"
-        fit = "fit"
+        upscale_filter = "lanczos"
         [hud]
         mode = "full"
         position = "bottom-left"
@@ -169,21 +173,21 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(warnings, [
             // [general] is read (`recursive`); its planned keys are not yet.
             "config.toml:2: ignored unknown key \"general.sort\"",
-            "config.toml:5: ignored unknown key \"view.fit\"",
+            "config.toml:5: ignored unknown key \"view.upscale_filter\"",
             "config.toml:8: ignored unknown key \"hud.position\"",
             "config.toml:10: ignored unknown key \"rating.star_char\"",
             "config.toml:13: ignored unknown table [keys.other]",
             "config.toml:14: ignored unknown key \"keys.other.a\" (bindings go in [keys] or [keys.zoomed])",
         ])
         // Anything else still rejects the whole file, listing the warnings' lines too.
-        XCTAssertThrowsError(try AppConfig.parse(toml: "[view]\nfit = \"fit\"\nbackground = \"pink\"\n")) { error in
+        XCTAssertThrowsError(try AppConfig.parse(toml: "[view]\nupscale_filter = \"lanczos\"\nbackground = \"pink\"\n")) { error in
             XCTAssertEqual((error as? ConfigError)?.messages, [
-                "config.toml:2: unknown key \"view.fit\"",
+                "config.toml:2: unknown key \"view.upscale_filter\"",
                 "config.toml:3: view.background must be one of \"black\", \"gray\", \"checker\"",
             ])
         }
         // The strict initializer still rejects unknown keys.
-        XCTAssertThrowsError(try AppConfig(toml: "[view]\nfit = \"fit\"\n"))
+        XCTAssertThrowsError(try AppConfig(toml: "[view]\nupscale_filter = \"lanczos\"\n"))
     }
 
     /// The file `app.config_file` creates is the full file, and the store loads it as the built-in configuration with
@@ -203,7 +207,7 @@ final class ConfigTests: XCTestCase {
 
     func testStoreAppliesAFileWithUnknownKeysAndReportsThem() throws {
         let url = directory.appendingPathComponent("config.toml")
-        try Data("[view]\nbackground = \"checker\"\nfit = \"fill\"\n[loading]\npreview_max_px = 1024\n".utf8).write(to: url)
+        try Data("[view]\nbackground = \"checker\"\nupscale_filter = \"lanczos\"\n[loading]\npreview_max_px = 1024\n".utf8).write(to: url)
         let store = ConfigStore(url: url)
         var messages: [String] = []
         var changes = 0
@@ -214,11 +218,11 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(changes, 1)
         XCTAssertNil(store.lastError)
         XCTAssertEqual(store.warnings, [
-            "config.toml:3: ignored unknown key \"view.fit\"",
+            "config.toml:3: ignored unknown key \"view.upscale_filter\"",
             "config.toml:4: ignored unknown table [loading]",
             "config.toml:5: ignored unknown key \"loading.preview_max_px\"",
         ])
-        XCTAssertEqual(messages, ["config.toml:3: ignored unknown key \"view.fit\" (+2 more)"])
+        XCTAssertEqual(messages, ["config.toml:3: ignored unknown key \"view.upscale_filter\" (+2 more)"])
         XCTAssertEqual(store.lastWarning, messages.first)
         // A clean file clears the warnings.
         try Data("[view]\nbackground = \"gray\"\n".utf8).write(to: url)

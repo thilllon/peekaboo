@@ -6,6 +6,13 @@ import Foundation
 public struct AppConfig: Sendable, Equatable {
     public enum FullscreenMode: String, Sendable, CaseIterable { case instant, native }
     public enum HUDMode: String, Sendable, CaseIterable { case off, minimal, full }
+    /// `view.fit`: what fit does with a photo smaller than the window (#113).
+    public enum FitMode: String, Sendable, CaseIterable {
+        /// Every photo fills the window: smaller ones are enlarged.
+        case always
+        /// Only larger photos shrink to the window; smaller ones show at 100 %.
+        case shrink
+    }
     /// Where `meta.rate` / `meta.label` / `meta.flag` are stored.
     public enum RatingStorage: String, Sendable, CaseIterable {
         case finderTags = "finder-tags"
@@ -25,6 +32,8 @@ public struct AppConfig: Sendable, Equatable {
     public var avoidNotch = true
     /// Keep zoom and pan when moving to another image.
     public var keepZoom = false
+    /// `view.fit`: the zoom a photo opens at and `zoom.fit` goes to enlarges a smaller photo (`always`) or not (#113).
+    public var fit: FitMode = .always
     /// Delay after the last gesture before the high-quality re-rasterisation, in ms.
     public var refineDelayMs = 90
     /// Override for the decoded-pixel cache budget in MB (nil = automatic from RAM).
@@ -116,7 +125,7 @@ public final class ConfigStore {
     /// Also gets the warnings when `onWarning` is nil (every message is meant for a toast).
     public var onError: ((String) -> Void)?
     /// Main thread, after a load that applied but skipped unknown tables or keys, with a message such as
-    /// `config.toml:3: ignored unknown key "view.fit" (+1 more)`. When nil, `onError` gets it.
+    /// `config.toml:3: ignored unknown key "view.upscale_filter" (+1 more)`. When nil, `onError` gets it.
     public var onWarning: ((String) -> Void)?
     /// The last load's error message (nil after a successful load), for errors raised before `onError` was set.
     public private(set) var lastError: String?
