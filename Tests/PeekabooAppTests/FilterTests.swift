@@ -574,14 +574,18 @@ final class FilterTests: ViewerTestCase {
     /// which starts and ends every filter in the same order, so that an action finds the same pipeline in every round,
     /// once it has settled (`settleNavigation`, then the preview sweep done: it tries again the files a set change
     /// brought back, whose state the change before dropped), and from a main thread kept busy for 40 ms, which puts it
-    /// on a performance core where there is one. An action costs the best of its rounds, in main-thread CPU time and
-    /// in the time blocked (`measureTurn`); the time blocked may be 1 ms longer than the picks-only view's, where that
-    /// one waits for next to nothing itself (not on CI's virtual machine). When an action's best of 9 rounds breaks its
-    /// CPU bound, 9 more rounds of every action follow, and the best of all 18 decide: a cost of the code stays, a slow
-    /// stretch of a busy machine passes (on efficiency cores under load, a round or two in which the picks-only view
-    /// ran twice as fast as in the others took 1 run in 11 past the bound). And counted in every action's turn: one set
-    /// handed to the pipeline and one lookup of it built, never one per file, and as many info lines as the picks-only
-    /// view draws (the photo's and its neighbours').
+    /// on a performance core where there is one. Each action is measured in main-thread CPU time and in the time
+    /// blocked (`measureTurn`). Its CPU time is held to the bound that the picks-only view's actions of the same round
+    /// set, and the median of those rounds decides: a slow stretch of a busy machine slows the actions of a round alike,
+    /// and one lucky round of the picks-only view does not set the bound for all. (The best of each action's rounds
+    /// against the picks-only view's best put the start of a filter that keeps a quarter or more of the folder past its
+    /// bound in 2 runs of 8 on efficiency cores under load: there one round of the picks-only view could come in at 0.7
+    /// of its others, and a longer action seldom gets a round as lucky as that.) When an action's median of 9 rounds
+    /// breaks its bound, 9 more rounds of every action follow, and the median of all 18 decides. The time blocked, the
+    /// best of the rounds, may be 1 ms longer than the picks-only view's, where that one waits for next to nothing
+    /// itself (not on CI's virtual machine). And counted in every action's turn: one set handed to the pipeline and one
+    /// lookup of it built, never one per file, and as many info lines as the picks-only view draws (the photo's and its
+    /// neighbours').
     func testStartingAndEndingAFilterCostsWhatThePicksOnlyViewDoes() throws {
         let viewer = try makeViewer()
         // Every preview counts as cheap, whatever this machine measures: the sweep tries the files itself, as on a
@@ -688,23 +692,30 @@ final class FilterTests: ViewerTestCase {
         func name(_ a: Int) -> String {
             a == actions - 1 ? "changing Yellow" : "\(a % 2 == 0 ? "starting" : "ending") \(filters[a / 2].name)"
         }
-        // A filter's action's CPU time as a fraction of what it may cost: for a start, what starting the picks-only
-        // view and `share` of what ending it cost, twice over or 1 ms more; for an end, the reverse. Each the best of
-        // its rounds. Debug builds: a release build's numbers are in the pull requests.
+        // A filter's action's CPU time as a fraction of what it may cost, round by round: for a start, what starting
+        // the picks-only view and `share` of what ending it cost in the same round, twice over or 1 ms more; for an end,
+        // the reverse. The median of the rounds (of an even number, the higher of the middle two). Debug builds: a
+        // release build's numbers are in the pull requests.
         func fraction(_ a: Int) -> Double {
             let share = Double(kept[a / 2]) / Double(photos)
-            let bar = a % 2 == 0 ? best(0, .cpu) + share * best(1, .cpu) : best(1, .cpu) + share * best(0, .cpu)
-            return best(a, .cpu) / max(2 * bar, bar + 1)
+            let cpu = NavigationCosts.Part.cpu.rawValue
+            let start = samples[0][cpu], end = samples[1][cpu], own = a % 2 == 0 ? start : end
+            let other = a % 2 == 0 ? end : start
+            let fractions = samples[a][cpu].indices.map { round -> Double in
+                let bar = own[round] + share * other[round]
+                return samples[a][cpu][round] / max(2 * bar, bar + 1)
+            }.sorted()
+            return fractions.isEmpty ? .infinity : fractions[fractions.count / 2]
         }
         let filterActions = 2..<actions - 1
         guard play(-1..<rounds) else { return }
         if filterActions.contains(where: { fraction($0) >= 1 }) {
-            print("filter: an action's best of \(rounds) rounds broke its bound: \(rounds) rounds more")
+            print("filter: an action's median of \(rounds) rounds broke its bound: \(rounds) rounds more")
             guard play(rounds..<2 * rounds) else { return }
         }
         let measured = samples[0][NavigationCosts.Part.cpu.rawValue].count
         func report(_ a: Int) -> String {
-            let bound = filterActions.contains(a) ? String(format: " (%.2f of its bound)", fraction(a)) : ""
+            let bound = filterActions.contains(a) ? String(format: " (median %.2f of its bound)", fraction(a)) : ""
             return String(format: "%.3f ms CPU%@, blocked %.3f ms (wall %.3f ms)", best(a, .cpu), bound,
                           best(a, .blocked), best(a, .wall))
         }
@@ -716,10 +727,13 @@ final class FilterTests: ViewerTestCase {
         // One set and one lookup in every turn, and the info lines of starting the picks-only view.
         let lines = counts[0].first?[2] ?? 0
         for a in 0..<actions {
-            for count in counts[a] {
-                XCTAssertEqual(count[0], 1, "\(name(a)) handed the pipeline \(count[0]) sets")
-                XCTAssertEqual(count[1], 1, "\(name(a)) built \(count[1]) lookups of a whole set")
-                XCTAssertEqual(count[2], lines, "\(name(a)) built \(count[2]) info lines, the picks-only view \(lines)")
+            // The first round that counted otherwise, if any, for each counter.
+            for (k, expected) in [1, 1, lines].enumerated() {
+                guard let round = counts[a].firstIndex(where: { $0[k] != expected }) else { continue }
+                let count = counts[a][round][k]
+                XCTFail("\(name(a)), round \(round): " + ["handed the pipeline \(count) sets",
+                        "built \(count) lookups of a whole set",
+                        "built \(count) info lines, the picks-only view \(lines)"][k])
             }
         }
         let blockedPicks = max(best(0, .blocked), best(1, .blocked))
