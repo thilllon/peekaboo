@@ -239,9 +239,9 @@ time-to-sharp equal to no-prefetch.
   (#108), the AF point (#117) and the capture-time order with a clock offset per camera (#119), into a `CaptureIndex`
   value keyed by file version (`FileStamp`). One thread of its own (QoS utility; at QoS background the same reads take
   5–7× as long), one file at a time from its properties (`CGImageSourceCopyPropertiesAtIndex`, no pixels, nothing
-  cached), cold from the internal SSD: RAW 1.3–2.9 ms a file (48–750 KB read; 1.1–2.1 ms warm), HEIC 0.8 ms (128 KB),
-  JPEG 0.3–2.7 ms (32–128 KB); a folder of 5,000 RAW files takes 13.6 s cold and 9.2 s warm (HEIC 3.8 and 2.8 s, JPEG
-  6.8 and 5.8 s), and the main thread 0.1–0.6 ms in all (7–29 batches, none over 0.04 ms). Of the first image: asking a
+  cached), cold from the internal SSD: RAW 1.5–2.7 ms a file (48–750 KB read; 1.1–2.5 ms warm), HEIC 0.8–0.9 ms (128 KB),
+  JPEG 0.3–2.7 ms (32–128 KB); a folder of 5,000 RAW files takes 14.4 s cold and 9.3 s warm (HEIC 4.1 and 2.9 s, JPEG
+  6.9 and 5.9 s), and the main thread 0.1–0.6 ms in all (7–30 batches, none over 0.08 ms). Of the first image: asking a
   RAW file for its primary image (`CGImageSourceGetPrimaryImageIndex`, which the decoder's probe does) makes ImageIO
   read its embedded previews, 0.5–14 MB a file cold (a CR3 14 MB and 23 ms), so only HEIF asks. It reads only while the
   decode scheduler has nothing at all queued or running (prefetch, the preview sweep, idle work; asked before every
@@ -252,7 +252,11 @@ time-to-sharp equal to no-prefetch.
   probed is not read again (the worker hands the probe's `ImageInfo.capture` over), nor one known from a set given
   before and unchanged (a rescan, a filter): only new and changed files are read; another folder's are let go. Results
   reach the main thread as a new `CaptureIndex` at most every 0.5 s, when a set is given and when a pass ends, never per
-  file: the main thread swaps a value (the index it replaces is freed off it).
+  file: the main thread swaps a value (the index it replaces is freed off it). Navigation does not pay for it: the
+  self-test's steps (40 at 3 Hz, 20 at 30 Hz) through a 5,000-file folder of fresh clones while it reads all along
+  (~2,100 files in 17 s, 28 batches), interleaved with runs without it, take 0.21 ms of main thread per step (median of
+  runs; 0.22 ms without), 2.0 ms of main-thread CPU from one step to the next (2.1 ms without), no step is stale and the
+  hit rate is 96 % (95 % without); a batch costs the main thread 20–80 µs, in a turn of its own.
 
 ## 4. Renderer — PPR (Peekaboo Progressive Resampler)
 

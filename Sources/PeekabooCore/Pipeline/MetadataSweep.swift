@@ -36,7 +36,7 @@ public struct CaptureIndex: Sendable {
 
 /// Reads the capture metadata of every file of a browsing set on a thread of its own (QoS utility), one file at a time
 /// from its properties (`CaptureMetadata.read`: no pixels; cold from the internal SSD 0.3–2.7 ms for a JPEG, 0.8 ms for a
-/// HEIC, 1.3–2.9 ms for a RAW file), so the whole set's capture times, ratings and subject areas are known without
+/// HEIC, 1.5–2.7 ms for a RAW file), so the whole set's capture times, ratings and subject areas are known without
 /// decoding it (#168).
 ///
 /// It never delays a decode, a prefetch or the tag read: it reads only while the decode scheduler has nothing queued or
