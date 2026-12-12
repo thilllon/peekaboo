@@ -49,6 +49,11 @@ public enum ConfigFile {
         Setting("view", "resume", "a folder opens at the photo last shown in it (a file opens as itself)", generation: 3) {
             .bool($0.resume)
         },
+        // Generation 9 (#112): full files written before get it appended once, at the end of [view].
+        Setting("view", "pixel_grid", "draw the pixel grid at 800 % and beyond, not at fit or fill (toggle: ')",
+                generation: 9) {
+            .bool($0.pixelGrid)
+        },
         Setting("fullscreen", "mode", "instant (borderless, no Space animation) | native (macOS Space)") {
             .string($0.fullscreen.rawValue)
         },
@@ -101,7 +106,8 @@ public enum ConfigFile {
     /// the filter's `shift+v` (`view.filter:same`, #98). 6: `general.recursive` and the next and previous folder's
     /// `opt+down` / `opt+up` (#120). 7: every reject to the Trash's `cmd+shift+backspace` (`file.trash_rejects`, #109).
     /// 8: `decode.embedded_jpeg` and the RAW decode's `j` (`view.raw`, #97).
-    public static let generation = 8
+    /// 9: the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112).
+    public static let generation = 9
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

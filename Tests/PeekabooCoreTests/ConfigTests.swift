@@ -96,6 +96,15 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(layers.keymap, Keymap.build(defaults: false, vim: true, autoAdvance: true))
     }
 
+    /// `[view] pixel_grid` (#112): on by default, a boolean, and a key of `[view]` only.
+    func testThePixelGridSetting() throws {
+        XCTAssertTrue(AppConfig.default.pixelGrid)
+        XCTAssertFalse(try AppConfig(toml: "[view]\npixel_grid = false\n").pixelGrid)
+        XCTAssertTrue(try AppConfig(toml: "[view]\npixel_grid = true\n").pixelGrid)
+        XCTAssertEqual(errors("[view]\npixel_grid = \"on\"\n"), ["config.toml:2: view.pixel_grid must be true or false, got string"])
+        XCTAssertEqual(errors("[hud]\npixel_grid = true\n"), ["config.toml:2: unknown key \"hud.pixel_grid\" (it belongs under [view])"])
+    }
+
     func testErrorsNameTheLine() {
         let messages = errors("""
         [view]

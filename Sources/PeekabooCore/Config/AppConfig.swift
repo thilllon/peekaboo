@@ -33,6 +33,9 @@ public struct AppConfig: Sendable, Equatable {
     public var zoomStep = 1.25
     /// `view.resume`: opening a folder starts at the photo last shown in it (#100); a file opens as itself.
     public var resume = true
+    /// `view.pixel_grid`: a grid between the image's pixels at a zoom of 800 % and beyond, never at fit or fill (#112);
+    /// the action of the same id turns it on and off for the session.
+    public var pixelGrid = true
     /// `general.recursive`: a folder opened alone browses the images of its subfolders too, depth first (#120).
     public var recursive = true
     /// `rating.storage`.

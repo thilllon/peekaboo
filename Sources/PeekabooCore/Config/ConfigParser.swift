@@ -145,6 +145,7 @@ private struct ConfigReader {
             case "view.zoom_step": if let v = number(entry, 1.01...8) { config.zoomStep = v }
             case "view.refine_delay_ms": if let v = integer(entry, 0...2000) { config.refineDelayMs = v }
             case "view.resume": if let v = bool(entry) { config.resume = v }
+            case "view.pixel_grid": if let v = bool(entry) { config.pixelGrid = v }
             case "fullscreen.mode":
                 if let v = choice(entry, AppConfig.FullscreenMode.allCases.map(\.rawValue)) {
                     config.fullscreen = AppConfig.FullscreenMode(rawValue: v)!

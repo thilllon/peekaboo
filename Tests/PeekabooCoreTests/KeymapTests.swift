@@ -38,6 +38,7 @@ final class KeymapTests: XCTestCase {
             ("p", [.flag("pick")]), ("x", [.flag("reject")]), ("u", [.flag("none")]),
             ("shift+p", [.flag("pick"), .next]), ("shift+x", [.flag("reject"), .next]), ("shift+u", [.flag("none"), .next]),
             ("v", [.picksOnly]), ("shift+c", [.copyPicks("ask")]), ("shift+v", [.filter("same")]), ("t", [.imageList]),
+            ("'", [.pixelGrid]),
             ("cmd+,", [.config]), ("?", [.help]), ("cmd+/", [.help]), ("cmd+w", [.close]), ("q", [.close]),
             ("cmd+q", [.quit]), ("cmd+o", [.open]),
         ]
@@ -364,6 +365,42 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(Action(id: "view.raw"), .raw)
         XCTAssertEqual(ConfigFile.defaultText.components(separatedBy: "\"j\"").count, 2, "the full file names j once")
         XCTAssertTrue(ConfigFile.defaultText.contains("\n\"zoom.keep\" = \"shift+z\"\n\"view.raw\" = \"j\"\n"))
+    }
+
+    /// `'` (the pixel grid on and off, #112: the grid key of graphics apps) is bound once, in the default layer: no other
+    /// layer or context uses it, alone, with a modifier or to start a sequence (vim, auto-advance, the zoomed table, which
+    /// falls back to it), it is no culling key that auto-advance steps on from, and the keymaps of the generations before
+    /// leave it free, so a full file of those gets it. It came with generation 9 (read from the binding), after the
+    /// RAW decode's `j`. The full file lists it once, in the View group, and none of its examples uses it.
+    func testThePixelGridKeyIsFreeInEveryLayer() throws {
+        let key = seq("'")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.pixelGrid] })
+        XCTAssertEqual(binding.keys, ["'"])
+        XCTAssertEqual(binding.context, .normal)
+        XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+        XCTAssertGreaterThan(binding.generation, 8)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+            let layer = "vim \(vim), auto-advance \(autoAdvance)"
+            XCTAssertEqual(map.resolve(key, context: .normal), .actions([.pixelGrid]), layer)
+            XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([.pixelGrid]), layer)
+            XCTAssertNil(map.bindings[.zoomed]?[key], layer)
+            let others = map.bindings.values.flatMap { $0 }
+                .filter { $0.value != [.pixelGrid] && $0.key.contains { $0.key == "'" } }
+            XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
+            XCTAssertEqual(map.sequences(for: .pixelGrid), [key], layer)
+            XCTAssertEqual(map.autoAdvance([.pixelGrid], of: key, context: .normal, on: !autoAdvance), [.pixelGrid])
+            XCTAssertTrue(map.conflicts().isEmpty, layer)
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key), layer)
+            XCTAssertEqual(Keymap.written(vim: vim, autoAdvance: autoAdvance).resolve(key, context: .normal),
+                           .actions([.pixelGrid]), layer)
+        }
+        XCTAssertEqual(Action(id: "view.pixel_grid"), .pixelGrid)
+        let full = ConfigFile.defaultText
+        XCTAssertEqual(full.components(separatedBy: "\"'\"").count, 2, "the full file names ' once")
+        XCTAssertTrue(full.contains("\n\"view.image_list\" = \"t\"\n\"view.pixel_grid\" = \"'\"\n"), "in the View group")
+        XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([.pixelGrid]))
     }
 
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;

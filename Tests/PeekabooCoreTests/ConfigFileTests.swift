@@ -78,6 +78,7 @@ final class ConfigFileTests: XCTestCase {
         changed.zoomStep = 1.5
         changed.refineDelayMs = 250
         changed.resume = false
+        changed.pixelGrid = false
         changed.fullscreen = .native
         changed.avoidNotch = false
         changed.hud = .full
@@ -749,6 +750,92 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertFalse(kept.contains("view.raw"))
         XCTAssertFalse(try AppConfig.read(toml: kept).config.embeddedJPEG)
         XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
+    }
+
+    /// The generation of the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112), read from the
+    /// setting: a full file of the generation before, as the version before wrote it, draws the grid and has `'` at once,
+    /// and gets both once: the setting at the end of `[view]`, after `resume`, where the full file of this version has it,
+    /// and the key at the end of `[keys]`, with the vim layer on or off; nothing changes in effect. A value the file sets
+    /// already is kept, and so is a line of its own on the key (also with the built-in keymap under it); a file of
+    /// overrides is the user's.
+    func testAFileOfTheGenerationBeforeGetsThePixelGrid() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] })
+        let generation = setting.generation
+        XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.pixelGrid] }.map(\.generation), [generation])
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        XCTAssertGreaterThan(generation, 8)
+        let resume = ConfigFile.commented("resume = true", "a folder opens at the photo last shown in it (a file opens as itself)")
+        let line = ConfigFile.commented("pixel_grid = true",
+                                        "draw the pixel grid at 800 % and beyond, not at fit or fill (toggle: ')")
+        XCTAssertTrue(ConfigFile.defaultText.contains(resume + "\n" + line + "\n"), "in [view], after resume")
+        let key = "\"view.pixel_grid\" = \"'\""
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.image_list\" = \"t\"\n" + key + "\n"), "in the View group")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("pixel_grid"))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.generation, generation - 1)
+            XCTAssertTrue(reading.config.pixelGrid, "the default, before the file has it")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("'"), context: .normal), .actions([.pixelGrid]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["'"]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(upgraded.contains(resume + "\n" + line + "\n"), upgraded)
+            XCTAssertTrue(appendedKeys(upgraded).contains(key), upgraded)
+            XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // `pixel_grid = false` the file sets already (by hand, a warning then) and its own line on ': kept.
+        for defaults in [false, true] {
+            var editor = ConfigEditor(text: before)
+            try editor.set("defaults", in: "keymap", to: .bool(defaults))
+            try editor.set("pixel_grid", in: "view", to: .bool(false))
+            for mine in ["\"'\" = \"file.reveal\"", "\"'\" = \"none\"", "\"' x\" = \"file.reveal\""] {
+                let label = "\(mine), defaults = \(defaults)"
+                let text = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(mine)\n\n[keys.zoomed]")
+                let reading = try AppConfig.read(toml: text)
+                XCTAssertFalse(reading.config.pixelGrid, label)
+                XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [], label)
+                XCTAssertNotEqual(reading.config.keymap.resolve(seq("'"), context: .normal), .actions([.pixelGrid]), label)
+                let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(text), label)
+                XCTAssertFalse(kept.contains("view.pixel_grid"), label)
+                XCTAssertFalse(kept.contains(line), label)
+                XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config, label)
+            }
+        }
+        let overrides = "[keys]\n\"'\" = \"file.reveal\"\n"
+        XCTAssertEqual(try AppConfig.read(toml: overrides).config.keymap.resolve(seq("'"), context: .normal), .actions([.reveal]))
+        XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
+    }
+
+    /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
+    /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
+    /// pixel_grid` after `resume`, `j` and `'` at the end of `[keys]`, and the current generation; nothing changes in
+    /// effect, and a second launch changes nothing more.
+    func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
+        let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
+        let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
+        XCTAssertLessThan(raw, grid)
+        let before = ConfigFile.text(.current, generation: raw - 1)
+        for name in ["embedded_jpeg", "view.raw", "pixel_grid"] { XCTAssertFalse(before.contains(name), name) }
+        let reading = try AppConfig.read(toml: before)
+        XCTAssertEqual(reading.generation, raw - 1)
+        XCTAssertTrue(reading.config.embeddedJPEG)
+        XCTAssertTrue(reading.config.pixelGrid)
+        XCTAssertEqual(reading.added.map(\.keys), [["j"], ["'"]])
+        let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
+        XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
+        XCTAssertEqual(appendedKeys(upgraded), ["\"view.raw\" = \"j\"", "\"view.pixel_grid\" = \"'\""], upgraded)
+        XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
+        XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
+        let after = try AppConfig.read(toml: upgraded)
+        XCTAssertEqual(after.generation, ConfigFile.generation)
+        XCTAssertEqual(after.config, reading.config)
+        XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
     }
 
     // MARK: Upgrading the files of earlier versions

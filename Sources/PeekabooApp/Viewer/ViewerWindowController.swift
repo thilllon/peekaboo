@@ -208,6 +208,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var lastAppliedBackground: String?
     private var lastAppliedKeepZoom: Bool?
     private var lastAppliedEmbeddedJPEG: Bool?
+    private var lastAppliedPixelGrid: Bool?
     /// Re-lists the browsed folder when Finder (or anything else) adds, removes or renames files.
     private var folderWatcher: FolderWatcher?
 
@@ -409,7 +410,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Apply a (re)loaded configuration.
     func apply(_ config: AppConfig) {
         applySwitches(config)
-        // Only a changed value overrides what the user picked at run time (`zoom.keep`, `view.background`, `view.hud`).
+        // Only a changed value overrides what the user picked at run time (`zoom.keep`, `view.background`, `view.hud`,
+        // `view.pixel_grid`).
         if lastAppliedKeepZoom != config.keepZoom {
             lastAppliedKeepZoom = config.keepZoom
             renderer.keepZoom = config.keepZoom
@@ -417,6 +419,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if lastAppliedBackground != config.background {
             lastAppliedBackground = config.background
             renderer.settings.background = Background(rawValue: config.background) ?? .black
+        }
+        if lastAppliedPixelGrid != config.pixelGrid {
+            lastAppliedPixelGrid = config.pixelGrid
+            renderer.settings.pixelGrid = config.pixelGrid
         }
         let refine = Double(max(config.refineDelayMs, 0))
         if renderer.settings.refineDelayMs != refine { renderer.settings.refineDelayMs = refine }
@@ -2523,7 +2529,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         switch action {
         case .open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo, .background,
-             .autoAdvance:
+             .autoAdvance, .pixelGrid:
             return true
         case .fullscreen, .fullscreenNative, .close, .escape, .imageList:
             return window?.isVisible == true
@@ -2535,12 +2541,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// The check mark of `action`'s menu item: the filter's criteria (View › Filter, the picks-only view's included), the
-    /// image list, auto-advance; nil for an item without one.
+    /// image list, the pixel grid, auto-advance; nil for an item without one.
     func menuState(for action: Action) -> NSControl.StateValue? {
         switch action {
         case .picksOnly: return isPicksOnly ? .on : .off
         case .filter(let criterion): return filter?.includes(criterion) == true ? .on : .off
         case .imageList: return imageListOpen ? .on : .off
+        case .pixelGrid: return renderer.settings.pixelGrid ? .on : .off
         case .autoAdvance: return autoAdvance ? .on : .off
         case .raw:
             // On while the photo is set to its RAW decode, or holds nothing else (no full-size JPEG).
@@ -2625,6 +2632,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             renderer.settings.background = next
             renderFrame()
             hud.showToast("Background: \(next.rawValue)")
+        case .pixelGrid:
+            // A flag of the session, read by the present pass at a zoom of 800 % and beyond (not at fit or fill):
+            // nothing is written or rasterised again.
+            renderer.settings.pixelGrid.toggle()
+            renderFrame()
+            hud.showToast(renderer.settings.pixelGrid ? "Pixel grid: on (from 800 %, not at fit or fill)"
+                                                      : "Pixel grid: off")
         case .hud:
             hud.hidesAll = false
             let all = AppConfig.HUDMode.allCases

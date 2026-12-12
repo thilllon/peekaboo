@@ -44,8 +44,10 @@ public struct RenderSettings: Sendable, Equatable {
     public var sharpness: Double = 0
     /// Delay of the high-quality re-rasterisation after a gesture settles (0: every frame is high quality).
     public var refineDelayMs: Double = 90
-    /// Draw the texel grid at ≥ 800 %.
-    public var pixelGrid: Bool = false
+    /// Draw the texel grid at a zoom (`ZoomMode.scale`) of ≥ 800 % of the full-resolution tier (the present pass of
+    /// the sharp path); never at `.fit` or `.fill`, which enlarge a small image that far without being asked. On by
+    /// default, as the app's `[view] pixel_grid`, so that applying the default configuration changes nothing.
+    public var pixelGrid: Bool = true
     /// Libplacebo-style anti-ringing: 0.5 when shrinking, 0.6 when enlarging.
     public var antiRinging: Bool = true
     public init() {}
@@ -1033,7 +1035,8 @@ public final class Renderer {
                 q.t = SIMD2(Int32(tRound.x), Int32(tRound.y))
             } else if g.isFullResolution && s >= 4 {
                 mode = .sharp
-                if settings.pixelGrid && s >= 8 { q.gridAlpha = 0.35 }
+                // Only at a zoom the user set: fit and fill also enlarge a small image (an icon, a sprite) this far.
+                if settings.pixelGrid, case .scale = zoomMode, s >= 8 { q.gridAlpha = 0.35 }
             } else if image.tier == .preview && fT <= 1 + 1e-9 {
                 mode = .bspline
                 levelA = linearPreview(g, commands)
