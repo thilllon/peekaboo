@@ -15,6 +15,9 @@ public enum Action: Hashable, Sendable {
     case nextFolder, previousFolder
     // zoom
     case zoomFit, zoomFill, zoomActual, zoomIn, zoomOut, zoomToggle, zoomKeep
+    /// 100 % around the pointer while its key is held, the zoom and pan before it again once the key is let go (#110).
+    /// Run from a menu or within a list of actions, where no key is held, it shows 100 % and, run again, goes back.
+    case zoomHold
     /// Absolute magnification (1 = one image pixel per device pixel).
     case zoomSet(Double)
     // pan
@@ -77,6 +80,7 @@ public enum Action: Hashable, Sendable {
         "nav.next_folder": .nextFolder, "nav.prev_folder": .previousFolder,
         "zoom.fit": .zoomFit, "zoom.fill": .zoomFill, "zoom.actual": .zoomActual, "zoom.in": .zoomIn,
         "zoom.out": .zoomOut, "zoom.toggle": .zoomToggle, "zoom.keep": .zoomKeep,
+        "zoom.hold": .zoomHold,
         "pan.left": .pan(.left), "pan.right": .pan(.right), "pan.up": .pan(.up), "pan.down": .pan(.down),
         "pan.center": .panCenter,
         "view.fullscreen": .fullscreen, "view.fullscreen_native": .fullscreenNative, "view.hud": .hud,

@@ -855,6 +855,23 @@ public final class Renderer {
         if effectiveScale != before { zoomDidChange() }
     }
 
+    /// The zoom and pan on screen, to go back to with `restore(_:)` (a held `zoom.hold`, #110).
+    public struct ViewState: Equatable, Sendable {
+        public let zoomMode: ZoomMode
+        fileprivate let center: SIMD2<Double>
+    }
+
+    public var viewState: ViewState { ViewState(zoomMode: zoomMode, center: center) }
+
+    /// Show the image as `state` had it (of this image: a rotation since moves it into the view).
+    public func restore(_ state: ViewState) {
+        let before = effectiveScale
+        zoomMode = state.zoomMode
+        center = state.center
+        clampCenter()
+        if effectiveScale != before { zoomDidChange() }
+    }
+
     /// Multiply the magnification, keeping the image point under `anchor` fixed.
     public func zoom(by factor: Double, anchor: CGPoint) {
         let target = min(max(effectiveScale * factor, minimumScale), 64)

@@ -168,6 +168,9 @@ public struct Keymap: Sendable, Equatable {
                 // A RAW at 100 % from its RAW data rather than the camera's JPEG (#97, FastRawViewer's J): generation 8, so
                 // a full file of 1 to 7 gets it once.
                 n(.raw, "j").since(8),
+                // 100 % around the pointer while held, back on release (#110, Preview's loupe key): generation 11, so a full
+                // file of 1 to 10 gets it once.
+                n(.zoomHold, "`").since(11),
             ]),
             DefaultGroup(title: "View", bindings: [
                 n(.fullscreen, "f", "return", "ctrl+cmd+f"),

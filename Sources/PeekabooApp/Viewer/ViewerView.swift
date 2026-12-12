@@ -10,6 +10,8 @@ protocol ViewerViewDelegate: AnyObject {
     /// Whether a drag that starts at `point` moves the window instead of panning the image.
     func viewer(_: ViewerView, dragMovesWindowAt point: CGPoint) -> Bool
     func viewer(_: ViewerView, doubleClickAt point: CGPoint)
+    /// ⌘ and the mouse button went down at `point` (100 % around it, `zoom.hold`), or that button came up (nil).
+    func viewer(_: ViewerView, holdZoomAt point: CGPoint?)
     func viewerSmartMagnify(_: ViewerView, at point: CGPoint)
     /// Files or folders were dropped on the window. Return false to reject the drop.
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool
@@ -227,8 +229,18 @@ final class ViewerView: NSView {
                          precise: event.hasPreciseScrollingDeltas, modifiers: event.modifierFlags, phase: phase)
     }
 
+    /// A ⌘-click holds 100 % until the button comes up (`zoom.hold`, Photo Mechanic's ⌘-click).
+    private var holdingZoom = false
+
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { delegate?.viewer(self, doubleClickAt: point(event)); return }
+        if event.modifierFlags.contains(.command) {
+            // A drag meanwhile pans the 100 % view.
+            holdingZoom = true
+            delegate?.viewer(self, holdZoomAt: point(event))
+            delegate?.viewer(self, dragBy: .zero, phase: .began)
+            return
+        }
         // The view fills the window, title-bar strip included: a drag with nothing to pan moves the window, as on any
         // Mac window (AppKit tracks the move until the mouse goes up).
         if delegate?.viewer(self, dragMovesWindowAt: point(event)) == true, let window {
@@ -242,7 +254,13 @@ final class ViewerView: NSView {
         delegate?.viewer(self, dragBy: CGVector(dx: event.deltaX, dy: event.deltaY), phase: .changed)
     }
 
-    override func mouseUp(with event: NSEvent) { delegate?.viewer(self, dragBy: .zero, phase: .ended) }
+    override func mouseUp(with event: NSEvent) {
+        delegate?.viewer(self, dragBy: .zero, phase: .ended)
+        if holdingZoom {
+            holdingZoom = false
+            delegate?.viewer(self, holdZoomAt: nil)
+        }
+    }
 
     override func mouseMoved(with event: NSEvent) { delegate?.viewerPointerMoved(self) }
 }
