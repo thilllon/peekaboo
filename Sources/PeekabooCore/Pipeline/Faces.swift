@@ -15,6 +15,13 @@ public enum FaceDetector {
     /// left, y down), left to right. Empty when there is none, or when Vision cannot be loaded.
     public static func faces(in image: DecodedImage) -> [CGRect] {
         guard let vision = VisionFaces.shared else { return [] }
+        return faces(in: image, boxes: vision.boxes)
+    }
+
+    /// `faces(in:)` with `boxes` standing for Vision (tests): it gets the picture over the pixels and their EXIF
+    /// orientation, and returns Vision's boxes (fractions of the picture as shown, origin at the bottom left).
+    static func faces(in image: DecodedImage,
+                      boxes: (CGImage, CGImagePropertyOrientation) -> [CGRect]) -> [CGRect] {
         let pixels = image.pixels
         // A surface ImageIO decoded into is read on the CPU while it is locked (read only: the renderer's GPU reads go on).
         var surface: IOSurfaceRef?
@@ -25,7 +32,7 @@ public enum FaceDetector {
         let info = Thumbnail.bitmapInfo(pixels.layout, pixels.alpha) ?? pixels.layout.cgBitmapInfo
         guard let picture = Thumbnail.image(over: pixels, bitmapInfo: info) else { return [] }
         // Vision's rectangles have their origin at the bottom left.
-        return vision.boxes(in: picture, orientation: image.orientation)
+        return boxes(picture, image.orientation)
             .map { CGRect(x: $0.minX, y: 1 - $0.maxY, width: $0.width, height: $0.height) }
             .sorted { $0.midX != $1.midX ? $0.midX < $1.midX : $0.midY < $1.midY }
     }

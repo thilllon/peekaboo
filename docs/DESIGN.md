@@ -623,6 +623,12 @@ viewers score 21–26 dB and alias 10–25× more.
   orientation, so the rectangles are in the picture as shown; the renderer maps one through the user's turns and flips
   (`Renderer.zoom(toRegion:)`). 8–15 ms per 3456 px screen tier on the M4 Pro, median 12 ms (`peekaboo-bench faces`, 19
   files; a portrait of four 13 ms), on a utility thread; the first search of a process loads the model, 0.1–0.5 s.
+  Vision's default compute device for it is the Neural Engine (default and pinned to the ANE: 12.4 and 12.3 ms per
+  search; the CPU 24 ms, the GPU 15 ms), so it does not take the GPU from the renderer: a 120 Hz GPU load beside back
+  to back searches has the same p99 and longest frames as without (5 interleaved rounds: GPU time p99 7.3 / max 7.4 ms
+  against 7.1 / 7.1 alone; pinned to the CPU, a search would cost twice the CPU time for nothing). Vision keeps the
+  model and its buffers resident once loaded (a stand-alone process: +165 MB right after the first search, +60 MB two
+  seconds later), which the next search needs to stay at 12 ms.
   Vision is not linked: `dlopen` and the Objective-C runtime at the first search, since a linked Vision (CoreML, Espresso
   with it) loads before `main` at every launch (+0.34 ms exec → main, median of 60 interleaved runs of a stand-alone
   binary). The main thread pays a few lookups per decode (5 slots, a dictionary) and nothing per navigation: the

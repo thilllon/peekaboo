@@ -147,6 +147,29 @@ final class FaceDetectorTests: PipelineTestCase {
         }
     }
 
+    /// Without the corpus: the detector hands Vision the pixels at their size with the photo's EXIF orientation, and
+    /// turns Vision's boxes (origin bottom left) into the picture as shown (origin top left), left to right.
+    func testVisionGetsTheOrientationAndItsBoxesAreShownTopDown() throws {
+        let pool = PixelBufferPool(device: device)
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let pixels = try XCTUnwrap(pool.make(width: 64, height: 48, layout: .bgra8, alpha: .opaque, colorSpace: space))
+        for orientation in [CGImagePropertyOrientation.up, .right, .left, .down, .upMirrored] {
+            let image = DecodedImage(pixels: pixels, tier: .screen, fullWidth: 64, fullHeight: 48,
+                                     orientation: orientation, isHDR: false, decodeNanos: 0)
+            var seen: [(Int, Int, CGImagePropertyOrientation)] = []
+            let faces = FaceDetector.faces(in: image) { picture, given in
+                seen.append((picture.width, picture.height, given))
+                return [CGRect(x: 0.625, y: 0.125, width: 0.25, height: 0.25),
+                        CGRect(x: 0.125, y: 0.5, width: 0.25, height: 0.375)]
+            }
+            XCTAssertEqual(seen.count, 1)
+            XCTAssertEqual(seen.first?.0, 64); XCTAssertEqual(seen.first?.1, 48)
+            XCTAssertEqual(seen.first?.2, orientation, "Vision must get the EXIF orientation")
+            XCTAssertEqual(faces, [CGRect(x: 0.125, y: 0.125, width: 0.25, height: 0.375),
+                                   CGRect(x: 0.625, y: 0.625, width: 0.25, height: 0.25)], "\(orientation)")
+        }
+    }
+
     /// `$PEEKABOO_CORPUS/faces` (`mise run corpus`): four faces in the Artemis II portrait, five in the ASTP one, left to
     /// right, inside the picture; the copy of the first that is shown turned (EXIF orientation 6) has the same four,
     /// turned with it.
