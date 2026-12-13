@@ -69,8 +69,8 @@ public struct BrowseFilter: Hashable, Sendable {
         }
         switch rating {
         case nil: break
-        case .atLeast(let stars)?: if marks.rating < stars { return false }
-        case .unrated?: if marks.rating != 0 { return false }
+        case .atLeast(let stars)?: if marks.stars < stars { return false }
+        case .unrated?: if marks.stars != 0 { return false }
         }
         return labels.isEmpty || !labels.isDisjoint(with: marks.labels)
     }

@@ -148,6 +148,9 @@ public final class ImagePipeline {
     /// The answers of `prefetchHints` changed (the bursts were made again): plan with them.
     public func prefetchHintsChanged() { scheduleReplan() }
 
+    /// The ratings the batch `onCaptureMetadata` announces found or changed (`MetadataSweep.Batch.ratings`): in the first
+    /// batch of a set every rated file of it the sweep knew, then those it read since (#108).
+    public private(set) var capturedRatings: [CapturedRating] = []
     /// While true the metadata sweep reads nothing (one file being read finishes): the viewer holds it while it reads the
     /// tags, which must not wait for it.
     public var holdsMetadataSweep = false {
@@ -925,6 +928,7 @@ public final class ImagePipeline {
         captureIndex = batch.index
         metadataTaken = batch.generation
         metadataPass = (batch.files, batch.known, batch.read)
+        capturedRatings = batch.ratings
         flushReleases()
         onCaptureMetadata?()
         guard Trace.enabled, batch.isComplete else { return }

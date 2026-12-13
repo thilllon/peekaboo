@@ -258,6 +258,22 @@ time-to-sharp equal to no-prefetch.
   (~2,100 files in 17 s, 28 batches), interleaved with runs without it, take 0.21 ms of main thread per step (median of
   runs; 0.22 ms without), 2.0 ms of main-thread CPU from one step to the next (2.1 ms without), no step is stale and the
   hit rate is 96 % (95 % without); a batch costs the main thread 20–80 µs, in a turn of its own.
+- **XMP ratings** (#108, `[rating] xmp`, off by default): a file's own rating joins its marks (`CullMarks.fileRating`,
+  in the 16 bytes the marks already took), and counts, filters and shows (`★★★★ XMP`, `★★★★ in file`) wherever a
+  Finder tag's rating would when the file has none; a Finder tag's rating wins. A proprietary RAW's sidecar
+  (`<stem>.xmp`, not DNG's, which keeps XMP inside) is read with the folder's tag read, off the main thread: one `open`
+  per RAW, ~2 µs when it has none, and a byte scan for `xmp:Rating` (µs; ImageIO's XMP parse is 0.13–0.3 ms a file).
+  The camera's rating comes from the metadata sweep: each batch carries the ratings it found or found changed
+  (`CapturedRating`; in the first batch of a set, every rated file of it), and the main thread sets only those files'
+  marks, unless a sidecar's rating is there, which Lightroom reads instead. Writing: a mark on a proprietary RAW (and its
+  undo or redo) also goes to its sidecar on a serial utility queue, through ImageIO's XMP parser and serializer, so the
+  develop settings and everything else in it stay (`xmp:Rating`, `xmp:Label` with the colour's English name,
+  `xmpDM:pick` 1 / −1, removed when unflagged); a temporary hidden file renamed over it, never the RAW, never an
+  original. A sidecar ImageIO cannot parse is left as it is (a toast says so). The rename changes the folder, whose
+  vnode watcher would list it again: the writer reports the folder's modification time right after it
+  (`FolderWatcher.ownChange(left:)`), and a burst of events that leaves the folder at that time calls nothing; another
+  app's change moves the time on and lists it. A tree's FSEvents stream drops `.xmp` items, whoever wrote them: no
+  listing shows one.
 
 ## 4. Renderer — PPR (Peekaboo Progressive Resampler)
 

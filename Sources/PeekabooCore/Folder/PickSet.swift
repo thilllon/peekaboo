@@ -21,23 +21,55 @@ public struct PicksRead: Sendable, Equatable {
 }
 
 /// What the cull counter and the filter (#98) know of a file from its Finder tags: the flags Pick and Reject, the rating
-/// (1–5 stars; 0: none) and the colours of its tags.
+/// (1–5 stars; 0: none) and the colours of its tags; with `[rating] xmp` (#108) also the rating the file itself carries.
 public struct CullMarks: Equatable, Hashable, Sendable {
     public var pick: Bool
     public var reject: Bool
     /// Stored before the rating, so that the marks take 16 bytes.
     public var labels: ColorLabels
+    /// `fileRating` is the XMP sidecar's (a camera RAW's `<stem>.xmp`, `XMPSidecar`), which the camera's rating does not
+    /// replace: Lightroom and Capture One read a sidecar before the RAW.
+    public var fromSidecar: Bool
+    /// The rating the file itself carries (`[rating] xmp`, #108), 0–5: its XMP sidecar's, else the one the camera or an
+    /// editor stored in it (`CaptureMetadata.rating`, read by the metadata sweep). 0 without the setting.
+    public var fileRating: Int8
+    /// The Finder tag's rating.
     public var rating: Int
 
-    public init(pick: Bool = false, reject: Bool = false, rating: Int = 0, labels: ColorLabels = []) {
+    public init(pick: Bool = false, reject: Bool = false, rating: Int = 0, labels: ColorLabels = [], fileRating: Int8 = 0,
+                fromSidecar: Bool = false) {
         self.pick = pick
         self.reject = reject
         self.labels = labels
+        self.fromSidecar = fromSidecar
+        self.fileRating = fileRating
         self.rating = rating
     }
 
-    /// No flag, no rating and no colour.
-    public var isEmpty: Bool { !pick && !reject && rating == 0 && labels.isEmpty }
+    /// The stars the counter and the filter go by, and the HUD shows: the Finder tag's rating, else the file's own.
+    public var stars: Int { rating > 0 ? rating : Int(fileRating) }
+
+    /// No flag, no rating and no colour, and nothing the file carries.
+    public var isEmpty: Bool { !pick && !reject && rating == 0 && labels.isEmpty && fileRating == 0 && !fromSidecar }
+
+    /// These marks of the Finder tags once `edit` is in the file's XMP sidecar: its rating is the file's own.
+    public func sidecarSays(_ edit: XMPSidecar.Edit) -> CullMarks {
+        guard let rating = edit.rating else { return self }
+        var marks = self
+        marks.fileRating = Int8(clamping: max(0, min(rating, 5)))
+        marks.fromSidecar = true
+        return marks
+    }
+
+    /// These marks of the Finder tags, with what `known` says the file itself carries (a tag written or read again
+    /// leaves the file's own rating as it was), unless they say it themselves (a sidecar just written).
+    public func keepingFileRating(of known: CullMarks) -> CullMarks {
+        guard fileRating == 0, !fromSidecar else { return self }
+        var marks = self
+        marks.fileRating = known.fileRating
+        marks.fromSidecar = known.fromSidecar
+        return marks
+    }
 }
 
 /// The photos of the browsing set flagged Pick (the Finder tag "Pick" that `meta.flag:pick` writes), for the
@@ -122,17 +154,22 @@ public struct PickSet: Equatable, Sendable {
     /// The counts with `marks` added (`sign` 1) or taken away (-1).
     private mutating func tally(_ marks: CullMarks, _ sign: Int) {
         if marks.reject { rejectCount += sign }
-        if (1...5).contains(marks.rating) { rated[marks.rating] += sign }
+        let stars = marks.stars
+        if (1...5).contains(stars) { rated[stars] += sign }
     }
 
     /// A folder-wide read starts (a later one replaces a read still in flight, whose result is then dropped).
     public mutating func beginRead() { changedDuringRead = [:] }
 
-    /// The result of the read begun last, which replaces the marks: files set since it began keep their state.
+    /// The result of the read begun last, which replaces the marks: files set since it began keep their state, but for
+    /// the rating the file carries (#108), which the read found when the change did not say it (a tag read for a
+    /// neighbour while the folder's read ran).
     public mutating func finishRead(_ read: PicksRead) {
         let changed = changedDuringRead ?? [:]
         self = read.marks
-        for (url, change) in changed { apply(url, change.name, change.marks) }
+        for (url, change) in changed {
+            apply(url, change.name, change.marks.keepingFileRating(of: marks(url, change.name)))
+        }
         changedDuringRead = nil
     }
 

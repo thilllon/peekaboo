@@ -10,8 +10,9 @@ import Foundation
 /// The stream reports files (`kFSEventStreamCreateFlagFileEvents`): a folder-level stream also names a folder when only
 /// the extended attributes of a file in it changed, which is every pick, reject and rating Peekaboo writes (a Finder
 /// tag), and each would list the photo's folder again. An item whose metadata alone changed (extended attributes,
-/// Finder info, owner, inode metadata such as its dates) is dropped on the stream's queue, as is a hidden one (the
-/// listing never shows it: `.DS_Store`, an editor's temporary file); the rest name the folder they are in. FSEvents
+/// Finder info, owner, inode metadata such as its dates) is dropped on the stream's queue, as is a hidden one and an XMP
+/// sidecar (the listing never shows them: `.DS_Store`, an editor's temporary file, the `.xmp` Peekaboo writes next to a
+/// RAW, #108); the rest name the folder they are in. FSEvents
 /// gathers an item's flags for some 30 s after it changed: a tag written on a photo made in that time (an import still
 /// running) still names its folder, one on a photo made before (what a cull marks) does not.
 public final class TreeWatcher {
@@ -114,6 +115,9 @@ public final class TreeWatcher {
         | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemModified
         | kFSEventStreamEventFlagItemCloned)
 
+    /// A name ending in `.xmp`, in any case.
+    static func isSidecar(_ name: Substring) -> Bool { name.count > 4 && name.lowercased().hasSuffix(".xmp") }
+
     /// The folder to list again for an event of `path` with `flags`: the folder the item is in (whose listing shows it
     /// made, gone, renamed or rewritten, and a new subfolder, which regrows the tree), or the path itself for an event
     /// that names no item (a folder-level one). Nil for an item whose metadata alone changed (a Finder tag written,
@@ -123,7 +127,10 @@ public final class TreeWatcher {
         if path.count > 1, path.hasSuffix("/") { path.removeLast() }
         guard flags & itemKinds != 0 else { return path }
         guard flags & entryChanges != 0, let slash = path.lastIndex(of: "/") else { return nil }
-        guard path[path.index(after: slash)...].first != "." else { return nil }
+        let name = path[path.index(after: slash)...]
+        guard name.first != "." else { return nil }
+        // An XMP sidecar (#108: Peekaboo's own, or an editor's) is never listed.
+        guard !Self.isSidecar(name) else { return nil }
         return slash == path.startIndex ? "/" : String(path[..<slash])
     }
 }

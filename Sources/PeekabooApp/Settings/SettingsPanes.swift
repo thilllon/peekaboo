@@ -189,6 +189,8 @@ final class FilesPane: SettingsForm, SettingsPane {
         note("3 stars is the Finder tag ★★★ (searchable in Spotlight: tag:★★★).")
         row("", checkbox("Plain rating keys also go to the next image", "rating", "auto_advance", default: false))
         note("0–9, p, x and u rate, label or flag; with ⇧ they always advance, in the direction you browse. a turns this on and off while viewing.")
+        row("", checkbox("Read and write XMP ratings", "rating", "xmp", default: false))
+        note("Counts camera and XMP sidecar ratings; writes rating, label and flag to a RAW's sidecar (IMG_0001.xmp) for Lightroom and Capture One. Originals are never rewritten.")
 
         section("Culling")
         row("Target:", number("cull", "target", default: 0, range: 0...100_000, step: 1, integer: true,

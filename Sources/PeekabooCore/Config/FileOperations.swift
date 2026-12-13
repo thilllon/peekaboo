@@ -1391,8 +1391,9 @@ public final class FileOperations {
     /// The marks of each of `files` (`marks(ofTags:star:)`, with the colour of Finder's label number, which a label set
     /// through `NSURLLabelNumberKey` alone carries): a list of each file's attributes, and a read of those it has
     /// (`tagAttributes(atPath:)`), four files at a time (more lanes only contend in the file system). Thread-safe; slow
-    /// on a large folder (≈ 1–4 µs per file), so never call it on the main thread.
-    public static func marks(of files: [ImageFile], star: Character) -> [CullMarks] {
+    /// on a large folder (≈ 1–4 µs per file), so never call it on the main thread. `sidecars` (`[rating] xmp`, #108): a
+    /// camera RAW's rating in its XMP sidecar too (`XMPSidecar.rating(for:)`: one `open` for a RAW without one).
+    public static func marks(of files: [ImageFile], star: Character, sidecars: Bool = false) -> [CullMarks] {
         guard !files.isEmpty else { return [] }
         let marks = UnsafeMutableBufferPointer<CullMarks>.allocate(capacity: files.count)
         marks.initialize(repeating: CullMarks())
@@ -1403,6 +1404,10 @@ public final class FileOperations {
                 let (tags, label) = tagAttributes(atPath: files[i].url.path)
                 if let tags { marks[i] = self.marks(ofTags: tags, star: star) }
                 if label != 0 { marks[i].labels.formUnion(ColorLabels(number: label)) }
+                if sidecars, XMPSidecar.takesSidecar(files[i].url), let stars = XMPSidecar.rating(for: files[i].url) {
+                    marks[i].fileRating = Int8(stars)
+                    marks[i].fromSidecar = true
+                }
             }
         }
         return Array(marks)
@@ -1413,9 +1418,10 @@ public final class FileOperations {
     /// now) keeps what is known of it while its size, modification time and inode are the same (writing a tag changes
     /// none of them). The others are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can
     /// drop the tags) and the `unknown` ones (a file moved out of the folder may come back), so a new listing of the
-    /// folder reads only what changed. Thread-safe; call it off the main thread.
+    /// folder reads only what changed. `sidecars`: the camera RAWs' XMP sidecar ratings too (`[rating] xmp`, #108).
+    /// Thread-safe; call it off the main thread.
     public static func readPicks(of listing: [ImageFile], previous: [ImageFile] = [], known: PickSet = PickSet(),
-                                 unknown: Set<URL> = [], star: String = "★") -> PicksRead {
+                                 unknown: Set<URL> = [], star: String = "★", sidecars: Bool = false) -> PicksRead {
         var found: [(file: ImageFile, marks: CullMarks)] = []
         var unread: [ImageFile] = []
         if previous.isEmpty {
@@ -1433,7 +1439,7 @@ public final class FileOperations {
                 }
             }
         }
-        for (file, marks) in zip(unread, Self.marks(of: unread, star: star.first ?? "★")) where !marks.isEmpty {
+        for (file, marks) in zip(unread, Self.marks(of: unread, star: star.first ?? "★", sidecars: sidecars)) where !marks.isEmpty {
             found.append((file, marks))
         }
         return PicksRead(marks: PickSet(read: found), listing: listing, read: unread.count)

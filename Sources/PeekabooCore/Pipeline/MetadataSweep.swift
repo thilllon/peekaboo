@@ -34,6 +34,23 @@ public struct CaptureIndex: Sendable {
     }
 }
 
+/// A rating the metadata sweep found in a file (`CaptureMetadata.rating`), for `[rating] xmp` (#108).
+public struct CapturedRating: Sendable, Equatable {
+    public let url: URL
+    /// 1–5; 0: none (unrated, rejected, or no rating at all).
+    public let stars: Int8
+
+    public init(url: URL, stars: Int8) {
+        self.url = url
+        self.stars = stars
+    }
+
+    static func stars(_ rating: Int?) -> Int8 {
+        guard let rating, (1...5).contains(rating) else { return 0 }
+        return Int8(rating)
+    }
+}
+
 /// Reads the capture metadata of every file of a browsing set on a thread of its own (QoS utility), one file at a time
 /// from its properties (`CaptureMetadata.read`: no pixels; cold from the internal SSD 0.3–2.7 ms for a JPEG, 0.8 ms for a
 /// HEIC, 1.5–2.7 ms for a RAW file), so the whole set's capture times, ratings and subject areas are known without
@@ -67,6 +84,10 @@ final class MetadataSweep: @unchecked Sendable {
         let ms: Double
         /// At the end of a pass: the files with a capture time, a rating, a subject area.
         let found: (times: Int, ratings: Int, areas: Int)?
+        /// The files whose rating (1–5; 0: none) is new since the batch before: in the first batch of a set, every rated
+        /// file of it known then; later, those read or probed since whose rating differs from what the index had.
+        /// `[rating] xmp` shows and counts them (#108).
+        let ratings: [CapturedRating]
 
         var isComplete: Bool { index.isComplete }
     }
@@ -96,6 +117,8 @@ final class MetadataSweep: @unchecked Sendable {
     private var next = 0
     /// One string per camera, shared by the entries of its photos.
     private var cameras: [String: String] = [:]
+    /// The ratings the next batch hands over (`Batch.ratings`).
+    private var ratingChanges: [CapturedRating] = []
     private var pass = (files: 0, known: 0, read: 0, began: UInt64(0))
     private var generation = 0
     private var unpublished = false
@@ -241,6 +264,7 @@ final class MetadataSweep: @unchecked Sendable {
     /// probe is kept for is skipped when the pass reaches it.
     private func take(_ fed: [Probed]) {
         for probe in fed where members.contains(probe.url) && index.entries[probe.url]?.stamp != probe.stamp {
+            noteRating(probe.url, probe.metadata, replacing: index.entries[probe.url])
             index.entries[probe.url] = CaptureIndex.Entry(stamp: probe.stamp, metadata: interned(probe.metadata))
             unpublished = true
         }
@@ -264,6 +288,11 @@ final class MetadataSweep: @unchecked Sendable {
             }
         }
         if split > 0 { todo = Array(todo[split...] + todo[..<split]) }
+        ratingChanges = []
+        for (url, entry) in kept {
+            let stars = CapturedRating.stars(entry.metadata.rating)
+            if stars > 0 { ratingChanges.append(CapturedRating(url: url, stars: stars)) }
+        }
         // The index replaced is freed here, or with the main thread's copy (off the main thread too).
         index = CaptureIndex(entries: kept, isComplete: todo.isEmpty)
         work = todo
@@ -290,6 +319,7 @@ final class MetadataSweep: @unchecked Sendable {
             let after = FileStamp.read(file.url)
             pass.read += 1
             if let stamp = Self.stamp(before: before, after: after, listed: FileStamp(file)) {
+                noteRating(file.url, metadata ?? CaptureMetadata(), replacing: index.entries[file.url])
                 index.entries[file.url] = CaptureIndex.Entry(stamp: stamp, metadata: interned(metadata ?? CaptureMetadata()))
                 unpublished = true
             }
@@ -310,6 +340,12 @@ final class MetadataSweep: @unchecked Sendable {
     static func stamp(before: FileStamp?, after: FileStamp?, listed: FileStamp?) -> FileStamp? {
         if let before { return before == after ? before : nil }
         return after == nil ? listed : nil
+    }
+
+    /// The next batch hands over the rating of `metadata` when it is not the one of the entry it replaces.
+    private func noteRating(_ url: URL, _ metadata: CaptureMetadata, replacing entry: CaptureIndex.Entry?) {
+        let stars = CapturedRating.stars(metadata.rating)
+        if stars != CapturedRating.stars(entry?.metadata.rating) { ratingChanges.append(CapturedRating(url: url, stars: stars)) }
     }
 
     /// `metadata` with the camera string shared by every photo of that camera.
@@ -341,7 +377,9 @@ final class MetadataSweep: @unchecked Sendable {
         unpublished = false
         publishNow = false
         publishedAt = now
+        let ratings = ratingChanges
+        ratingChanges = []
         publish(Batch(index: index, generation: generation, files: pass.files, known: pass.known, read: pass.read,
-                      ms: Double(now &- pass.began) / 1e6, found: found))
+                      ms: Double(now &- pass.began) / 1e6, found: found, ratings: ratings))
     }
 }

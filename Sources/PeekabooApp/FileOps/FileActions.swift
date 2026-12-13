@@ -71,8 +71,13 @@ final class FileActions {
     /// Main thread: the last file operation running in the background has ended, after its late result.
     var onIdle: (() -> Void)?
     /// File operations running in the background (main thread): copies, moves to another volume, undos and redos that
-    /// copy across volumes or are batches, copying the picks, trashing or moving the rejects.
+    /// copy across volumes or are batches, copying the picks, trashing or moving the rejects, XMP sidecar writes.
     private var running = 0
+    /// Main thread: an XMP sidecar was written into `folder` (#108), which it left at that modification time: the
+    /// folder's watcher takes the change for the app's own, which no listing shows.
+    var onSidecarWritten: ((_ folder: URL, _ stamp: timespec) -> Void)?
+    /// XMP sidecar writes, in the order the marks were set (the last one wins).
+    private let sidecarQueue = DispatchQueue(label: "peekaboo.xmp-sidecars", qos: .utility)
 
     init(config: @escaping () -> AppConfig) {
         self.config = config
@@ -354,16 +359,16 @@ final class FileActions {
         case .openWith(let app): return openWith(app, context: context)
         case .openWithChooser: return chooseApp(context)
         case .rate(let stars):
-            return tag(context, done: stars > 0 ? String(repeating: config().starCharacter, count: stars) : "Rating cleared") {
+            return tag(context, sets: .rating, done: stars > 0 ? String(repeating: config().starCharacter, count: stars) : "Rating cleared") {
                 FileOperations.rating(stars, star: self.config().starCharacter, in: $0)
             }
         case .label(let color):
-            return tag(context, done: color == "none" ? "Label cleared" : "Label: \(color.capitalized)") {
+            return tag(context, sets: .label, done: color == "none" ? "Label cleared" : "Label: \(color.capitalized)") {
                 FileOperations.label(color, in: $0, labelNames: NSWorkspace.shared.fileLabels)
             }
         case .flag(let flag):
             let done = ["pick": "Pick", "reject": "Reject"][flag] ?? "Flag cleared"
-            return tag(context, done: done) { FileOperations.flag(flag, in: $0) }
+            return tag(context, sets: .pick, done: done) { FileOperations.flag(flag, in: $0) }
         case .exec(let template): return exec(template, context: context)
         case .configFile:
             Self.openConfigFile { [weak self] in self?.onLateResult?(FileActionResult(toast: $0)) }
@@ -390,7 +395,11 @@ final class FileActions {
             return FileActionResult(toast: "\(verb): Copy to \(to.deletingLastPathComponent().lastPathComponent)")
         case .tagged(let url, let before, let after):
             let tags = undo ? before : after
-            return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks(of: tags)),
+            var marks = marks(of: tags)
+            // The sidecar follows the tags back (or forward again).
+            let edit = XMPSidecar.Edit(from: undo ? after : before, to: tags, star: config().starCharacter)
+            if writeSidecar(edit, of: url) { marks = marks.sidecarSays(edit) }
+            return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks),
                                     toast: "\(verb): Tags")
         case .batch(let changes):
             // Batches run in the background (`takeSlowUndo`, `takeSlowRedo`): not expected here.
@@ -1013,19 +1022,56 @@ final class FileActions {
 
     // MARK: Tags
 
-    private func tag(_ context: FileActionContext, done: String,
+    /// `sets`: the property of the XMP sidecar the action sets (#108).
+    private func tag(_ context: FileActionContext, sets property: XMPSidecar.Edit.Property, done: String,
                      _ change: (FileOperations.Tags) -> FileOperations.Tags) -> FileActionResult {
         guard config().ratingStorage == .finderTags else {
             return FileActionResult(toast: "Ratings are off ([rating] storage = \"none\")")
         }
         let url = context.file.url
         do {
-            let tags = change(FileOperations.tags(of: url))
+            let before = FileOperations.tags(of: url)
+            let tags = change(before)
             try operations.setTags(tags, of: url)
-            return FileActionResult(outcome: .changed(context.file, marks: marks(of: tags)), toast: done)
+            var marks = marks(of: tags)
+            let edit = XMPSidecar.Edit(from: before, to: tags, star: config().starCharacter, setting: property)
+            if writeSidecar(edit, of: url) { marks = marks.sidecarSays(edit) }
+            return FileActionResult(outcome: .changed(context.file, marks: marks), toast: done)
         } catch {
             return FileActionResult(toast: "\(error)")
         }
+    }
+
+    /// With `[rating] xmp` (#108): write `edit` to the XMP sidecar of the camera RAW at `url`, in the background, and
+    /// report it to the folder's watcher (`onSidecarWritten`); a failure is a late toast. False when no sidecar is
+    /// written (the setting is off, the file takes none, nothing changed).
+    private func writeSidecar(_ edit: XMPSidecar.Edit, of url: URL) -> Bool {
+        let config = config()
+        guard config.ratingXMP, config.ratingStorage == .finderTags, !edit.isEmpty, XMPSidecar.takesSidecar(url) else {
+            return false
+        }
+        began()
+        sidecarQueue.async { [weak self] in
+            let started = Trace.now()
+            let folder = url.deletingLastPathComponent()
+            let result = Result { try XMPSidecar.write(edit, for: url) }
+            // Right after the rename: what the folder's watcher will find, unless another app changed it since.
+            let stamp = FolderWatcher.modificationTime(of: folder)
+            let ms = Trace.ms(since: started)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let sidecar):
+                    Trace.log(String(format: "xmp: %@ written in %.2f ms", sidecar.lastPathComponent, ms))
+                    if let stamp { self.onSidecarWritten?(folder, stamp) }
+                case .failure(let error):
+                    Trace.log("xmp: \(error)")
+                    self.onLateResult?(FileActionResult(toast: "\(error)"))
+                }
+                self.ended()
+            }
+        }
+        return true
     }
 
     /// What the picks, the cull counter and the filter know of a file with `tags`.

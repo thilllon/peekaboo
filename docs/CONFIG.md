@@ -70,6 +70,7 @@ value it lists is the one in effect.
 | 14 | `[view] face_zoom = true` and `"zoom.face" = "shift+f"`, the [face zoom](#face-zoom)'s setting and key |
 | 15 | `"view.compare:2" = "shift+s"` and `"view.compare:4" = "shift+d"`, the keys of [compare](#compare) |
 | 16 | `[cull] burst_gap = 2.0`, `"nav.next_burst" = "opt+right"`, `"nav.prev_burst" = "opt+left"` and `"view.bursts" = "shift+b"`: the [bursts](#bursts)' gap and keys |
+| 17 | `[rating] xmp = false` ([XMP ratings](#xmp-ratings)) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -184,12 +185,13 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[rating]` `storage` | `"finder-tags"` | `"finder-tags"` or `"none"` (turns ratings, labels and flags off, and with them [picks](#picks), the cull counter and the [filter](#filters)) |
 | `[rating]` `star` | `"★"` | the character a rating is spelled with: 3 stars is the Finder tag `★★★` |
 | `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does), in the [direction of travel](#picks); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag. `a` (`meta.auto_advance`) turns it on and off for the session, on the same keys, without writing this file |
+| `[rating]` `xmp` | `false` | `true`: [XMP ratings](#xmp-ratings): a photo's own rating (a RAW's XMP sidecar, else the camera's or an editor's in the file) counts, filters and shows when it has no Finder tag rating, and a camera RAW's rating, label and flag also go to its sidecar (`IMG_0001.xmp`), in the background. Originals are never rewritten |
 | `[cull]` `target` | `0` | the number of picks to cull down to, 0–100000: the HUD counts the picks against it (`Picks 37/40`) and the action that reaches it says so (see [picks](#picks)); `0`: no target |
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[cull]` `burst_gap` | `2.0` | seconds, 0–3600: photos next to each other in the browsing set that one camera took at most this far apart are one [burst](#bursts) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`16` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`17` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -729,7 +731,27 @@ They are stored as Finder tags, so they show in Finder, survive copies and are s
 - **Flag**: the tags `Pick` or `Reject`, never both.
 
 Other tags on the file are kept. Every change can be undone. Lightroom, Bridge and Photo Mechanic read
-XMP rather than Finder tags.
+XMP rather than Finder tags: see [XMP ratings](#xmp-ratings).
+
+### XMP ratings
+
+With `[rating] xmp = true` (Settings › Files › Ratings, off by default), Peekaboo also works with the ratings
+Lightroom, Capture One and Bridge read:
+
+- **Reading.** A photo without a Finder tag rating takes its own: the `xmp:Rating` of a camera RAW's sidecar
+  (`IMG_0001.xmp` next to `IMG_0001.CR3`), else the rating the camera or an editor stored in the file. It counts in
+  the [counter](#picks), matches the [filter](#filters) and shows in the HUD as `★★★★ XMP` (sidecar) or
+  `★★★★ in file`. A Finder tag's rating wins. Sidecars are read with the folder's tags (one file open per RAW), the
+  ratings in the files by the background metadata sweep, so they appear over the first seconds of a large folder. A
+  sidecar another app changes while the folder is open is read again when its photo changes or the folder is opened
+  again.
+- **Writing.** A rating, label or flag set on a camera RAW (not DNG) also goes to its sidecar, made if there is none:
+  `xmp:Rating` (0 for none, as Lightroom writes it), `xmp:Label` (the colour's English name: `Red`) and the flag as
+  `xmpDM:pick` (`1` pick, `-1` reject; Lightroom Classic 13.2 and later), and so do undo and redo. Everything else in
+  the sidecar (develop settings, keywords) stays; one Peekaboo cannot read is left alone, and a toast says so. The
+  writes run in the background and never list the folder again.
+- **Originals are never rewritten**: a JPEG, HEIC or DNG keeps its rating in the file, which Peekaboo shows but
+  does not change; clearing its Finder tag rating shows the file's own again.
 
 ### Picks
 
