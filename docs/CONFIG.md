@@ -64,6 +64,7 @@ value it lists is the one in effect.
 | 8 | `[decode] embedded_jpeg = true` ([RAW at 100 %](#raw-at-100-)); `"view.raw" = "j"`, the key that shows the photo's RAW decode (not added with the vim layer on, whose `j` it is) |
 | 9 | `[view] pixel_grid = true` and `"view.pixel_grid" = "'"`, the pixel grid's setting and key |
 | 10 | `[view] fit = "always"`, the [fit](#settings) that enlarges a photo smaller than the window (`"shrink"` shows it at 100 %) |
+| 11 | ``"zoom.hold" = "`"``, the key that shows the photo at 100 % around the pointer while it is held |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -177,7 +178,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`10` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`11` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -401,6 +402,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `zoom.in`, `zoom.out` | one `zoom_step` |
 | `zoom.toggle` | fit ↔ 100 % at the pointer; a photo a shrink-only fit shows at 100 % already: 100 % ↔ the window |
 | `zoom.keep` | toggle keeping zoom and pan across images |
+| `zoom.hold` | 100 % around the pointer while the key is held; letting go shows the zoom and pan from before (a ⌘-click does the same while the button is down). Run from a list of actions, where no key is held, it shows 100 % and, run again, goes back |
 | `pan.left`, `pan.right`, `pan.up`, `pan.down` | pan by 10 % of the window |
 | `pan.edge:left`, `pan.edge:right`, `pan.edge:top`, `pan.edge:bottom` | pan to an edge |
 | `pan.center` | centre the image |
@@ -492,6 +494,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `zoom.in` / `zoom.out` | `=` `+` `cmd+=` `cmd+shift+=` / `-` `cmd+-` |
 | `zoom.keep` | `shift+z` |
 | `view.raw` | `j` |
+| `zoom.hold` | `` ` `` (also ⌘-click, held) |
 | `view.fullscreen` | `f` `return` `ctrl+cmd+f` |
 | `app.escape` | `esc` |
 | `view.hud` / `view.hud_hide` | `i` / `tab` |
@@ -538,7 +541,9 @@ keys for them if you use them:
 **Zoomed** (`[keys.zoomed]`, while zoomed in beyond fit): `left` `right` `up` `down` pan
 (`pan.*`), `shift+left` `shift+right` `shift+up` `shift+down` jump to that edge (`pan.edge:*`).
 `space`, `backspace` and the page keys keep navigating, so you can pixel-peep a sequence: turn on
-`shift+z` (keep zoom), pan with the arrows, advance with space.
+`shift+z` (keep zoom), pan with the arrows, advance with space. For a quick look at one spot, hold
+`` ` `` (`zoom.hold`) or ⌘-click and hold with the pointer on it: 100 % around the pointer until you let go,
+then the zoom and pan from before; a drag meanwhile pans, and a key such as space still moves on.
 
 ### Vim layer
 

@@ -62,6 +62,8 @@ final class KeyboardLayoutTests: XCTestCase {
         // # is a shifted digit on US keyboards (it would rate 3 and advance): the US \ in its place.
         XCTAssertEqual(german.chord(keyCode: 42, modifiers: []), KeyChord(key: "\\"))
         XCTAssertEqual(actions(german, 42, .shift), [.pixelGrid], "' is ⇧#")
+        // ` is ⇧´ (a dead key: its key-down still comes, with its key-up, which ends the hold).
+        XCTAssertEqual(actions(german, 24, .shift), [.zoomHold], "` is ⇧´")
         // With shift held, the shifted symbol counts: ⇧, types ; (unbound), not < (rotate).
         XCTAssertEqual(german.chord(keyCode: 43, modifiers: .shift), KeyChord(key: ";"))
         // Letters follow the layout; digits and option keep the physical key.
@@ -100,6 +102,7 @@ final class KeyboardLayoutTests: XCTestCase {
         // The key that types ' is the 4 key; ' is the US key in its place (ù).
         XCTAssertEqual(actions(french, 21), [.rate(4)])
         XCTAssertEqual(actions(french, 39), [.pixelGrid], "ù is '")
+        XCTAssertEqual(actions(french, 42), [.zoomHold], "` (a dead key) is `")
         XCTAssertEqual(actions(french, 13), [.zoomToggle], "z")
         XCTAssertEqual(actions(french, 0), [.close], "q")
     }
@@ -206,8 +209,9 @@ final class KeyboardLayoutTests: XCTestCase {
         }
         let harmless: (Action) -> Bool = { action in
             switch action {
-            case .jump, .zoomIn, .zoomOut, .zoomSet, .zoomFit, .zoomFill, .zoomActual, .help, .config, .rotateClockwise,
-                 .rotateCounterClockwise, .flipHorizontal, .flipVertical, .frameNext, .framePrevious, .pixelGrid:
+            case .jump, .zoomIn, .zoomOut, .zoomSet, .zoomFit, .zoomFill, .zoomActual, .zoomHold, .help, .config,
+                 .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical, .frameNext, .framePrevious,
+                 .pixelGrid:
                 return true
             default:
                 return false
@@ -217,6 +221,7 @@ final class KeyboardLayoutTests: XCTestCase {
             [.help], [.zoomIn], [.zoomOut], [.zoomActual], [.zoomFit], [.zoomFill], [.zoomSet(2)], [.zoomSet(4)],
             [.rate(1)], [.rate(1), .next], [.label("red")], [.move("1")], [.copy("1")], [.config], [.flipVertical],
             [.rotateClockwise], [.rotateCounterClockwise], [.playPause], [.frameNext], [.framePrevious], [.pixelGrid],
+            [.zoomHold],
         ]
         for (name, installed) in found {
             var reached = Set<[Action]>()

@@ -391,6 +391,9 @@ viewers score 21–26 dB and alias 10–25× more.
   50,001 after a move 4.5 ms (12.1), of 100,001 9.0 ms (29.4), unique names unchanged (5.1 and 11.7 ms).
 - Keys: one `NSEvent` local monitor; chords match the **physical key** through the ASCII-capable layout, so
   bindings work under the Korean input method. Keymap contexts `normal` / `zoomed`, chord sequences ("g g").
+  The keymap fires on key-down; the monitor's key-up ends what is held: a pan key, and `zoom.hold` (`` ` ``, or a
+  ⌘-click until the button comes up), which shows 100 % around the pointer through the renderer's own zoom path and
+  then restores the zoom mode and pan centre it saved (`Renderer.viewState`). Nothing of it runs on navigation.
 - Navigation never shows a blank frame or spinner: the HUD's info line switches to the target in the same frame (drawn
   ahead for the neighbours, below); the previous image stays until the target's first tier is ready; swaps are instant
   and geometry-identical. The window's title follows at a pause.
