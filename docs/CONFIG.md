@@ -842,7 +842,7 @@ A burst is a run of photos next to each other in the browsing set that one camer
 `[cull] burst_gap` seconds (2 by default) after the one before it, by `DateTimeOriginal` with its fraction of a second
 (`SubSecTimeOriginal`), compared in UTC when both photos give their offset (`OffsetTimeOriginal`), else on the camera's
 clock. Another camera (another make, model or serial number) starts a burst of its own, and so does a photo without a
-capture time (a screenshot, an export without EXIF). Bursts follow the order you browse in, so a shoot of one camera,
+capture time (a screenshot, an export without EXIF) belongs to no burst. Bursts follow the order you browse in, so a shoot of one camera,
 named in its order, groups as it was taken; with a [filter](#filters) on, they are bursts of the photos it keeps.
 
 - **Between bursts**: `opt+right` (`nav.next_burst`, Go › Next Burst) goes to the first photo of the next burst,
@@ -851,13 +851,20 @@ named in its order, groups as it was taken; with a [filter](#filters) on, they a
 - **Within a burst**: `shift+b` (`view.bursts`, View › Browse Within Bursts) turns the burst view on and off for the
   session. While it is on, next, previous, first, last and the jumps stay within the burst on screen (a step past its
   end stays there, with a toast naming the key that goes on: `Last in burst · ⌥→: next burst`), and the HUD says
-  where in it the photo is: `IMG_0042.jpg · 42/5000 · Burst 3/7 · …`. The browsing set does not change: every photo
-  decoded stays, and the next burst's first photo is prefetched as it would be without the view.
+  where in it the photo is: `IMG_0042.jpg · 42/5000 · Burst 3/7 · …` (`No capture time` on a photo in no burst, whose
+  steps go where they would without the view). The browsing set does not change: every photo decoded stays.
+
+Once a burst key or the burst view has been used, the first photos of the next and previous burst are decoded ahead,
+after the photos around the one on screen and only while nothing else decodes, so `opt+right` and `opt+left` show them
+sharp at once from anywhere in a burst.
 
 The capture times come from the background read of the whole folder's metadata that starts after the first image is
 on screen (5,000 RAW files take 10–15 s; the photo on screen and the ones after it first, and every photo already
-decoded is known): a photo whose time is not read yet is a burst of its own, shown as `Burst …`, until it is, and the
-bursts follow as the read goes on. Nothing is grouped until a burst key or the burst view first asks for it; then the
+decoded is known): a photo whose time is not read yet is in no burst, shown as `Burst …`, until it is, and the
+bursts follow as the read goes on. Until then the burst view lets next and previous through such a photo, and Home,
+End and the jumps stop at the burst's end known so far (`Last in burst so far (reading capture times…)`); at the last
+burst read so far the burst keys say `Last burst so far` (`First burst so far` going back: a folder opened again starts
+the read at the photo it was left on). Nothing is grouped until a burst key or the burst view first asks for it; then the
 grouping runs off the main thread (a walk of the set, one lookup per photo) whenever the set or the capture times change.
 
 ### exec commands

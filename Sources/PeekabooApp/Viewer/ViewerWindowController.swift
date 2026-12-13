@@ -238,8 +238,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// nil until a burst key or the burst view first asks for them (`burstsWanted`). Made off the main thread.
     private var madeBursts: (bursts: Bursts, revision: Int, open: Int, gap: Double)?
     /// A burst key or the burst view asked for bursts: from then on they are made again, off the main thread, as the set
-    /// and the capture times the metadata sweep reads change. Nothing is made before.
-    private var burstsWanted = false
+    /// and the capture times the metadata sweep reads change, and the next and previous burst's first photos are
+    /// prefetched (`ImagePipeline.prefetchHints`). Nothing is made or hinted before.
+    private var burstsWanted = false {
+        didSet {
+            guard burstsWanted, !oldValue else { return }
+            pipeline.prefetchHints = { [weak self] i in self?.burstHints(at: i) ?? [] }
+        }
+    }
     private var makingBursts = false
     /// The set or the capture times changed while bursts were being made: make them again once they land.
     private var burstsOutdated = false
@@ -5009,23 +5015,26 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     // MARK: Bursts (#106)
 
     /// A step to photo `index` (`nav.next`, `nav.prev`, Home and End with `edge`, a jump with `edge`): in the burst view,
-    /// within the burst on screen. A step past its end stays and says so; Home, End and a jump go as far as its ends. With
-    /// the bursts not made yet (the set just changed: they come within milliseconds) it goes where it would without the
-    /// view. A binary search.
+    /// within the burst on screen (`Bursts.step`: a photo in no burst, or a neighbour not read yet, lets it through). A
+    /// step past its end stays and says so; Home, End and a jump go as far as its ends. With the bursts not made yet (the
+    /// set just changed: they come within milliseconds) it goes where it would without the view. A binary search.
     private func step(to index: Int, isRepeat: Bool, heading: Int? = nil, edge: Bool = false) {
         guard burstView, let bursts = currentBursts, pipeline.files.indices.contains(pipeline.index) else {
             return navigate(to: index, isRepeat: isRepeat, heading: heading)
         }
-        let burst = bursts.range(containing: pipeline.index)
-        guard !burst.contains(index) else { return navigate(to: index, isRepeat: isRepeat, heading: heading) }
-        let end = index < burst.lowerBound ? burst.lowerBound : burst.upperBound - 1
-        if edge, end != pipeline.index { return navigate(to: end, isRepeat: isRepeat, heading: heading) }
-        guard !isRepeat else { return }
-        // Names the key that goes on to the next (previous) burst.
-        let back = index < burst.lowerBound
-        let key = KeyLabels.menuChord(for: back ? .previousBurst : .nextBurst, in: config.keymap)
-            .map { " · \(KeyLabels.label($0)): \(back ? "previous" : "next") burst" } ?? ""
-        hud.showToast((back ? "First in burst" : "Last in burst") + key)
+        switch bursts.step(from: pipeline.index, to: index, toEnd: edge) {
+        case .go(let target): navigate(to: target, isRepeat: isRepeat, heading: heading)
+        case .stay(let back, let soFar):
+            guard !isRepeat else { return }
+            if soFar {
+                hud.showToast((back ? "First" : "Last") + " in burst so far (reading capture times…)")
+                return
+            }
+            // Names the key that goes on to the next (previous) burst.
+            let key = KeyLabels.menuChord(for: back ? .previousBurst : .nextBurst, in: config.keymap)
+                .map { " · \(KeyLabels.label($0)): \(back ? "previous" : "next") burst" } ?? ""
+            hud.showToast((back ? "First in burst" : "Last in burst") + key)
+        }
     }
 
     /// `nav.next_burst` / `nav.prev_burst`: the first photo of the next or previous burst of the browsing set (with a
@@ -5039,11 +5048,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         guard let target = forward ? bursts.start(after: pipeline.index) : bursts.start(before: pipeline.index) else {
             guard !isRepeat else { return }
-            if forward, !pipeline.isMetadataComplete {
-                hud.showToast("Last burst so far (reading capture times…)")
-            } else {
-                hud.showToast(forward ? "Last burst" : "First burst")
-            }
+            // The sweep starts at the photo on screen (a resumed folder mid-way): either end may be one so far.
+            let end = forward ? "Last burst" : "First burst"
+            hud.showToast(pipeline.isMetadataComplete ? end : end + " so far (reading capture times…)")
             return
         }
         navigate(to: target, isRepeat: isRepeat, heading: forward ? 1 : -1)
@@ -5069,13 +5076,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return nil
     }
 
+    /// Where the burst keys go from photo `i`: the first photos of the next and previous burst, by the bursts made for the
+    /// set as it is (none while they are being made again). Two binary searches, at every plan of the pipeline.
+    private func burstHints(at i: Int) -> [Int] {
+        guard let made = madeBursts, made.revision == pipeline.filesRevision, made.open == openGeneration,
+              made.bursts.fileCount == pipeline.files.count else { return [] }
+        return [made.bursts.start(after: i), made.bursts.start(before: i)].compactMap { $0 }
+    }
+
     /// The bursts made last, whatever set they were made for (tests).
     var burstsForTests: Bursts? { madeBursts?.bursts }
 
     /// The HUD's `Burst 3/7`: photo `index` is the third of a burst of seven (`Burst …`: its capture time is not read
-    /// yet, or the bursts are being made).
+    /// yet, or the bursts are being made; `No capture time`: it has none, so it is in no burst).
     private func burstPosition(at index: Int) -> String {
         guard let bursts = currentBursts, bursts.isKnown(index) else { return "Burst …" }
+        guard bursts.state(of: index) == .timed else { return "No capture time" }
         let burst = bursts.range(containing: index)
         return "Burst \(index - burst.lowerBound + 1)/\(burst.count)"
     }
@@ -5104,6 +5120,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func burstsMade(_ bursts: Bursts, revision: Int, open: Int, gap: Double, changed: Bool, ms: Double) {
         makingBursts = false
         guard open == openGeneration else { pendingBurstStep = nil; return makeBursts() }
+        // The prefetch hints follow bursts that differ, or that are for another set (none were given meanwhile).
+        let hintsMoved = changed || madeBursts.map { $0.revision != revision || $0.open != open } ?? true
         madeBursts = (bursts, revision, open, gap)
         Trace.log(String(format: "bursts: %d in %d photos (gap %.2f s), %.2f ms off the main thread%@", bursts.count,
                          bursts.fileCount, gap, ms, changed ? "" : ", as before"))
@@ -5115,6 +5133,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             pendingBurstStep = nil
             goToBurst(forward: step > 0, isRepeat: false)
         }
+        if hintsMoved { pipeline.prefetchHintsChanged() }
         if changed {
             burstsChanges &+= 1
             if burstView { updateHUD() }

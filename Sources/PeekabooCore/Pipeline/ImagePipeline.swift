@@ -137,6 +137,17 @@ public final class ImagePipeline {
     /// A batch of the metadata sweep landed and `captureIndex` changed (main thread): when a set is given, at most every
     /// 0.5 s while it reads, and when it has read the whole set (`isMetadataComplete`). Never per file.
     public var onCaptureMetadata: (() -> Void)?
+    /// Where a key may jump from photo `index` (positions in `files`): the first photos of the next and previous burst
+    /// (#106). Their screen tiers are prefetched once the neighbours' windows have nothing left to decode and no decode
+    /// runs, so they never delay a step, and kept while they are hints. Asked on the main thread at every plan (keep it
+    /// to a few comparisons); nil, as by default, plans nothing more. Call `prefetchHintsChanged()` when its answers do.
+    public var prefetchHints: ((Int) -> [Int])? {
+        didSet { scheduleReplan() }
+    }
+
+    /// The answers of `prefetchHints` changed (the bursts were made again): plan with them.
+    public func prefetchHintsChanged() { scheduleReplan() }
+
     /// While true the metadata sweep reads nothing (one file being read finishes): the viewer holds it while it reads the
     /// tags, which must not wait for it.
     public var holdsMetadataSweep = false {
@@ -262,6 +273,8 @@ public final class ImagePipeline {
     /// How long a memory-pressure warning halves the budgets and pauses the sweeps (ns; tests shorten it).
     var pressureHold: UInt64 = 60_000_000_000
     private var replanQueued = false
+    /// `prefetchHints` as of the last plan: kept like the A/B partner's screen tier.
+    private var hinted: [Int] = []
     private var averagePreviewBytes = 1 << 20
     /// Finished decodes waiting for the main thread (drained by a main-queue hop, or synchronously by `waitForCurrent`).
     private let inbox = OutcomeInbox()
@@ -1020,6 +1033,7 @@ public final class ImagePipeline {
             if let i = position(of: key.url, name: key.url.lastPathComponent) { busyBits[i, default: 0] |= 1 << key.tier.rawValue }
         }
         let underPressure = now < pressureUntil
+        hinted = underPressure ? [] : (prefetchHints?(index) ?? []).filter { files.indices.contains($0) && $0 != index }
         // Previews set aside are room: they go first as the sweep's land.
         let previewHeadroom = budget(.preview) - (tierBytes[Tier.preview.rawValue] - setAsideBytes[Tier.preview.rawValue])
         let windowReserve = tuning.previewMaxAhead + tuning.previewBehind
@@ -1038,7 +1052,8 @@ public final class ImagePipeline {
             runningWorkMs: snapshot.runningWorkMs, decodeBacklog: snapshot.decodeBacklog,
             sweepSlots: sweepSlots, sweepPaused: underPressure,
             decodeLanes: config.laneLimits.decodeLanes, reservedLanes: config.laneLimits.reservedLanes,
-            compared: comparedIndices, comparedFull: comparedIndices.isEmpty ? [] : comparedFullIndices(now: now))
+            compared: comparedIndices, comparedFull: comparedIndices.isEmpty ? [] : comparedFullIndices(now: now),
+            hints: hinted)
         let plan = planPrefetch(navigation, now: now, tuning: tuning, context: context)
 
         var jobs: [DecodeJob] = []
@@ -1270,7 +1285,7 @@ public final class ImagePipeline {
         case .preview:
             return !isCached(j, .screen) || pinned
         case .screen:
-            if pinned || abs(j - index) <= 3 { return true }
+            if pinned || abs(j - index) <= 3 || hinted.contains(j) { return true }
             return navigation.eta(j, now: Trace.now(), tuning: config.tuning) <= 2 * config.tuning.screenHorizonMs
         case .full:
             return pinned
@@ -1558,7 +1573,7 @@ public final class ImagePipeline {
         let compared = comparedIndices
         func victim(_ tier: Tier?) -> (Int, Tier)? {
             var best: (j: Int, tier: Tier, eta: Double)?
-            for j in cachedIndices where j != index && j != partner && !compared.contains(j) {
+            for j in cachedIndices where j != index && j != partner && !compared.contains(j) && !hinted.contains(j) {
                 let eta = navigation.eta(j, now: now, tuning: tuning)
                 for t in Tier.allCases where (tier == nil || tier == t) && slots[j][t] != nil {
                     // Among equal ETAs drop the most expensive tier first.

@@ -162,4 +162,108 @@ final class BurstTests: ViewerTestCase {
         perform(viewer, .nextBurst, expect: 3)
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "shot06.jpg")
     }
+
+    /// The metadata sweep off (as before it reaches a folder's photos): nothing is read, every photo is in no burst yet.
+    private func holdSweep(_ viewer: ViewerWindowController, _ hold: Bool) {
+        var config = viewer.pipeline.config
+        config.tuning.metadataSweep = !hold
+        viewer.pipeline.updateConfig(config)
+    }
+
+    /// Before the sweep reads the photos, the burst view stops no step (each photo is in no burst yet: `Burst …`), a burst
+    /// key pressed before the first grouping waits for it, and at either end the toasts say `so far`. As the sweep's batches
+    /// land the bursts are made again mid-browse, and the view keeps within them from then on.
+    func testTheBurstViewWaitsForTheCaptureTimes() throws {
+        let viewer = try makeViewer()
+        let urls = writePhotos()
+        holdSweep(viewer, true)
+        openAndWait(viewer, [urls[1]])
+        spin(0.3)
+        XCTAssertEqual(viewer.pipeline.captureIndex.count, 0, "the sweep read photos")
+        // The first burst key, before any grouping: it waits for it, and every photo is a burst of its own so far.
+        viewer.perform(.nextBurst)
+        XCTAssertTrue(spin(5) { viewer.pipeline.index == 2 }, "at \(viewer.pipeline.index)")
+        XCTAssertEqual(viewer.burstsForTests?.starts, Array(0..<9))
+        viewer.perform(.bursts)
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("Burst …") }, "\(hudParts(viewer))")
+        perform(viewer, .next, expect: 3)
+        perform(viewer, .next, expect: 4)
+        perform(viewer, .previous, expect: 3)
+        perform(viewer, .first, expect: 0)
+        perform(viewer, .previousBurst, expect: 0)
+        XCTAssertEqual(toastText(viewer), "First burst so far (reading capture times…)")
+        perform(viewer, .last, expect: 8)
+        perform(viewer, .nextBurst, expect: 8)
+        XCTAssertEqual(toastText(viewer), "Last burst so far (reading capture times…)")
+        // The sweep reads them: the bursts are made again as its batches land, and the view keeps within them.
+        perform(viewer, .jump(-7), expect: 1)
+        holdSweep(viewer, false)
+        XCTAssertTrue(spin(20) { viewer.burstsForTests?.starts == [0, 3, 5, 6] }, "\(String(describing: viewer.burstsForTests?.starts))")
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("Burst 2/3") }, "\(hudParts(viewer))")
+        perform(viewer, .next, expect: 2)
+        perform(viewer, .next, expect: 2)
+        XCTAssertEqual(toastText(viewer), "Last in burst · ⌥→: next burst")
+        perform(viewer, .nextBurst, expect: 3)
+        XCTAssertTrue(viewer.pipeline.isMetadataComplete)
+        perform(viewer, .last, expect: 4)
+        perform(viewer, .last, expect: 4)
+        XCTAssertEqual(toastText(viewer), "Last in burst · ⌥→: next burst")
+    }
+
+    /// Photos without a capture time (screenshots, exports without EXIF) are in no burst: in the burst view next,
+    /// previous, Home and End go where they would without it, and the HUD says so.
+    func testPhotosWithoutCaptureTimesAreInNoBurst() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(5, width: 300, height: 200)
+        openAndWait(viewer, [urls[1]])
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete && viewer.pipeline.metadataPass.files == 5 })
+        viewer.perform(.bursts)
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("No capture time") }, "\(hudParts(viewer))")
+        perform(viewer, .next, expect: 2)
+        perform(viewer, .next, expect: 3)
+        perform(viewer, .previous, expect: 2)
+        perform(viewer, .last, expect: 4)
+        perform(viewer, .first, expect: 0)
+        perform(viewer, .nextBurst, expect: 1)
+        XCTAssertEqual(viewer.burstsForTests?.state(of: 3), .timeless)
+    }
+
+    /// A filter changed in the burst view: the bursts are made again for the photos it keeps. A step right after goes
+    /// where it would without the view (no stale burst holds it), a burst key right after waits for the new bursts, and
+    /// once they land the view keeps within them.
+    func testAFilterChangeInTheBurstView() throws {
+        let viewer = try makeViewer()
+        let urls = writePhotos()
+        let ops = FileOperations()
+        for i in [0, 1, 4, 6] {
+            try ops.setTags(FileOperations.flag("pick", in: FileOperations.tags(of: urls[i])), of: urls[i])
+        }
+        guard FileOperations.isPicked(urls[0]) else { throw XCTSkip("volume does not store Finder tags") }
+        open(viewer, at: 0, urls: urls)
+        viewer.perform(.bursts)
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("Burst 1/3") }, "\(hudParts(viewer))")
+        XCTAssertTrue(spin(10) { viewer.perform(.picksOnly); return viewer.isPicksOnly }, "no picks-only view")
+        let revision = viewer.pipeline.filesRevision
+        // At once, a step: shot01 is in shot00's burst either way.
+        perform(viewer, .next, expect: 1)
+        // At once, a burst key: it waits for the bursts of the picks (shot00 and shot01, shot04, shot06).
+        viewer.perform(.nextBurst)
+        XCTAssertTrue(spin(5) { viewer.pipeline.currentFile?.name == "shot04.jpg" }, "\(String(describing: viewer.pipeline.currentFile))")
+        XCTAssertEqual(viewer.burstsForTests?.starts, [0, 2, 3])
+        XCTAssertEqual(viewer.pipeline.filesRevision, revision)
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("Burst 1/1") }, "\(hudParts(viewer))")
+        perform(viewer, .next, expect: 2)
+        XCTAssertEqual(toastText(viewer), "Last in burst · ⌥→: next burst")
+        perform(viewer, .previous, expect: 2)
+        perform(viewer, .previousBurst, expect: 0)
+        perform(viewer, .next, expect: 1)
+        perform(viewer, .next, expect: 1)
+        // Out of the picks-only view: every photo again, its bursts made again, the view keeping within them.
+        viewer.perform(.picksOnly)
+        XCTAssertFalse(viewer.isPicksOnly)
+        XCTAssertTrue(spin(5) { viewer.burstsForTests?.starts == [0, 3, 5, 6] })
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "shot01.jpg")
+        perform(viewer, .next, expect: 2)
+        perform(viewer, .next, expect: 2)
+    }
 }

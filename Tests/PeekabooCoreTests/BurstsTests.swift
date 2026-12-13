@@ -65,10 +65,48 @@ final class BurstsTests: XCTestCase {
         let bursts = Bursts(files, index: index(files, times, cameras: cameras, unknown: [4]), gap: 2)
         XCTAssertEqual(bursts.starts, [0, 2, 3, 4, 5])
         XCTAssertFalse(bursts.isKnown(4), "not read yet")
+        XCTAssertEqual(bursts.state(of: 4), .unread)
         XCTAssertTrue(bursts.isKnown(2), "read: it has no capture time")
+        XCTAssertEqual(bursts.state(of: 2), .timeless)
+        XCTAssertEqual(bursts.state(of: 3), .timed)
         XCTAssertFalse(bursts.isKnown(9), "out of the set")
         // Once read, it joins its neighbours.
         XCTAssertEqual(Bursts(files, index: index(files, times, cameras: cameras), gap: 2).starts, [0, 2, 3, 5])
+    }
+
+    /// The burst view's steps: within the burst they go, past its ends they stay, and Home, End and the jumps go as far as
+    /// its ends. A photo in no burst (not read yet, or without a capture time) keeps nothing, and a neighbour not read
+    /// yet lets a step through, since it may join: only with Home, End or a jump does it stop, at the end known so far.
+    func testTheBurstViewsSteps() {
+        // Bursts 0..<3 and 3..<5; 5 has no time; 6 is not read; 7..<9 a burst.
+        let bursts = Bursts(starts: [0, 3, 5, 6, 7], fileCount: 9, states: [5: .timeless, 6: .unread])
+        XCTAssertEqual(bursts.step(from: 1, to: 2, toEnd: false), .go(2))
+        XCTAssertEqual(bursts.step(from: 2, to: 3, toEnd: false), .stay(backward: false, soFar: false))
+        XCTAssertEqual(bursts.step(from: 3, to: 2, toEnd: false), .stay(backward: true, soFar: false))
+        XCTAssertEqual(bursts.step(from: 0, to: -1, toEnd: false), .stay(backward: true, soFar: false), "the set's start")
+        XCTAssertEqual(bursts.step(from: 0, to: 8, toEnd: true), .go(2), "End: the burst's last")
+        XCTAssertEqual(bursts.step(from: 2, to: 8, toEnd: true), .stay(backward: false, soFar: false))
+        XCTAssertEqual(bursts.step(from: 4, to: 0, toEnd: true), .go(3), "Home: the burst's first")
+        // The timeless photo is in no burst: steps from it go anywhere; into it from its neighbour's burst, they stay.
+        XCTAssertEqual(bursts.step(from: 4, to: 5, toEnd: false), .stay(backward: false, soFar: false))
+        XCTAssertEqual(bursts.step(from: 5, to: 6, toEnd: false), .go(6))
+        XCTAssertEqual(bursts.step(from: 5, to: 4, toEnd: false), .go(4))
+        XCTAssertEqual(bursts.step(from: 5, to: 0, toEnd: true), .go(0))
+        // The unread photo: steps from it go, and so does a step to it from the burst after it (it may join that).
+        XCTAssertEqual(bursts.step(from: 6, to: 7, toEnd: false), .go(7))
+        XCTAssertEqual(bursts.step(from: 7, to: 6, toEnd: false), .go(6))
+        XCTAssertEqual(bursts.step(from: 8, to: 0, toEnd: true), .go(7))
+        XCTAssertEqual(bursts.step(from: 7, to: 0, toEnd: true), .stay(backward: true, soFar: true))
+        XCTAssertEqual(bursts.step(from: 7, to: -3, toEnd: true), .stay(backward: true, soFar: true))
+        // Nothing read at all (screenshots without EXIF, or the sweep not there yet): every step goes.
+        let none = Bursts(Array((0..<4).map(file)), index: CaptureIndex(), gap: 2)
+        XCTAssertEqual(none.starts, [0, 1, 2, 3])
+        XCTAssertEqual(none.step(from: 1, to: 2, toEnd: false), .go(2))
+        XCTAssertEqual(none.step(from: 1, to: 0, toEnd: false), .go(0))
+        let timeless = Bursts(Array((0..<4).map(file)), index: index((0..<4).map(file), [nil, nil, nil, nil]), gap: 2)
+        XCTAssertEqual(timeless.state(of: 1), .timeless)
+        XCTAssertEqual(timeless.step(from: 1, to: 2, toEnd: false), .go(2))
+        XCTAssertEqual(timeless.step(from: 3, to: 0, toEnd: true), .go(0))
     }
 
     /// With both offsets, the UTC moments count: an hour apart on the camera's clock but a second apart in UTC (the

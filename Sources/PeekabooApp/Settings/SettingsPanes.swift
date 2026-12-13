@@ -197,7 +197,7 @@ final class FilesPane: SettingsForm, SettingsPane {
                                    unit: "stars or more (★3+ 112; 0: no count)"))
         row("Burst gap:", number("cull", "burst_gap", default: 2, range: 0...3600, step: 0.5, integer: false,
                                  unit: "s between the photos of a burst"))
-        note("⌥→ and ⌥← go to the next and previous burst; ⇧B keeps next and previous within the burst on screen.")
+        note("Go › Next Burst and Previous Burst move between bursts; View › Browse Within Bursts keeps next and previous within the burst on screen (their keys: Shortcuts).")
         return makeView()
     }
 

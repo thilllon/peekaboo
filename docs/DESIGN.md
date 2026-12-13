@@ -499,14 +499,19 @@ viewers score 21–26 dB and alias 10–25× more.
   the rhythm and the A/B history stay), and Home, End and the jumps set the direction the way they move.
 - Bursts (#106, `Bursts`): runs of neighbours in the browsing set that one camera (make, model, serial) took at most
   `[cull] burst_gap` seconds apart, by the metadata sweep's capture times (`CaptureIndex`, UTC when both photos give
-  their offset, else the camera's clock); a photo whose time is unknown (not read yet, or none) is a burst of its own.
-  Nothing is grouped until a burst key or the burst view asks; from then on a utility queue groups the set again
-  (a walk, one lookup per photo) whenever it changes (`filesRevision`), a sweep batch lands (at most every 0.5 s) or
-  the gap changes, one pass at a time, and the main thread keeps only the bursts' starts: a step, the HUD's
-  `Burst 3/7` and `nav.next_burst` are binary searches. The burst view does not change the browsing set (no
-  `setFiles`, no slots set aside): next and previous are clamped to the burst on screen, so the prefetch still reaches
-  the next burst's first photo, where `opt+right` goes, and leaving the view costs nothing. Its neighbours' lines are
-  drawn again only when a landing changes the bursts (`Bursts.isSame`, compared off the main thread).
+  their offset, else the camera's clock). A photo not read yet, or without a capture time, is in no burst
+  (`Bursts.State`): the burst view stops no step from it, nor a step to a neighbour not read yet (it may join), so the
+  arrows never stop at a guess. Nothing is grouped until a burst key or the burst view asks; from then on a utility
+  queue groups the set again (a walk, one lookup per photo) whenever it changes (`filesRevision`), a sweep batch lands
+  (at most every 0.5 s) or the gap changes, one pass at a time, and the main thread keeps only the bursts' starts: a
+  step (`Bursts.step`), the HUD's `Burst 3/7` and `nav.next_burst` are binary searches. The burst view does not change
+  the browsing set (no `setFiles`, no slots set aside): next and previous are clamped to the burst on screen, so
+  entering and leaving it lets nothing go. The prefetch windows reach only a few photos ahead, so the burst keys' targets
+  are hinted (`ImagePipeline.prefetchHints`: the next and previous burst's first photos, two binary searches per plan):
+  their screen tiers are planned after everything else, only once the photo on screen is sharp, the windows have
+  nothing left and no decode runs, and kept while hinted, so `opt+right` lands sharp from anywhere in a burst without
+  delaying a step. Its neighbours' HUD lines are drawn again only when a landing changes the bursts (`Bursts.isSame`,
+  compared off the main thread).
 - Resume (#100, `[view] resume`): a folder opened again starts at the photo it was left on; a file opens as itself, and
   several folders opened together start at their first image and remember nothing. A position is the photo as it was
   (name, file ID, size, modification time), in one value of the app's defaults (`PeekabooResumePositions`: a compact

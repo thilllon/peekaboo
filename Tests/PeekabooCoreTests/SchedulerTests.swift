@@ -69,6 +69,42 @@ final class SchedulerTests: XCTestCase {
         XCTAssertTrue(offsets(skim, .preview, cursor: 100).contains(1))
     }
 
+    /// Where a key may jump next (`PlanContext.hints`, the next and previous burst's first photos, #106): their screen
+    /// tiers are planned only once the image on screen is sharp, the windows have nothing left to plan, no decode runs
+    /// and the user does not skim, after every other prefetch; a hint already sharp, the image on screen and one out of
+    /// the set are not.
+    func testHintsArePlannedOnlyWhenNothingElseIs() {
+        let (nav, now) = steady(100, intervalMs: 1000)
+        let settled = Set(90...110)
+        var c = context(cached: settled)
+        c.hints = [190, 10, 100, 2500]
+        var plan = planPrefetch(nav, now: now + ms, tuning: PrefetchTuning(), context: c)
+        let hinted = plan.jobs.filter { $0.prio >= 1e5 }
+        XCTAssertEqual(hinted.map(\.index), [190, 10])
+        XCTAssertTrue(hinted.allSatisfy { $0.tier == .screen && $0.kind == .prefetch })
+        XCTAssertEqual(plan.jobs.count, 2, "\(plan.jobs)")
+        // The windows still have work: not yet.
+        c = context()
+        c.hints = [190]
+        plan = planPrefetch(nav, now: now + ms, tuning: PrefetchTuning(), context: c)
+        XCTAssertFalse(plan.jobs.contains { $0.index == 190 })
+        XCTAssertFalse(plan.jobs.isEmpty)
+        // A decode runs: not yet.
+        c = context(cached: settled)
+        c.hints = [190]
+        c.runningWorkMs = 30
+        XCTAssertTrue(planPrefetch(nav, now: now + ms, tuning: PrefetchTuning(), context: c).jobs.isEmpty)
+        // Already sharp: nothing.
+        c = context(cached: settled.union([190]))
+        c.hints = [190]
+        XCTAssertTrue(planPrefetch(nav, now: now + ms, tuning: PrefetchTuning(), context: c).jobs.isEmpty)
+        // Skimming: not while the keys repeat.
+        let (fast, then) = steady(100, steps: 12, intervalMs: 30, isRepeat: true)
+        c = context(cached: settled)
+        c.hints = [190]
+        XCTAssertFalse(planPrefetch(fast, now: then + ms, tuning: PrefetchTuning(), context: c).jobs.contains { $0.index == 190 })
+    }
+
     func testFastWindowsGrowWithVelocity() {
         let (nav, now) = steady(100, steps: 12, intervalMs: 150)
         let plan = planPrefetch(nav, now: now + ms, tuning: PrefetchTuning(), context: context())
