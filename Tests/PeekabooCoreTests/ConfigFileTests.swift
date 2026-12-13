@@ -813,8 +813,8 @@ final class ConfigFileTests: XCTestCase {
 
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
-    /// pixel_grid` after `resume`, `j`, `'` and 100 % while held's `` ` `` (#110) at the end of `[keys]`, and the current generation; nothing changes in
-    /// effect, and a second launch changes nothing more.
+    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110) and `'` at the end of `[keys]`, and the current
+    /// generation; nothing changes in effect, and a second launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
@@ -825,10 +825,10 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.generation, raw - 1)
         XCTAssertTrue(reading.config.embeddedJPEG)
         XCTAssertTrue(reading.config.pixelGrid)
-        XCTAssertEqual(reading.added.map(\.keys), [["j"], ["'"], ["`"]])
+        XCTAssertEqual(reading.added.map(\.keys), [["j"], ["`"], ["'"]], "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
-        XCTAssertEqual(appendedKeys(upgraded), ["\"view.raw\" = \"j\"", "\"view.pixel_grid\" = \"'\"", "\"zoom.hold\" = \"`\""],
+        XCTAssertEqual(appendedKeys(upgraded), ["\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\""],
                        upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")

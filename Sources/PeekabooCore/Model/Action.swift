@@ -16,7 +16,8 @@ public enum Action: Hashable, Sendable {
     // zoom
     case zoomFit, zoomFill, zoomActual, zoomIn, zoomOut, zoomToggle, zoomKeep
     /// 100 % around the pointer while its key is held, the zoom and pan before it again once the key is let go (#110).
-    /// Run from a menu or within a list of actions, where no key is held, it shows 100 % and, run again, goes back.
+    /// Run within a list of actions (or `PEEKABOO_ACTIONS`), where no key is held, it shows 100 % and, run again, goes
+    /// back; another photo ends it.
     case zoomHold
     /// Absolute magnification (1 = one image pixel per device pixel).
     case zoomSet(Double)

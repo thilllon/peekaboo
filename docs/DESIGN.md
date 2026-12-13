@@ -393,7 +393,9 @@ viewers score 21–26 dB and alias 10–25× more.
   bindings work under the Korean input method. Keymap contexts `normal` / `zoomed`, chord sequences ("g g").
   The keymap fires on key-down; the monitor's key-up ends what is held: a pan key, and `zoom.hold` (`` ` ``, or a
   ⌘-click until the button comes up), which shows 100 % around the pointer through the renderer's own zoom path and
-  then restores the zoom mode and pan centre it saved (`Renderer.viewState`). Nothing of it runs on navigation.
+  then restores the zoom mode and pan centre it saved (`Renderer.viewState`). A still ⌘-click presents as the key does:
+  only a drag begins the drag's display-synced interaction, and its release ends that and the hold in one geometry pass.
+  Navigation pays one optional check (a hold the action turned on ends with its photo).
 - Navigation never shows a blank frame or spinner: the HUD's info line switches to the target in the same frame (drawn
   ahead for the neighbours, below); the previous image stays until the target's first tier is ready; swaps are instant
   and geometry-identical. The window's title follows at a pause.

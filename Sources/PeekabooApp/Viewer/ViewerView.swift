@@ -10,8 +10,11 @@ protocol ViewerViewDelegate: AnyObject {
     /// Whether a drag that starts at `point` moves the window instead of panning the image.
     func viewer(_: ViewerView, dragMovesWindowAt point: CGPoint) -> Bool
     func viewer(_: ViewerView, doubleClickAt point: CGPoint)
-    /// ⌘ and the mouse button went down at `point` (100 % around it, `zoom.hold`), or that button came up (nil).
-    func viewer(_: ViewerView, holdZoomAt point: CGPoint?)
+    /// ⌘ and the mouse button went down at `point`: true when that shows 100 % around it until the button comes up
+    /// (`zoom.hold`); false: the click goes on as one without ⌘.
+    func viewer(_: ViewerView, beginHoldZoomAt point: CGPoint) -> Bool
+    /// The button of a ⌘-click that began a hold came up (after a drag meanwhile, if any, which pans the 100 % view).
+    func viewerEndHoldZoom(_: ViewerView)
     func viewerSmartMagnify(_: ViewerView, at point: CGPoint)
     /// Files or folders were dropped on the window. Return false to reject the drop.
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool
@@ -231,14 +234,14 @@ final class ViewerView: NSView {
 
     /// A ⌘-click holds 100 % until the button comes up (`zoom.hold`, Photo Mechanic's ⌘-click).
     private var holdingZoom = false
+    /// The held ⌘-click has moved: it pans, as a drag (a still one never begins the drag's display-synced interaction).
+    private var holdPanning = false
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { delegate?.viewer(self, doubleClickAt: point(event)); return }
-        if event.modifierFlags.contains(.command) {
-            // A drag meanwhile pans the 100 % view.
+        if event.modifierFlags.contains(.command), delegate?.viewer(self, beginHoldZoomAt: point(event)) == true {
             holdingZoom = true
-            delegate?.viewer(self, holdZoomAt: point(event))
-            delegate?.viewer(self, dragBy: .zero, phase: .began)
+            holdPanning = false
             return
         }
         // The view fills the window, title-bar strip included: a drag with nothing to pan moves the window, as on any
@@ -251,14 +254,19 @@ final class ViewerView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if holdingZoom, !holdPanning {
+            holdPanning = true
+            delegate?.viewer(self, dragBy: .zero, phase: .began)
+        }
         delegate?.viewer(self, dragBy: CGVector(dx: event.deltaX, dy: event.deltaY), phase: .changed)
     }
 
     override func mouseUp(with event: NSEvent) {
-        delegate?.viewer(self, dragBy: .zero, phase: .ended)
         if holdingZoom {
             holdingZoom = false
-            delegate?.viewer(self, holdZoomAt: nil)
+            delegate?.viewerEndHoldZoom(self)
+        } else {
+            delegate?.viewer(self, dragBy: .zero, phase: .ended)
         }
     }
 

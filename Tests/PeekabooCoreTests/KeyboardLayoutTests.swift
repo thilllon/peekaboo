@@ -62,7 +62,7 @@ final class KeyboardLayoutTests: XCTestCase {
         // # is a shifted digit on US keyboards (it would rate 3 and advance): the US \ in its place.
         XCTAssertEqual(german.chord(keyCode: 42, modifiers: []), KeyChord(key: "\\"))
         XCTAssertEqual(actions(german, 42, .shift), [.pixelGrid], "' is ⇧#")
-        // ` is ⇧´ (a dead key: its key-down still comes, with its key-up, which ends the hold).
+        // ` is ⇧´ (a dead key, whose key-down and key-up still reach the window).
         XCTAssertEqual(actions(german, 24, .shift), [.zoomHold], "` is ⇧´")
         // With shift held, the shifted symbol counts: ⇧, types ; (unbound), not < (rotate).
         XCTAssertEqual(german.chord(keyCode: 43, modifiers: .shift), KeyChord(key: ";"))
@@ -240,7 +240,8 @@ final class KeyboardLayoutTests: XCTestCase {
                     }
                 }
             }
-            for actions in wanted {
+            // Italian types ` only with option, which keeps the physical key (docs/CONFIG.md: ⌘-click holds there).
+            for actions in wanted where !(actions == [.zoomHold] && name.hasPrefix("Italian")) {
                 XCTAssertTrue(reached.contains(actions), "\(name): no key for \(actions)")
             }
         }

@@ -402,7 +402,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `zoom.in`, `zoom.out` | one `zoom_step` |
 | `zoom.toggle` | fit ↔ 100 % at the pointer; a photo a shrink-only fit shows at 100 % already: 100 % ↔ the window |
 | `zoom.keep` | toggle keeping zoom and pan across images |
-| `zoom.hold` | 100 % around the pointer while the key is held; letting go shows the zoom and pan from before (a ⌘-click does the same while the button is down). Run from a list of actions, where no key is held, it shows 100 % and, run again, goes back |
+| `zoom.hold` | 100 % around the pointer while the key is held; letting go shows the zoom and pan from before (a ⌘-click does the same while the button is down, except in the title-bar strip and in a window without an image, where a ⌘-drag moves the window). Run from a list of actions, where no key is held, it shows 100 % and, run again, goes back; another photo ends it |
 | `pan.left`, `pan.right`, `pan.up`, `pan.down` | pan by 10 % of the window |
 | `pan.edge:left`, `pan.edge:right`, `pan.edge:top`, `pan.edge:bottom` | pan to an edge |
 | `pan.center` | centre the image |
@@ -527,7 +527,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 On other keyboard layouts the keys are matched as [above](#chord-syntax). A symbol that a layout
 types only with option has no default key there, because option keeps the physical key: `]`
 (`nav.jump:+10`) and `|` (`view.flip_h`) on German keyboards, `[` and `]` on Spanish ISO ones, `|`
-on Swedish, Danish and French ones. The same goes for the number-row symbols of layouts that type
+on Swedish, Danish and French ones, `` ` `` (`zoom.hold`; a ⌘-click still holds) on Italian ones. The same goes for the number-row symbols of layouts that type
 their digits with shift, since those keys are the digits (`-` on Lithuanian LST 1582). Bind other
 keys for them if you use them:
 
