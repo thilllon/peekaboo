@@ -529,7 +529,7 @@ final class SettingsWindowTests: ViewerTestCase {
     /// Viewer › Zoom: the high-quality pass's kernel, sharpness and anti-ringing (#114), written in place in the full file
     /// (a file of the generation before gets them at the end of `[view]`); a sharpness out of −2…+2 is not written.
     func testTheResamplingControlsWriteTheirSettings() throws {
-        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "upscale_filter"] }).generation
+        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "resample_filter"] }).generation
         for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: generation - 1)] {
             let controller = try makeController(toml: text)
             controller.select(.viewer)
@@ -539,7 +539,7 @@ final class SettingsWindowTests: ViewerTestCase {
             XCTAssertEqual(popup.titleOfSelectedItem, "Lanczos-3")
             popup.selectItem(withTitle: "Soft (Mitchell)")
             _ = popup.target?.perform(popup.action, with: popup)
-            XCTAssertTrue(spin(3) { self.store.config.upscaleFilter == .soft }, "the choice was written and applied")
+            XCTAssertTrue(spin(3) { self.store.config.resampleFilter == .soft }, "the choice was written and applied")
             let ringing = try checkbox("Reduce ringing at hard edges", in: view)
             XCTAssertEqual(ringing.state, .on)
             ringing.performClick(nil)
@@ -555,13 +555,13 @@ final class SettingsWindowTests: ViewerTestCase {
             XCTAssertTrue(spin(3) { self.store.config.sharpness == 1.5 })
             try commit("-3")
             XCTAssertFalse(spin(0.3) { self.store.config.sharpness != 1.5 }, "out of range: not written")
-            for (key, value) in [("upscale_filter", "\"soft\""), ("sharpness", "1.5"), ("anti_ringing", "false")] {
+            for (key, value) in [("resample_filter", "\"soft\""), ("sharpness", "1.5"), ("anti_ringing", "false")] {
                 let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix(key + " = ") }
                 XCTAssertEqual(lines.count, 1, fileText())
                 XCTAssertTrue(lines.first?.hasPrefix("\(key) = \(value) ") ?? false, "\(lines)")
             }
             let file = fileText()
-            XCTAssertTrue(file.range(of: "\npixel_grid = ")!.lowerBound < file.range(of: "\nupscale_filter = ")!.lowerBound
+            XCTAssertTrue(file.range(of: "\npixel_grid = ")!.lowerBound < file.range(of: "\nresample_filter = ")!.lowerBound
                           && file.range(of: "\nanti_ringing = ")!.upperBound < file.range(of: "\n[fullscreen]")!.lowerBound,
                           "in [view], after pixel_grid")
             controller.window?.close()

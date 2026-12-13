@@ -47,7 +47,7 @@ extension ResampleFilter {
 
 public struct RenderSettings: Sendable, Equatable {
     public var background: Background = .black
-    /// Kernel of the high-quality pass (`[view] upscale_filter`).
+    /// Kernel of the high-quality pass (`[view] resample_filter`).
     public var filter: ResampleFilter = .lanczos3
     /// −2…+2 (`[view] sharpness`); positive values sharpen (kernel blur = 1 − 0.05·sharpness).
     public var sharpness: Double = 0

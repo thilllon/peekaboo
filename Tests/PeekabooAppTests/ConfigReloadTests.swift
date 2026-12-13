@@ -19,11 +19,11 @@ final class ConfigReloadTests: ViewerTestCase {
     /// Skipped unknown keys are named after a reload with no image open too.
     func testReloadWithoutAnImageNamesSkippedKeys() throws {
         let viewer = try makeViewer()
-        try Data("[view]\nactual = \"pixels\"\n".utf8).write(to: root.appendingPathComponent("config.toml"))
+        try Data("[view]\nupscale_filter = \"lanczos\"\n".utf8).write(to: root.appendingPathComponent("config.toml"))
         viewer.perform(.reloadConfig)
         let toast = try XCTUnwrap(toastText(viewer))
         XCTAssertTrue(toast.hasPrefix("Config reloaded · "), toast)
-        XCTAssertTrue(toast.contains("view.actual"), toast)
+        XCTAssertTrue(toast.contains("view.upscale_filter"), toast)
     }
 
     /// A reload (for any other change) keeps the keep-zoom toggle the user set with `zoom.keep`.

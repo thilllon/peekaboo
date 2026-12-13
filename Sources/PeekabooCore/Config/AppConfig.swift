@@ -45,8 +45,8 @@ public struct AppConfig: Sendable, Equatable {
     /// `view.pixel_grid`: a grid between the image's pixels at a zoom of 800 % and beyond, never at fit or fill (#112);
     /// the action of the same id turns it on and off for the session.
     public var pixelGrid = true
-    /// `view.upscale_filter`: the kernel of the high-quality pass that draws a settled view zoomed out or in (#114).
-    public var upscaleFilter: ResampleFilter = .lanczos3
+    /// `view.resample_filter`: the kernel of the high-quality pass that draws a settled view zoomed out or in (#114).
+    public var resampleFilter: ResampleFilter = .lanczos3
     /// `view.sharpness`: −2…+2; positive narrows that kernel (sharper), negative widens it (softer).
     public var sharpness = 0.0
     /// `view.anti_ringing`: clamp that kernel's halos at hard edges to the neighbouring pixels.
@@ -131,7 +131,7 @@ public final class ConfigStore {
     /// Also gets the warnings when `onWarning` is nil (every message is meant for a toast).
     public var onError: ((String) -> Void)?
     /// Main thread, after a load that applied but skipped unknown tables or keys, with a message such as
-    /// `config.toml:3: ignored unknown key "view.actual" (+1 more)`. When nil, `onError` gets it.
+    /// `config.toml:3: ignored unknown key "view.upscale_filter" (+1 more)`. When nil, `onError` gets it.
     public var onWarning: ((String) -> Void)?
     /// The last load's error message (nil after a successful load), for errors raised before `onError` was set.
     public private(set) var lastError: String?

@@ -1,4 +1,4 @@
-/// Kernel of the renderer's high-quality pass (`[view] upscale_filter`, #114): the residual resample that draws a settled
+/// Kernel of the renderer's high-quality pass (`[view] resample_filter`, #114): the residual resample that draws a settled
 /// view when zoomed out or in, between the pyramid levels (always Lanczos-3) and 400 % (sharp bilinear). Only kernels
 /// that fit the 3.5 ms GPU budget of a 3456×2234 frame are offered (`peekaboo-bench render`): Magic Kernel Sharp 2021
 /// (radius 4.5, up to 19 taps per axis) took 3.9 ms there and is not one.

@@ -136,7 +136,7 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
         }
     }
     renderer.settings.pixelGrid = grid
-    // The high-quality pass's kernels (`[view] upscale_filter`, #114): the settle frame (residual pass + present) of
+    // The high-quality pass's kernels (`[view] resample_filter`, #114): the settle frame (residual pass + present) of
     // every kernel at sharpness 0, −2 (widest: most taps) and +2, at fit, at 0.51× (residual r ≈ 1.96 at level 0: the
     // most taps per pixel) and at 2.5× (enlarging). Frames interleave the variants, so that a GPU clock change hits all
     // alike; medians.

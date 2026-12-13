@@ -590,9 +590,10 @@ final class PeekabooRenderTests: XCTestCase {
         }
     }
 
-    /// Every kernel `[view] upscale_filter` offers (#114), at sharpness 0, −2 and +2, matches a direct float64 resample
-    /// with that kernel when shrinking at level 0 (r = 1.37 and 1.82) and when enlarging (2.5×), and is told apart from
-    /// the others: a change of kernel or sharpness re-renders the canvas of the same renderer.
+    /// Every kernel `[view] resample_filter` offers (#114), at sharpness 0, −2 and +2, matches a direct float64 resample
+    /// with that kernel when shrinking at level 0 (r = 1.37 and 1.82), from level 1 (0.3×: the Lanczos-3 half-size level,
+    /// then the kernel at r = 1.67) and when enlarging (2.5×), and is told apart from the others: a change of kernel or
+    /// sharpness re-renders the canvas of the same renderer.
     func testEveryKernelMatchesItsCPUResample() {
         let w = 640, h = 480
         let (image, src) = patternImage(width: w, height: h)
@@ -602,7 +603,7 @@ final class PeekabooRenderTests: XCTestCase {
         r.setImage(image, key: "k")
         waitForPyramid(r, image)
         let crop = (dw / 2 - 24, dh / 2 - 24, 48, 48)
-        for scale in [0.73, 0.55, 2.5] {
+        for scale in [0.73, 0.55, 0.3, 2.5] {
             r.setZoom(.scale(scale))
             for sharpness in [0.0, -2, 2] {
                 let refs = ResampleFilter.allCases.map {
@@ -831,6 +832,55 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertEqual(r.lastPath, "canvas")
         XCTAssertTrue(r.lastFrameRasterised, "a resize invalidates prepared canvases")
         XCTAssertEqual(resized.width, 320)
+    }
+
+    /// A change of kernel or sharpness (`[view] resample_filter`, `sharpness`, #114) drops the neighbours' prepared fit
+    /// canvases and pre-renders them again with the new kernel once it settles: the next image is still a present-only
+    /// frame, with the pixels of a fresh rasterisation with the new kernel, not those of the old one. The neighbour is
+    /// shrunk to 0.29× at fit, so this is the level 1 pass (Lanczos-3 half-size level, then the kernel at r = 1.75).
+    func testAKernelChangePreparesTheFitCanvasesAgain() {
+        let r = makeRenderer(width: 300, height: 200)
+        let first = makeImage(width: 900, height: 600, fill: pattern)
+        r.setImage(first, key: "first")
+        _ = render(r)
+        let next = makeImage(width: 1000, height: 700) { x, y in self.pattern(y, x) }
+        func maxDiff(_ a: Img, _ b: Img) -> Double {
+            var worst = 0.0
+            for i in 0..<a.px.count { let d = a.px[i] - b.px[i]; worst = max(worst, abs(d.x), abs(d.y), abs(d.z)) }
+            return worst
+        }
+        for (filter, sharpness) in [(ResampleFilter.soft, -2.0), (.crisp, 2), (.lanczos3, 0)] {
+            // As the viewer does: the shown image, then its neighbour prepared, with its fit canvas in the old kernel.
+            r.setImage(first, key: "first")
+            _ = render(r)
+            r.prepare(next)
+            waitForPyramid(r, next)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            r.settings.filter = filter
+            r.settings.sharpness = sharpness
+            _ = render(r)   // the shown image re-rendered; the neighbour's canvas again 0.2 s after the change
+            RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+            r.setImage(next, key: "next")
+            let prepared = render(r)
+            let label = "\(filter), sharpness \(sharpness)"
+            XCTAssertEqual(r.lastPath, "canvas", label)
+            XCTAssertFalse(r.lastFrameRasterised, "\(label): the fit canvas was not prepared again")
+            r.discardCanvas()
+            let fresh = render(r)
+            XCTAssertTrue(r.lastFrameRasterised, label)
+            XCTAssertLessThan(maxDiff(fresh, prepared), 1e-3, "\(label): the prepared canvas has another kernel's pixels")
+            // Told apart: the default kernel's pixels differ from the others'.
+            if filter != .lanczos3 {
+                var plain = r.settings
+                plain.filter = .lanczos3
+                plain.sharpness = 0
+                let chosen = r.settings
+                r.settings = plain
+                let lanczos = render(r)
+                r.settings = chosen
+                XCTAssertGreaterThan(maxDiff(lanczos, prepared), 5e-3, "\(label) looks like Lanczos-3")
+            }
+        }
     }
 
     // MARK: Memory

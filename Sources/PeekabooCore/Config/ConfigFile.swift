@@ -60,9 +60,9 @@ public enum ConfigFile {
             .string($0.fit.rawValue)
         },
         // Generation 12 (#114): full files written before get them appended once, at the end of [view].
-        Setting("view", "upscale_filter", "lanczos3 | crisp | soft   (kernel of the sharp re-render, zoomed out or in)",
+        Setting("view", "resample_filter", "lanczos3 | crisp | soft   (kernel of the sharp re-render, zoomed out or in)",
                 generation: 12) {
-            .string($0.upscaleFilter.rawValue)
+            .string($0.resampleFilter.rawValue)
         },
         Setting("view", "sharpness", "-2 ... 2: that kernel narrower (sharper) or wider (softer)", generation: 12) {
             .float($0.sharpness)
@@ -124,7 +124,7 @@ public enum ConfigFile {
     /// 8: `decode.embedded_jpeg` and the RAW decode's `j` (`view.raw`, #97).
     /// 9: the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112). 10: `view.fit` (#113). 11: 100 % while
     /// held's `` ` `` (`zoom.hold`, #110).
-    /// 12: the high-quality pass's `[view] upscale_filter`, `sharpness` and `anti_ringing` (#114).
+    /// 12: the high-quality pass's `[view] resample_filter`, `sharpness` and `anti_ringing` (#114).
     public static let generation = 12
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
