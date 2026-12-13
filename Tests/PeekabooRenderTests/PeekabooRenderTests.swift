@@ -361,6 +361,57 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertTrue(r.isZoomedBeyondFit)
     }
 
+    /// Compare mode's panes (#104): a renderer that follows another's `sharedView` shows its image at the same zoom mode
+    /// with the same point of the picture, relative to its size, at the centre (the same pixel for an image of the same
+    /// size), keeps its own rotation, and takes the other's gesture (its present mode, then the refine).
+    func testFollowShowsTheSamePointAtTheSameZoom() {
+        let a = makeRenderer(width: 200, height: 150), b = makeRenderer(width: 200, height: 150)
+        let centre = (x: 100, y: 75)
+        a.setImage(coordinateImage(width: 800, height: 600), key: "a")
+        b.setImage(coordinateImage(width: 800, height: 600), key: "b")
+        a.setZoom(.scale(1))
+        a.pan(by: CGVector(dx: 1e6, dy: 1e6))
+        a.pan(by: CGVector(dx: -150, dy: -100))
+        b.follow(a.sharedView, interacting: false)
+        XCTAssertEqual(b.zoomMode, .scale(1))
+        XCTAssertTrue(b.sharedView.matches(a.sharedView))
+        XCTAssertEqual(sourcePixel(render(b), x: centre.x, y: centre.y), SIMD2(250, 175), "same size: same pixel")
+        let big = makeRenderer(width: 200, height: 150)
+        big.setImage(coordinateImage(width: 1600, height: 1200), key: "c")
+        big.follow(a.sharedView, interacting: false)
+        XCTAssertEqual(sourcePixel(render(big), x: centre.x, y: centre.y), SIMD2(500, 350), "twice the size: same relative point")
+        // Its own rotation stays; following a fit fits its own image.
+        b.rotate(clockwise: true)
+        a.setZoom(.fit)
+        b.follow(a.sharedView, interacting: false)
+        XCTAssertEqual(b.quarterTurns, 1)
+        XCTAssertEqual(b.zoomMode, .fit)
+        // A gesture of the other: this one presents vsync-aligned too, and discretely again when it ends.
+        a.beginInteraction()
+        b.follow(a.sharedView, interacting: a.isInteracting)
+        XCTAssertTrue(b.isInteracting)
+        XCTAssertTrue(b.layer.displaySyncEnabled)
+        a.endInteraction()
+        b.follow(a.sharedView, interacting: a.isInteracting)
+        XCTAssertFalse(b.isInteracting)
+        XCTAssertFalse(b.layer.displaySyncEnabled)
+    }
+
+    /// A renderer with `preparedLimit` 1 (a compare pane) keeps only the image it shows: the one before is let go of
+    /// when another is shown.
+    func testAPreparedLimitOfOneKeepsTheShownImageOnly() {
+        let r = makeRenderer(width: 64, height: 48)
+        r.preparedLimit = 1
+        let first = makeImage(width: 64, height: 48, fill: pattern), second = makeImage(width: 64, height: 48, fill: pattern)
+        r.setImage(first, key: "1")
+        r.setImage(second, key: "2")
+        XCTAssertTrue(r.isPrepared(second))
+        XCTAssertFalse(r.isPrepared(first))
+        r.preparedLimit = 4
+        r.setImage(first, key: "1")
+        XCTAssertTrue(r.isPrepared(first) && r.isPrepared(second), "the default keeps neighbours")
+    }
+
     // MARK: Pixel grid
 
     /// The pixel grid (`settings.pixelGrid`, the app's `[view] pixel_grid`, #112) is drawn by the sharp path's present

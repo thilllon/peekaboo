@@ -248,6 +248,11 @@ public final class ImagePipeline {
     /// touches none of the others, where the lookup's dictionary would be walked or built again.
     private var removedPositions: [Int] = []
     private var fullRequested: URL?
+    /// Compare mode (#104, `setCompared`): the other files on screen, whether their full tiers are wanted, and their
+    /// positions in `files` (the cursor's left out), looked up again before each plan and budget pass.
+    private var comparedFiles: [ImageFile] = []
+    private var comparedWantsFull = false
+    private var comparedIndices: [Int] = []
     private var costs = CostModel()
     private var scheduler: DecodeScheduler!
     private var wakeTimer: DispatchSourceTimer?
@@ -569,6 +574,44 @@ public final class ImagePipeline {
         replan()
     }
 
+    /// Compare mode (#104): `files` are on screen beside the current file. Their screen tiers decode as the current
+    /// file's does, right after it (visible: the reserved lane may take them, and prefetch waits for them), and every
+    /// tier of theirs is kept like the current file's (`pinnedFiles`). With `full` (the view shows more detail than a
+    /// screen tier holds) their full tiers decode too, after the current file's, as many as `fullBudget` holds with it:
+    /// pinned tiers are never evicted, so the budget bounds them. A camera RAW's full tier is its full-size JPEG first, as
+    /// for the current file (#97). Empty: compare mode is over. Unchanged: nothing is planned.
+    public func setCompared(_ files: [ImageFile], full: Bool) {
+        let wantsFull = full && !files.isEmpty
+        guard files != comparedFiles || wantsFull != comparedWantsFull else { return }
+        comparedFiles = files
+        comparedWantsFull = wantsFull
+        resolveCompared()
+        replan()
+    }
+
+    /// The compared files' positions now (a few lookups by name).
+    private func resolveCompared() {
+        guard !comparedFiles.isEmpty else { return comparedIndices.removeAll() }
+        comparedIndices = comparedFiles.compactMap { position(of: $0.url, name: $0.name) }.filter { $0 != index }
+    }
+
+    /// Of the compared files, those whose full tier is planned: in their order, while the full tiers of the current
+    /// file and of these fit `fullBudget` together (a file's size is known once its first tier decoded). None while a
+    /// memory-pressure warning holds.
+    private func comparedFullIndices(now: UInt64) -> [Int] {
+        guard comparedWantsFull, now >= pressureUntil else { return [] }
+        func bytes(_ j: Int) -> Int? { slots[j].info.map { $0.pixelWidth * $0.pixelHeight * 4 } }
+        var room = budget(.full) - (isCached(index, .full) || fullRequested == files[index].url ? bytes(index) ?? 0 : 0)
+        var planned: [Int] = []
+        for j in comparedIndices {
+            guard let size = bytes(j) else { continue }
+            guard size <= room else { break }
+            room -= size
+            if !isCached(j, .full) { planned.append(j) }
+        }
+        return planned
+    }
+
     /// Whether a camera RAW's full tier comes from its RAW data: the file's own switch (`setDecodesRAW`), else
     /// `PipelineConfig.embeddedJPEG` off. Only a RAW that holds a full-size JPEG has a choice (`RAWSource`). The JPEG
     /// entry of a RAW+JPEG pair (#107): its full tier is its RAW's decode, only once its switch asks for it.
@@ -695,16 +738,19 @@ public final class ImagePipeline {
         setAsideEmptied = 0
         setAsideHead = 0
         let partner = navigation.abPartner
+        resolveCompared()
         for i in Array(cachedIndices) {
             let distance = abs(i - index)
+            // A compared file's tiers stay with the current file's: its pane holds them anyway.
+            let current = i == index || comparedIndices.contains(i)
             for tier in Tier.allCases where slots[i][tier] != nil {
                 let keep: Bool
                 switch (critical, tier) {
                 case (true, .preview): keep = distance <= 32
-                case (true, _): keep = i == index
+                case (true, _): keep = current
                 case (false, .preview): keep = distance <= 128
-                case (false, .screen): keep = distance <= 4 || i == partner
-                case (false, .full): keep = i == index
+                case (false, .screen): keep = distance <= 4 || i == partner || current
+                case (false, .full): keep = current
                 }
                 if !keep { evict(i, tier) }
             }
@@ -775,11 +821,13 @@ public final class ImagePipeline {
 
     var schedulerState: String { scheduler.debugState }
 
-    /// Files whose cache entries are never evicted by budget: the current image and its A/B partner.
+    /// Files whose cache entries are never evicted by budget: the current image, its A/B partner and the files compared
+    /// beside it (`setCompared`).
     public var pinnedFiles: [ImageFile] {
         var result: [ImageFile] = []
         if let file = currentFile { result.append(file) }
         if let p = navigation.abPartner, files.indices.contains(p) { result.append(files[p]) }
+        result += comparedIndices.compactMap { files.indices.contains($0) ? files[$0] : nil }
         return result
     }
 
@@ -959,6 +1007,7 @@ public final class ImagePipeline {
         }
         let now = Trace.now()
         let tuning = config.tuning
+        if !comparedFiles.isEmpty { resolveCompared() }
         let snapshot = scheduler.snapshot()
         // Running / undelivered keys as index → tier bits (a handful of URL lookups per pass).
         var busyBits: [Int: UInt8] = [:]
@@ -983,7 +1032,8 @@ public final class ImagePipeline {
             fullRequested: fullRequested == files[index].url,
             runningWorkMs: snapshot.runningWorkMs, decodeBacklog: snapshot.decodeBacklog,
             sweepSlots: sweepSlots, sweepPaused: underPressure,
-            decodeLanes: config.laneLimits.decodeLanes, reservedLanes: config.laneLimits.reservedLanes)
+            decodeLanes: config.laneLimits.decodeLanes, reservedLanes: config.laneLimits.reservedLanes,
+            compared: comparedIndices, comparedFull: comparedIndices.isEmpty ? [] : comparedFullIndices(now: now))
         let plan = planPrefetch(navigation, now: now, tuning: tuning, context: context)
 
         var jobs: [DecodeJob] = []
@@ -991,8 +1041,13 @@ public final class ImagePipeline {
         // The visible image's decodes gate prefetch only until it is sharp: a preview still decoding after the screen
         // tier landed is of no use and must not hold back the neighbours.
         let current = files[index].url
-        let visible: Set<JobKey> = isCached(index, .screen) ? []
+        var visible: Set<JobKey> = isCached(index, .screen) ? []
             : [JobKey(url: current, tier: .preview), JobKey(url: current, tier: .screen)]
+        // The panes of compare mode (#104) are on screen too.
+        for j in comparedIndices where !isCached(j, .screen) {
+            visible.insert(JobKey(url: files[j].url, tier: .preview))
+            visible.insert(JobKey(url: files[j].url, tier: .screen))
+        }
         // Early renditions are worth their extra core only for what the user is waiting for: the current image's screen
         // tier, and its full resolution once asked for.
         var partial: Set<JobKey> = []
@@ -1389,7 +1444,7 @@ public final class ImagePipeline {
     /// File `j`'s full tier comes from its RAW data: its own switch, else `PipelineConfig.embeddedJPEG` off.
     private func wantsRAW(_ j: Int) -> Bool { slots[j].raw ?? !config.embeddedJPEG }
 
-    private func isPinned(_ j: Int) -> Bool { j == index || j == navigation.abPartner }
+    private func isPinned(_ j: Int) -> Bool { j == index || j == navigation.abPartner || comparedIndices.contains(j) }
 
     private func budget(_ tier: Tier) -> Int {
         let base = config.budget(for: tier)
@@ -1494,9 +1549,11 @@ public final class ImagePipeline {
         let now = Trace.now()
         let tuning = config.tuning
         let partner = navigation.abPartner
+        if !comparedFiles.isEmpty { resolveCompared() }
+        let compared = comparedIndices
         func victim(_ tier: Tier?) -> (Int, Tier)? {
             var best: (j: Int, tier: Tier, eta: Double)?
-            for j in cachedIndices where j != index && j != partner {
+            for j in cachedIndices where j != index && j != partner && !compared.contains(j) {
                 let eta = navigation.eta(j, now: now, tuning: tuning)
                 for t in Tier.allCases where (tier == nil || tier == t) && slots[j][t] != nil {
                     // Among equal ETAs drop the most expensive tier first.

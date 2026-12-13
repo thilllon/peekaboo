@@ -151,6 +151,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | `v` · ⇧C | picks only (and back) · copy every pick to a folder |
 | ⇧⌘⌫ | every reject to the Trash (asks first; ⌘Z puts them all back) |
 | `t` | image list at the right edge (a click shows that image) |
+| ⇧S · ⇧D | compare 2 · 4 photos side by side, zoom and pan locked; marks apply to the selected pane (Esc: one photo) |
 | ⌘⌫ · ⌘Z | move to Trash · undo |
 | `m` · `c` · ⌥1–9 | move / copy to a slot |
 | ⌘C · ⌥⌘C · ⇧⌘R · `e` | copy image · copy path · reveal in Finder · open in editor |

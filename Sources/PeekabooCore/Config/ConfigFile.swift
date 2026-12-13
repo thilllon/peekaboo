@@ -138,7 +138,8 @@ public enum ConfigFile {
     /// 12: the high-quality pass's `[view] resample_filter`, `sharpness` and `anti_ringing` (#114).
     /// 13: RAW+JPEG pairs' `[general] pair_raw_jpeg` (#107).
     /// 14: the face zoom's `[view] face_zoom` and its `shift+f` (`zoom.face`, #105).
-    public static let generation = 14
+    /// 15: compare's `shift+s` and `shift+d` (`view.compare:2`, `view.compare:4`, #104).
+    public static let generation = 15
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

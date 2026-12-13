@@ -46,6 +46,11 @@ public enum Action: Hashable, Sendable {
     /// Turn the pixel grid (`[view] pixel_grid`: lines between the image's pixels at a zoom of 800 % and beyond, never
     /// at fit or fill) on or off for the session. The config file is not written.
     case pixelGrid
+    /// Compare 2 or 4 photos side by side (#104): the photo on screen and the ones after it, each in a pane, with zoom and
+    /// pan locked across the panes. The selected pane is the photo on screen: the arrows move the selection (past the
+    /// last pane the panes move on by one), a click selects a pane, and ratings, labels and flags apply to it. Run again
+    /// (or Esc), it goes back to one photo; with the other count, to that many panes.
+    case compare(Int)
     // file
     case trash, delete, reveal, copyPath, copyName, copyImage, openWithChooser
     /// Move / copy the current file: a slot name, a path (`~` and `./relative` allowed), `ask` or `last`.
@@ -127,6 +132,9 @@ public enum Action: Hashable, Sendable {
         case "zoom.set":
             guard let f = Double(arg), f > 0, f.isFinite else { return nil }
             self = .zoomSet(f)
+        case "view.compare":
+            guard let n = Int(arg), Action.comparePanes.contains(n) else { return nil }
+            self = .compare(n)
         case "pan.edge":
             guard let edge = Edge(rawValue: arg) else { return nil }
             self = .panEdge(edge)
@@ -161,6 +169,9 @@ public enum Action: Hashable, Sendable {
         return isWhitespace(raw.unicodeScalars.first) || isWhitespace(raw.unicodeScalars.last)
     }
 
+    /// The pane counts of `view.compare`.
+    public static let comparePanes = [2, 4]
+
     public static let labels = ["red", "orange", "yellow", "green", "blue", "purple", "gray", "none"]
 
     /// The arguments of `view.filter`, in View › Filter's order: the flag criteria (the picks are `view.picks_only`),
@@ -174,6 +185,7 @@ public enum Action: Hashable, Sendable {
         case .jump(let n): return "nav.jump:\(n > 0 ? "+" : "")\(n)"
         case .zoomSet(let f): return "zoom.set:\(f.formatted(.number.grouping(.never)))"
         case .panEdge(let edge): return "pan.edge:\(edge.rawValue)"
+        case .compare(let n): return "view.compare:\(n)"
         case .move(let target): return "file.move:\(target)"
         case .copy(let target): return "file.copy:\(target)"
         case .copyPicks(let target): return "file.copy_picks:\(target)"

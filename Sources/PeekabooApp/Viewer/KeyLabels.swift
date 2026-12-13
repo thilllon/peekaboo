@@ -136,6 +136,7 @@ enum KeyLabels {
         case .imageList: return "Show Image List"
         case .raw: return "Show RAW Decode at 100 %"
         case .pixelGrid: return "Show Pixel Grid"
+        case .compare(let n): return n == 2 ? "Compare 2 Side by Side" : "Compare \(n)"
         case .trash: return "Move to Trash"
         case .delete: return "Delete Immediately"
         case .reveal: return "Reveal in Finder"
@@ -210,7 +211,7 @@ enum KeyLabels {
         case .pan, .panEdge, .panCenter: return 2
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
-             .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid: return 3
+             .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec: return 4
         case .rate, .label, .flag, .autoAdvance, .picksOnly, .copyPicks, .filter, .copyFiltered, .trashRejects, .moveRejects:
             return 5

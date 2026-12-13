@@ -106,7 +106,7 @@ enum MainMenu {
 
         main.addItem(submenu("View", [
             item(.hud, "Cycle Info Overlay"), item(.hudHide), item(.help), .separator(),
-            submenu("Filter", filters), item(.imageList), .separator(),
+            submenu("Filter", filters), item(.imageList), item(.compare(2)), item(.compare(4)), .separator(),
             item(.zoomFit), item(.zoomFill), item(.zoomActual), item(.zoomSet(2)), item(.zoomIn), item(.zoomOut),
             item(.zoomToggle), item(.zoomKeep), item(.zoomFace), item(.raw), item(.pixelGrid), .separator(),
             item(.rotateClockwise), item(.rotateCounterClockwise), item(.flipHorizontal), item(.flipVertical), .separator(),

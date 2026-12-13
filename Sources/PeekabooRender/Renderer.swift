@@ -480,7 +480,9 @@ public final class Renderer {
     // Prepared neighbours (GPU resources built ahead of time).
     /// The shown image and the prepared ones, least recently used first, at most `preparedLimit`.
     private var prepared: [(id: ObjectIdentifier, gpu: GPUImage)] = []
-    private static let preparedLimit = 4
+    /// GPU images kept, the shown one included: 4 (it and three neighbours); a pane of compare mode, which is given one
+    /// image at a time and prepares none, keeps 1 (#104).
+    public var preparedLimit = 4
     /// Images whose GPU image `prepare` is making off the main thread (by pixel buffer).
     private var preparing: Set<ObjectIdentifier> = []
     /// Bumped by `trim`: GPU images made before it are dropped when they land.
@@ -736,7 +738,7 @@ public final class Renderer {
     /// image stays), their pyramids stopped and their memory freed off the main thread.
     private func insert(_ made: GPUImage) {
         prepared.append((ObjectIdentifier(made.image.pixels), made))
-        while prepared.count > Self.preparedLimit {
+        while prepared.count > preparedLimit {
             let evicted = prepared.removeFirst().gpu
             guard evicted !== gpu else { continue }
             evicted.cancel()
@@ -890,6 +892,41 @@ public final class Renderer {
         let size = SIMD2(Double(image.fullWidth), Double(image.fullHeight))
         let point = turn.transposed.apply(center - displaySize / 2) / size + 0.5
         return CGPoint(x: point.x, y: point.y)
+    }
+
+    /// The zoom, and the pan as the point of the picture at the view centre relative to its size: what the panes of
+    /// compare mode share (#104, `follow`).
+    public struct SharedView: Equatable, Sendable {
+        public let zoomMode: ZoomMode
+        /// The point at the view centre as a fraction of the image's size (after rotation).
+        public let relativeCenter: SIMD2<Double>
+
+        /// The same zoom mode and, within `tolerance`, the same relative point.
+        public func matches(_ other: SharedView, tolerance: Double = 1e-9) -> Bool {
+            zoomMode == other.zoomMode && abs(relativeCenter.x - other.relativeCenter.x) <= tolerance
+                && abs(relativeCenter.y - other.relativeCenter.y) <= tolerance
+        }
+    }
+
+    public var sharedView: SharedView {
+        SharedView(zoomMode: zoomMode, relativeCenter: image == nil ? relativeCenter : center / displaySize)
+    }
+
+    /// Show the image as another pane shows its own (#104): the same zoom mode, and the same point of the picture
+    /// relative to its size at the view centre (the same pixel for images of the same size), as far as this image lets
+    /// it be there. Its rotation and flips stay. `interacting`: that pane's gesture is in progress, so this one draws its
+    /// frames on the gesture path too and refines them when it ends. A few assignments when nothing changed.
+    public func follow(_ view: SharedView, interacting: Bool) {
+        let before = effectiveScale
+        zoomMode = view.zoomMode
+        relativeCenter = view.relativeCenter
+        if image != nil { center = view.relativeCenter * displaySize }
+        clampCenter()
+        if interacting != self.interacting {
+            if interacting { beginInteraction() } else { endInteraction() }
+        } else if effectiveScale != before {
+            zoomDidChange()
+        }
     }
 
     /// Multiply the magnification, keeping the image point under `anchor` fixed.

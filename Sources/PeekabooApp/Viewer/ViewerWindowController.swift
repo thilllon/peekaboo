@@ -62,7 +62,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private let rootView: ViewerRootView
     private let viewerView: ViewerView
-    private let renderer: Renderer
+    /// The single view's renderer; while compare mode is on it keeps its state and draws nothing.
+    private let mainRenderer: Renderer
+    /// Compare mode (#104; nil: off): 2 or 4 photos side by side, made when it begins.
+    private var compare: ComparePanes?
+    /// The renderer of the photo on screen: the single view's, or in compare mode the selected pane's, which the other
+    /// panes follow. Zoom, pan, the HUD's zoom and the keys' context go through it.
+    private var renderer: Renderer { compare?.selectedRenderer ?? mainRenderer }
     let pipeline: ImagePipeline
     private let configStore: ConfigStore
     private var config: AppConfig { configStore.config }
@@ -396,7 +402,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if imageListOpen { rootView.sidebarWidth = ImageListPanel.width }
         viewerView = rootView.viewerView
         window.contentView = rootView
-        renderer = Renderer(layer: viewerView.metalLayer)
+        mainRenderer = Renderer(layer: viewerView.metalLayer)
         hud = HUD(parent: viewerView.overlayLayer)
         animationClock = AnimationClock(view: viewerView)
         let pool = PixelBufferPool(device: RenderContext.shared.device)
@@ -409,10 +415,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         window.delegate = self
         rootView.delegate = self
         viewerView.delegate = self
-        renderer.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
-        // The info overlay is drawn in the frame. A box drawn later (a line not prepared ahead) asks for a frame, unless
-        // another one comes first (`overlayChanged`).
-        hud.onOverlay = { [weak self] boxes in self?.renderer.overlay = boxes }
+        mainRenderer.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
+        // The info overlay is drawn in the frame (in compare mode, in the selected pane's). A box drawn later (a line not
+        // prepared ahead) asks for a frame, unless another one comes first (`overlayChanged`).
+        hud.onOverlay = { [weak self] boxes in
+            guard let self else { return }
+            if let compare = self.compare { compare.overlay = boxes } else { self.mainRenderer.overlay = boxes }
+        }
         hud.onNeedsFrame = { [weak self] in self?.overlayChanged() }
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
@@ -561,6 +570,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         if urls.count == 1, openUnlistedFileOfSet(first) { return }
+        leaveCompare(present: false)  // another folder or set opens in the single view
         rememberedFile = nil
         resumeKey = nil
         holdsPosition = false
@@ -1144,6 +1154,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// shown by `open` before, and it stays where the user left it: closed (a listing or a rescan that lands after the
     /// close, #154: it shows this when it comes back), minimized, behind the Settings window.
     func showEmpty(_ folder: URL?, ordersIn: Bool = false) {
+        leaveCompare(present: false)
         stopAnimation()
         forgetPicks(replacingFiles: true)
         replaceFiles([], index: 0)
@@ -1200,6 +1211,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Pixels arrived (another tier, or a new version of the file): it is no longer a failure.
         let hadFailed = failures.removeValue(forKey: file.url) != nil
         guard file == pipeline.currentFile else {
+            // Another pane of compare mode shows it: there if it is better than what that pane shows.
+            if let compare {
+                if compare.offer(image, of: file, key: RenderKey(url: file.url, revision: contentRevision)) { setNeedsRender() }
+                return
+            }
             prepareIfNeighbour(image, for: file)
             // Its first pixels, or a better tier: the line drawn ahead for it (its zoom, full mode's tier) is not the one a
             // step will show.
@@ -1246,7 +1262,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let player, player.url != file.url || !isShowing(file) || image == nil { stopAnimation() }
         // A hold the action turned on ends with its photo (a held key or button ends its own).
         if let hold = zoomHold, hold.source == .toggle, hold.file != file { zoomHold = nil }
-        renderer.setImage(image, key: RenderKey(url: file.url, revision: contentRevision))
+        let key = RenderKey(url: file.url, revision: contentRevision)
+        if let compare { compare.show(image, of: file, key: key) } else { mainRenderer.setImage(image, key: key) }
         shownFile = file
         shownTier = image?.tier
         shownApproximate = image?.isApproximate ?? false
@@ -1299,7 +1316,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// the ones already prepared its most recent entries before it makes the missing ones (off the main thread), so a
     /// step makes and evicts one GPU image, not three (#147).
     private func prepareNeighbours() {
-        guard currentIsSharp else { return }
+        // The panes of compare mode show their photos themselves; a pane's renderer keeps no neighbour.
+        guard currentIsSharp, compare == nil else { return }
         guard !pipeline.isSkimming else {
             prepareNeighboursWhenSkimEnds()
             return
@@ -1429,6 +1447,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Show the best tier of the current file now (or its error), or keep the previous image and arm the progress line.
     private func presentCurrent() {
         guard let file = pipeline.currentFile else { return }
+        let rendered = framesRendered
+        if compare != nil { updateCompare() }
+        defer {
+            // The panes moved or show other photos while the photo on screen has nothing new to show: a frame of them.
+            if compare != nil, framesRendered == rendered { renderFrame() }
+        }
         if let best = pipeline.best(for: file) {
             if !isShowing(file)
                 || shownTier.map({ Self.improves(best, on: $0, approximate: shownApproximate, rawSource: shownRAWSource) }) ?? true {
@@ -2511,13 +2535,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         renderScheduled = false
         framesRendered &+= 1
         guard tracksFrames else {
-            renderer.render()
+            if let compare { compare.render(tag: nil) } else { mainRenderer.render() }
             return
         }
         frameCounter += 1
         let tag = frameCounter
-        viewerView.metalLayer.nextTag = tag
-        renderer.render()
+        if let compare {
+            compare.render(tag: tag)
+        } else {
+            viewerView.metalLayer.nextTag = tag
+            mainRenderer.render()
+        }
         let record = FrameRecord(file: renderer.image == nil ? nil : shownFile, tier: shownTier, committed: Trace.now())
         frames[tag] = record
         lastCommittedFrame = record
@@ -2535,12 +2563,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func configureFrameTracking() {
         guard tracksFrames else {
             viewerView.metalLayer.onPresented = nil
+            compare?.onPresented = nil
             return
         }
-        viewerView.metalLayer.onPresented = { [weak self] tag, time in
+        let presented: (Int, CFTimeInterval) -> Void = { [weak self] tag, time in
             guard let self, let record = self.frames.removeValue(forKey: tag) else { return }
             self.onFramePresented?(record, time)
         }
+        viewerView.metalLayer.onPresented = presented
+        compare?.onPresented = presented
     }
 
     // MARK: Keys
@@ -2657,6 +2688,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .picksOnly: return isPicksOnly ? .on : .off
         case .filter(let criterion): return filter?.includes(criterion) == true ? .on : .off
         case .imageList: return imageListOpen ? .on : .off
+        case .compare(let panes): return compare?.count == panes ? .on : .off
         case .pixelGrid: return renderer.settings.pixelGrid ? .on : .off
         case .autoAdvance: return autoAdvance ? .on : .off
         case .raw:
@@ -2735,6 +2767,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .picksOnly: changeFilter("picks")
         case .filter(let criterion): changeFilter(criterion)
         case .imageList: toggleImageList()
+        case .compare(let panes): toggleCompare(panes)
         case .copyPicks(let target): copyPicks(target)
         case .copyFiltered(let target): copyFiltered(target)
         case .trashRejects: removeRejects(to: nil)
@@ -2784,6 +2817,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .escape:
             if hud.isHelpVisible {
                 hud.setHelp(nil)
+            } else if compare != nil {
+                leaveCompare()
             } else if instantFullscreen != nil {
                 toggleInstantFullscreen()
             } else if window?.styleMask.contains(.fullScreen) == true {
@@ -3136,7 +3171,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// visible (`visibilityChanged` starts it later), on an exact tier (an early rendition's exact decode shows, and
     /// starts it, next). `asked`: a play / step action, which starts it in any case.
     private func startAnimationIfNeeded(_ file: ImageFile, asked: Bool = false) {
-        guard player == nil, file == pipeline.currentFile, let info = pipeline.info(for: file), info.isAnimated,
+        guard player == nil, compare == nil, file == pipeline.currentFile, let info = pipeline.info(for: file), info.isAnimated,
               AnimationPlayer.fits(info, budgetBytes: animationBudget) else { return }
         startAnimationWork?.cancel()
         startAnimationWork = nil
@@ -3456,7 +3491,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     private func zoomStep(_ factor: Double) {
-        renderer.zoom(by: factor, anchor: mouseInView() ?? CGPoint(x: viewerView.bounds.midX, y: viewerView.bounds.midY))
+        let size = compare?.paneSize ?? viewerView.bounds.size
+        renderer.zoom(by: factor, anchor: mouseInView() ?? CGPoint(x: size.width / 2, y: size.height / 2))
         afterGeometryChange()
     }
 
@@ -3478,16 +3514,31 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// is of the other kind than the photo's switch now asks for (`view.raw`, `[decode] embedded_jpeg`), and returns at
     /// its first guard otherwise.
     private func requestFullResolutionIfNeeded() {
+        if let compare { requestComparedTiers(compare) }
         guard let image = renderer.image else { return }
+        if wantsFullTier(image, renderer, file: pipeline.currentFile) { pipeline.requestFullResolution() }
+    }
+
+    /// Whether `renderer`, showing `image` of `file`, wants its photo's full tier (`requestFullResolutionIfNeeded`).
+    private func wantsFullTier(_ image: DecodedImage, _ renderer: Renderer, file: ImageFile?) -> Bool {
         let full = Self.isFullResolution(image)
         // (A photo with companions, #107, likewise: a pair's switch may ask for its RAW's decode where the JPEG is on
         // screen. Tested last, and only for being non-empty: most photos have none.)
-        if renderer.wantsFullResolution && !full
+        return renderer.wantsFullResolution && !full
             || (full || image.tier == .full)
                 && (renderer.isZoomedBeyondFit || Self.isActualSizeOrBeyond(renderer.effectiveScale))
-                && (image.rawSource != nil || pipeline.currentFile?.companions.isEmpty == false) {
-            pipeline.requestFullResolution()
+                && (image.rawSource != nil || file?.companions.isEmpty == false)
+    }
+
+    /// Compare mode (#104): the other panes' photos are on screen too (their screen tiers decode as the current one's),
+    /// and their full tiers are wanted when the locked zoom shows more detail than a screen tier holds in any of them.
+    private func requestComparedTiers(_ compare: ComparePanes) {
+        let current = pipeline.currentFile
+        let others = compare.files.filter { $0 != current }
+        let full = compare.panes.contains { pane in
+            pane.renderer.image.map { wantsFullTier($0, pane.renderer, file: pane.file) } ?? false
         }
+        pipeline.setCompared(others, full: full)
     }
 
     /// `zoom` (device pixels per image pixel) is 100 % or more as the HUD line rounds it: a camera RAW's line names what
@@ -3540,17 +3591,24 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let backing = Double(window?.backingScaleFactor ?? 2)
         var w = Double(image.fullWidth), h = Double(image.fullHeight)
         if renderer.quarterTurns % 2 == 1 { swap(&w, &h) }
-        let vw = Double(viewerView.bounds.width) * backing, vh = Double(viewerView.bounds.height) * backing
+        let size = compare?.paneSize ?? viewerView.bounds.size
+        let vw = Double(size.width) * backing, vh = Double(size.height) * backing
         renderer.pan(by: CGVector(dx: 1e7, dy: 1e7))  // top-left corner
         renderer.pan(by: CGVector(dx: -max(w * scale - vw, 0) / (2 * backing), dy: -max(h * scale - vh, 0) / (2 * backing)))
         renderFrame()
     }
 
+    /// The pointer in the view (in compare mode, in its pane: every pane zooms around that point of its own); nil
+    /// outside.
     private func mouseInView() -> CGPoint? {
         guard let window else { return nil }
         let p = viewerView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        return viewerView.bounds.contains(p) ? p : nil
+        guard viewerView.bounds.contains(p) else { return nil }
+        return compare?.local(p) ?? p
     }
+
+    /// A point of the view where the renderer on screen takes it: in compare mode, in its pane.
+    private func anchor(_ point: CGPoint) -> CGPoint { compare?.local(point) ?? point }
 
     // MARK: Full screen
 
@@ -3605,6 +3663,101 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A Space of its own on a screen: never for a headless window.
         if presentation == .interactive { window?.toggleFullScreen(nil) }
     }
+
+    // MARK: Compare (#104)
+
+    /// `view.compare`: that many panes, or the single view again when they are on screen already.
+    private func toggleCompare(_ count: Int) {
+        if let compare {
+            let same = compare.count == count
+            leaveCompare(present: same)
+            if same { return }
+        }
+        enterCompare(count)
+    }
+
+    /// Compare `count` photos side by side: the photo on screen in the first pane (or as far along as the end of the set
+    /// lets it be), the ones after it beside it, at the zoom and pan it has now. The panes' layers and renderers are made
+    /// now, and the single view's neighbours and canvases are let go of meanwhile (`Renderer.trim`).
+    private func enterCompare(_ count: Int) {
+        guard let file = pipeline.currentFile, pipeline.files.count > 1 else {
+            hud.showToast("Compare: needs two photos or more")
+            return
+        }
+        let start = Trace.now()
+        endZoomHold(present: false)
+        stopAnimation()
+        let view = mainRenderer.sharedView
+        let panes = ComparePanes(count: count, in: viewerView)
+        for renderer in panes.renderers {
+            Self.copyViewOptions(from: mainRenderer, to: renderer)
+            renderer.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
+        }
+        panes.layout(size: viewerView.bounds.size, scale: window?.backingScaleFactor ?? 2,
+                     flipped: viewerView.overlayLayer.isGeometryFlipped)
+        panes.overlay = mainRenderer.overlay
+        mainRenderer.overlay = []
+        compare = panes
+        configureFrameTracking()
+        mainRenderer.trim(critical: false)
+        let revision = contentRevision
+        panes.update(files: pipeline.files, index: pipeline.index, starting: true, view: view,
+                     image: { [pipeline] in pipeline.best(for: $0) }, key: { RenderKey(url: $0.url, revision: revision) })
+        // The photo on screen as the pane shows it (its best tier now).
+        if isShowing(file), let best = pipeline.best(for: file) { setShown(file, best) }
+        updateInfo()
+        renderFrame()
+        requestFullResolutionIfNeeded()
+        afterHUD()
+        hud.showToast("Compare \(count) · click or arrows select · Esc: one photo")
+        Trace.log(String(format: "compare %d on: %.3f ms", count, Trace.ms(since: start)))
+    }
+
+    /// Back to the single view, of the selected pane's photo at the zoom and pan the panes share. `present` false: the
+    /// caller shows what comes next (another folder, nothing, a closed window).
+    private func leaveCompare(present: Bool = true) {
+        guard let panes = compare else { return }
+        let start = Trace.now()
+        let selected = panes.selectedRenderer
+        let view = selected.sharedView
+        let image = selected.image
+        Self.copyViewOptions(from: selected, to: mainRenderer)
+        mainRenderer.overlay = panes.overlay
+        compare = nil
+        panes.remove()
+        pipeline.setCompared([], full: false)
+        mainRenderer.setImage(image, key: shownFile.map { RenderKey(url: $0.url, revision: contentRevision) })
+        mainRenderer.follow(view, interacting: false)
+        guard present else { return }
+        renderFrame()
+        updateInfo()
+        requestFullResolutionIfNeeded()
+        prepareNeighbours()
+        if let file = shownFile { startAnimationIfNeeded(file) }
+        afterHUD()
+        Trace.log(String(format: "compare off: %.3f ms", Trace.ms(since: start)))
+    }
+
+    /// The panes after the browsing set or the photo on screen changed (`presentCurrent`): they show the photos around
+    /// it, and the pipeline decodes theirs.
+    private func updateCompare() {
+        guard let compare else { return }
+        let revision = contentRevision
+        compare.update(files: pipeline.files, index: pipeline.index, view: compare.selectedRenderer.sharedView,
+                       image: { [pipeline] in pipeline.best(for: $0) }, key: { RenderKey(url: $0.url, revision: revision) })
+        requestComparedTiers(compare)
+    }
+
+    /// What a renderer takes from the one before it when the view switches between the single view and the panes: the
+    /// render settings (background, pixel grid…), the fit and keep zoom.
+    private static func copyViewOptions(from source: Renderer, to target: Renderer) {
+        if target.settings != source.settings { target.settings = source.settings }
+        if target.fit != source.fit { target.fit = source.fit }
+        target.keepZoom = source.keepZoom
+    }
+
+    /// The panes of compare mode (tests; nil: off).
+    var comparePanesForTests: ComparePanes? { compare }
 
     // MARK: Image list
 
@@ -3845,6 +3998,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func windowWillClose(_ notification: Notification) {
         rememberPosition()
+        leaveCompare(present: false)
         stopAnimation()
         exitInstantFullscreen(reorder: false)
         motion.releaseAllKeys()
@@ -3858,7 +4012,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // The renderer's too: the prepared neighbours with their pyramids and fit canvases (each canvas the drawable's
         // size: 155 MB at 6016×3384), the scratch textures. It frees them 20 ms from now, off the main thread, and some
         // hold their pixels last: the pool is drained after that.
-        renderer.trim(critical: false)
+        mainRenderer.trim(critical: false)
         let trimmed = DeferredRelease(cachedImages())
         applyPipelineConfig(config)
         trimmed.release(after: 0.05, drainingPool: pipeline.pool)
@@ -4824,7 +4978,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func viewerViewDidResize(_ view: ViewerView) {
         let scale = window?.backingScaleFactor ?? 2
-        renderer.setViewSize(view.bounds.size, backingScale: scale)
+        mainRenderer.setViewSize(view.bounds.size, backingScale: scale)
+        compare?.layout(size: view.bounds.size, scale: scale, flipped: view.overlayLayer.isGeometryFlipped)
         hud.layout(size: view.bounds.size, topInset: instantFullscreen == nil ? 28 : 0, scale: scale)
         updateInfo()
         renderFrame()
@@ -4837,7 +4992,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if !magnifying { magnifying = true; gate.acquire() }
             motion.stopMomentum()
         }
-        renderer.zoom(by: factor, anchor: point)
+        renderer.zoom(by: factor, anchor: anchor(point))
         updateInfo()
         renderFrame()
         afterHUD()
@@ -4853,7 +5008,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         pendingFaceZoom = nil
         if modifiers.contains(.command) || !precise {
             // Mouse wheel or ⌘-scroll: zoom around the pointer.
-            renderer.zoom(by: pow(1.0025, Double(delta.dy) * (precise ? 1 : 20)), anchor: point)
+            renderer.zoom(by: pow(1.0025, Double(delta.dy) * (precise ? 1 : 20)), anchor: anchor(point))
             updateInfo()
             renderFrame()
             afterHUD()
@@ -4902,7 +5057,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// moves the window without bringing it forward, as on any Mac window) or there is no image.
     func viewer(_: ViewerView, beginHoldZoomAt point: CGPoint) -> Bool {
         if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return false }
-        return beginZoomHold(.mouse, anchor: point)
+        return beginZoomHold(.mouse, anchor: anchor(point))
     }
 
     /// The ⌘-click's button came up: back to the view before it, presented once. A ⌘-drag's interaction ends with it
@@ -4921,11 +5076,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     func viewer(_: ViewerView, doubleClickAt point: CGPoint) {
-        zoom(renderer.toggledZoom, anchor: point)
+        zoom(renderer.toggledZoom, anchor: anchor(point))
     }
 
     func viewerSmartMagnify(_: ViewerView, at point: CGPoint) {
-        zoom(renderer.toggledZoom, anchor: point)
+        zoom(renderer.toggledZoom, anchor: anchor(point))
+    }
+
+    /// In compare mode, a click selects its pane: that photo is on screen (a navigation to it); a drag from there pans
+    /// every pane. One check otherwise.
+    func viewer(_: ViewerView, mouseDownAt point: CGPoint) {
+        guard let compare, let hit = compare.pane(at: point), hit.index != compare.selected,
+              let file = compare.panes[hit.index].file, let i = pipeline.index(of: file.url, name: file.name) else { return }
+        navigate(to: i, isRepeat: false)
     }
 
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool {

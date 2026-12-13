@@ -855,8 +855,8 @@ final class ConfigFileTests: XCTestCase {
 
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
-    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110) and `'` at the end of `[keys]`, and the current
-    /// generation; nothing changes in effect, and a second launch changes nothing more.
+    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'` and compare's `shift+s` and `shift+d` (#104) at the
+    /// end of `[keys]`, and the current generation; nothing changes in effect, and a second launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
@@ -868,12 +868,13 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(reading.config.embeddedJPEG)
         XCTAssertTrue(reading.config.pixelGrid)
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`).
-        XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys), [["j"], ["`"], ["'"]],
+        XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys), [["j"], ["`"], ["'"], ["shift+s"], ["shift+d"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
         XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"zoom.face\"") },
-                       ["\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\""], upgraded)
+                       ["\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
+                        "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -1008,6 +1009,44 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(try AppConfig.read(toml: overrides).config.keymap.resolve(seq("shift+f"), context: .normal),
                        .actions([.reveal]))
         XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
+    }
+
+    /// The generation of compare's `shift+s` and `shift+d` (`view.compare:2`, `view.compare:4`, #104): 15, or the number they
+    /// got when another change took it first (the test reads it from the bindings). A full file of the generation before,
+    /// as the version before wrote it, has both keys at once and gets them once, at the end of `[keys]`, vim layer or not;
+    /// nothing changes in effect. A line of the file's own on `shift+s` is kept, and only `shift+d` is added.
+    func testAFileOfTheGenerationBeforeGetsTheCompareKeys() throws {
+        let bindings = Keymap.defaultBindings.filter { if case .compare = $0.actions[0] { return true } else { return false } }
+        XCTAssertEqual(bindings.map(\.keys), [["shift+s"], ["shift+d"]])
+        let generation = bindings[0].generation
+        XCTAssertEqual(bindings[1].generation, generation)
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        XCTAssertGreaterThan(generation, 11)
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("view.compare"))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("shift+s"), context: .normal), .actions([.compare(2)]), "vim \(vim)")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("shift+d"), context: .zoomed), .actions([.compare(4)]))
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["shift+s"], ["shift+d"]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertEqual(Array(appendedKeys(upgraded).suffix(2)), ["\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\""],
+                           upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // The file's own shift+s.
+        let mine = before.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"shift+s\" = \"file.trash\"\n\n[keys.zoomed]")
+        let reading = try AppConfig.read(toml: mine)
+        XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["shift+d"]])
+        XCTAssertEqual(reading.config.keymap.resolve(seq("shift+s"), context: .normal), .actions([.trash]))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
+        XCTAssertFalse(kept.contains("\"view.compare:2\""))
+        XCTAssertTrue(kept.contains("\"view.compare:4\" = \"shift+d\""))
+        XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
     }
 
     // MARK: Upgrading the files of earlier versions

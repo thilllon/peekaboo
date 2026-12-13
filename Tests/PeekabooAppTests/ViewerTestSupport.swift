@@ -202,7 +202,7 @@ class ViewerTestCase: XCTestCase {
 
     // MARK: Introspection
 
-    func renderer(_ viewer: ViewerWindowController) -> Renderer { property(viewer, "renderer")! }
+    func renderer(_ viewer: ViewerWindowController) -> Renderer { property(viewer, "mainRenderer")! }
     func hud(_ viewer: ViewerWindowController) -> HUD { property(viewer, "hud")! }
 
     /// Centred HUD message (nil = hidden).
