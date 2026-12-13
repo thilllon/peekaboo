@@ -855,6 +855,144 @@ final class PeekabooRenderTests: XCTestCase {
         }
     }
 
+    // MARK: Inspection overlays (#116)
+
+    /// A renderer of 320 × 240 showing a 200 × 160 image (a black border around it) with the inspection pipelines made,
+    /// as the app's toggle makes them before the first frame that draws an overlay.
+    private func inspectionRenderer(_ fill: @escaping (Int, Int) -> SIMD4<UInt8>) -> Renderer {
+        RenderContext.shared.prepareInspection()
+        let r = makeRenderer(width: 320, height: 240)
+        r.setImage(makeImage(width: 200, height: 160, fill: fill), key: "inspect")
+        r.setZoom(.scale(1))
+        return r
+    }
+
+    /// Every overlay off draws the frame as without them and holds nothing of them; turned on and off again, the frame is
+    /// the same as before and their texture and buffer are gone.
+    func testInspectionOffDrawsTheSameFrameAndHoldsNothing() {
+        let r = inspectionRenderer(pattern)
+        let before = render(r)
+        XCTAssertFalse(r.settings.inspects)
+        XCTAssertFalse(r.holdsInspectionResources)
+        r.settings.histogram = true
+        r.settings.clipping = true
+        r.settings.focusPeaking = true
+        r.settings.exposureBoost = true
+        let on = render(r)
+        XCTAssertTrue(r.holdsInspectionResources)
+        XCTAssertNotEqual(on.px, before.px)
+        r.settings.histogram = false
+        r.settings.clipping = false
+        r.settings.focusPeaking = false
+        r.settings.exposureBoost = false
+        XCTAssertFalse(r.holdsInspectionResources, "held while every overlay is off")
+        XCTAssertEqual(render(r).px, before.px)
+        XCTAssertFalse(r.holdsInspectionResources)
+    }
+
+    /// The exposure boost multiplies the frame's linear light by 2^stops (`exposureStops`, the app's `[view]
+    /// exposure_boost`), background included; the image itself is untouched (the next frame without it is as before).
+    func testTheExposureBoostBrightensTheViewByItsStops() {
+        let r = inspectionRenderer { _, _ in SIMD4(60, 90, 120, 255) }
+        let off = render(r)
+        for stops in [1.0, 2.5] {
+            r.settings.exposureStops = stops
+            r.settings.exposureBoost = true
+            let on = render(r)
+            let gain = pow(2, stops)
+            for (x, y) in [(160, 120), (70, 50), (250, 190)] {
+                for c in 0..<3 {
+                    XCTAssertEqual(on[x: x, y: y][c], off[x: x, y: y][c] * gain, accuracy: off[x: x, y: y][c] * gain * 2e-3 + 1e-4,
+                                   "(\(x), \(y)) channel \(c) at \(stops) stops")
+                }
+            }
+            r.settings.exposureBoost = false
+        }
+        XCTAssertEqual(render(r).px, off.px)
+    }
+
+    /// Clipping paints the image's pixels at the drawable's white (a channel at 255) red and those at its black (every
+    /// channel 0) blue, before the boost; the rest of the image, and the black border around it, are as without it.
+    func testClippingPaintsHighlightsRedAndShadowsBlue() {
+        let r = inspectionRenderer { x, _ in
+            x < 60 ? SIMD4(255, 255, 255, 255) : x < 140 ? SIMD4(128, 128, 128, 255) : SIMD4(0, 0, 0, 255)
+        }
+        let off = render(r)
+        r.settings.clipping = true
+        let on = render(r)
+        // The image spans x 60..<260, y 40..<200.
+        XCTAssertEqual(on[x: 100, y: 120], SIMD4(1, 0, 0, 1), "a channel at white")
+        XCTAssertEqual(on[x: 230, y: 120], SIMD4(0, 0, 1, 1), "black")
+        XCTAssertEqual(on[x: 160, y: 120], off[x: 160, y: 120], "mid gray")
+        XCTAssertEqual(on[x: 30, y: 120], off[x: 30, y: 120], "the border, black too, is not the photo's")
+        XCTAssertEqual(on[x: 160, y: 20], off[x: 160, y: 20])
+        // The boost brightens the gray, not the marks.
+        r.settings.exposureBoost = true
+        let boosted = render(r)
+        XCTAssertEqual(boosted[x: 100, y: 120], SIMD4(1, 0, 0, 1))
+        XCTAssertGreaterThan(boosted[x: 160, y: 120].x, on[x: 160, y: 120].x * 1.9)
+    }
+
+    /// Focus peaking paints the pixels at sharp edges of the frame green, and none of a soft edge or a flat area.
+    func testFocusPeakingPaintsSharpEdgesOnly() {
+        // A hard step at image x 50 (frame 110), then a soft ramp back down over 60 pixels from image x 120 (frame 180 to
+        // 240).
+        let r = inspectionRenderer { x, _ in
+            let v = x < 50 ? 40.0 : x < 120 ? 200.0 : max(40, 200 - 160 * Double(x - 120) / 60)
+            return SIMD4(UInt8(v), UInt8(v), UInt8(v), 255)
+        }
+        let off = render(r)
+        r.settings.focusPeaking = true
+        let on = render(r)
+        let green = SIMD4<Double>(0, 1, 0, 1)
+        func painted(_ xs: Range<Int>) -> Int { xs.filter { on[x: $0, y: 120] == green }.count }
+        XCTAssertEqual(painted(108..<112), 2, "the hard edge: the pixels on either side of it")
+        XCTAssertEqual(painted(61..<106), 0, "flat")
+        XCTAssertEqual(painted(114..<178), 0, "flat")
+        XCTAssertEqual(painted(178..<242), 0, "the soft edge")
+        XCTAssertEqual(painted(242..<320), 0, "flat, the image's own edge against the border, and the border")
+        XCTAssertEqual(painted(0..<61), 0)
+        XCTAssertEqual(on[x: 150, y: 120], off[x: 150, y: 120])
+    }
+
+    /// The histogram counts the image's pixels on screen, never the border around them: a mid-gray image draws one
+    /// column at bin 128 to the box's full height (R, G and B together, light gray), and nothing at bin 0 although the
+    /// border is black. The rest of the frame is as without it.
+    func testTheHistogramCountsTheImageOnScreen() throws {
+        let r = inspectionRenderer { _, _ in SIMD4(128, 128, 128, 255) }
+        let off = render(r)
+        r.settings.histogram = true
+        let on = render(r)
+        let box = try XCTUnwrap(r.histogramRect(drawable: SIMD2(320, 240)))
+        let inset = 6.0, plot = (x: box.minX + inset, w: box.width - 2 * inset)
+        func column(_ bin: Int) -> Int { Int(plot.x + (Double(bin) + 0.5) * plot.w / 256) }
+        let bottom = Int(box.maxY - inset - 2), top = Int(box.minY + inset + 2)
+        // A filled column: R, G and B each 0.85 in the drawable's encoding.
+        let filled = 0.85 <= 0.04045 ? 0.85 / 12.92 : pow((0.85 + 0.055) / 1.055, 2.4)
+        for y in [bottom, top] {
+            XCTAssertEqual(on[x: column(128), y: y].x, filled, accuracy: 2e-3, "bin 128 at y \(y)")
+            XCTAssertEqual(on[x: column(128), y: y].y, filled, accuracy: 2e-3)
+        }
+        for bin in [0, 64, 200, 255] {
+            let p = on[x: column(bin), y: bottom], under = off[x: column(bin), y: bottom]
+            XCTAssertLessThan(p.x, max(under.x, 0.05), "bin \(bin) has pixels")
+        }
+        XCTAssertEqual(on[x: 160, y: 200], off[x: 160, y: 200], "outside the box")
+        XCTAssertEqual(on[x: 20, y: 20], off[x: 20, y: 20])
+    }
+
+    /// The inspection pipelines come from a library of their own, which a context does not compile until an overlay asks
+    /// for them (`prepareInspection`): launch compiles what it compiled before.
+    func testTheInspectionPipelinesAreMadeOnlyWhenAsked() {
+        let context = RenderContext.makeForTests()
+        XCTAssertFalse(context.hasInspectionPipelines)
+        context.prepareInspection()
+        XCTAssertTrue(context.hasInspectionPipelines)
+        let p = context.inspectionPipelines()
+        XCTAssertFalse(p.frame(.bgra8Unorm) === p.frame(.rgba16Float))
+        XCTAssertFalse(p.histogram(.bgra8Unorm) === p.histogram(.rgba16Float))
+    }
+
     // MARK: Oldest supported system
 
     /// The shaders compile at runtime in the newest Metal language version of the running system, so the source
@@ -865,6 +1003,7 @@ final class PeekabooRenderTests: XCTestCase {
         let sources: [(name: String, source: String, options: () -> MTLCompileOptions?)] = [
             ("renderer", Shaders.source, RenderContext.compileOptions),
             ("YCbCr converter", YCbCrConverter.shaderSource, { nil }),
+            ("inspection overlays", InspectShaders.source, RenderContext.compileOptions),
         ]
         for (name, source, runtimeOptions) in sources {
             let options = runtimeOptions() ?? MTLCompileOptions()

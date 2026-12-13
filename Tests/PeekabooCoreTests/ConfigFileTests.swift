@@ -83,6 +83,7 @@ final class ConfigFileTests: XCTestCase {
         changed.sharpness = -0.5
         changed.antiRinging = false
         changed.faceZoom = false
+        changed.exposureBoost = 2.5
         changed.fullscreen = .native
         changed.avoidNotch = false
         changed.hud = .full
@@ -820,6 +821,61 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
     }
 
+    /// The generation of the inspection overlays' `[view] exposure_boost` and their `opt+h`, `opt+c`, `opt+f` and `opt+e`
+    /// (#116), read from the setting: a full file of the generation before, as the version before wrote it, has the keys at
+    /// once and gets the setting and the keys once: the setting at the end of `[view]`, after `face_zoom`, where the full
+    /// file of this version has it, the keys at the end of `[keys]`, with the vim layer on or off; nothing changes in
+    /// effect. A value the file sets already, and a line of its own on one of the keys, are kept.
+    func testAFileOfTheGenerationBeforeGetsTheInspectionOverlays() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "exposure_boost"] })
+        let generation = setting.generation
+        let actions: [Action] = [.histogram, .clipping, .focusPeaking, .exposureBoost]
+        let chords = ["opt+h", "opt+c", "opt+f", "opt+e"]
+        XCTAssertEqual(actions.map { a in Keymap.defaultBindings.filter { $0.actions == [a] }.map(\.generation) },
+                       Array(repeating: [generation], count: 4))
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        XCTAssertGreaterThan(generation, 20)
+        let faceZoom = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "face_zoom"] })
+        let after = ConfigFile.commented("face_zoom = true", faceZoom.comment) + "\n"
+            + ConfigFile.commented("exposure_boost = 1.0", setting.comment) + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(after), "in [view], after face_zoom")
+        let keys = zip(actions, chords).map { "\"\($0.id)\" = \"\($1)\"" }
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.slideshow\" = \"cmd+shift+f\"\n" + keys.joined(separator: "\n") + "\n"),
+                      "in the View group, after the slideshow")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        for name in ["exposure_boost", "\"opt+h\"", "\"opt+c\"", "\"opt+f\"", "\"opt+e\""] { XCTAssertFalse(before.contains(name), name) }
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.generation, generation - 1)
+            XCTAssertEqual(reading.config.exposureBoost, 1, "the default, before the file has it")
+            for (action, chord) in zip(actions, chords) {
+                XCTAssertEqual(reading.config.keymap.resolve(seq(chord), context: .normal), .actions([action]), "vim \(vim)")
+                XCTAssertEqual(reading.config.keymap.resolve(seq(chord), context: .zoomed), .actions([action]), "vim \(vim)")
+            }
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), chords.map { [$0] })
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(upgraded.contains(after), upgraded)
+            XCTAssertEqual(appendedKeys(upgraded).filter { keys.contains($0) }, keys, upgraded)
+            XCTAssertEqual(upgraded.components(separatedBy: "exposure_boost").count, 3, "the setting and the key, once each")
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // `exposure_boost = 2.0` the file sets already and its own line on opt+e: kept.
+        var editor = ConfigEditor(text: before)
+        try editor.set("exposure_boost", in: "view", to: .float(2))
+        let text = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"opt+e\" = \"file.reveal\"\n\n[keys.zoomed]")
+        let reading = try AppConfig.read(toml: text)
+        XCTAssertEqual(reading.config.exposureBoost, 2)
+        XCTAssertEqual(reading.config.keymap.resolve(seq("opt+e"), context: .normal), .actions([.reveal]))
+        XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["opt+h"], ["opt+c"], ["opt+f"]])
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(text))
+        XCTAssertFalse(kept.contains("view.exposure_boost"))
+        XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
+    }
+
     /// The generation of the high-quality pass's `[view] resample_filter`, `sharpness` and `anti_ringing` (#114), read
     /// from the settings: a full file of the generation before, as the version before wrote it, gets the three once, at
     /// the end of `[view]` after the setting before them, where the full file of this version has them; nothing changes in
@@ -861,8 +917,9 @@ final class ConfigFileTests: XCTestCase {
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
     /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'`, compare's `shift+s` and `shift+d` (#104),
-    /// the share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119) and the bursts' keys (#106) at the end
-    /// of `[keys]`, and the current generation; nothing changes in effect, and a second
+    /// the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (#116), the share sheet's `cmd+shift+s` (#122), the
+    /// camera clock's `shift+o` (#119) and the bursts' keys (#106) at the end of `[keys]`, and the current generation;
+    /// nothing changes in effect, and a second
     /// launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
@@ -876,8 +933,8 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(reading.config.pixelGrid)
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
-                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"],
-                        ["cmd+shift+f"], ["shift+o"], ["cmd+shift+s"], ["shift+b"]],
+                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
+                        ["shift+o"], ["opt+h"], ["opt+c"], ["opt+f"], ["opt+e"], ["cmd+shift+s"], ["shift+b"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
@@ -885,7 +942,9 @@ final class ConfigFileTests: XCTestCase {
                        ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
                         "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
-                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.sync_clock\" = \"shift+o\"", "\"file.share\" = \"cmd+shift+s\"",
+                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.sync_clock\" = \"shift+o\"",
+                        "\"view.histogram\" = \"opt+h\"", "\"view.clipping\" = \"opt+c\"", "\"view.focus_peaking\" = \"opt+f\"",
+                        "\"view.exposure_boost\" = \"opt+e\"", "\"file.share\" = \"cmd+shift+s\"",
                         "\"view.bursts\" = \"shift+b\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")

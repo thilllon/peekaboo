@@ -59,6 +59,19 @@ public struct RenderSettings: Sendable, Equatable {
     public var pixelGrid: Bool = true
     /// Libplacebo-style anti-ringing (`[view] anti_ringing`): 0.5 when shrinking, 0.6 when enlarging.
     public var antiRinging: Bool = true
+    /// The inspection overlays (#116), each turned on and off by a key for the session; all computed from the frame on
+    /// screen (the displayed image at its zoom), never from the file, which never changes. `histogram`: R, G, B and luma
+    /// of the image's pixels on screen in a box at the top right; `clipping`: pixels at the drawable's white red, at its
+    /// black blue; `focusPeaking`: sharp edges green; `exposureBoost`: the view brighter by `exposureStops`. While all
+    /// are off a frame is drawn as without them: no pass, no texture, no buffer.
+    public var histogram = false
+    public var clipping = false
+    public var focusPeaking = false
+    public var exposureBoost = false
+    /// Stops the exposure boost brightens the view by (`[view] exposure_boost`).
+    public var exposureStops: Double = 1
+    /// Any inspection overlay is on.
+    public var inspects: Bool { histogram || clipping || focusPeaking || exposureBoost }
     public init() {}
 }
 
@@ -241,6 +254,92 @@ public final class RenderContext: @unchecked Sendable {
         return made
     }
 
+    /// The inspection overlays' pipelines (#116), from a library of their own (`InspectShaders`): the pass that draws the
+    /// frame to the drawable with the overlays, the histogram's box (blended), one each per drawable format, and the
+    /// histogram's two compute kernels.
+    struct InspectPipelines {
+        let frameSDR, frameFloat: MTLRenderPipelineState
+        let histogramSDR, histogramFloat: MTLRenderPipelineState
+        let count, scale: MTLComputePipelineState
+        func frame(_ format: MTLPixelFormat) -> MTLRenderPipelineState { format == .rgba16Float ? frameFloat : frameSDR }
+        func histogram(_ format: MTLPixelFormat) -> MTLRenderPipelineState {
+            format == .rgba16Float ? histogramFloat : histogramSDR
+        }
+    }
+
+    /// Made the first time an overlay is turned on, off the main thread (`prepareInspection`: the app's toggle, or the
+    /// renderer's first frame that wants them, which draws without them until they are made): launch never compiles them.
+    private let inspectLock = NSLock()
+    private var inspect: InspectPipelines?
+    private var inspectRequested = false
+
+    /// Compile the inspection overlays' library and pipelines if they are not made yet (any thread but the main one: on a
+    /// cold shader cache it takes tens of milliseconds). Idempotent.
+    public func prepareInspection() { _ = inspectionPipelines() }
+
+    /// The inspection pipelines if made, else nil, after asking a utility thread to make them (once) and calling `ready`
+    /// on the main queue when they are. Never waits.
+    func inspectionPipelinesIfReady(ready: @escaping () -> Void) -> InspectPipelines? {
+        inspectLock.lock()
+        defer { inspectLock.unlock() }
+        if let inspect { return inspect }
+        if !inspectRequested {
+            inspectRequested = true
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                prepareInspection()
+                DispatchQueue.main.async { ready() }
+            }
+        }
+        return nil
+    }
+
+    /// The inspection pipelines are made (tests).
+    var hasInspectionPipelines: Bool { inspectLock.withLock { inspect != nil } }
+
+    func inspectionPipelines() -> InspectPipelines {
+        inspectLock.lock()
+        if let inspect { inspectLock.unlock(); return inspect }
+        inspectLock.unlock()
+        let start = Trace.now()
+        let made: InspectPipelines
+        do {
+            let library = try device.makeLibrary(source: InspectShaders.source, options: Self.compileOptions())
+            func render(_ format: MTLPixelFormat, _ vertex: String, _ fragment: String, blended: Bool) throws -> MTLRenderPipelineState {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = library.makeFunction(name: vertex)
+                descriptor.fragmentFunction = library.makeFunction(name: fragment)
+                let attachment = descriptor.colorAttachments[0]!
+                attachment.pixelFormat = format
+                if blended {
+                    attachment.isBlendingEnabled = true
+                    attachment.sourceRGBBlendFactor = .one
+                    attachment.sourceAlphaBlendFactor = .one
+                    attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                    attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                }
+                return try device.makeRenderPipelineState(descriptor: descriptor)
+            }
+            func compute(_ name: String) throws -> MTLComputePipelineState {
+                try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
+            }
+            made = InspectPipelines(
+                frameSDR: try render(.bgra8Unorm, "inspectVS", "inspectFS", blended: false),
+                frameFloat: try render(.rgba16Float, "inspectVS", "inspectFS", blended: false),
+                histogramSDR: try render(.bgra8Unorm, "histogramVS", "histogramFS", blended: true),
+                histogramFloat: try render(.rgba16Float, "histogramVS", "histogramFS", blended: true),
+                count: try compute("histogramCount"), scale: try compute("histogramScale"))
+        } catch {
+            fatalError("shader compilation failed: \(error)")
+        }
+        inspectLock.lock()
+        defer { inspectLock.unlock() }
+        // Two threads may have compiled at once: the first one kept is the one every frame uses.
+        if let inspect { return inspect }
+        inspect = made
+        Trace.log("inspection pipelines ready in \(String(format: "%.2f", Trace.ms(since: start))) ms")
+        return made
+    }
+
     /// Bind the level-0 tiles of `image` to compute texture slots 0..<16.
     func bindTiles(_ encoder: MTLComputeCommandEncoder, _ image: GPUImage?) {
         encoder.setTextures(tileArray(image), range: 0..<16)
@@ -317,6 +416,27 @@ struct OverlayP {
     var texScale: Float
 }
 
+struct InspectP {
+    var imageRect: SIMD4<Float>
+    var gain: Float
+    var clipping: Int32
+    var peaking: Int32
+    var encode: Int32
+    var ditherAmp: Float
+    var peakThreshold: Float
+    var pad0: Float = 0, pad1: Float = 0
+}
+
+struct HistogramP {
+    var rect: SIMD4<Float>
+    var viewport: SIMD2<Float>
+    var radius: Float
+    var boxAlpha: Float
+    var inset: Float
+    var encode: Int32
+    var pad0: Float = 0, pad1: Float = 0
+}
+
 struct PresentP {
     var imageRect = SIMD4<Float>(0, 0, 0, 0)
     var bg0 = SIMD4<Float>(0, 0, 0, 1), bg1 = SIMD4<Float>(0, 0, 0, 1)
@@ -354,6 +474,11 @@ public final class Renderer {
                 || settings.antiRinging != oldValue.antiRinging {
                 canvas = nil
                 invalidateFitCanvases()
+            }
+            if !settings.inspects {
+                // Every overlay off: their texture and buffer go, so that nothing of them is held.
+                inspectFrame = nil
+                histogramBins = nil
             }
             requestDisplay()
         }
@@ -472,6 +597,10 @@ public final class Renderer {
     private var offscreenTarget: MTLTexture? { didSet { if oldValue !== offscreenTarget { Retire.later(oldValue) } } }
     private var canvasTexture: MTLTexture? { didSet { if oldValue !== canvasTexture { Retire.later(oldValue) } } }
     private var tmpTexture: MTLTexture? { didSet { if oldValue !== tmpTexture { Retire.later(oldValue) } } }
+    /// The frame the present pass draws while an inspection overlay is on (linear float, the drawable's size), and the
+    /// histogram's bins: made when first needed, dropped when every overlay is off.
+    private var inspectFrame: MTLTexture? { didSet { if oldValue !== inspectFrame { Retire.later(oldValue) } } }
+    private var histogramBins: MTLBuffer? { didSet { if oldValue !== histogramBins { Retire.later(oldValue) } } }
     private var tables: (fx: MTLBuffer, wx: MTLBuffer, fy: MTLBuffer, wy: MTLBuffer, capacity: Int)? {
         didSet { if let old = oldValue, old.fx !== tables?.fx { Retire.later([old.fx, old.wx, old.fy, old.wy]) } }
     }
@@ -1254,12 +1383,23 @@ public final class Renderer {
         // The pyramid job hands its levels over once the one this view waits for is built.
         if waitingForLevel, let g = gpu { g.requestLevel(g.wantedLevel(f: 1 / effectiveScaleFor(drawable: D))) }
 
+        // An inspection overlay on (#116): the present pass draws into a linear float frame, which the inspection pass
+        // then draws to the drawable with the overlays and the drawable's encoding. All off: the frame as before.
+        let inspect = settings.inspects ? context.inspectionPipelinesIfReady { [weak self] in self?.requestDisplay() } : nil
+        var frameTexture: MTLTexture?
+        if inspect != nil {
+            frameTexture = inspectionFrame(width: target.width, height: target.height)
+            q.encode = 0
+            q.ditherAmp = 0
+        }
+        let presentTarget = frameTexture ?? target
+
         // One descriptor for every frame (the encoder copies it).
         let pass = passDescriptor
-        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].texture = presentTarget
         defer { pass.colorAttachments[0].texture = nil }
-        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
-        encoder.setRenderPipelineState(context.presentPipeline(for: target.pixelFormat))
+        guard var encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.setRenderPipelineState(context.presentPipeline(for: presentTarget.pixelFormat))
         encoder.setFragmentBytes(&q, length: MemoryLayout<PresentP>.stride, index: 0)
         var info = g?.src ?? SrcInfo()
         encoder.setFragmentBytes(&info, length: MemoryLayout<SrcInfo>.stride, index: 1)
@@ -1269,6 +1409,15 @@ public final class Renderer {
         encoder.setFragmentTexture(levelB ?? context.dummy, index: 2)
         encoder.setFragmentTextures(context.tileArray(g), range: 3..<19)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        var bins: MTLBuffer?
+        if let inspect, let frameTexture {
+            encoder.endEncoding()
+            bins = settings.histogram ? countHistogram(commands, inspect, frame: frameTexture, imageRect: q.imageRect) : nil
+            pass.colorAttachments[0].texture = target
+            guard let next = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
+            encoder = next
+            drawInspection(encoder, inspect, frame: frameTexture, target: target, imageRect: q.imageRect, bins: bins)
+        }
         let overlay = self.overlay
         if !overlay.isEmpty {
             var bound: MTLRenderPipelineState?
@@ -1288,7 +1437,7 @@ public final class Renderer {
             }
         }
         encoder.endEncoding()
-        let retained = (g, canvasTex, levelA, levelB, overlay)
+        let retained = (g, canvasTex, levelA, levelB, overlay, frameTexture, bins)
         let gpuTime = frameGPUTime
         commands.addCompletedHandler { cb in
             _ = retained
@@ -1299,6 +1448,90 @@ public final class Renderer {
             Trace.log("render \(mode)\(lastFrameRasterised ? "" : " present-only") cpu=\(String(format: "%.3f", cpu)) ms "
                       + "sync=\(lastFrameDisplaySync ? "vsync" : "immediate")")
         }
+    }
+
+    // MARK: Inspection overlays (#116)
+
+    /// The linear float frame the present pass draws into while an overlay is on: one of the drawable's size, kept
+    /// while overlays stay on (made again when the size changes).
+    private func inspectionFrame(width: Int, height: Int) -> MTLTexture? {
+        if let t = inspectFrame, t.width == width, t.height == height { return t }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        d.storageMode = .private
+        inspectFrame = context.device.makeTexture(descriptor: d)
+        return inspectFrame
+    }
+
+    /// The overlays' frame or histogram buffer is held (tests: nothing while every overlay is off).
+    var holdsInspectionResources: Bool { inspectFrame != nil || histogramBins != nil }
+
+    /// The histogram's bins, the stride of the shader's: R, G, B and luma of 256 each, then the full-height count.
+    static let histogramBinCount = 4 * 256 + 1
+
+    /// Clear the bins and count the frame's pixels inside the image (`imageRect`, drawable pixels: a pixel whose centre
+    /// is inside, as the overlays have it), then the height they are drawn to: three GPU commands, nothing on the CPU.
+    private func countHistogram(_ commands: MTLCommandBuffer, _ p: RenderContext.InspectPipelines, frame: MTLTexture,
+                                imageRect r: SIMD4<Float>) -> MTLBuffer? {
+        if histogramBins == nil {
+            histogramBins = context.device.makeBuffer(length: Self.histogramBinCount * 4, options: .storageModePrivate)
+        }
+        guard let bins = histogramBins, let blit = commands.makeBlitCommandEncoder() else { return nil }
+        blit.fill(buffer: bins, range: 0..<bins.length, value: 0)
+        blit.endEncoding()
+        guard let compute = commands.makeComputeCommandEncoder() else { return nil }
+        let x0 = max(0, Int((r.x - 0.5).rounded(.down)) + 1), y0 = max(0, Int((r.y - 0.5).rounded(.down)) + 1)
+        let x1 = min(frame.width, Int((r.z - 0.5).rounded(.up))), y1 = min(frame.height, Int((r.w - 0.5).rounded(.up)))
+        if x0 < x1 && y0 < y1 {
+            var rect = SIMD4<Int32>(Int32(x0), Int32(y0), Int32(x1), Int32(y1))
+            compute.setComputePipelineState(p.count)
+            compute.setTexture(frame, index: 0)
+            compute.setBuffer(bins, offset: 0, index: 0)
+            compute.setBytes(&rect, length: MemoryLayout<SIMD4<Int32>>.stride, index: 1)
+            compute.dispatchThreadgroups(MTLSize(width: (x1 - x0 + 63) / 64, height: (y1 - y0 + 63) / 64, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        }
+        compute.setComputePipelineState(p.scale)
+        compute.setBuffer(bins, offset: 0, index: 0)
+        compute.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        compute.endEncoding()
+        return bins
+    }
+
+    /// The luma step per pixel (a Sobel gradient / 4, of encoded luma) from which focus peaking paints an edge.
+    static let peakThreshold: Float = 0.12
+
+    /// The histogram's box in drawable pixels: 256 × 96 points at the top right, 12 points from the right edge and 40
+    /// from the top (below the title bar, beside the toasts), narrower in a narrow view; nil when the view is too small.
+    func histogramRect(drawable D: SIMD2<Double>) -> CGRect? {
+        let s = Double(backingScale)
+        let margin = 12 * s
+        let width = min(256 * s, D.x - 2 * margin), height = min(96 * s, D.y - 40 * s - margin)
+        guard width >= 64 * s, height >= 32 * s else { return nil }
+        return CGRect(x: D.x - margin - width, y: 40 * s, width: width, height: height)
+    }
+
+    /// The frame to `target` with the overlays, then the histogram's box (the HUD's boxes go over both).
+    private func drawInspection(_ encoder: MTLRenderCommandEncoder, _ p: RenderContext.InspectPipelines, frame: MTLTexture,
+                                target: MTLTexture, imageRect: SIMD4<Float>, bins: MTLBuffer?) {
+        let isFloat = target.pixelFormat == .rgba16Float
+        var ip = InspectP(imageRect: imageRect, gain: settings.exposureBoost ? Float(pow(2, settings.exposureStops)) : 1,
+                          clipping: settings.clipping ? 1 : 0, peaking: settings.focusPeaking ? 1 : 0,
+                          encode: isFloat ? 0 : 1, ditherAmp: isFloat ? 0 : 1.0 / 255.0, peakThreshold: Self.peakThreshold)
+        encoder.setRenderPipelineState(p.frame(target.pixelFormat))
+        encoder.setFragmentBytes(&ip, length: MemoryLayout<InspectP>.stride, index: 0)
+        encoder.setFragmentTexture(frame, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        guard let bins, let box = histogramRect(drawable: SIMD2(Double(target.width), Double(target.height))) else { return }
+        let s = Float(backingScale)
+        var hp = HistogramP(rect: SIMD4(Float(box.minX), Float(box.minY), Float(box.maxX), Float(box.maxY)),
+                            viewport: SIMD2(Float(target.width), Float(target.height)), radius: 6 * s, boxAlpha: 0.55,
+                            inset: 6 * s, encode: isFloat ? 0 : 1)
+        encoder.setRenderPipelineState(p.histogram(target.pixelFormat))
+        encoder.setVertexBytes(&hp, length: MemoryLayout<HistogramP>.stride, index: 0)
+        encoder.setFragmentBytes(&hp, length: MemoryLayout<HistogramP>.stride, index: 0)
+        encoder.setFragmentBuffer(bins, offset: 0, index: 1)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
     private func applyBackground(_ q: inout PresentP) {

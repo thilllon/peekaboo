@@ -28,6 +28,12 @@ final class ActionTests: XCTestCase {
         XCTAssertEqual(Action(id: "view.pixel_grid"), .pixelGrid)
         XCTAssertEqual(Action.pixelGrid.id, "view.pixel_grid")
         XCTAssertEqual(Action.pixelGrid.namespace, "view")
+        for (id, action) in [("view.histogram", Action.histogram), ("view.clipping", .clipping),
+                             ("view.focus_peaking", .focusPeaking), ("view.exposure_boost", .exposureBoost)] {
+            XCTAssertEqual(Action(id: id), action)
+            XCTAssertEqual(action.id, id)
+            XCTAssertEqual(action.namespace, "view")
+        }
         XCTAssertEqual(Action(id: "nav.next_burst"), .nextBurst)
         XCTAssertEqual(Action(id: "nav.prev_burst"), .previousBurst)
         XCTAssertEqual(Action.previousBurst.id, "nav.prev_burst")

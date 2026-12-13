@@ -95,6 +95,7 @@ enum MainMenu {
             .separator(),
             item(.zoomFit), item(.zoomFill), item(.zoomActual), item(.zoomSet(2)), item(.zoomIn), item(.zoomOut),
             item(.zoomToggle), item(.zoomKeep), item(.zoomFace), item(.raw), item(.pixelGrid), .separator(),
+            item(.histogram), item(.clipping), item(.focusPeaking), item(.exposureBoost), .separator(),
             item(.rotateClockwise), item(.rotateCounterClockwise), item(.flipHorizontal), item(.flipVertical), .separator(),
             item(.playPause), item(.frameNext), item(.framePrevious), .separator(),
             item(.background), .separator(),

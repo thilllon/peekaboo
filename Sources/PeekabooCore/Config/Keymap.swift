@@ -199,6 +199,12 @@ public struct Keymap: Sendable, Equatable {
                 // A camera's clock lined up with another's for the capture-time order (#119; O for its offset): generation 21,
                 // so a full file of 1 to 20 gets it once.
                 n(.syncClock, "shift+o").since(21),
+                // The inspection overlays (#116), ⌥ and the initial of each (histogram, clipping, focus peaking, exposure):
+                // generation 22, so a full file of 1 to 21 gets them once.
+                n(.histogram, "opt+h").since(22),
+                n(.clipping, "opt+c").since(22),
+                n(.focusPeaking, "opt+f").since(22),
+                n(.exposureBoost, "opt+e").since(22),
                 n(.rotateClockwise, "r", "cmd+r", ">"),
                 n(.rotateCounterClockwise, "shift+r", "cmd+l", "<"),
                 n(.flipHorizontal, "|"),

@@ -40,6 +40,7 @@ final class KeymapTests: XCTestCase {
             ("shift+p", [.flag("pick"), .next]), ("shift+x", [.flag("reject"), .next]), ("shift+u", [.flag("none"), .next]),
             ("v", [.picksOnly]), ("shift+c", [.copyPicks("ask")]), ("shift+v", [.filter("same")]), ("t", [.imageList]),
             ("'", [.pixelGrid]), ("shift+b", [.bursts]),
+            ("opt+h", [.histogram]), ("opt+c", [.clipping]), ("opt+f", [.focusPeaking]), ("opt+e", [.exposureBoost]),
             ("cmd+,", [.config]), ("?", [.help]), ("cmd+/", [.help]), ("cmd+w", [.close]), ("q", [.close]),
             ("cmd+q", [.quit]), ("cmd+o", [.open]),
         ]
