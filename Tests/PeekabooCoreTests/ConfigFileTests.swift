@@ -947,19 +947,22 @@ final class ConfigFileTests: XCTestCase {
 
     /// The generation of the face zoom's `[view] face_zoom` and its `shift+f` (`zoom.face`, #105), read from the setting:
     /// a full file of the generation before, as the version before wrote it, looks for faces and has `shift+f` at once,
-    /// and gets both once: the setting at the end of `[view]`, after `fit`, where the full file of this version has it,
-    /// and the key at the end of `[keys]`, with the vim layer on or off; nothing changes in effect. A value the file
-    /// sets already is kept, and so is a line of its own on the key; a file of overrides is the user's.
+    /// and gets both once: the setting at the end of `[view]`, after the setting before it, where the full file of this
+    /// version has it, and the key at the end of `[keys]`, with the vim layer on or off; nothing changes in effect. A
+    /// value the file sets already is kept, and so is a line of its own on the key; a file of overrides is the user's.
     func testAFileOfTheGenerationBeforeGetsTheFaceZoom() throws {
         let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "face_zoom"] })
         let generation = setting.generation
         XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.zoomFace] }.map(\.generation), [generation])
         XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
         XCTAssertGreaterThan(generation, 9)
-        let fit = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "fit"] })
-        let previous = ConfigFile.commented("fit = \"always\"", fit.comment)
+        let index = try XCTUnwrap(ConfigFile.settings.firstIndex { $0.path == ["view", "face_zoom"] })
+        let neighbour = ConfigFile.settings[index - 1]
+        XCTAssertEqual(neighbour.table, "view")
+        XCTAssertLessThan(neighbour.generation, generation)
+        let previous = ConfigFile.commented("\(neighbour.key) = \(neighbour.value(.default).tomlText)", neighbour.comment)
         let line = ConfigFile.commented("face_zoom = true", setting.comment)
-        XCTAssertTrue(ConfigFile.defaultText.contains(previous + "\n" + line + "\n"), "in [view], after fit")
+        XCTAssertTrue(ConfigFile.defaultText.contains(previous + "\n" + line + "\n"), "in [view], after \(neighbour.key)")
         let key = "\"zoom.face\" = \"shift+f\""
         XCTAssertTrue(ConfigFile.defaultText.contains("\"view.raw\" = \"j\"\n\"zoom.hold\" = \"`\"\n" + key + "\n"),
                       "in the Zoom group")
