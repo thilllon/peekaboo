@@ -339,6 +339,11 @@ private func runListingBench(count: Int) throws {
     for order in FileOrder.allCases where order != .name {
         try measure("FolderScanner.scan, sort = \(order.rawValue)") { try FolderScanner.scan(directory, order: order).count }
     }
+    // The arrangement alone, what an order adds to the listing at launch.
+    let listed = try FolderScanner.scan(directory)
+    for order in FileOrder.allCases where order != .name {
+        measure("FileOrder.arrange, sort = \(order.rawValue)") { order.arrange(listed).count }
+    }
     let same = NaturalSort.sort(names, by: { $0 }) == names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     print("natural keys agree with localizedStandardCompare: \(same)")
 }
