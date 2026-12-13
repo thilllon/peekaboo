@@ -39,8 +39,11 @@ final class TextBox {
         text.isWrapped = true
         text.truncationMode = .end
         text.alignmentMode = .left
-        // Rasterise the text off the main thread at commit time.
-        text.drawsAsynchronously = true
+        // Drawn on the main thread in the commit (the layer's default). Drawn asynchronously, a text layer wider than
+        // ~120 pixels (any toast on a Retina display, a toast of a filter's name and count at 1×) is drawn on Core
+        // Animation's drawing queue, and the same commit waits for it there (`CABackingStoreGetFrontTexture`, a
+        // `dispatch_sync`): 0.16–0.33 ms blocked on an M4 Pro, up to 2 ms on a small virtual machine, for a drawing that
+        // costs the main thread less itself (a toast's commit 0.15–0.19 ms instead of 0.41–0.66, median).
         box.addSublayer(text)
         box.isHidden = true
     }

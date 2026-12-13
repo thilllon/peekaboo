@@ -165,8 +165,6 @@ final class HUDOverlayTests: XCTestCase {
         box.set(string, maxWidth: maxWidth)
         box.box.frame.origin = origin
         box.box.isHidden = false
-        // Drawn in the commit: `CARenderer` composites no backing store drawn asynchronously.
-        box.text.drawsAsynchronously = false
         return box.box
     }
 
