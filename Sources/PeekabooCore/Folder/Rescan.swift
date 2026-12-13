@@ -34,10 +34,10 @@ public struct Rescan: Sendable {
     /// The comparison ran on the main thread, which it must not (#148): the viewer counts it, and tests check.
     public let comparedOnMainThread: Bool
 
-    /// One folder's new `listing` (Finder order) against `browsing`, the set as it was when the listing began.
-    /// `unlisted`: the file of the set the listing may leave out (a hidden one, a type the scan skips), sorted in by
-    /// name while it stays; `shown`: the photo on screen then. `always`: a new set even when nothing changed (a folder
-    /// that may be read now).
+    /// One folder's new `listing` (in `FolderScanner.scan`'s order) against `browsing`, the set as it was when the
+    /// listing began. `unlisted`: the file of the set the listing may leave out (a hidden one, a type the scan skips),
+    /// sorted in (`FolderScanner.order`) while it stays; `shown`: the photo on screen then. `always`: a new set even
+    /// when nothing changed (a folder that may be read now).
     public init(folder listing: [ImageFile], browsing: [ImageFile], unlisted: ImageFile?, shown: ImageFile?,
                 always: Bool = false) {
         comparedOnMainThread = Thread.isMainThread
@@ -55,7 +55,7 @@ public struct Rescan: Sendable {
             return
         }
         listsUnlisted = false
-        outcome = compared(NaturalSort.sort(listing + [browsing.first { $0 == unlisted } ?? unlisted], by: \.name))
+        outcome = compared(FolderScanner.order.sort(listing + [browsing.first { $0 == unlisted } ?? unlisted]))
         withoutUnlisted = compared(listing)
     }
 

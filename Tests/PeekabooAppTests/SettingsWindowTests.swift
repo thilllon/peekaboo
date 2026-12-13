@@ -568,6 +568,36 @@ final class SettingsWindowTests: ViewerTestCase {
         }
     }
 
+    /// Viewer › Folders: the order and wrap (#118) write `[general] sort` and `wrap`, in place in the full file (a file
+    /// of the generation before gets them at the end of `[general]`).
+    func testTheSortAndWrapControlsWriteTheirSettings() throws {
+        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["general", "sort"] }).generation
+        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: generation - 1)] {
+            let controller = try makeController(toml: text)
+            controller.select(.viewer)
+            let view = controller.pane(.viewer).view
+            let popup = try XCTUnwrap(controls(NSPopUpButton.self, in: view).first { $0.itemTitles.contains("Name, Z to A") })
+            XCTAssertEqual(popup.titleOfSelectedItem, "Name")
+            popup.selectItem(withTitle: "Date modified, newest first")
+            _ = popup.target?.perform(popup.action, with: popup)
+            XCTAssertTrue(spin(3) { self.store.config.sort == .modifiedDescending }, "the choice was written and applied")
+            let wrap = try checkbox("Go from the last photo to the first", in: view)
+            XCTAssertEqual(wrap.state, .off)
+            wrap.performClick(nil)
+            XCTAssertTrue(spin(3) { self.store.config.wrap })
+            for (key, value) in [("sort", "\"modified-desc\""), ("wrap", "true")] {
+                let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix(key + " = ") }
+                XCTAssertEqual(lines.count, 1, fileText())
+                XCTAssertTrue(lines.first?.hasPrefix("\(key) = \(value) ") ?? false, "\(lines)")
+            }
+            let file = fileText()
+            XCTAssertTrue(file.range(of: "\npair_raw_jpeg = ")!.lowerBound < file.range(of: "\nsort = ")!.lowerBound
+                          && file.range(of: "\nwrap = ")!.upperBound < file.range(of: "\n[view]")!.lowerBound,
+                          "in [general], after pair_raw_jpeg")
+            controller.window?.close()
+        }
+    }
+
     /// The face zoom's action (#105) is listed under Zoom with its built-in key.
     func testTheFaceZoomActionIsListedWithItsKey() throws {
         let controller = try makeController(toml: "")

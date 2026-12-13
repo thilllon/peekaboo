@@ -293,7 +293,8 @@ private func fmt(_ value: Double) -> String {
     return value < 10 ? String(format: "%.1f", value) : String(format: "%.0f", value)
 }
 
-/// `--listing N`: folder listing and Finder-order sorting on N synthetic files in a temporary directory.
+/// `--listing N`: folder listing and Finder-order sorting on N synthetic files in a temporary directory, and the other
+/// orders of `[general] sort`.
 private func runListingBench(count: Int) throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("peekaboo-listing-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -325,6 +326,10 @@ private func runListingBench(count: Int) throws {
     measure("sort: precomputed natural keys") { NaturalSort.sort(names, by: { $0 }).count }
     measure("sort: localizedStandardCompare") { names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.count }
     try measure("FolderScanner.scan (list + filter + sort)") { try FolderScanner.scan(directory).count }
+    // `[general] sort` (#118): the other orders arrange the Finder-ordered listing (dates and sizes it returned).
+    for order in FileOrder.allCases where order != .name {
+        try measure("FolderScanner.scan, sort = \(order.rawValue)") { try FolderScanner.scan(directory, order: order).count }
+    }
     let same = NaturalSort.sort(names, by: { $0 }) == names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     print("natural keys agree with localizedStandardCompare: \(same)")
 }

@@ -52,6 +52,7 @@ extension FolderTree {
         }
         guard regrows else { return nil }
         let own = unlisted.flatMap { set.item(of: $0.url) }
+        let order = FolderScanner.order
         var listsUnlisted = false
         var places: [Place] = []
         var files: [ImageFile] = []
@@ -75,7 +76,7 @@ extension FolderTree {
                         listsUnlisted = true
                     } else {
                         // Until its folder's listing has it, among its folder's files, with the stamps the set has.
-                        let i = listing.firstIndex { NaturalSort.precedes(unlisted.name, $0.name) } ?? listing.count
+                        let i = listing.firstIndex { order.precedes(unlisted, $0) } ?? listing.count
                         listing.insert(browsing.first { $0 == unlisted } ?? unlisted, at: i)
                     }
                 }

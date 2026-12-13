@@ -379,6 +379,20 @@ viewers score 21–26 dB and alias 10–25× more.
   RAW (`DecodeJob.source`) under the JPEG entry's key and stamp, kept out of the cost model and the sweep; the entry,
   its tags and its moves stay the JPEG's. File items of a set (files opened on their own) are not paired: pairing them
   would mean listing each one's folder.
+- Order and wrap (#118, `FileOrder`, `[general] sort` and `wrap`): every listing sorts by name first (the pairs are
+  found in Finder order), then `FileOrder.arrange` orders the folder by modification date or size, a sort of indices by
+  the date or size the bulk listing already returned (no file is read; ties keep Finder order), reversed for `-desc`;
+  the default, by name, costs one comparison. A set of several folders and a tree order each folder in place, so
+  `startOfFolder` and the folder keys are unchanged. A file put back (an undo, an unlisted file) finds its place with
+  `FileOrder.precedes`, which agrees with the sort. A change of the setting lists the set again off the main thread, as a
+  change of `pair_raw_jpeg` does (`rescanFolder`): the new order arrives as one `setFiles`, the photo on screen and
+  every decoded tier kept (gate 3). With wrap, the pipeline's `NavModel.ring` is the set's size: offsets, ETAs, the A/B
+  partner and the step from the last file to the first (a step, not a jump: the rhythm and the direction stay) go
+  round, and `planPrefetch` maps its window and sweep offsets across the ends, each file once (the nearer way; at most
+  half the ring each side), so the first photo is prefetched on the last like any next one. The viewer goes round only
+  on a fresh press of `nav.next` / `nav.prev` (a held key stops at the end), not in the burst view nor while a tree is
+  still listing; the GPU preparation and the HUD lines drawn ahead take their neighbours across the ends too
+  (`ImagePipeline.neighbour`).
 - A folder with its subfolders (#120, `FolderTree`, `[general] recursive`, on by default): its own images, then each
   subfolder's, depth first, Finder order at every level. It is a `BrowseSet` whose items are its folders (`tree`: each
   item's path under the root and its depth), so picks, the picks-only view, copying the picks, file operations with

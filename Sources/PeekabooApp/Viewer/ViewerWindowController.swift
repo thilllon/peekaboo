@@ -270,8 +270,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var lastAppliedKeepZoom: Bool?
     private var lastAppliedEmbeddedJPEG: Bool?
     private var lastAppliedPairRawJPEG: Bool?
-    /// `[general] pair_raw_jpeg` changed while a folder was listing, which may have read it before: listed again then.
-    private var pairingChangedWhileListing = false
+    private var lastAppliedSort: FileOrder?
+    /// `[general] pair_raw_jpeg` or `sort` changed while a folder was listing, which may have read it before: listed
+    /// again then.
+    private var listingRulesChangedWhileListing = false
     private var lastAppliedPixelGrid: Bool?
     /// The faces found around the photo on screen (#105), made at the first search: nothing at launch.
     private var faceIndexMade: FaceIndex?
@@ -567,7 +569,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let changed = lastAppliedPairRawJPEG != nil
             lastAppliedPairRawJPEG = config.pairRawJPEG
             FolderScanner.pairsRawJPEG = config.pairRawJPEG
-            if changed, listingPending { pairingChangedWhileListing = true } else if changed { rescanFolder() }
+            if changed, listingPending { listingRulesChangedWhileListing = true } else if changed { rescanFolder() }
+        }
+        if lastAppliedSort != config.sort {
+            // Every listing arranges its folder in it (#118): the set is listed again, off the main thread, and taken in
+            // one `setFiles` (the photo on screen and every decoded tier kept).
+            let changed = lastAppliedSort != nil
+            lastAppliedSort = config.sort
+            FolderScanner.order = config.sort
+            if changed, listingPending { listingRulesChangedWhileListing = true } else if changed { rescanFolder() }
         }
         if lastAppliedEmbeddedJPEG != config.embeddedJPEG {
             // A RAW zoomed in on screen gets the other full tier; the one shown stays until it lands.
@@ -996,9 +1006,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func applyListing(_ listing: Listing, urls: [URL], singleFile: Bool, opened: UInt64) {
         listingPending = false
         defer {
-            // It may have read `[general] pair_raw_jpeg` before it changed (#107): listed again.
-            if pairingChangedWhileListing {
-                pairingChangedWhileListing = false
+            // It may have read `[general] pair_raw_jpeg` (#107) or `sort` (#118) before it changed: listed again.
+            if listingRulesChangedWhileListing {
+                listingRulesChangedWhileListing = false
                 rescanFolder()
             }
         }
@@ -1036,7 +1046,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // The opened file is not in its folder's listing (a type the scan skips, a path typed in another letter
             // case): it stays on screen, among the folder's images.
             let file = Self.placeholder(for: url)
-            files = NaturalSort.sort(files + [file], by: \.name)
+            files = FolderScanner.order.sort(files + [file])
             index = files.firstIndex(of: file) ?? 0
             unlistedFile = file
         }
@@ -1362,8 +1372,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard image.tier != .preview, currentIsSharp else { return }
         let files = pipeline.files
         let isNeighbour = neighbourOffsets().contains { offset in
-            let j = pipeline.index + offset
-            return files.indices.contains(j) && files[j] == file
+            guard let j = pipeline.neighbour(offset) else { return false }
+            return files[j] == file
         }
         guard isNeighbour else { return }
         guard !pipeline.isSkimming else {
@@ -1396,8 +1406,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var images: [DecodedImage] = []
         images.reserveCapacity(3)
         for offset in neighbourOffsets().reversed() {
-            let j = pipeline.index + offset
-            guard files.indices.contains(j), let best = pipeline.best(for: files[j]), best.tier != .preview else { continue }
+            guard let j = pipeline.neighbour(offset), let best = pipeline.best(for: files[j]), best.tier != .preview else {
+                continue
+            }
             images.append(best)
         }
         if !images.isEmpty { renderer.prepare(images) }
@@ -1852,8 +1863,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let offsets = pipeline.isSkimming ? (pipeline.navigation.direction >= 0 ? Self.skimForward : Self.skimBackward)
             : neighbourOffsets()
         for offset in offsets {
-            let j = pipeline.index + offset
-            guard files.indices.contains(j) else { continue }
+            guard let j = pipeline.neighbour(offset) else { continue }
             contents.append(neighbourContent(files[j], at: j, leaving: state.leaves))
         }
         // Every neighbour's line, drawn or not: the HUD keeps their boxes (and draws one it had to drop again).
@@ -1888,8 +1898,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let files = pipeline.files
         var neighbours = Set<URL>()
         for offset in Self.forwardNeighbours + Self.backwardNeighbours {
-            let j = pipeline.index + offset
-            if files.indices.contains(j) { neighbours.insert(files[j].url) }
+            if let j = pipeline.neighbour(offset) { neighbours.insert(files[j].url) }
         }
         neighbourInfo = neighbourInfo.filter { neighbours.contains($0.key) }
     }
@@ -1952,8 +1961,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let files = pipeline.files
         let state = hudState
         return neighbourOffsets().allSatisfy { offset in
-            let j = pipeline.index + offset
-            guard files.indices.contains(j) else { return true }
+            guard let j = pipeline.neighbour(offset) else { return true }
             let url = files[j].url
             guard let best = pipeline.best(for: files[j]), best.tier != .preview, tagReadSerials[url] == nil else { return false }
             return state == neighbourInfoState && neighbourInfo[url]?.pixels == ObjectIdentifier(best.pixels)
@@ -2942,8 +2950,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         switch action {
         // In the burst view, within the burst on screen (#106).
-        case .next: step(to: pipeline.index + 1, isRepeat: isRepeat)
-        case .previous: step(to: pipeline.index - 1, isRepeat: isRepeat)
+        case .next: step(to: wrapped(pipeline.index + 1, isRepeat: isRepeat), isRepeat: isRepeat)
+        case .previous: step(to: wrapped(pipeline.index - 1, isRepeat: isRepeat), isRepeat: isRepeat)
         case .nextFolder: goToFolder(forward: true, isRepeat: isRepeat)
         case .previousFolder: goToFolder(forward: false, isRepeat: isRepeat)
         case .nextBurst: goToBurst(forward: true, isRepeat: isRepeat)
@@ -3329,7 +3337,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 files.insert(file, at: i)  // among its folder's files, or at its own place in the set
             } else {
                 files.append(file)
-                files = NaturalSort.sort(files, by: \.name)
+                files = FolderScanner.order.sort(files)
             }
         }
         hud.setMessage(nil)
@@ -5146,6 +5154,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return items.sorted()
     }
 
+    /// `[general] wrap` (#118): `nav.next` past the last photo of the set goes on at its first, `nav.prev` before the
+    /// first at its last, and a toast says so. Not while the key repeats (holding it stops at the end, a new press goes
+    /// round), in the burst view (which keeps within its burst), nor while the set is not whole yet (a tree still
+    /// listing, a folder not listed or refused). Else `index`, as it is.
+    private func wrapped(_ index: Int, isRepeat: Bool) -> Int {
+        let count = pipeline.files.count
+        guard index < 0 || index >= count, pipeline.config.wraps, !isRepeat, count > 1, !burstView, treeListing == nil,
+              !listingPending, refusedListing == nil else { return index }
+        let first = index >= count
+        let what = filter == .picks ? "pick" : filter != nil ? "photo in \(filterName)" : "image"
+        hud.showToast(first ? "Wrapped to the first \(what)" : "Wrapped to the last \(what)")
+        return first ? 0 : count - 1
+    }
+
     // MARK: Bursts (#106)
 
     /// A step to photo `index` (`nav.next`, `nav.prev`, Home and End with `edge`, a jump with `edge`): in the burst view,
@@ -5497,6 +5519,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             result.fullBudget = Int(Double(automatic.fullBudget) * factor)
         }
         result.embeddedJPEG = config.embeddedJPEG
+        result.wraps = config.wrap
         if closed {
             result.screenBudget /= 4
             result.fullBudget = 0  // the current image (pinned) keeps its own

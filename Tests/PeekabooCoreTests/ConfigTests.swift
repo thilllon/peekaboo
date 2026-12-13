@@ -197,7 +197,7 @@ final class ConfigTests: XCTestCase {
         // Keys from the research sample that are not implemented, mixed with real settings.
         let (config, warnings) = try AppConfig.parse(toml: """
         [general]
-        sort = "name"
+        sort_by = "name"
         [view]
         background = "gray"
         upscale_filter = "lanczos"
@@ -215,8 +215,8 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(config.hud, .full)
         XCTAssertEqual(config.keymap.resolve([KeyChord(key: "k")], context: .normal), .actions([.next]))
         XCTAssertEqual(warnings, [
-            // [general] is read (`recursive`); its planned keys are not yet.
-            "config.toml:2: ignored unknown key \"general.sort\"",
+            // [general] is read (`recursive`, `sort`); a key it does not have is not.
+            "config.toml:2: ignored unknown key \"general.sort_by\"",
             "config.toml:5: ignored unknown key \"view.upscale_filter\"",
             "config.toml:8: ignored unknown key \"hud.position\"",
             "config.toml:10: ignored unknown key \"rating.star_char\"",

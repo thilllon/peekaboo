@@ -71,6 +71,7 @@ value it lists is the one in effect.
 | 15 | `"view.compare:2" = "shift+s"` and `"view.compare:4" = "shift+d"`, the keys of [compare](#compare) |
 | 16 | `[cull] burst_gap = 2.0`, `"nav.next_burst" = "opt+right"`, `"nav.prev_burst" = "opt+left"` and `"view.bursts" = "shift+b"`: the [bursts](#bursts)' gap and keys |
 | 17 | `[rating] xmp = false` ([XMP ratings](#xmp-ratings)) |
+| 18 | `[general] sort = "name"` and `wrap = false` ([order and wrap](#order-and-wrap)) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -108,7 +109,7 @@ skipped, the rest of the file is applied, and a toast names them with their line
 config.toml:3: ignored unknown key "view.upscale_filter" (+1 more)
 ```
 
-The file names the settings that are planned but not read yet (such as `[general]` `sort`) only in
+The file names the settings that are planned but not read yet (such as `[general]` `include_hidden`) only in
 a comment, so it loads without a warning, and so does every example in it uncommented.
 
 ### TOML subset
@@ -167,6 +168,8 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 |---|---|---|
 | `[general]` `recursive` | `true` | a folder opened alone browses the photos of its subfolders too, its own first (see [subfolders](#subfolders)); `false`: the folder's own photos only |
 | `[general]` `pair_raw_jpeg` | `true` | a RAW and a JPEG of the same name are one photo, shown as the JPEG (`j`: the RAW's decode); a move, a copy or the Trash takes the RAW along (see [RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)); `false`: two photos |
+| `[general]` `sort` | `"name"` | the order a folder's photos are browsed in (see [order and wrap](#order-and-wrap)): `"name"` (as Finder sorts names), `"modified"` (modification date, oldest first) or `"size"` (smallest first); each with `-desc` for the reverse: `"name-desc"`, `"modified-desc"` (newest first), `"size-desc"` |
+| `[general]` `wrap` | `false` | `true`: `nav.next` on the last photo goes to the first and `nav.prev` on the first to the last (see [order and wrap](#order-and-wrap)) |
 | `[view]` `background` | `"black"` | `"black"`, `"gray"`, `"checker"` (cycle with `b`) |
 | `[view]` `keep_zoom` | `false` | keep zoom and pan when moving to another image (toggle with `shift+z`) |
 | `[view]` `zoom_step` | `1.25` | factor of one `zoom.in` / `zoom.out` step, 1.01–8 |
@@ -191,7 +194,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `burst_gap` | `2.0` | seconds, 0–3600: photos next to each other in the browsing set that one camera took at most this far apart are one [burst](#bursts) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`17` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`18` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -273,6 +276,23 @@ to browse its pairs.
 
 With `pair_raw_jpeg = false`, the RAW and the JPEG are two photos again (the set is listed again at once), and a move
 takes only the file on screen (and its sidecars).
+
+### Order and wrap
+
+A folder's photos are browsed by name, as Finder sorts them (`IMG_2` before `IMG_10`), unless `[general] sort` (Settings ›
+Viewer › Folders) says otherwise: `"modified"` by modification date, oldest first, `"size"` by size, smallest first,
+and each of the three with `-desc` the other way round (`"modified-desc"`: newest first). Photos of the same date or
+size keep their name order, and a descending order is exactly the ascending one reversed. A [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars)
+goes by its JPEG's date and size. Changing the order lists the folder again in the background and keeps the photo on
+screen; the [picks-only view](#picks), the [filters](#filters), [bursts](#bursts) (photos next to each other in the
+new order) and [compare](#compare) follow it. Several folders, or a folder with its [subfolders](#subfolders), keep
+their folders in place and order the photos within each.
+
+With `[general] wrap = true`, → (`nav.next`) on the last photo goes on at the first one and ← (`nav.prev`) on the first
+at the last, and a toast says so (`Wrapped to the first image`); in the picks-only view and with a filter, at the ends of
+what it keeps. The photos across the end are prefetched like any other neighbour, so the step round shows at once. A
+held key stops at the end (press again to go round), and so do the burst view, which keeps within its burst, and a
+folder whose subfolders are still listing.
 
 ### Resume
 

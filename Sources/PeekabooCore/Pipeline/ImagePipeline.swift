@@ -31,6 +31,9 @@ public struct PipelineConfig: Sendable, Equatable {
     /// `[decode] embedded_jpeg`: a camera RAW's full tier is the full-size JPEG embedded in it, when it has one
     /// (`RAWSource`); false: its RAW decode. A file's own switch (`ImagePipeline.setDecodesRAW`) wins.
     public var embeddedJPEG = true
+    /// `[general] wrap` (#118): the browsing set's ends join, so the files across them are neighbours like any other
+    /// (`NavModel.ring`): prefetched, kept and stepped to as such.
+    public var wraps = false
     /// Scheduler constants (windows, skim threshold, dwell, horizons, sweep).
     public var tuning = PrefetchTuning()
 
@@ -350,6 +353,10 @@ public final class ImagePipeline {
 
     public var currentFile: ImageFile? { files.indices.contains(index) ? files[index] : nil }
 
+    /// The index `offset` files from the current one (−1: the previous): across an end of a set that wraps
+    /// (`[general] wrap`, #118), else nil past it.
+    public func neighbour(_ offset: Int) -> Int? { navigation.index(at: offset, count: files.count) }
+
     /// Replace the browsing set (e.g. after the folder scan, a sort change or a deletion).
     /// Cached tiers, metadata and running decodes of files that survive are kept, and so are the tiers of files that
     /// leave the set, set aside within the budgets (`setAside`): a file that comes back (a filter or the picks-only view
@@ -447,6 +454,7 @@ public final class ImagePipeline {
         oldSlots = []
         oldFiles = []
         defer { flushReleases() }
+        navigation.wrap(around: config.wraps ? files.count : 0)
         guard !files.isEmpty else {
             self.index = 0
             scheduler.submit([], visible: [])
@@ -523,6 +531,7 @@ public final class ImagePipeline {
         rechecks[file.url] = nil
         if i < index { index -= 1 }
         navigation.reindex(to: index)
+        if config.wraps { navigation.wrap(around: files.count) }
         scheduleReplan()
     }
 
@@ -535,6 +544,7 @@ public final class ImagePipeline {
         let start = files.count
         files.append(contentsOf: added)
         filesRevision &+= 1
+        if config.wraps { navigation.wrap(around: files.count) }
         // Their stamps are this listing's: a decode or a `stat` from before it is older.
         var slot = Slot()
         slot.stampedAt = Trace.now()
@@ -705,6 +715,7 @@ public final class ImagePipeline {
 
     public func updateConfig(_ config: PipelineConfig) {
         self.config = config
+        navigation.wrap(around: config.wraps ? files.count : 0)
         enforceBudgets()
         flushReleases()
         scheduleReplan()
@@ -1299,7 +1310,7 @@ public final class ImagePipeline {
         case .preview:
             return !isCached(j, .screen) || pinned
         case .screen:
-            if pinned || abs(j - index) <= 3 || hinted.contains(j) { return true }
+            if pinned || abs(navigation.offset(j)) <= 3 || hinted.contains(j) { return true }
             return navigation.eta(j, now: Trace.now(), tuning: config.tuning) <= 2 * config.tuning.screenHorizonMs
         case .full:
             return pinned

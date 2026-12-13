@@ -94,8 +94,9 @@ enum CPUClusters {
 ///
 /// (a) process start (sysctl `p_starttime`) → first presented frame that shows an image
 ///     (`CAMetalDrawable` presented handler attached through the view's layer).
-/// (b) 40 × `nav.next` at 3/s, then 20 × at 30/s (auto-repeat, like a held key). For each
-///     step: latency from the `perform` call to the presentation of the first frame showing
+/// (b) 40 × `nav.next` at 3/s, then 20 × at 30/s (auto-repeat, like a held key), fewer when the folder ends first
+///     (with `[general] wrap` the 3 Hz steps go on from its first image: the steps across the end are measured too).
+///     For each step: latency from the `perform` call to the presentation of the first frame showing
 ///     the target; `stale` counts steps whose target had no pixels at the action (the previous
 ///     image stayed on screen), `never_shown` steps whose target never reached the glass.
 ///     Each step also records the CPU it started and ended on (efficiency or performance core,
@@ -239,7 +240,11 @@ final class SelfTest {
         var done = 0
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
-            guard done < count, self.viewer.pipeline.index + 1 < self.viewer.pipeline.files.count else {
+            // With `[general] wrap` (#118) the 3 Hz steps go on across the end (a repeated key stops there).
+            let repeats = isRepeat && done > 0
+            let pipeline = self.viewer.pipeline
+            guard done < count, pipeline.index + 1 < pipeline.files.count || (!repeats && pipeline.neighbour(1) != nil)
+            else {
                 timer.invalidate()
                 // Give the last targets time to land.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { then() }
@@ -248,7 +253,7 @@ final class SelfTest {
             let cpuStart = CPUClusters.current()
             let threadStart = CPUClusters.threadNanos()
             let start = Trace.now()
-            self.viewer.perform(.next, isRepeat: isRepeat && done > 0)
+            self.viewer.perform(.next, isRepeat: repeats)
             let mainThread = Trace.ms(since: start)
             let cpuEnd = CPUClusters.current()
             let performCPU = Double(CPUClusters.threadNanos() &- threadStart) / 1e6
