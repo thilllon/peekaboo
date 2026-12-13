@@ -103,6 +103,12 @@ public enum ConfigFile {
         Setting("cull", "min_rating", "the HUD counts the photos rated this or more: ★3+ 112 (0: no count)", generation: 4) {
             .integer($0.cullMinRating)
         },
+        // Generation 16 (#106): full files written before get it appended once, at the end of [cull].
+        Setting("cull", "burst_gap",
+                "seconds: photos one camera took this close together are a burst (opt+right / opt+left, shift+b)",
+                generation: 16) {
+            .float($0.burstGap)
+        },
         Setting("decode", "hdr", "gain-map and PQ / HLG photos in HDR (10-15x the SDR decode time; PEEKABOO_HDR=1 forces it)") {
             .bool($0.decodeHDR)
         },
@@ -139,7 +145,9 @@ public enum ConfigFile {
     /// 13: RAW+JPEG pairs' `[general] pair_raw_jpeg` (#107).
     /// 14: the face zoom's `[view] face_zoom` and its `shift+f` (`zoom.face`, #105).
     /// 15: compare's `shift+s` and `shift+d` (`view.compare:2`, `view.compare:4`, #104).
-    public static let generation = 15
+    /// 16: the bursts' `cull.burst_gap`, `opt+right` / `opt+left` (`nav.next_burst`, `nav.prev_burst`) and `shift+b`
+    /// (`view.bursts`, #106).
+    public static let generation = 16
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

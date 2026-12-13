@@ -104,6 +104,8 @@ enum KeyLabels {
         case .jump(let n): return n > 0 ? "Forward \(n)" : "Back \(-n)"
         case .nextFolder: return "Next Folder"
         case .previousFolder: return "Previous Folder"
+        case .nextBurst: return "Next Burst"
+        case .previousBurst: return "Previous Burst"
         case .zoomFit: return "Zoom to Fit"
         case .zoomFill: return "Zoom to Fill"
         case .zoomActual: return "Actual Size (100 %)"
@@ -131,6 +133,7 @@ enum KeyLabels {
         case .frameNext: return "Next Frame"
         case .framePrevious: return "Previous Frame"
         case .picksOnly: return "Show Picks Only"
+        case .bursts: return "Browse Within Bursts"
         case .filter("none"): return "Clear Filter"
         case .filter(let criterion): return "Filter: " + filterTitle(criterion)
         case .imageList: return "Show Image List"
@@ -205,7 +208,7 @@ enum KeyLabels {
     /// Help-overlay section of an action.
     static func section(_ action: Action) -> Int {
         switch action {
-        case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder: return 0
+        case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder, .nextBurst, .previousBurst: return 0
         case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomHold, .zoomSet, .zoomFace, .raw:
             return 1
         case .pan, .panEdge, .panCenter: return 2
@@ -213,7 +216,8 @@ enum KeyLabels {
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
              .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec: return 4
-        case .rate, .label, .flag, .autoAdvance, .picksOnly, .copyPicks, .filter, .copyFiltered, .trashRejects, .moveRejects:
+        case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .filter, .copyFiltered, .trashRejects,
+             .moveRejects:
             return 5
         default: return 6
         }

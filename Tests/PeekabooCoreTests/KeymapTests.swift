@@ -17,6 +17,7 @@ final class KeymapTests: XCTestCase {
             ("left", [.previous]), ("up", [.previous]), ("shift+space", [.previous]), ("backspace", [.previous]),
             ("pageup", [.previous]), ("home", [.first]), ("cmd+up", [.first]), ("end", [.last]), ("cmd+down", [.last]),
             ("[", [.jump(-10)]), ("]", [.jump(10)]), ("opt+down", [.nextFolder]), ("opt+up", [.previousFolder]),
+            ("opt+right", [.nextBurst]), ("opt+left", [.previousBurst]),
             ("z", [.zoomToggle]), ("cmd+0", [.zoomFit]), ("cmd+9", [.zoomFit]),
             ("cmd+1", [.zoomActual]), ("cmd+2", [.zoomSet(2)]), ("cmd+4", [.zoomSet(4)]), ("cmd+shift+0", [.zoomFill]),
             ("=", [.zoomIn]), ("+", [.zoomIn]), ("cmd+=", [.zoomIn]), ("-", [.zoomOut]), ("cmd+-", [.zoomOut]),
@@ -38,7 +39,7 @@ final class KeymapTests: XCTestCase {
             ("p", [.flag("pick")]), ("x", [.flag("reject")]), ("u", [.flag("none")]),
             ("shift+p", [.flag("pick"), .next]), ("shift+x", [.flag("reject"), .next]), ("shift+u", [.flag("none"), .next]),
             ("v", [.picksOnly]), ("shift+c", [.copyPicks("ask")]), ("shift+v", [.filter("same")]), ("t", [.imageList]),
-            ("'", [.pixelGrid]),
+            ("'", [.pixelGrid]), ("shift+b", [.bursts]),
             ("cmd+,", [.config]), ("?", [.help]), ("cmd+/", [.help]), ("cmd+w", [.close]), ("q", [.close]),
             ("cmd+q", [.quit]), ("cmd+o", [.open]),
         ]
@@ -467,6 +468,40 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(full.components(separatedBy: "\"shift+f\"").count, 2, "the full file names shift+f once")
         XCTAssertTrue(full.contains("\n\"zoom.hold\" = \"`\"\n\"zoom.face\" = \"shift+f\"\n"), "in the Zoom group")
         XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([.zoomFace]))
+    }
+
+    /// The bursts' keys (#106: `opt+right` / `opt+left` beside the folders' `opt+down` / `opt+up`, `shift+b` for the burst
+    /// view) are bound once each, in the default layer: no other layer or context uses them, alone or to start a sequence
+    /// (vim, auto-advance, the zoomed table, which falls back to them), they are no culling keys, and the keymaps of the
+    /// generations before leave them free, so a full file of those gets them. The full file lists each once.
+    func testTheBurstKeysAreFreeInEveryLayer() throws {
+        let bound: [(key: String, action: Action)] = [("opt+right", .nextBurst), ("opt+left", .previousBurst),
+                                                      ("shift+b", .bursts)]
+        let full = ConfigFile.defaultText
+        for (spec, action) in bound {
+            let key = seq(spec)
+            let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [action] })
+            XCTAssertEqual(binding.keys, [spec])
+            XCTAssertEqual(binding.context, .normal)
+            XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+            XCTAssertGreaterThan(binding.generation, 11)
+            let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+            for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+                let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+                let layer = "\(spec), vim \(vim), auto-advance \(autoAdvance)"
+                XCTAssertEqual(map.resolve(key, context: .normal), .actions([action]), layer)
+                XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([action]), layer)
+                let others = map.bindings.values.flatMap { $0 }.filter { $0.value != [action] && $0.key.first == key[0] }
+                XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
+                XCTAssertEqual(map.sequences(for: action), [key], layer)
+                XCTAssertEqual(map.autoAdvance([action], of: key, context: .normal, on: !autoAdvance), [action])
+                XCTAssertTrue(map.conflicts().isEmpty, layer)
+                XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key), layer)
+            }
+            XCTAssertEqual(Action(id: action.id), action)
+            XCTAssertEqual(full.components(separatedBy: "= \"\(spec)\"").count, 2, "the full file names \(spec) once")
+            XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([action]))
+        }
     }
 
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;

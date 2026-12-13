@@ -154,6 +154,10 @@ public struct Keymap: Sendable, Equatable {
                 // The next and previous folder of the set (#120): generation 6, so a full file of 1 to 5 gets them once.
                 n(.nextFolder, "opt+down").since(6),
                 n(.previousFolder, "opt+up").since(6),
+                // The next and previous burst (#106), beside the folders' opt+down / opt+up: generation 16, so a full file
+                // of 1 to 15 gets them once.
+                n(.nextBurst, "opt+right").since(16),
+                n(.previousBurst, "opt+left").since(16),
             ]),
             DefaultGroup(title: "Zoom", bindings: [
                 n(.zoomToggle, "z"),
@@ -228,6 +232,8 @@ public struct Keymap: Sendable, Equatable {
                 n(.picksOnly, "v"),
                 n(.copyPicks("ask"), "shift+c"),
                 n(.filter("same"), "shift+v").since(5),
+                // The burst view (#106; b for bursts, as shift+v is the filter's): generation 16.
+                n(.bursts, "shift+b").since(16),
             ]),
             DefaultGroup(title: "App", bindings: [
                 n(.config, "cmd+,"),

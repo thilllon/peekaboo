@@ -13,6 +13,9 @@ public enum Action: Hashable, Sendable {
     /// The first image of the next / previous folder of the browsing set: a subfolder of the folder opened (#120), or
     /// another folder opened with it.
     case nextFolder, previousFolder
+    /// The first photo of the next / previous burst of the browsing set (#106): photos one camera took close together
+    /// (`[cull] burst_gap`).
+    case nextBurst, previousBurst
     // zoom
     case zoomFit, zoomFill, zoomActual, zoomIn, zoomOut, zoomToggle, zoomKeep
     /// 100 % around the pointer while its key is held, the zoom and pan before it again once the key is let go (#110).
@@ -38,6 +41,9 @@ public enum Action: Hashable, Sendable {
     /// (that many stars or more), `unrated`, `label:<colour>`), filter by the photo on screen (`same`: its colours, else
     /// its flag; again: every photo) or clear it (`none`). `Action.filters` lists them.
     case filter(String)
+    /// Turn the burst view on or off (#106): next, previous, Home, End and the jumps stay within the burst on screen;
+    /// `nextBurst` and `previousBurst` go to the others. The browsing set stays as it is.
+    case bursts
     /// Open or close the image list at the right edge of the window (every image of the browsing set).
     case imageList
     /// Show a camera RAW on screen at full resolution from its RAW data, or from the full-size JPEG the camera embedded
@@ -87,6 +93,7 @@ public enum Action: Hashable, Sendable {
     private static let simple: [String: Action] = [
         "nav.next": .next, "nav.prev": .previous, "nav.first": .first, "nav.last": .last,
         "nav.next_folder": .nextFolder, "nav.prev_folder": .previousFolder,
+        "nav.next_burst": .nextBurst, "nav.prev_burst": .previousBurst,
         "zoom.fit": .zoomFit, "zoom.fill": .zoomFill, "zoom.actual": .zoomActual, "zoom.in": .zoomIn,
         "zoom.out": .zoomOut, "zoom.toggle": .zoomToggle, "zoom.keep": .zoomKeep,
         "zoom.hold": .zoomHold, "zoom.face": .zoomFace,
@@ -97,7 +104,8 @@ public enum Action: Hashable, Sendable {
         "view.rotate_cw": .rotateClockwise, "view.rotate_ccw": .rotateCounterClockwise,
         "view.flip_h": .flipHorizontal, "view.flip_v": .flipVertical,
         "view.play_pause": .playPause, "view.frame_next": .frameNext, "view.frame_prev": .framePrevious,
-        "view.picks_only": .picksOnly, "view.image_list": .imageList, "view.raw": .raw, "view.pixel_grid": .pixelGrid,
+        "view.picks_only": .picksOnly, "view.bursts": .bursts, "view.image_list": .imageList, "view.raw": .raw,
+        "view.pixel_grid": .pixelGrid,
         "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,

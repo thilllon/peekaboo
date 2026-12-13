@@ -1,0 +1,165 @@
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+import XCTest
+@testable import PeekabooApp
+@testable import PeekabooCore
+
+/// Bursts (#106): the next and previous burst of the browsing set (`nav.next_burst`, `nav.prev_burst`) and the burst view
+/// (`view.bursts`), which keeps next, previous, Home, End and the jumps within the burst on screen, from the capture
+/// times the metadata sweep reads.
+final class BurstTests: ViewerTestCase {
+    /// Seconds after 15:04:00 each photo was taken: bursts of three, two, one and three at the default 2 s gap.
+    private let seconds: [Double] = [0, 0.5, 1, 10, 10.5, 20, 30, 30.5, 31]
+
+    /// A small JPEG taken `second` seconds after 15:04:00 (EXIF `DateTimeOriginal` with `SubSecTimeOriginal`) by one camera.
+    private func writePhotos() -> [URL] {
+        seconds.enumerated().map { i, second in
+            let url = folder.appendingPathComponent(String(format: "shot%02d.jpg", i))
+            let space = CGColorSpace(name: CGColorSpace.sRGB)!
+            let context = CGContext(data: nil, width: 600, height: 400, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            context.setFillColor(CGColor(colorSpace: space, components: [CGFloat(i) / 10, 0.5, 0.6, 1])!)
+            context.fill(CGRect(x: 0, y: 0, width: 600, height: 400))
+            let whole = Int(second)
+            let properties: [CFString: Any] = [
+                kCGImagePropertyExifDictionary: [
+                    kCGImagePropertyExifDateTimeOriginal: String(format: "2026:06:13 15:04:%02d", whole),
+                    kCGImagePropertyExifSubsecTimeOriginal: String(Int((second - Double(whole)) * 10)),
+                ] as [CFString: Any],
+                kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "Canon", kCGImagePropertyTIFFModel: "Canon EOS R6"],
+            ]
+            let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(destination, context.makeImage()!, properties as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(destination))
+            return url
+        }
+    }
+
+    private func open(_ viewer: ViewerWindowController, at i: Int, urls: [URL]) {
+        openAndWait(viewer, [urls[i]])
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete && viewer.pipeline.metadataPass.files == urls.count },
+                      "the sweep did not read the folder")
+    }
+
+    /// Run `action` and wait until photo `index` is on screen (the bursts are made off the main thread: the first burst
+    /// key waits for them).
+    private func perform(_ viewer: ViewerWindowController, _ action: Action, expect index: Int, line: UInt = #line) {
+        viewer.perform(action)
+        XCTAssertTrue(spin(5) { viewer.pipeline.index == index }, "\(action.id): at \(viewer.pipeline.index), not \(index)",
+                      line: line)
+    }
+
+    private func hudParts(_ viewer: ViewerWindowController) -> [String] {
+        (viewer.builtHUDContentForTests?.line ?? "").components(separatedBy: "  ·  ")
+    }
+
+    /// ⌥→ and ⌥← go to the first photo of the next and previous burst, from anywhere in one; at the ends they stay and
+    /// say so. Nothing is made before the first burst key: browsing without them costs nothing.
+    func testTheNextAndPreviousBurst() throws {
+        let viewer = try makeViewer()
+        let urls = writePhotos()
+        open(viewer, at: 1, urls: urls)
+        viewer.perform(.next)
+        spin(0.3)
+        XCTAssertNil(viewer.burstsForTests, "bursts were made before a burst key asked for them")
+        perform(viewer, .nextBurst, expect: 3)
+        XCTAssertEqual(viewer.burstsForTests?.starts, [0, 3, 5, 6])
+        perform(viewer, .nextBurst, expect: 5)
+        perform(viewer, .nextBurst, expect: 6)
+        perform(viewer, .nextBurst, expect: 6)
+        XCTAssertEqual(toastText(viewer), "Last burst")
+        perform(viewer, .next, expect: 7)
+        perform(viewer, .previousBurst, expect: 5, line: #line)
+        perform(viewer, .previousBurst, expect: 3)
+        perform(viewer, .previousBurst, expect: 0)
+        perform(viewer, .previousBurst, expect: 0)
+        XCTAssertEqual(toastText(viewer), "First burst")
+        // Without the burst view, next and previous cross bursts as before, and the HUD names none.
+        perform(viewer, .next, expect: 1)
+        perform(viewer, .next, expect: 2)
+        perform(viewer, .next, expect: 3)
+        XCTAssertFalse(hudParts(viewer).contains { $0.hasPrefix("Burst") })
+    }
+
+    /// In the burst view next and previous stay within the burst on screen (and say which key goes on), Home, End and the
+    /// jumps go to its ends; the HUD says where in it the photo is. The browsing set does not change: entering and leaving
+    /// the view lets nothing go.
+    func testTheBurstViewKeepsWithinTheBurst() throws {
+        let viewer = try makeViewer()
+        let urls = writePhotos()
+        open(viewer, at: 3, urls: urls)
+        let revision = viewer.pipeline.filesRevision
+        XCTAssertEqual(viewer.menuState(for: .bursts), .off)
+        XCTAssertTrue(viewer.canPerform(.bursts, plainKeyEquivalent: false, keyWindow: nil))
+        viewer.perform(.bursts)
+        XCTAssertTrue(viewer.burstView)
+        XCTAssertEqual(viewer.menuState(for: .bursts), .on)
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("Burst 1/2") }, "\(hudParts(viewer))")
+        XCTAssertEqual(Array(hudParts(viewer).prefix(3)), ["shot03.jpg", "4/9", "Burst 1/2"])
+        perform(viewer, .next, expect: 4)
+        XCTAssertTrue(hudParts(viewer).contains("Burst 2/2"))
+        perform(viewer, .next, expect: 4)
+        XCTAssertEqual(toastText(viewer), "Last in burst · ⌥→: next burst")
+        perform(viewer, .previous, expect: 3)
+        perform(viewer, .previous, expect: 3)
+        XCTAssertEqual(toastText(viewer), "First in burst · ⌥←: previous burst")
+        perform(viewer, .last, expect: 4)
+        perform(viewer, .first, expect: 3)
+        perform(viewer, .jump(10), expect: 4)
+        perform(viewer, .jump(-10), expect: 3)
+        // Between bursts with ⌥→ and ⌥←, then within the next one.
+        perform(viewer, .nextBurst, expect: 5)
+        XCTAssertTrue(hudParts(viewer).contains("Burst 1/1"))
+        perform(viewer, .next, expect: 5)
+        perform(viewer, .nextBurst, expect: 6)
+        perform(viewer, .next, expect: 7)
+        perform(viewer, .next, expect: 8)
+        perform(viewer, .next, expect: 8)
+        XCTAssertEqual(viewer.pipeline.filesRevision, revision, "the burst view changed the browsing set")
+        // Off: next goes on across bursts again.
+        viewer.perform(.bursts)
+        XCTAssertFalse(viewer.burstView)
+        XCTAssertFalse(hudParts(viewer).contains { $0.hasPrefix("Burst") })
+        perform(viewer, .previous, expect: 7)
+        perform(viewer, .previousBurst, expect: 5)
+        perform(viewer, .previous, expect: 4)
+        XCTAssertEqual(viewer.pipeline.filesRevision, revision)
+    }
+
+    /// `[cull] burst_gap` sets how far apart the photos of a burst may be; a change applies at once.
+    func testTheGapIsASetting() throws {
+        let viewer = try makeViewer(toml: "[cull]\nburst_gap = 0.25\n")
+        let urls = writePhotos()
+        open(viewer, at: 0, urls: urls)
+        perform(viewer, .nextBurst, expect: 1)
+        XCTAssertEqual(viewer.burstsForTests?.count, 9, "0.5 s apart: every photo alone")
+        let store: ConfigStore = try XCTUnwrap(property(viewer, "configStore"))
+        try Data("[cull]\nburst_gap = 15\n".utf8).write(to: store.url)
+        store.load()
+        viewer.apply(store.config)
+        XCTAssertTrue(spin(5) { viewer.burstsForTests?.count == 1 }, "10 s apart at most: one burst")
+        perform(viewer, .nextBurst, expect: 1)
+        XCTAssertEqual(toastText(viewer), "Last burst")
+        perform(viewer, .previousBurst, expect: 1)
+        XCTAssertEqual(toastText(viewer), "First burst")
+    }
+
+    /// With a filter on, the bursts are those of the photos it keeps.
+    func testBurstsFollowTheFilter() throws {
+        let viewer = try makeViewer()
+        let urls = writePhotos()
+        let ops = FileOperations()
+        for i in [0, 1, 4, 6] {
+            try ops.setTags(FileOperations.flag("pick", in: FileOperations.tags(of: urls[i])), of: urls[i])
+        }
+        guard FileOperations.isPicked(urls[0]) else { throw XCTSkip("volume does not store Finder tags") }
+        open(viewer, at: 0, urls: urls)
+        XCTAssertTrue(spin(10) { viewer.perform(.picksOnly); return viewer.isPicksOnly }, "no picks-only view")
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), ["shot00.jpg", "shot01.jpg", "shot04.jpg", "shot06.jpg"])
+        perform(viewer, .nextBurst, expect: 2)
+        XCTAssertEqual(viewer.burstsForTests?.starts, [0, 2, 3])
+        perform(viewer, .nextBurst, expect: 3)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "shot06.jpg")
+    }
+}

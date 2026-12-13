@@ -69,6 +69,7 @@ value it lists is the one in effect.
 | 13 | `[general] pair_raw_jpeg = true` ([RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)) |
 | 14 | `[view] face_zoom = true` and `"zoom.face" = "shift+f"`, the [face zoom](#face-zoom)'s setting and key |
 | 15 | `"view.compare:2" = "shift+s"` and `"view.compare:4" = "shift+d"`, the keys of [compare](#compare) |
+| 16 | `[cull] burst_gap = 2.0`, `"nav.next_burst" = "opt+right"`, `"nav.prev_burst" = "opt+left"` and `"view.bursts" = "shift+b"`: the [bursts](#bursts)' gap and keys |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -185,9 +186,10 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[rating]` `auto_advance` | `false` | `true`: plain `0`–`9`, `p`, `x`, `u` also go to the next image (`shift+` always does), in the [direction of travel](#picks); in a file that lists the keymap (`defaults = false`) or that Peekaboo wrote (it has a `generation`), the file's own bindings of those keys to a rating, label or flag. `a` (`meta.auto_advance`) turns it on and off for the session, on the same keys, without writing this file |
 | `[cull]` `target` | `0` | the number of picks to cull down to, 0–100000: the HUD counts the picks against it (`Picks 37/40`) and the action that reaches it says so (see [picks](#picks)); `0`: no target |
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
+| `[cull]` `burst_gap` | `2.0` | seconds, 0–3600: photos next to each other in the browsing set that one camera took at most this far apart are one [burst](#bursts) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`15` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`16` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -459,6 +461,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `nav.first`, `nav.last` | first / last image |
 | `nav.jump:±N` | jump N images, e.g. `nav.jump:+10`, `nav.jump:-10` |
 | `nav.next_folder`, `nav.prev_folder` | the first image of the next / previous folder: a [subfolder](#subfolders), or another folder opened with it |
+| `nav.next_burst`, `nav.prev_burst` | the first photo of the next / previous [burst](#bursts) |
 | `zoom.fit`, `zoom.fill` | fit the window (as `[view]` `fit` says) / fill it |
 | `zoom.actual` | 100 %: one image pixel per device pixel |
 | `zoom.set:<factor>` | absolute zoom, e.g. `zoom.set:2` |
@@ -479,6 +482,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.frame_next`, `view.frame_prev` | pause the animation and step one frame (wraps around; hold to keep stepping) |
 | `view.picks_only` | browse only the photos flagged Pick, or every photo again (see [picks](#picks)); the [filter](#filters)'s criterion `Picks` |
 | `view.filter:<criterion>` | turn a criterion of the [filter](#filters) on or off: `unflagged`, `rejects`, `no_rejects`, `rating:1`…`rating:5` (that many stars or more), `unrated`, `label:<colour>`; `same` filters by the label of the photo on screen (its flag when it has none), and again shows every photo; `none` clears the filter |
+| `view.bursts` | turn the [burst view](#bursts) on or off for the session: next, previous, first, last and the jumps stay within the burst on screen |
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
 | `view.compare:2`, `view.compare:4` | [compare](#compare) 2 or 4 photos side by side, zoom and pan locked; again (or Esc): one photo; the other count: that many |
 | `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again; a RAW+JPEG pair from its RAW's decode, or its JPEG again (see [RAW at 100 %](#raw-at-100-)) |
@@ -568,6 +572,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `nav.first` / `nav.last` | `home` `cmd+up` / `end` `cmd+down` |
 | `nav.jump:-10` / `nav.jump:+10` | `[` / `]` |
 | `nav.next_folder` / `nav.prev_folder` | `opt+down` / `opt+up` |
+| `nav.next_burst` / `nav.prev_burst` | `opt+right` / `opt+left` |
 | `zoom.toggle` | `z` (also double-click) |
 | `zoom.fit` | `cmd+0` `cmd+9` |
 | `zoom.actual` | `cmd+1` |
@@ -603,6 +608,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `meta.auto_advance` | `a` |
 | `view.picks_only` / `file.copy_picks:ask` | `v` / `shift+c` |
 | `view.filter:same` | `shift+v` |
+| `view.bursts` | `shift+b` |
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
 | `app.close` | `cmd+w` `q` |
@@ -829,6 +835,30 @@ The filter is evaluated from the marks Peekaboo reads once per listing, off the 
 starting or ending it on 5,000 photos costs the main thread about what the picks-only view does, and a navigation adds
 one lookup for the photo it leaves, which, when it no longer matches, leaves the filtered set in place, without a new
 set. It is not remembered: the folder opens again on the photo it was left on, among every photo.
+
+### Bursts
+
+A burst is a run of photos next to each other in the browsing set that one camera took close together: each at most
+`[cull] burst_gap` seconds (2 by default) after the one before it, by `DateTimeOriginal` with its fraction of a second
+(`SubSecTimeOriginal`), compared in UTC when both photos give their offset (`OffsetTimeOriginal`), else on the camera's
+clock. Another camera (another make, model or serial number) starts a burst of its own, and so does a photo without a
+capture time (a screenshot, an export without EXIF). Bursts follow the order you browse in, so a shoot of one camera,
+named in its order, groups as it was taken; with a [filter](#filters) on, they are bursts of the photos it keeps.
+
+- **Between bursts**: `opt+right` (`nav.next_burst`, Go › Next Burst) goes to the first photo of the next burst,
+  `opt+left` (`nav.prev_burst`) to the first photo of the one before; at an end a toast says `Last burst` or
+  `First burst`.
+- **Within a burst**: `shift+b` (`view.bursts`, View › Browse Within Bursts) turns the burst view on and off for the
+  session. While it is on, next, previous, first, last and the jumps stay within the burst on screen (a step past its
+  end stays there, with a toast naming the key that goes on: `Last in burst · ⌥→: next burst`), and the HUD says
+  where in it the photo is: `IMG_0042.jpg · 42/5000 · Burst 3/7 · …`. The browsing set does not change: every photo
+  decoded stays, and the next burst's first photo is prefetched as it would be without the view.
+
+The capture times come from the background read of the whole folder's metadata that starts after the first image is
+on screen (5,000 RAW files take 10–15 s; the photo on screen and the ones after it first, and every photo already
+decoded is known): a photo whose time is not read yet is a burst of its own, shown as `Burst …`, until it is, and the
+bursts follow as the read goes on. Nothing is grouped until a burst key or the burst view first asks for it; then the
+grouping runs off the main thread (a walk of the set, one lookup per photo) whenever the set or the capture times change.
 
 ### exec commands
 

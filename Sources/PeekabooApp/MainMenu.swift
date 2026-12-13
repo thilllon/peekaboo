@@ -106,7 +106,7 @@ enum MainMenu {
 
         main.addItem(submenu("View", [
             item(.hud, "Cycle Info Overlay"), item(.hudHide), item(.help), .separator(),
-            submenu("Filter", filters), item(.imageList), item(.compare(2)), item(.compare(4)), .separator(),
+            submenu("Filter", filters), item(.bursts), item(.imageList), item(.compare(2)), item(.compare(4)), .separator(),
             item(.zoomFit), item(.zoomFill), item(.zoomActual), item(.zoomSet(2)), item(.zoomIn), item(.zoomOut),
             item(.zoomToggle), item(.zoomKeep), item(.zoomFace), item(.raw), item(.pixelGrid), .separator(),
             item(.rotateClockwise), item(.rotateCounterClockwise), item(.flipHorizontal), item(.flipVertical), .separator(),
@@ -121,7 +121,8 @@ enum MainMenu {
         }).sorted()
         main.addItem(submenu("Go", [
             item(.next), item(.previous), item(.first), item(.last), .separator(),
-            item(.nextFolder), item(.previousFolder),
+            item(.nextFolder), item(.previousFolder), .separator(),
+            item(.nextBurst), item(.previousBurst),
         ] + (jumps.isEmpty ? [] : [.separator()] + jumps.map { item(.jump($0)) })))
 
         let windowMenu = NSMenu(title: "Window")

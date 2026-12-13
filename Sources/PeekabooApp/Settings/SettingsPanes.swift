@@ -195,6 +195,9 @@ final class FilesPane: SettingsForm, SettingsPane {
                               unit: "picks (the info overlay shows Picks 37/40; 0: none)"))
         row("Count rated:", number("cull", "min_rating", default: 3, range: 0...5, step: 1, integer: true,
                                    unit: "stars or more (★3+ 112; 0: no count)"))
+        row("Burst gap:", number("cull", "burst_gap", default: 2, range: 0...3600, step: 0.5, integer: false,
+                                 unit: "s between the photos of a burst"))
+        note("⌥→ and ⌥← go to the next and previous burst; ⇧B keeps next and previous within the burst on screen.")
         return makeView()
     }
 

@@ -92,6 +92,7 @@ final class ConfigFileTests: XCTestCase {
         changed.autoAdvance = true
         changed.cullTarget = 40
         changed.cullMinRating = 4
+        changed.burstGap = 0.5
         changed.decodeHDR = true
         changed.fastPath = false
         changed.embeddedJPEG = false
@@ -517,7 +518,8 @@ final class ConfigFileTests: XCTestCase {
     /// `[keys]`; nothing changes in effect. A file whose own line uses `a` keeps it (also with the built-in keymap under
     /// it), and a value of `[cull]` the file already sets is kept.
     func testAFileOfTheGenerationBeforeGetsTheCullCounterAndTheAutoAdvanceKey() throws {
-        let cull = ConfigFile.settings.filter { $0.table == "cull" }
+        // The counter's two (the bursts' gap came later, #106).
+        let cull = Array(ConfigFile.settings.filter { $0.table == "cull" }.prefix(2))
         XCTAssertEqual(cull.map(\.key), ["target", "min_rating"])
         let generation = try XCTUnwrap(cull.first?.generation)
         XCTAssertEqual(cull.map(\.generation), [generation, generation])
@@ -855,8 +857,9 @@ final class ConfigFileTests: XCTestCase {
 
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
-    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'` and compare's `shift+s` and `shift+d` (#104) at the
-    /// end of `[keys]`, and the current generation; nothing changes in effect, and a second launch changes nothing more.
+    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'`, compare's `shift+s` and `shift+d` (#104) and
+    /// the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing changes in effect, and a second
+    /// launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
@@ -868,13 +871,16 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(reading.config.embeddedJPEG)
         XCTAssertTrue(reading.config.pixelGrid)
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`).
-        XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys), [["j"], ["`"], ["'"], ["shift+s"], ["shift+d"]],
+        XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
+                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["shift+b"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
         XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"zoom.face\"") },
-                       ["\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
-                        "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\""], upgraded)
+                       ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
+                        "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
+                        "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
+                        "\"view.bursts\" = \"shift+b\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -913,6 +919,61 @@ final class ConfigFileTests: XCTestCase {
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(editor.text))
         XCTAssertEqual(kept.components(separatedBy: "\nfit = ").count, 2, kept)
         XCTAssertEqual(try AppConfig.read(toml: kept).config.fit, .shrink)
+    }
+
+    /// The bursts' generation (#106: `[cull] burst_gap`, `opt+right` / `opt+left` and `shift+b`), read from the setting:
+    /// a full file of the generation before, as the version before wrote it, groups bursts at the default gap and has the
+    /// keys at once, and gets them once: the gap at the end of `[cull]`, after `min_rating`, the keys at the end of
+    /// `[keys]`, with the vim layer on or off; nothing changes in effect. A gap the file sets already is kept, and so is a
+    /// line of its own on one of the keys (also with the built-in keymap under it).
+    func testAFileOfTheGenerationBeforeGetsTheBursts() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["cull", "burst_gap"] })
+        let generation = setting.generation
+        XCTAssertEqual(Keymap.defaultBindings.filter { [[.nextBurst], [.previousBurst], [.bursts]].contains($0.actions) }
+            .map(\.generation), [generation, generation, generation])
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let minRating = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["cull", "min_rating"] })
+        XCTAssertLessThan(minRating.generation, generation)
+        let after = ConfigFile.commented("min_rating = 3", minRating.comment) + "\n"
+            + ConfigFile.commented("burst_gap = 2.0", setting.comment) + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(after), "in [cull], after min_rating")
+        let keys = ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"", "\"view.bursts\" = \"shift+b\""]
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        for name in ["burst", "opt+right", "opt+left", "\"shift+b\""] { XCTAssertFalse(before.contains(name), name) }
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.generation, generation - 1)
+            XCTAssertEqual(reading.config.burstGap, 2, "the default, before the file has it")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("opt+right"), context: .normal), .actions([.nextBurst]))
+            XCTAssertEqual(reading.config.keymap.resolve(seq("opt+left"), context: .zoomed), .actions([.previousBurst]))
+            XCTAssertEqual(reading.config.keymap.resolve(seq("shift+b"), context: .normal), .actions([.bursts]))
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys),
+                           [["opt+right"], ["opt+left"], ["shift+b"]], "vim \(vim)")
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(upgraded.contains(after), upgraded)
+            XCTAssertEqual(Array(appendedKeys(upgraded).suffix(3)), keys, upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // A gap the file sets already (by hand, a warning then) and its own line on opt+right: kept.
+        for defaults in [false, true] {
+            var editor = ConfigEditor(text: before)
+            try editor.set("defaults", in: "keymap", to: .bool(defaults))
+            try editor.set("burst_gap", in: "cull", to: .float(0.5))
+            let text = editor.text.replacingOccurrences(of: "\n[keys.zoomed]",
+                                                        with: "\"opt+right\" = \"file.reveal\"\n\n[keys.zoomed]")
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.burstGap, 0.5)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("opt+right"), context: .normal), .actions([.reveal]))
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["opt+left"], ["shift+b"]])
+            let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertFalse(kept.contains("nav.next_burst"), kept)
+            XCTAssertEqual(kept.components(separatedBy: "\nburst_gap = ").count, 2, kept)
+            XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
+        }
     }
 
     /// The generation of 100 % while held's `` ` `` (`zoom.hold`, #110): 11, after the pixel grid's 9, or the number it
