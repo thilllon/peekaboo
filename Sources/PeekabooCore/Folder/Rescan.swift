@@ -110,11 +110,13 @@ public struct Rescan: Sendable {
         return set != nil
     }
 
-    /// `a` and `b` list the same files (paths) in the same versions (size and modification time), in the same order:
-    /// the test of a folder's listing (a file ID alone changing does not count).
+    /// `a` and `b` list the same files (paths) in the same versions (size and modification time), with the same
+    /// companions (#107: a RAW or a sidecar that came or went), in the same order: the test of a folder's listing (a
+    /// file ID alone changing does not count).
     public static func sameVersions(_ a: [ImageFile], _ b: [ImageFile]) -> Bool {
         a.count == b.count && zip(a, b).allSatisfy { x, y in
             x.byteSize == y.byteSize && x.modified == y.modified && (x.url == y.url || x.url.path == y.url.path)
+                && x.companions == y.companions
         }
     }
 

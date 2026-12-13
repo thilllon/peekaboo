@@ -124,6 +124,8 @@ final class ViewerPane: SettingsForm, SettingsPane {
         section("Folders")
         row("", checkbox("Show the photos of a folder's subfolders too", "general", "recursive", default: true))
         note("Its own photos first, then each subfolder's; ⌥↓ and ⌥↑ go to the next and previous folder.")
+        row("", checkbox("Show a RAW and a JPEG of the same name as one photo", "general", "pair_raw_jpeg", default: true))
+        note("The JPEG shows; moving, copying or trashing it takes the RAW along. Sidecars (.xmp) always go with their photo.")
         row("", checkbox("Open a folder at the photo last shown in it", "view", "resume", default: true))
         note("A file opens as itself; ⌘↑ goes to the first image. File › Open Recent lists what you opened lately.")
         section("Full screen")

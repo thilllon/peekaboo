@@ -96,6 +96,9 @@ public final class FileOperations {
         let stamp: Stamp?
         /// A batch's changes, each with its stamp (`change` is `.batch` of theirs).
         private(set) var parts: [Entry] = []
+        /// What the change did to the file's companions (#107: a pair's RAW, the `.xmp` sidecars): undone and redone with
+        /// it, each with its own checks.
+        var companions: [Entry] = []
 
         init(change: Change, stamp: Stamp?) {
             self.change = change
@@ -206,7 +209,10 @@ public final class FileOperations {
         case .batch:
             throw Failure("Cannot undo this change here")
         }
-        return Entry(change: redo, stamp: stamp(redoing: redo))
+        var done = Entry(change: redo, stamp: stamp(redoing: redo))
+        // The companions follow the file; one that cannot (gone from the Trash, say) stays where it is.
+        done.companions = entry.companions.compactMap { try? undone($0, removal) }
+        return done
     }
 
     /// The file work of redoing one change (thread-safe: no stacks): the entry of its undo.
@@ -225,7 +231,9 @@ public final class FileOperations {
         case .batch:
             throw Failure("Cannot redo this change here")
         }
-        return Entry(change: redone, stamp: stamp(undoing: redone))
+        var done = Entry(change: redone, stamp: stamp(undoing: redone))
+        done.companions = entry.companions.compactMap { try? Self.redone($0) }
+        return done
     }
 
     /// Push a change made elsewhere (e.g. a cross-volume move finished on a background queue) onto the
@@ -327,6 +335,8 @@ public final class FileOperations {
         fileprivate let removal: CopyRemoval
         /// The change as it stood on its stack.
         public var change: Change { entry.change }
+        /// It takes the file's companions along too (#107): several files of a folder change.
+        public var hasCompanions: Bool { !entry.companions.isEmpty }
     }
 
     /// Take the next undo off the stack if it copies the file back across volumes, or if it is a batch; nil when the
@@ -334,6 +344,7 @@ public final class FileOperations {
     public func takeSlowUndo() -> SlowChange? {
         guard let entry = undoEntries.last else { return nil }
         switch entry.change {
+        case _ where !entry.companions.isEmpty: break  // several files (#107)
         case .moved(let from, let to):
             guard Self.movesByCopying || Self.crossesVolumes(to, from.deletingLastPathComponent()) else { return nil }
         case .batch: break
@@ -348,6 +359,7 @@ public final class FileOperations {
     public func takeSlowRedo() -> SlowChange? {
         guard let entry = redoEntries.last else { return nil }
         switch entry.change {
+        case _ where !entry.companions.isEmpty: break  // several files (#107)
         case .moved(let from, let to):
             guard Self.movesByCopying || Self.crossesVolumes(from, to.deletingLastPathComponent()) else { return nil }
         case .copied, .batch: break
@@ -475,7 +487,8 @@ public final class FileOperations {
         case moveByCopying
     }
 
-    static func transfer(_ url: URL, toFolder folder: URL, mode: Mode) throws -> Change {
+    /// `name`: the name to give it there (a companion that follows its photo's new name, #107); its own by default.
+    static func transfer(_ url: URL, toFolder folder: URL, mode: Mode, as newName: String? = nil) throws -> Change {
         let copy = mode == .copy
         let verb = copy ? "copy" : "move"
         let name = url.lastPathComponent
@@ -490,13 +503,84 @@ public final class FileOperations {
             throw Failure("Cannot \(verb) \(name): cannot create the folder \(folder.lastPathComponent) (\(reason(error)))")
         }
         do {
-            switch try place(url, as: name, in: folder, mode: mode) {
+            switch try place(url, as: newName ?? name, in: folder, mode: mode) {
             case .moved(let target): return .moved(from: url, to: target)
             case .copied(let target): return .copied(from: url, to: target)
             }
         } catch let failure as PlaceFailure {
             throw Failure("Cannot \(verb) \(name): \(failure.reason)", permanent: failure.changed)
         }
+    }
+
+    // MARK: A photo and its companions
+
+    /// What a trash, a move or a copy did to a photo and to its companions (#107: the RAW of a RAW+JPEG pair, the `.xmp`
+    /// sidecars), made off the owning thread: `record(_:)` it there, as one change that one undo puts back whole.
+    public struct Grouped: Sendable {
+        fileprivate let entry: Entry
+        /// What was done to the photo itself.
+        public var change: Change { entry.change }
+        /// Why each companion that was there could not follow, e.g. `Cannot move IMG_0042.CR3 to the Trash: …`.
+        public let failures: [String]
+    }
+
+    /// Move `url` to the Trash, then its `companions` (thread-safe, not recorded). Only ever the Trash: no companion is
+    /// deleted. Throws when the photo itself cannot go, leaving the companions as they are.
+    public static func trash(_ url: URL, companions: [URL]) throws -> Grouped {
+        let change = try performTrash(url)
+        var failures: [String] = []
+        let entry = grouped(change, of: url, companions: companions, failures: &failures) { companion, _ in
+            try performTrash(companion)
+        }
+        return Grouped(entry: entry, failures: failures)
+    }
+
+    /// Move or copy `url` into `folder`, then its `companions` (thread-safe, not recorded), each with the rules of
+    /// `transfer`: a companion takes the name the photo got (`IMG_0042 2.JPG` takes `IMG_0042 2.CR3` along). Throws when
+    /// the photo itself cannot go, leaving the companions as they are.
+    public static func transfer(_ url: URL, companions: [URL], toFolder folder: URL, copy: Bool) throws -> Grouped {
+        let mode: Mode = copy ? .copy : .move
+        let change = try transfer(url, toFolder: folder, mode: mode)
+        var failures: [String] = []
+        let entry = grouped(change, of: url, companions: companions, failures: &failures) { companion, name in
+            try transfer(companion, toFolder: folder, mode: mode, as: name)
+        }
+        return Grouped(entry: entry, failures: failures)
+    }
+
+    /// Push a photo's change with its companions' onto the undo stack, as one change.
+    public func record(_ grouped: Grouped) { push(grouped.entry) }
+
+    /// `change`, done to `url`, as an entry with what `work` then did to each of `companions` that is still there, under
+    /// the name it follows (`url`'s new stem, when the change gave the photo another name). A companion that fails stays
+    /// where it is: `failures` says why. `work` returns nil to leave one as it is.
+    private static func grouped(_ change: Change, of url: URL, companions: [URL], failures: inout [String],
+                                _ work: (_ companion: URL, _ name: String) throws -> Change?) -> Entry {
+        var entry = Entry(change: change, stamp: stamp(undoing: change))
+        guard !companions.isEmpty else { return entry }
+        let stem = Self.stem(url.lastPathComponent)
+        var newStem = stem
+        switch change {
+        case .moved(_, let to), .copied(_, let to): newStem = Self.stem(to.lastPathComponent)
+        default: break
+        }
+        for companion in companions where itemExists(companion) {
+            var name = companion.lastPathComponent
+            if newStem != stem, name.hasPrefix(stem) { name = newStem + name.dropFirst(stem.count) }
+            do {
+                guard let done = try work(companion, name) else { continue }
+                entry.companions.append(Entry(change: done, stamp: Self.stamp(undoing: done)))
+            } catch {
+                failures.append("\(error)")
+            }
+        }
+        return entry
+    }
+
+    /// `name` without its extension.
+    private static func stem(_ name: String) -> String {
+        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return name }
+        return String(name[..<dot])
     }
 
     // MARK: Many files at once
@@ -523,32 +607,35 @@ public final class FileOperations {
         /// What was done to each, in order.
         public var changes: [Change] { parts.map(\.change) }
 
-        fileprivate mutating func append(_ change: Change) {
-            parts.append(Entry(change: change, stamp: FileOperations.stamp(undoing: change)))
-        }
+        fileprivate mutating func append(_ entry: Entry) { parts.append(entry) }
 
         fileprivate mutating func finish() { entry = Entry(batch: parts) }
     }
 
     /// Move each of `urls` to the Trash, one after another, as `trash(_:)` does, and return what it did as one batch (not
-    /// recorded: `record(_:)` it on the owning thread). `skipping` is asked right before each file that is still there:
+    /// recorded: `record(_:)` it on the owning thread). `companions` (by file, or empty): each file's companions go with
+    /// it (#107), as `trash(_:companions:)` takes them. `skipping` is asked right before each file that is still there:
     /// true leaves it as it is (it no longer is what the batch is for); one that is gone fails as such. Thread-safe: run it
     /// off the main thread; `progress` gets the number of files done after each one, on the calling thread.
-    public static func trashAll(_ urls: [URL], skipping: (URL) -> Bool = { _ in false },
+    public static func trashAll(_ urls: [URL], companions: [[URL]] = [], skipping: (URL) -> Bool = { _ in false },
                                 progress: (Int) -> Void = { _ in }) -> Batch {
-        batch(urls, skipping: skipping, progress: progress) { try performTrash($0) }
+        batch(urls, companions: companions, skipping: skipping, progress: progress) { url, _ in try performTrash(url) }
     }
 
     /// Move each of `urls` into its folder (`folder(url)`, created if missing), one after another, as `move(_:toFolder:)`
-    /// does (a taken name becomes "name 2.ext"; across volumes, the original goes once its copy is complete), and return
-    /// what it did as one batch, as `trashAll` does.
-    public static func moveAll(_ urls: [URL], toFolder folder: (URL) -> URL, skipping: (URL) -> Bool = { _ in false },
-                               progress: (Int) -> Void = { _ in }) -> Batch {
-        batch(urls, skipping: skipping, progress: progress) { try transfer($0, toFolder: folder($0), mode: .move) }
+    /// does (a taken name becomes "name 2.ext"; across volumes, the original goes once its copy is complete), with its
+    /// `companions`, and return what it did as one batch, as `trashAll` does.
+    public static func moveAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: (URL) -> URL,
+                               skipping: (URL) -> Bool = { _ in false }, progress: (Int) -> Void = { _ in }) -> Batch {
+        batch(urls, companions: companions, skipping: skipping, progress: progress) { url, name in
+            try transfer(url, toFolder: folder(url), mode: .move, as: name)
+        }
     }
 
-    private static func batch(_ urls: [URL], skipping: (URL) -> Bool, progress: (Int) -> Void,
-                              _ work: (URL) throws -> Change) -> Batch {
+    /// `work(url, name)` done to each of `urls`, then to its companions (`name`: the one to give it, nil for the file's
+    /// own).
+    private static func batch(_ urls: [URL], companions: [[URL]], skipping: (URL) -> Bool, progress: (Int) -> Void,
+                              _ work: (_ url: URL, _ name: String?) throws -> Change) -> Batch {
         var batch = Batch()
         batch.parts.reserveCapacity(urls.count)
         for (i, url) in urls.enumerated() {
@@ -559,7 +646,11 @@ public final class FileOperations {
                 continue
             }
             do {
-                batch.append(try work(url))
+                let change = try work(url, nil)
+                let together = i < companions.count ? companions[i] : []
+                batch.append(grouped(change, of: url, companions: together, failures: &batch.failures) {
+                    companion, name in try work(companion, name)
+                })
             } catch {
                 batch.failures.append("\(error)")
                 batch.inPlace.append(url)
@@ -590,10 +681,12 @@ public final class FileOperations {
 
     /// Copy `urls` into `folder` (created if missing), one after another, with the rules of `transfer`: nothing is ever
     /// replaced (a taken name becomes "name 2.ext"), and a file the folder already holds (a copy made earlier, see
-    /// `holdsCopy`) is skipped, so copying the same set again adds only what is new. Not recorded: `record(_:)` its
+    /// `holdsCopy`) is skipped, so copying the same set again adds only what is new. `companions` (by file, or empty):
+    /// each file's companions are copied with it (#107), under the name it got. Not recorded: `record(_:)` its
     /// `batch` on the owning thread. Thread-safe: run it off the main thread; `progress` gets the number of files done
     /// after each one, on the calling thread.
-    public static func copyAll(_ urls: [URL], toFolder folder: URL, progress: (Int) -> Void = { _ in }) -> BatchCopy {
+    public static func copyAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: URL,
+                               progress: (Int) -> Void = { _ in }) -> BatchCopy {
         var result = BatchCopy()
         for (i, url) in urls.enumerated() {
             defer { progress(i + 1) }
@@ -603,7 +696,12 @@ public final class FileOperations {
             }
             do {
                 let change = try transfer(url, toFolder: folder, mode: .copy)
-                result.batch.append(change)
+                // Its companions too (#107), each unless the folder holds a copy of it already.
+                let together = i < companions.count ? companions[i] : []
+                result.batch.append(grouped(change, of: url, companions: together, failures: &result.failures) {
+                    companion, name in
+                    holdsCopy(of: companion, in: folder) ? nil : try transfer(companion, toFolder: folder, mode: .copy, as: name)
+                })
                 switch change {
                 case .copied(_, let to) where to.lastPathComponent != url.lastPathComponent:
                     result.renamed += 1

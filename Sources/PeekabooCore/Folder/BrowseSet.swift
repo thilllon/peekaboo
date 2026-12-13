@@ -358,13 +358,13 @@ public struct BrowseSet: Sendable {
         return k
     }
 
-    /// `a` and `b` list the same files in the same versions (path, size, modification time and file ID), in the same
-    /// order. A file opened before its folder listed it has no file ID: the pipeline stamps it with its size and date
-    /// when it decodes it, and the listing brings the rest.
+    /// `a` and `b` list the same files in the same versions (path, size, modification time and file ID), with the same
+    /// companions (#107), in the same order. A file opened before its folder listed it has no file ID: the pipeline
+    /// stamps it with its size and date when it decodes it, and the listing brings the rest.
     public static func sameFiles(_ a: ArraySlice<ImageFile>, _ b: [ImageFile]) -> Bool {
         a.count == b.count && zip(a, b).allSatisfy { x, y in
             x.byteSize == y.byteSize && x.modified == y.modified && x.fileID == y.fileID && x.name == y.name
-                && x.url == y.url
+                && x.url == y.url && x.companions == y.companions
         }
     }
 

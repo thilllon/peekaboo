@@ -66,6 +66,7 @@ value it lists is the one in effect.
 | 10 | `[view] fit = "always"`, the [fit](#settings) that enlarges a photo smaller than the window (`"shrink"` shows it at 100 %) |
 | 11 | ``"zoom.hold" = "`"``, the key that shows the photo at 100 % around the pointer while it is held |
 | 12 | `[view]` `resample_filter = "lanczos3"`, `sharpness = 0.0` and `anti_ringing = true`, the [high-quality re-render](#settings)'s kernel |
+| 13 | `[general] pair_raw_jpeg = true` ([RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -161,6 +162,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | Key | Default | Values |
 |---|---|---|
 | `[general]` `recursive` | `true` | a folder opened alone browses the photos of its subfolders too, its own first (see [subfolders](#subfolders)); `false`: the folder's own photos only |
+| `[general]` `pair_raw_jpeg` | `true` | a RAW and a JPEG of the same name are one photo, shown as the JPEG; a move, a copy or the Trash takes the RAW along (see [RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)); `false`: two photos |
 | `[view]` `background` | `"black"` | `"black"`, `"gray"`, `"checker"` (cycle with `b`) |
 | `[view]` `keep_zoom` | `false` | keep zoom and pan when moving to another image (toggle with `shift+z`) |
 | `[view]` `zoom_step` | `1.25` | factor of one `zoom.in` / `zoom.out` step, 1.01–8 |
@@ -182,7 +184,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`12` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`13` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -235,6 +237,29 @@ folder opened). One FSEvents stream watches every folder of the tree, also while
 photo added, removed, renamed or rewritten in any of them, and a subfolder made, removed or renamed (in Finder, by an
 import, also in a folder that had none), update the set; the photo on screen stays. A pick, a reject or a rating (a
 Finder tag) lists nothing again.
+
+### RAW+JPEG pairs and sidecars
+
+Shot RAW+JPEG, a RAW and a JPEG with the same name stem (`IMG_0042.CR3` and `IMG_0042.JPG`, any RAW Peekaboo opens and
+`.jpg`, `.jpeg` or `.jpe`) are one photo (`[general] pair_raw_jpeg`, on by default; Settings › Viewer › Folders): one
+step, one decision. The JPEG is the one shown: the camera's JPEG decodes at the screen's size at once, while the RAW's
+embedded preview is the same JPEG behind the RAW's container, or a smaller one. Opening the RAW from Finder opens the
+pair. The HUD, the image list and the counters name the JPEG; Finder tags (ratings, labels, Pick and Reject) are written
+to it.
+
+An `.xmp` sidecar goes with the photo it describes, paired or not: `IMG_0042.xmp` with the pair, else with the RAW of
+that stem, else with the one image of that stem; `IMG_0042.CR3.xmp` with that file (its pair, when it has one).
+
+The Trash, a move, a copy, [every reject](#picks) at once and copying the picks take the photo's RAW and sidecars along,
+in the background: the next photo shows at once, the folder's listings wait until they are done (none shows the RAW
+alone meanwhile), and one ⌘Z puts them all back. They go to the Trash only, never deleted: `file.delete` deletes the
+photo on screen and moves its RAW and sidecars to the Trash. A move to a folder that has the name already gives the
+companions the photo's new name (`IMG_0042 2.JPG` takes `IMG_0042 2.CR3` along). A companion that cannot follow (it is
+locked, say) stays where it is, and the toast says why. Pairs are matched by name at listing time, off the main thread:
+navigation sees one entry per pair, and a folder of pairs lists half as many photos.
+
+With `pair_raw_jpeg = false`, the RAW and the JPEG are two photos again (the set is listed again at once), and a move
+takes only the file on screen (and its sidecars).
 
 ### Resume
 
@@ -577,7 +602,8 @@ key of the vim layer.
 ### Trash and undo
 
 `file.trash` moves the file to the Trash at once (a rename on the same volume) and shows the next image (the previous
-one while you browse backwards: the [direction of travel](#picks); so do `file.move` and `file.delete`).
+one while you browse backwards: the [direction of travel](#picks); so do `file.move` and `file.delete`). A RAW+JPEG
+pair's RAW and a photo's `.xmp` sidecars go with it, in the background ([pairs](#rawjpeg-pairs-and-sidecars)).
 ⌘Z puts it back where it was, for the whole session. Finder's "Put Back" may not know about files
 trashed by apps, so use ⌘Z. A volume without a Trash reports an error; nothing is deleted silently.
 If the Trash was emptied meanwhile, undo says so (`IMG_0042.jpg is no longer in the Trash`), and

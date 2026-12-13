@@ -39,6 +39,12 @@ public enum ConfigFile {
         Setting("general", "recursive", "a folder opened alone shows the photos of its subfolders too", generation: 6) {
             .bool($0.recursive)
         },
+        // Generation 13 (#107): full files written before get it appended once, at the end of [general].
+        Setting("general", "pair_raw_jpeg",
+                "a RAW and a JPEG of the same name are one photo, shown as the JPEG; moves and the Trash take the RAW along",
+                generation: 13) {
+            .bool($0.pairRawJPEG)
+        },
         Setting("view", "background", "black | gray | checker   (cycle with b)") { .string($0.background) },
         Setting("view", "keep_zoom", "keep zoom and pan when moving to another image (toggle: shift+z)") { .bool($0.keepZoom) },
         Setting("view", "zoom_step", "factor of one zoom.in / zoom.out step") { .float($0.zoomStep) },
@@ -125,7 +131,8 @@ public enum ConfigFile {
     /// 9: the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112). 10: `view.fit` (#113). 11: 100 % while
     /// held's `` ` `` (`zoom.hold`, #110).
     /// 12: the high-quality pass's `[view] resample_filter`, `sharpness` and `anti_ringing` (#114).
-    public static let generation = 12
+    /// 13: RAW+JPEG pairs' `[general] pair_raw_jpeg` (#107).
+    public static let generation = 13
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

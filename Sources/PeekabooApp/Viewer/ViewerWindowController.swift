@@ -223,6 +223,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var lastAppliedBackground: String?
     private var lastAppliedKeepZoom: Bool?
     private var lastAppliedEmbeddedJPEG: Bool?
+    private var lastAppliedPairRawJPEG: Bool?
     private var lastAppliedPixelGrid: Bool?
     /// Re-lists the browsed folder when Finder (or anything else) adds, removes or renames files.
     private var folderWatcher: FolderWatcher?
@@ -477,6 +478,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if changed, config.ratingStorage == .finderTags { readPicks() } else if changed { forgetPicks() }
         }
         applyPipelineConfig(config)
+        if lastAppliedPairRawJPEG != config.pairRawJPEG {
+            // Every listing reads it (#107): the set is listed again, pairs joined or split, the photo on screen kept.
+            let changed = lastAppliedPairRawJPEG != nil
+            lastAppliedPairRawJPEG = config.pairRawJPEG
+            FolderScanner.pairsRawJPEG = config.pairRawJPEG
+            if changed { rescanFolder() }
+        }
         if lastAppliedEmbeddedJPEG != config.embeddedJPEG {
             // A RAW zoomed in on screen gets the other full tier; the one shown stays until it lands.
             lastAppliedEmbeddedJPEG = config.embeddedJPEG
@@ -930,7 +938,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // it out too, and keep it while it is on screen.
             unlistedFile = files[index]
         } else if singleFile, let url = urls.first,
-           !(files.indices.contains(index) && files[index].url.standardizedFileURL == url.standardizedFileURL) {
+           !(files.indices.contains(index) && (files[index].url.standardizedFileURL == url.standardizedFileURL
+                                                 || files[index].companions.contains(url.lastPathComponent))) {
+            // (The RAW of a pair opens the pair, #107: its JPEG takes its place.)
             // The opened file is not in its folder's listing (a type the scan skips, a path typed in another letter
             // case): it stays on screen, among the folder's images.
             let file = Self.placeholder(for: url)
@@ -2826,6 +2836,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .unchanged:
             break
         }
+        resumeHeldRescans()
         // The cull can stop here: say so when this action brought the picks to the target, from either side.
         let target = config.cullTarget
         if target > 0, picksKnown, picksBefore != target, picks.count == target, let text = toast {
@@ -2842,6 +2853,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             progressToast = hud.showToast(toast)
         case nil:
             hud.showToast(toast, seconds: result.toastSeconds ?? 1.2)
+        }
+    }
+
+    /// The rescans a photo moving with its companions held (#107: `FileActions.isChangingFolders`), once it is done: the
+    /// folder, or the folders of the set its changes named. A batch's end lists them all instead (`.batchEnded`).
+    private func resumeHeldRescans() {
+        guard !fileActions.isChangingFolders, treeListing == nil else { return }
+        if rescanQueued {
+            rescanQueued = false
+            rescanFolder()
+        } else if case .set = browseSource, !setRescans.isEmpty || treeChanges.map({ !$0.isEmpty }) ?? true {
+            rescanSet([])
         }
     }
 
@@ -4248,9 +4271,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             return
         }
-        // A batch's end lists every folder of the set again (`rescanFolder`).
+        // A batch's end lists every folder of the set again (`rescanFolder`). A photo moving with its companions (#107)
+        // holds the folders named (a tree keeps its changes by path) until it is done (`resumeHeldRescans`).
         guard !fileActions.isChangingFolders else {
-            rescanQueued = true
+            if let folders { setRescans.formUnion(folders) } else { rescanQueued = true }
             return
         }
         guard case .set(let set) = browseSource, !listingPending else { return }

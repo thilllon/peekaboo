@@ -39,6 +39,7 @@ struct FileStamp: Equatable, Sendable {
 extension ImageFile {
     /// The same file with the size and modification time seen on disk.
     func restamped(_ stamp: FileStamp) -> ImageFile {
-        ImageFile(url: url, name: name, byteSize: stamp.size, modified: stamp.modified, fileID: fileID)
+        ImageFile(url: url, name: name, byteSize: stamp.size, modified: stamp.modified, fileID: fileID,
+                  companions: companions)
     }
 }

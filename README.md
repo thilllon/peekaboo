@@ -124,6 +124,8 @@ which shows the status) looks now. Turn either part off in Settings › Updates 
 Open an image from Finder (Open With → Peekaboo), drop files or folders on the window or Dock icon, or press ⌘O.
 Opening one image browses its whole folder; a folder browses its own photos, then each subfolder's, depth first
 (`[general] recursive = false` keeps to the folder itself); several folders browse one after another, as one set. A
+RAW and a JPEG of the same name are one photo, shown as the JPEG, and the Trash, moves and copies take the RAW and its
+`.xmp` sidecar along (`[general] pair_raw_jpeg = false` keeps them apart). A
 folder opened again starts at the photo you left it on (⌘↑ goes to the first; `[view] resume = false` turns it off);
 File › Open Recent and the Dock menu list what you opened lately. A photo opens fitted to the window; with
 `[view] fit = "shrink"` (Settings › Viewer › Fit) one smaller than the window opens at 100 % instead of enlarged.
