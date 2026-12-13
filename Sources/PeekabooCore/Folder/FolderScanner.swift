@@ -45,9 +45,10 @@ public enum FolderScanner {
     /// camera's JPEG decodes at the screen's size straight away; the RAW's embedded preview is the same JPEG or a smaller
     /// one, behind its container), with the RAW as its companion. An `.xmp` sidecar (`IMG_0042.xmp`, or
     /// `IMG_0042.CR3.xmp`) is a companion of the photo it describes: the pair, else the RAW of its stem, else the one
-    /// image of that stem. Only the names are compared, after the listing, off the main thread (except the first
-    /// folder at launch, as for the listing): a folder without a RAW and a JPEG, and without sidecars, pays one string
-    /// comparison or set lookup per file more than before, and a paired one sorts half the entries.
+    /// image of that stem. Only names are compared, with the listing, off the main thread (except the first folder at
+    /// launch, as for the listing). Finder order puts the files of one stem next to each other, so a pair is found by
+    /// comparing each name's stem with the one before it, after the sort and without a table: a folder without RAWs or
+    /// without JPEGs, and without sidecars, pays one extension test per file more than before.
     static func images(_ entries: [ImageFile], pairs: Bool = pairsRawJPEG) -> [ImageFile] {
         var images: [ImageFile] = []
         images.reserveCapacity(entries.count)
@@ -62,66 +63,51 @@ public enum FolderScanner {
                 sidecars.append(entry.name)
             }
         }
+        let sorted = NaturalSort.sort(images, by: \.name)
         let pairs = pairs && raws && jpegs
-        if pairs || !sidecars.isEmpty { images = companioned(images, sidecars: sidecars, pairs: pairs) }
-        return NaturalSort.sort(images, by: \.name)
+        guard pairs || !sidecars.isEmpty else { return sorted }
+        return companioned(sorted, sidecars: sidecars, pairs: pairs)
     }
 
-    /// `images` with each companion folded into the entry it goes with (unsorted).
+    /// `images` (in Finder order) with each companion folded into the entry it goes with, in the same order.
     private static func companioned(_ images: [ImageFile], sidecars: [String], pairs: Bool) -> [ImageFile] {
-        // The images of each name stem: its JPEG and its RAW (the first by name when there are more), and how many.
-        struct Stem {
-            var jpeg = -1, raw = -1, count = 0
-            let first: Int
-            init(first: Int) { self.first = first }
-            /// The entry the stem's sidecars go with.
-            func head(pairs: Bool) -> Int? {
-                if pairs, jpeg >= 0, raw >= 0 { return jpeg }
-                return raw >= 0 ? raw : count == 1 ? first : nil
-            }
-        }
-        var stemIndex: [Substring: Int] = [:]
-        stemIndex.reserveCapacity(images.count)
-        var stems: [Stem] = []
-        var stemOf: [Int] = []  // per image, its stem's place in `stems`
-        stemOf.reserveCapacity(images.count)
-        for (i, image) in images.enumerated() {
-            let name = image.name
-            let dot = name.lastIndex(of: ".") ?? name.endIndex
-            let s: Int
-            if let known = stemIndex[name[..<dot]] {
-                s = known
-            } else {
-                s = stems.count
-                stemIndex[name[..<dot]] = s
-                stems.append(Stem(first: i))
-            }
-            stemOf.append(s)
-            stems[s].count += 1
-            let ext = dot < name.endIndex ? name[name.index(after: dot)...].lowercased() : ""
-            if isJPEG(ext) {
-                if stems[s].jpeg < 0 || name < images[stems[s].jpeg].name { stems[s].jpeg = i }
-            } else if CostModel.rawExtensions.contains(ext) {
-                if stems[s].raw < 0 || name < images[stems[s].raw].name { stems[s].raw = i }
-            }
-        }
         var companions = [[String]](repeating: [], count: images.count)
         var folded = [Bool](repeating: false, count: images.count)
-        if pairs {
-            for i in images.indices {
-                let stem = stems[stemOf[i]]
-                guard stem.raw == i, stem.jpeg >= 0 else { continue }
-                folded[i] = true
-                companions[stem.jpeg].append(images[i].name)
+        // The entry each stem's sidecars go with, by stem (only when there are sidecars).
+        var heads: [Substring: Int] = [:]
+        if !sidecars.isEmpty { heads.reserveCapacity(images.count) }
+        // Runs of names with one stem: Finder order puts them next to each other.
+        var start = 0
+        while start < images.count {
+            let stem = Self.stem(images[start].name)
+            var end = start + 1
+            while end < images.count, Self.stem(images[end].name) == stem { end += 1 }
+            var jpeg = -1, raw = -1
+            if end - start > 1 {
+                for i in start..<end {
+                    let ext = lowercasedExtension(images[i].name) ?? ""
+                    if jpeg < 0, isJPEG(ext) { jpeg = i } else if raw < 0, CostModel.rawExtensions.contains(ext) { raw = i }
+                }
             }
+            if pairs, jpeg >= 0, raw >= 0 {
+                folded[raw] = true
+                companions[jpeg].append(images[raw].name)
+            }
+            if !sidecars.isEmpty {
+                // The pair, else the stem's RAW, else its one image.
+                let head = pairs && jpeg >= 0 && raw >= 0 ? jpeg : raw >= 0 ? raw : end - start == 1 ? start : -1
+                if head >= 0 { heads[stem] = head }
+            }
+            start = end
         }
         var byName: [Substring: Int]?
         for name in sidecars.sorted() {
             let described = name.dropLast(4)  // without ".xmp"
-            if let s = stemIndex[described] {
-                if let head = stems[s].head(pairs: pairs) { companions[head].append(name) }
+            if let head = heads[described] {
+                companions[head].append(name)
                 continue
             }
+            guard described.contains(".") else { continue }
             // `IMG_0042.CR3.xmp` (darktable, digiKam): the sidecar of that image, which may be a pair's RAW.
             if byName == nil {
                 var names: [Substring: Int] = [:]
@@ -129,7 +115,7 @@ public enum FolderScanner {
                 byName = names
             }
             guard var i = byName?[described] else { continue }
-            if folded[i] { i = stems[stemOf[i]].jpeg }
+            if folded[i], let head = heads[Self.stem(images[i].name)] { i = head }
             companions[i].append(name)
         }
         var out: [ImageFile] = []
@@ -138,6 +124,12 @@ public enum FolderScanner {
             out.append(companions[i].isEmpty ? image : image.with(companions: companions[i]))
         }
         return out
+    }
+
+    /// `name` without its extension.
+    private static func stem(_ name: String) -> Substring {
+        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return name[...] }
+        return name[..<dot]
     }
 
     /// The extension of `name`, lower-cased; nil when it has none (or is a dot file's name).

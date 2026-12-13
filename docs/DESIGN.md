@@ -335,9 +335,10 @@ viewers score 21–26 dB and alias 10–25× more.
 - RAW+JPEG pairs and sidecars (#107, `FolderScanner.images`, `[general] pair_raw_jpeg`): every listing (a folder, a
   tree's folders, a rescan) folds a RAW into the JPEG of the same name stem and each `.xmp` sidecar into its photo, as
   `ImageFile.companions` (names), by comparing names after the bulk listing, off the main thread (the first folder at
-  launch in the launch's turn, as its listing is). A folder with no RAW and JPEG of one stem and no sidecar pays one
-  extension test per file (the JPEG test is a string comparison, the RAW one a set lookup only for other extensions),
-  and a folder of pairs sorts half as many entries. The JPEG is the entry: it decodes at the screen's size at once,
+  launch in the launch's turn, as its listing is). Finder order puts the files of one stem next to each other, so the
+  pairs come from comparing each sorted name's stem with the one before it, without a table (one is built for the
+  sidecars only when the folder has some). A folder without both RAWs and JPEGs and without sidecars pays one extension
+  test per file (a string comparison for a JPEG, a set lookup only for other extensions). The JPEG is the entry: it decodes at the screen's size at once,
   where the RAW's embedded preview is the same JPEG behind a container or a smaller one. Navigation, the scheduler,
   the picks, the filters and the metadata sweep see one entry per pair, at no cost; a rescan compares the companions
   too, so a RAW or a sidecar that comes or goes replaces the set (with the slots kept, as for any rescan). The Trash, a
