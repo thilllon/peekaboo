@@ -789,10 +789,12 @@ public final class ImagePipeline {
     /// the last one has nothing more: after the image on screen, its neighbours and any full resolution. The image list
     /// decodes a file for its thumbnail this way.
     /// `lane` is the resource the work occupies: it and a sweep job never take the hardware engines together. One job at
-    /// a time, oldest first; one running when the user moves on finishes. Returns a ticket for `cancelWhenIdle`.
+    /// a time, oldest first; one running when the user moves on finishes. `deferred` work (the face searches, #105) starts
+    /// only when no other may, and does not hold the metadata sweep back while it waits. Returns a ticket for
+    /// `cancelWhenIdle`.
     @discardableResult
-    public func runWhenIdle(lane: DecodeLane, _ work: @escaping @Sendable () -> Void) -> Int {
-        scheduler.submitIdle(lane: lane, work)
+    public func runWhenIdle(lane: DecodeLane, deferred: Bool = false, _ work: @escaping @Sendable () -> Void) -> Int {
+        scheduler.submitIdle(lane: lane, deferred: deferred, work)
     }
 
     /// Drop the work of `ticket` unless it has started: true when it will not run.

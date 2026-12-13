@@ -3345,6 +3345,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     @discardableResult
     private func beginZoomHold(_ source: ZoomHold.Source, anchor: CGPoint?) -> Bool {
         guard renderer.image != nil else { return false }
+        pendingFaceZoom = nil
         if let hold = zoomHold {
             guard hold.source == .toggle, case .key = source else { return false }
             zoomHold?.source = source
@@ -3382,9 +3383,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard let faces = faceIndex.faces(of: file) else {
+            let tier = pipeline.faceTier(for: file)
+            // No sharp tier, nor one to come (it failed; the preview stays): nothing to look in.
+            guard tier != nil || pipeline.awaitsSharpTier(file) else {
+                hud.showToast("No faces found")
+                return
+            }
             pendingFaceZoom = file.url
+            hud.showToast("Looking for faces…")
             // At once, unless the photo has no sharp tier yet: `findFaces` looks as soon as it has.
-            if let tier = pipeline.faceTier(for: file) { faceIndex.find(file, in: tier, pipeline: pipeline, now: true) }
+            if let tier { faceIndex.find(file, in: tier, pipeline: pipeline, now: true) }
             return
         }
         guard !faces.isEmpty else {
@@ -3394,8 +3402,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         var next = 0
         if let faceCursor, faceCursor.url == file.url, !renderer.zoomMode.isFit { next = (faceCursor.index + 1) % faces.count }
-        faceCursor = (file.url, next)
         renderer.zoom(toRegion: faces[next])
+        guard renderer.isZoomedBeyondFit else {
+            // The photo is shown whole at 100 % or more (smaller than the view): no face to zoom in on.
+            faceCursor = nil
+            zoom(renderer.fit)
+            hud.showToast(faces.count == 1 ? "1 face, the whole photo in view" : "\(faces.count) faces, the whole photo in view")
+            return
+        }
+        faceCursor = (file.url, next)
         afterGeometryChange()
         hud.showToast(faces.count == 1 ? "Face" : "Face \(next + 1) of \(faces.count)")
     }
@@ -4817,6 +4832,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     func viewer(_: ViewerView, magnifyBy factor: Double, at point: CGPoint, phase: NSEvent.Phase) {
+        pendingFaceZoom = nil  // the user zooms: a face zoom still waiting for its faces would jump over it
         if phase.contains(.began) || !magnifying {
             if !magnifying { magnifying = true; gate.acquire() }
             motion.stopMomentum()
@@ -4834,6 +4850,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     func viewer(_: ViewerView, scrollBy delta: CGVector, at point: CGPoint, precise: Bool,
                 modifiers: NSEvent.ModifierFlags, phase: NSEvent.Phase) {
         gate.touch()
+        pendingFaceZoom = nil
         if modifiers.contains(.command) || !precise {
             // Mouse wheel or ⌘-scroll: zoom around the pointer.
             renderer.zoom(by: pow(1.0025, Double(delta.dy) * (precise ? 1 : 20)), anchor: point)
@@ -4849,6 +4866,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func viewer(_: ViewerView, dragBy delta: CGVector, phase: NSEvent.Phase) {
         let now = Trace.now()
+        pendingFaceZoom = nil
         switch phase {
         case .began:
             motion.stopMomentum()

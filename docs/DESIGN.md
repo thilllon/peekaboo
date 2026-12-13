@@ -613,9 +613,12 @@ viewers score 21–26 dB and alias 10–25× more.
   prefetch, they had made the next HEIC's screen tier 26 % later on the corpus (44 against 35 ms); now it is 36 against
   34 ms. Cached by file version (`NSCache`, 32 MB); 8-bit BGRA Display P3, which Core Animation composites as it is.
 - Face zoom (#105, `zoom.face`, `[view] face_zoom`): Vision's face rectangles (`VNDetectFaceRectanglesRequest`) on the
-  screen tiers the pipeline already holds of the photo on screen and ±2 (`FaceIndex`), each as the pipeline's idle work
-  (`runWhenIdle`, so never beside a decode), only while the photo on screen is sharp and the user does not skim (searches
-  still waiting are dropped then, and those of photos left behind), once per file version (`FileStamp`, 512 files kept).
+  screen tiers the pipeline already holds of the photo on screen and ±2 (`FaceIndex`), each as the pipeline's deferred
+  idle work (`runWhenIdle(deferred:)`: it never starts beside a decode, one that runs when the user moves on finishes
+  beside the next photo's decode, and it starts after the image list's thumbnails; while it waits it does not hold the
+  metadata sweep back), only while the photo on screen is sharp and the user does not skim (searches still waiting are
+  dropped then, and those of photos left behind, or of a file written again), once per file version (`FileStamp`, 512
+  files kept).
   The image is the tier's pixels in place (a `CGImage` over the buffer, an IOSurface locked read-only), with its EXIF
   orientation, so the rectangles are in the picture as shown; the renderer maps one through the user's turns and flips
   (`Renderer.zoom(toRegion:)`). 8–15 ms per 3456 px screen tier on the M4 Pro, median 12 ms (`peekaboo-bench faces`, 19

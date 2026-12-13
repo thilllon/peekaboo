@@ -332,13 +332,16 @@ Checking focus in a portrait is looking at the eyes. `shift+f` (`zoom.face`, Vie
 first face, left to right, at 100 % in the middle of the window (as far as the photo's edges allow; a face too large
 for 100 % at the zoom that shows it twice over, and never below fit), and the toast says which (`Face 1 of 4`). Pressed
 again while zoomed in on that photo, it goes on to the next face, and from the last to the first; after fit, or on
-another photo, it starts at the first. A photo without a face says `No faces found`.
+another photo, it starts at the first. A photo without a face says `No faces found`. A photo shown whole at 100 % or
+more (smaller than the window, under either [fit](#settings)) has no face to zoom in on: it stays as it is, and the
+toast says how many faces it has.
 
 Faces are found by Vision on the pixels the viewer already decoded for the screen (the screen tier) of the photo on
 screen and the two on each side, in the background: each once the viewer has nothing else to decode, never while you
 skim (a search still waiting for a photo you moved on from is dropped), and once per file (a file written again is
-searched again). A key pressed before the faces of the photo on screen are found looks at once and zooms when they are
-(8–15 ms for a screen tier; the first search after launch loads Vision's model, 0.1–0.5 s). Nothing of it runs at
+searched again). A key pressed before the faces of the photo on screen are found says `Looking for faces…`, looks at
+once and zooms when they are (8–15 ms for a screen tier; the first search after launch loads Vision's model, 0.1–0.5 s),
+unless you zoom or pan meanwhile. Nothing of it runs at
 launch: Vision is loaded at the first search. `[view] face_zoom = false` (Settings › Viewer) looks for no face, and
 `shift+f` says so.
 

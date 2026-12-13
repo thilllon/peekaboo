@@ -13,10 +13,19 @@ final class FaceZoomTests: ViewerTestCase {
         private let lock = NSLock()
         private var count = 0
         let faces: [CGRect]
-        init(_ faces: [CGRect]) { self.faces = faces }
+        /// Searches wait for it when set (Vision loading its model).
+        let gate: DispatchSemaphore?
+        init(_ faces: [CGRect], gate: DispatchSemaphore? = nil) {
+            self.faces = faces
+            self.gate = gate
+        }
         var searches: Int { lock.withLock { count } }
         var detect: FaceIndex.Detect {
             { _ in
+                if let gate = self.gate {
+                    gate.wait()
+                    gate.signal()
+                }
                 self.lock.withLock { self.count += 1 }
                 return self.faces
             }
@@ -112,12 +121,75 @@ final class FaceZoomTests: ViewerTestCase {
         spin(0.3)
         XCTAssertEqual(detector.searches, 0, "a search while idle work is held")
         viewer.perform(.zoomFace)
+        XCTAssertEqual(toastText(viewer), "Looking for faces…")
         XCTAssertTrue(spin(10) { renderer(viewer).zoomMode == .scale(1) }, "the key's zoom did not follow")
         assertCentred(viewer, on: Self.faces[0])
         XCTAssertEqual(detector.searches, 1)
         XCTAssertNotNil(faces(viewer, urls[1]))
         XCTAssertNil(faces(viewer, urls[0]), "a search the pipeline holds ran")
         viewer.pipeline.holdsIdleWork = false
+    }
+
+    /// A pinch, a scroll zoom, a drag or a held 100 % while the key's search runs (Vision loading its model) drops the
+    /// face zoom: the view does not jump to the face over the gesture when the faces land.
+    func testAGestureDropsTheFaceZoomThatWaits() throws {
+        let urls = writeSequence(3, width: 4000, height: 3000)
+        let view: (ViewerWindowController) -> ViewerView = { self.property($0, "viewerView")! }
+        let gestures: [(String, (ViewerWindowController) -> Void)] = [
+            ("pinch", { viewer in
+                let centre = CGPoint(x: view(viewer).bounds.midX, y: view(viewer).bounds.midY)
+                viewer.viewer(view(viewer), magnifyBy: 1.3, at: centre, phase: .began)
+                viewer.viewer(view(viewer), magnifyBy: 1, at: centre, phase: .ended)
+            }),
+            ("scroll zoom", { viewer in
+                viewer.viewer(view(viewer), scrollBy: CGVector(dx: 0, dy: 3), at: CGPoint(x: 100, y: 100), precise: false,
+                              modifiers: [], phase: [])
+            }),
+            ("drag", { viewer in
+                viewer.viewer(view(viewer), dragBy: CGVector(dx: 30, dy: 10), phase: .began)
+                viewer.viewer(view(viewer), dragBy: CGVector(dx: 30, dy: 10), phase: .changed)
+                viewer.viewer(view(viewer), dragBy: .zero, phase: .ended)
+            }),
+            ("held 100 %", { viewer in
+                XCTAssertTrue(viewer.viewer(view(viewer), beginHoldZoomAt: CGPoint(x: 200, y: 200)))
+            }),
+        ]
+        for (name, gesture) in gestures {
+            let gate = DispatchSemaphore(value: 0)
+            let detector = Detector(Self.faces, gate: gate)
+            let viewer = try makeFaceViewer(detector)
+            viewer.pipeline.holdsIdleWork = true
+            openAndWait(viewer, [urls[1]])
+            let file = try XCTUnwrap(viewer.pipeline.currentFile)
+            XCTAssertTrue(spin(10) { viewer.pipeline.faceTier(for: file) != nil }, name)
+            viewer.perform(.zoomFace)
+            gesture(viewer)
+            let state = renderer(viewer).viewState
+            gate.signal()
+            XCTAssertTrue(spin(10) { self.faces(viewer, urls[1]) != nil }, "\(name): the key's search did not land")
+            spin(0.1)
+            XCTAssertEqual(renderer(viewer).viewState, state, "\(name): the face zoom jumped over the gesture")
+            viewer.pipeline.holdsIdleWork = false
+            viewer.window?.close()
+        }
+    }
+
+    /// A photo shown whole at 100 % or more (smaller than the window) has no face to zoom in on: it stays at its fit,
+    /// under either fit, and the toast says how many faces it has.
+    func testASmallPhotoStaysWhole() throws {
+        for fit in ["always", "shrink"] {
+            let viewer = try makeFaceViewer(Detector(Self.faces), toml: "[view]\nfit = \"\(fit)\"\n")
+            let url = writeImage(folder.appendingPathComponent("small-\(fit).jpg"), width: 300, height: 200, gray: 0.4)
+            openAndWait(viewer, [url])
+            XCTAssertTrue(spin(10) { self.faces(viewer, url) != nil }, fit)
+            let before = renderer(viewer).effectiveScale
+            viewer.perform(.zoomFace)
+            XCTAssertTrue(renderer(viewer).zoomMode.isFit, fit)
+            XCTAssertEqual(renderer(viewer).effectiveScale, before, accuracy: 1e-9, fit)
+            if fit == "shrink" { XCTAssertEqual(before, 1, accuracy: 1e-9, "the shrink-only fit enlarged it") }
+            XCTAssertEqual(toastText(viewer), "2 faces, the whole photo in view", fit)
+            viewer.window?.close()
+        }
     }
 
     /// Searches still waiting for photos the user skimmed past are dropped: they never run; the photos around the one the

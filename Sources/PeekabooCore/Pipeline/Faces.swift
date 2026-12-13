@@ -86,7 +86,9 @@ private final class VisionFaces: @unchecked Sendable {
 /// file (`FileStamp`: a file written again is searched again), for a few hundred files. Main thread.
 ///
 /// A search waits for the pipeline to be idle (`ImagePipeline.runWhenIdle`: after the image on screen, its neighbours and
-/// any full resolution, never alongside a decode), unless a key asks for the faces of the photo on screen now.
+/// any full resolution, and after the image list's thumbnails, `deferred`), so it never starts beside a decode (one that
+/// runs when the user moves on finishes, beside the next photo's decode), unless a key asks for the faces of the photo on
+/// screen now.
 public final class FaceIndex {
     public typealias Detect = @Sendable (DecodedImage) -> [CGRect]
 
@@ -129,6 +131,9 @@ public final class FaceIndex {
             waiting[file.url] = nil
         } else if entries[file.url] == nil {
             order.append(file.url)
+        } else if let ticket = waiting.removeValue(forKey: file.url) {
+            // Another version of the file: the search of the one before is dropped (one that runs lands for nothing).
+            pipeline.cancelWhenIdle(ticket)
         }
         let weak = WeakFaceIndex(self), detect = self.detect
         let search: @Sendable () -> Void = {
@@ -141,9 +146,9 @@ public final class FaceIndex {
         if now {
             DispatchQueue.global(qos: .userInitiated).async(execute: search)
         } else {
-            waiting[file.url] = pipeline.runWhenIdle(lane: .general, search)
+            waiting[file.url] = pipeline.runWhenIdle(lane: .general, deferred: true, search)
         }
-        forgetOldest()
+        forgetOldest(pipeline: pipeline)
     }
 
     /// Drop the searches still waiting for files other than `kept` (the user moved on, or skims); one that runs lands.
@@ -170,11 +175,11 @@ public final class FaceIndex {
         onFound?(file)
     }
 
-    private func forgetOldest() {
+    private func forgetOldest(pipeline: ImagePipeline) {
         guard order.count > Self.capacity else { return }
         for url in order.prefix(order.count - Self.capacity) {
             entries[url] = nil
-            waiting[url] = nil
+            if let ticket = waiting.removeValue(forKey: url) { pipeline.cancelWhenIdle(ticket) }
         }
         order.removeFirst(order.count - Self.capacity)
     }

@@ -88,6 +88,34 @@ final class FaceIndexTests: PipelineTestCase {
         XCTAssertEqual(index.faces(of: files[1]), Self.faces, "found faces are kept")
     }
 
+    /// The file written again while its search waits: that search is dropped (never left behind to drop the new one's
+    /// entry), and a key's search of the new version lands even when the searches are dropped meanwhile.
+    func testAnotherVersionDropsTheSearchThatWaits() throws {
+        let decoder = FakeDecoder()
+        let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+        let files = makeFiles(3)
+        pipeline.setFiles(files, index: 0)
+        XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[0], .screen) })
+        pipeline.holdsIdleWork = true
+        defer { pipeline.holdsIdleWork = false }
+        let searches = Searches()
+        let index = makeIndex(decoder, searches)
+        var found: [ImageFile] = []
+        index.onFound = { found.append($0) }
+        let tier = try XCTUnwrap(pipeline.faceTier(for: files[0]))
+        index.find(files[0], in: tier, pipeline: pipeline)
+        XCTAssertEqual(index.waitingSearches, 1)
+        let rewritten = ImageFile(url: files[0].url, name: files[0].name, byteSize: 2000, modified: 2, fileID: files[0].fileID)
+        index.find(rewritten, in: tier, pipeline: pipeline, now: true)
+        XCTAssertEqual(index.waitingSearches, 0, "the search of the version before still waits")
+        index.cancel(pipeline: pipeline)
+        XCTAssertTrue(spin(timeout: 10) { found == [rewritten] }, "the key's search was dropped")
+        XCTAssertEqual(index.faces(of: rewritten), Self.faces)
+        pipeline.holdsIdleWork = false
+        spin(for: 0.2)
+        XCTAssertEqual(searches.count, 1, "the search of the version before ran")
+    }
+
     /// A file's face tier is its screen tier, even with its full resolution cached; none for a file outside the set.
     func testTheFaceTierIsTheScreenTier() throws {
         let decoder = FakeDecoder()

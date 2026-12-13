@@ -343,10 +343,22 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertEqual(r.effectiveScale, 100.0 / 360, accuracy: 1e-9)
         r.zoom(toRegion: CGRect(x: 0, y: 0, width: 1, height: 1))
         XCTAssertEqual(r.effectiveScale, 0.25, accuracy: 1e-9, "below fit")
-        // A picture smaller than the view stays at its fit, which is above 100 %.
+        // A picture smaller than the view stays at its fit: above 100 % under the enlarging fit, at 100 % under the
+        // shrink-only fit, which is never enlarged.
         r.setImage(makeImage(width: 40, height: 30) { _, _ in SIMD4(128, 128, 128, 255) }, key: "small")
         r.zoom(toRegion: region)
         XCTAssertEqual(r.effectiveScale, 2.5, accuracy: 1e-9)
+        XCTAssertFalse(r.isZoomedBeyondFit)
+        r.fit = .shrinkToFit
+        r.setZoom(.shrinkToFit)
+        r.zoom(toRegion: region)
+        XCTAssertEqual(r.effectiveScale, 1, accuracy: 1e-9, "the shrink-only fit enlarged it")
+        XCTAssertFalse(r.isZoomedBeyondFit)
+        // A large one is still shown at 100 % on the region under that fit.
+        r.setImage(images[0], key: "large, shrink")
+        r.zoom(toRegion: region)
+        XCTAssertEqual(r.zoomMode, .scale(1))
+        XCTAssertTrue(r.isZoomedBeyondFit)
     }
 
     // MARK: Pixel grid

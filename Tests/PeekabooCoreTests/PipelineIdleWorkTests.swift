@@ -230,6 +230,33 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         XCTAssertEqual(ran.value.map { $0.job }, [1, 2, 3, 4])
     }
 
+    /// Deferred idle work (the face searches, #105) starts after every other idle job, even ones submitted later, and does
+    /// not keep the metadata sweep waiting while it waits (`isIdle`); one that runs does.
+    func testDeferredIdleWorkGoesLast() throws {
+        let scheduler = DecodeScheduler(decoder: FakeDecoder(), pool: PixelBufferPool(device: device), limits: LaneLimits()) { _ in }
+        defer { scheduler.stop() }
+        scheduler.submit([], visible: [])  // a plan with nothing to decode
+        scheduler.holdIdle(true)
+        let ran = LockedValue<[Int]>([])
+        let deferredGoes = Gate()
+        _ = scheduler.submitIdle(lane: .general, deferred: true) {
+            deferredGoes.wait()
+            ran.mutate { $0.append(1) }
+        }
+        XCTAssertTrue(scheduler.isIdle, "deferred work that waits keeps the metadata sweep waiting")
+        _ = scheduler.submitIdle(lane: .cpu) { ran.mutate { $0.append(2) } }
+        XCTAssertFalse(scheduler.isIdle)
+        _ = scheduler.submitIdle(lane: .general, deferred: true) { ran.mutate { $0.append(3) } }
+        _ = scheduler.submitIdle(lane: .cpu) { ran.mutate { $0.append(4) } }
+        scheduler.holdIdle(false)
+        XCTAssertTrue(spin(timeout: 10) { ran.value == [2, 4] }, "\(ran.value)")
+        spin(for: 0.05)
+        XCTAssertFalse(scheduler.isIdle, "deferred work that runs")
+        deferredGoes.open()
+        XCTAssertTrue(spin(timeout: 10) { ran.value == [2, 4, 1, 3] }, "\(ran.value)")
+        XCTAssertTrue(spin(timeout: 10) { scheduler.isIdle })
+    }
+
     /// Idle work dropped before it started never runs; work that ran cannot be dropped. The pipeline decodes when the
     /// first job is dropped (the open queued the image on screen, synchronously): it cannot have started.
     func testDroppedIdleWorkNeverRuns() {

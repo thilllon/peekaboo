@@ -865,7 +865,8 @@ public final class Renderer {
 
     /// Zoom in on `region`, in fractions of the picture as oriented (origin top left, y down; before the user's rotation
     /// and flips), at the view centre as far as the image's edges allow: at 100 %, or at the zoom that shows it twice
-    /// over when it is too large for that (a face filling a close-up), never below fit (#105).
+    /// over when it is too large for that (a face filling a close-up), never below `fit` (the shrink-only fit: 100 % for
+    /// a photo smaller than the view) (#105).
     public func zoom(toRegion region: CGRect) {
         guard let image else { return }
         let before = effectiveScale
@@ -874,7 +875,7 @@ public final class Renderer {
         let middle = SIMD2(Double(region.midX), Double(region.midY))
         let extent = abs(turn.apply(SIMD2(Double(region.width), Double(region.height)) * size))
         let display = displaySize, drawable = drawableSize
-        let fit = min(drawable.x / display.x, drawable.y / display.y)
+        let fit = ZoomMode.scale(self.fit, display: display, drawable: drawable)
         let showsTwice = min(drawable.x / max(2 * extent.x, 1), drawable.y / max(2 * extent.y, 1))
         zoomMode = .scale(max(min(1, showsTwice), fit))
         center = turn.apply((middle - 0.5) * size) + display / 2
