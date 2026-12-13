@@ -1093,8 +1093,8 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["shift+s"], ["shift+d"]])
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
-            XCTAssertEqual(Array(appendedKeys(upgraded).suffix(2)), ["\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\""],
-                           upgraded)
+            XCTAssertEqual(appendedKeys(upgraded).filter { $0.hasPrefix("\"view.compare") },
+                           ["\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\""], upgraded)
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
