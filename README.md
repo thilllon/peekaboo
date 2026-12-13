@@ -133,6 +133,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | Home · End · `[` `]` | first · last · jump 10 |
 | ⌥↓ · ⌥↑ | first photo of the next · previous folder |
 | `z` / double-click · ⌘0 · ⌘1 · ⌘2 | fit ↔ 100 % · fit · 100 % · 200 % |
+| `` ` `` / ⌘-click, held | 100 % around the pointer until you let go |
 | `=` `-` · pinch · ⌘-scroll | zoom around the pointer |
 | `'` | pixel grid from a zoom of 800 %, not at fit or fill (on by default) |
 | `f` / Return · Esc | instant full screen · leave |

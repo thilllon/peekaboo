@@ -116,6 +116,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private var pendingChords: [KeyChord] = []
     private var keyMonitor: Any?
+    /// `zoom.hold` held (#110): what ends it, the photo and the zoom and pan to go back to.
+    private struct ZoomHold {
+        enum Source: Equatable {
+            /// The key-up of this key.
+            case key(UInt16)
+            /// The ⌘-click's button coming up.
+            case mouse
+            /// The action run again (from a list of actions, where no key is held); a move to another photo drops it.
+            case toggle
+        }
+        var source: Source
+        let file: ImageFile?
+        let view: Renderer.ViewState
+    }
+    private var zoomHold: ZoomHold?
     /// File currently on screen and the tier shown for it (nil with a file: its error is shown).
     private var shownFile: ImageFile?
     private var shownTier: Tier?
@@ -1090,6 +1105,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         replaceFiles([], index: 0)
         pipeline.sweepMetadata(of: [])  // the metadata of the set before is let go (nothing if no sweep ran yet)
         shownFile = nil
+        zoomHold = nil
         shownTier = nil
         shownApproximate = false
         shownVersion = nil
@@ -1183,6 +1199,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if shownFile == file, !isShowing(file) { contentRevision &+= 1 }
         // Another file, another version of it, or its error: the animation on screen ends.
         if let player, player.url != file.url || !isShowing(file) || image == nil { stopAnimation() }
+        // A hold the action turned on ends with its photo (a held key or button ends its own).
+        if let hold = zoomHold, hold.source == .toggle, hold.file != file { zoomHold = nil }
         renderer.setImage(image, key: RenderKey(url: file.url, revision: contentRevision))
         shownFile = file
         shownTier = image?.tier
@@ -2483,17 +2501,25 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func installKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self, event.window === self.window else { return event }
-            if event.type == .keyUp {
-                return self.motion.releasePanKey(event.keyCode) ? nil : event
-            }
+            if event.type == .keyUp { return self.handleKeyUp(event) ? nil : event }
             return self.handleKey(event) ? nil : event
         }
+    }
+
+    /// A key-up from the local monitor (internal for tests): a held pan key stops, a held `zoom.hold` key goes back to
+    /// the zoom before it. True when it was one of those.
+    func handleKeyUp(_ event: NSEvent) -> Bool {
+        if motion.releasePanKey(event.keyCode) { return true }
+        guard let hold = zoomHold, hold.source == .key(event.keyCode) else { return false }
+        endZoomHold()
+        return true
     }
 
     /// A key-down from the local monitor (internal for tests); true when it was handled.
     func handleKey(_ event: NSEvent) -> Bool {
         // A held pan key moves at display rate from key state; its auto-repeats are noise.
         if event.isARepeat, motion.isHolding(keyCode: event.keyCode) { return true }
+        if event.isARepeat, let hold = zoomHold, hold.source == .key(event.keyCode) { return true }
         guard let chord = KeyChord(event: event) else { return false }
         let context: KeyContext = renderer.isZoomedBeyondFit ? .zoomed : .normal
         if event.isARepeat {
@@ -2523,6 +2549,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             pendingChords.removeAll()
             if actions.count == 1, case .pan(let direction) = actions[0] {
                 motion.pressPanKey(event.keyCode, direction: direction)
+                return true
+            }
+            if actions == [.zoomHold] {
+                beginZoomHold(.key(event.keyCode), anchor: mouseInView())
                 return true
             }
             // Auto-advance turned on or off for the session (`meta.auto_advance`): a plain rating, label or flag key gains
@@ -2632,6 +2662,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .zoomIn: zoomStep(Self.zoomFactor(config.zoomStep))
         case .zoomOut: zoomStep(1 / Self.zoomFactor(config.zoomStep))
         case .zoomToggle: zoom(renderer.toggledZoom, anchor: mouseInView())
+        case .zoomHold:
+            // No key is held (a menu, a list of actions): 100 %, and back when run again.
+            if zoomHold == nil { beginZoomHold(.toggle, anchor: mouseInView()) } else { endZoomHold() }
         case .zoomKeep:
             renderer.keepZoom.toggle()
             hud.showToast(renderer.keepZoom ? "Keep zoom: on" : "Keep zoom: off")
@@ -3240,6 +3273,40 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         afterGeometryChange()
     }
 
+    /// 100 % around `anchor` (the pointer; nil: the middle of the view stays) until `endZoomHold()`, which goes back to
+    /// the zoom and pan on screen now (#110). The renderer's own zoom path: the full tier is asked for as by `z`. A held
+    /// key takes over a hold the action turned on (its key-up then ends it); any other hold meanwhile is no new one.
+    /// True when the hold is on.
+    @discardableResult
+    private func beginZoomHold(_ source: ZoomHold.Source, anchor: CGPoint?) -> Bool {
+        guard renderer.image != nil else { return false }
+        if let hold = zoomHold {
+            guard hold.source == .toggle, case .key = source else { return false }
+            zoomHold?.source = source
+            return true
+        }
+        zoomHold = ZoomHold(source: source, file: shownFile, view: renderer.viewState)
+        zoom(.scale(1), anchor: anchor)
+        return true
+    }
+
+    /// The hold is over: the zoom and pan from before it, while the same photo is on screen; once another photo is (a
+    /// move meanwhile), it keeps the zoom it opened with, unless keep zoom carried the hold's 100 % to it. `present`
+    /// false: the caller presents the new geometry (the ⌘-drag's end, in one pass).
+    private func endZoomHold(present: Bool = true) {
+        guard let hold = zoomHold else { return }
+        zoomHold = nil
+        motion.stopMomentum()   // a ⌘-drag's fling would move the view gone back to
+        if hold.file == shownFile {
+            renderer.restore(hold.view)
+        } else if renderer.keepZoom {
+            renderer.setZoom(hold.view.zoomMode, anchor: nil)
+        } else {
+            return
+        }
+        if present { afterGeometryChange() }
+    }
+
     /// Largest magnification, as `Renderer.zoom(by:)` allows (`zoom.set` accepts any positive factor).
     static let maximumZoom = 64.0
 
@@ -3648,6 +3715,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func windowDidResignKey(_ notification: Notification) {
         motion.releaseAllKeys()
+        // Its key-up goes to the window in front now.
+        endZoomHold()
         pendingChords.removeAll()
         showChrome()
     }
@@ -4672,6 +4741,28 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let titleBar = window.frame.height - window.contentLayoutRect.height
         if point.y < titleBar { return true }
         return renderer.image == nil || !renderer.isZoomedBeyondFit
+    }
+
+    /// A ⌘-click: 100 % around `point` while the button is down, unless it is in the title-bar strip (a ⌘-drag there
+    /// moves the window without bringing it forward, as on any Mac window) or there is no image.
+    func viewer(_: ViewerView, beginHoldZoomAt point: CGPoint) -> Bool {
+        if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return false }
+        return beginZoomHold(.mouse, anchor: point)
+    }
+
+    /// The ⌘-click's button came up: back to the view before it, presented once. A ⌘-drag's interaction ends with it
+    /// (no fling: the view goes back), and the gate's end presents the restored view, not display-synced.
+    func viewerEndHoldZoom(_ view: ViewerView) {
+        guard zoomHold?.source == .mouse else {
+            viewer(view, dragBy: .zero, phase: .ended)
+            return
+        }
+        guard dragging else { return endZoomHold() }
+        dragging = false
+        endZoomHold(present: false)
+        gate.release()
+        // Another interaction holds the gate still (a trackpad gesture at once): its end presents too late for this.
+        if renderer.isInteracting { afterGeometryChange() }
     }
 
     func viewer(_: ViewerView, doubleClickAt point: CGPoint) {

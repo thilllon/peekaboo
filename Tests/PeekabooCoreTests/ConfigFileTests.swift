@@ -813,8 +813,8 @@ final class ConfigFileTests: XCTestCase {
 
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
-    /// pixel_grid` after `resume`, `j` and `'` at the end of `[keys]`, and the current generation; nothing changes in
-    /// effect, and a second launch changes nothing more.
+    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110) and `'` at the end of `[keys]`, and the current
+    /// generation; nothing changes in effect, and a second launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
@@ -825,10 +825,11 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.generation, raw - 1)
         XCTAssertTrue(reading.config.embeddedJPEG)
         XCTAssertTrue(reading.config.pixelGrid)
-        XCTAssertEqual(reading.added.map(\.keys), [["j"], ["'"]])
+        XCTAssertEqual(reading.added.map(\.keys), [["j"], ["`"], ["'"]], "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
-        XCTAssertEqual(appendedKeys(upgraded), ["\"view.raw\" = \"j\"", "\"view.pixel_grid\" = \"'\""], upgraded)
+        XCTAssertEqual(appendedKeys(upgraded), ["\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\""],
+                       upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -867,6 +868,37 @@ final class ConfigFileTests: XCTestCase {
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(editor.text))
         XCTAssertEqual(kept.components(separatedBy: "\nfit = ").count, 2, kept)
         XCTAssertEqual(try AppConfig.read(toml: kept).config.fit, .shrink)
+    }
+
+    /// The generation of 100 % while held's `` ` `` (`zoom.hold`, #110): 11, after the pixel grid's 9, or the number it
+    /// got when another change took it first (the test reads it from the binding). A full file of the generation before,
+    /// as the version before wrote it, has `` ` `` at once and gets it once, at the end of `[keys]`, vim layer or not;
+    /// nothing changes in effect. A line of the file's own on `` ` `` is kept.
+    func testAFileOfTheGenerationBeforeGetsTheHoldKey() throws {
+        let generation = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.zoomHold] }).generation
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("zoom.hold"))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("`"), context: .normal), .actions([.zoomHold]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["`"]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(appendedKeys(upgraded).contains("\"zoom.hold\" = \"`\""), upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // The file's own `.
+        let mine = before.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"`\" = \"file.trash\"\n\n[keys.zoomed]")
+        let reading = try AppConfig.read(toml: mine)
+        XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [])
+        XCTAssertEqual(reading.config.keymap.resolve(seq("`"), context: .normal), .actions([.trash]))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
+        XCTAssertFalse(kept.contains("zoom.hold"))
+        XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
     }
 
     // MARK: Upgrading the files of earlier versions

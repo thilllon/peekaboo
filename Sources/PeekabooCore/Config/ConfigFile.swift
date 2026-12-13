@@ -111,8 +111,9 @@ public enum ConfigFile {
     /// the filter's `shift+v` (`view.filter:same`, #98). 6: `general.recursive` and the next and previous folder's
     /// `opt+down` / `opt+up` (#120). 7: every reject to the Trash's `cmd+shift+backspace` (`file.trash_rejects`, #109).
     /// 8: `decode.embedded_jpeg` and the RAW decode's `j` (`view.raw`, #97).
-    /// 9: the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112). 10: `view.fit` (#113).
-    public static let generation = 10
+    /// 9: the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112). 10: `view.fit` (#113). 11: 100 % while
+    /// held's `` ` `` (`zoom.hold`, #110).
+    public static let generation = 11
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

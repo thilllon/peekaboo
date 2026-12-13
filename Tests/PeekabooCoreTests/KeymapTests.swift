@@ -403,6 +403,38 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([.pixelGrid]))
     }
 
+    /// `` ` `` (100 % while held, `zoom.hold`, #110; Preview's loupe key) is bound once, in the default layer, for the
+    /// normal and the zoomed context alike; no keymap of an earlier generation uses it, nor does the vim layer, so a full
+    /// file of those gets it, vim or not. It came with generation 11 (read from the binding), after the pixel grid's 9.
+    /// ⌘` (the system's next window) stays free. The full file lists it once, in the Zoom group.
+    func testTheHoldKeyIsFree() throws {
+        let key = seq("`")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.zoomHold] })
+        XCTAssertEqual(binding.keys, ["`"])
+        XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+        XCTAssertGreaterThan(binding.generation, 8)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for vim in [false, true] {
+            for autoAdvance in [false, true] {
+                let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+                XCTAssertEqual(map.resolve(key, context: .normal), .actions([.zoomHold]))
+                XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([.zoomHold]), "zoomed in too")
+                XCTAssertEqual(map.resolve(seq("cmd+`"), context: .normal), .unbound)
+                let others = map.bindings.values.flatMap { $0 }.filter { $0.value != [.zoomHold] && $0.key.contains(key[0]) }
+                XCTAssertTrue(others.isEmpty, "\(others.map { KeyChord.spec(of: $0.key) })")
+                XCTAssertTrue(map.conflicts().isEmpty)
+                XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key))
+                XCTAssertEqual(Keymap.written(vim: vim, autoAdvance: autoAdvance).resolve(key, context: .zoomed),
+                               .actions([.zoomHold]))
+            }
+        }
+        XCTAssertEqual(Action(id: "zoom.hold"), .zoomHold)
+        XCTAssertEqual(Action.zoomHold.id, "zoom.hold")
+        XCTAssertEqual(ConfigFile.defaultText.components(separatedBy: "\"`\"").count, 2, "the full file names ` once")
+        XCTAssertTrue(ConfigFile.defaultText.contains("\n\"view.raw\" = \"j\"\n\"zoom.hold\" = \"`\"\n"))
+    }
+
+    /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
     /// every other key (shift+key, a moved culling action, navigation) runs what the keymap says.
     func testTheSessionAutoAdvanceChangesOnlyThePlainCullingKeys() throws {
