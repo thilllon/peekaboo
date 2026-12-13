@@ -305,6 +305,50 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertEqual(r.zoomMode, .fit)
     }
 
+    // MARK: Zoom to a region
+
+    /// `zoom(toRegion:)` (the face zoom, #105): the region, in fractions of the picture as shown, lands at the view centre
+    /// at 100 %, whatever the photo's EXIF orientation and the user's turns and flips (the frame's centre pixel is the
+    /// red block the region names); a region too large for 100 % is shown twice over, and the zoom is never below fit.
+    func testZoomToRegionCentresItAsShown() {
+        let r = makeRenderer(width: 100, height: 100)
+        // 400 × 300 as shown, gray with a red block at x 40–79, y 180–209: fractions 0.1–0.2 and 0.6–0.7.
+        let region = CGRect(x: 0.1, y: 0.6, width: 0.1, height: 0.1)
+        func shown(_ x: Int, _ y: Int) -> SIMD4<UInt8> {
+            (40..<80).contains(x) && (180..<210).contains(y) ? SIMD4(255, 0, 0, 255) : SIMD4(128, 128, 128, 255)
+        }
+        // Stored upright, and stored for EXIF orientation 6 (shown turned clockwise: stored (x, y) shows at (399 - y, x)).
+        let images = [makeImage(width: 400, height: 300, fill: shown),
+                      makeImage(width: 300, height: 400, orientation: .right) { x, y in shown(399 - y, x) }]
+        for (i, image) in images.enumerated() {
+            for turns in 0..<4 {
+                for (flipH, flipV) in [(false, false), (true, false), (false, true)] {
+                    let label = "image \(i), \(turns) turns, flips \(flipH) \(flipV)"
+                    r.setImage(image, key: label)
+                    for _ in 0..<turns { r.rotate(clockwise: true) }
+                    if flipH { r.flip(horizontal: true) }
+                    if flipV { r.flip(horizontal: false) }
+                    r.zoom(toRegion: region)
+                    XCTAssertEqual(r.zoomMode, .scale(1), label)
+                    XCTAssertEqual(r.centerInPicture.x, region.midX, accuracy: 1e-9, label)
+                    XCTAssertEqual(r.centerInPicture.y, region.midY, accuracy: 1e-9, label)
+                    let centre = render(r)[x: 50, y: 50]
+                    XCTAssertTrue(centre.x > 0.5 && centre.y < 0.05 && centre.z < 0.05, "\(label): \(centre)")
+                }
+            }
+        }
+        // 160 × 180 pixels at 100 %: shown twice over in the 100 × 100 view (100 / 360), above fit (100 / 400).
+        r.setImage(images[0], key: "large")
+        r.zoom(toRegion: CGRect(x: 0.3, y: 0.2, width: 0.4, height: 0.6))
+        XCTAssertEqual(r.effectiveScale, 100.0 / 360, accuracy: 1e-9)
+        r.zoom(toRegion: CGRect(x: 0, y: 0, width: 1, height: 1))
+        XCTAssertEqual(r.effectiveScale, 0.25, accuracy: 1e-9, "below fit")
+        // A picture smaller than the view stays at its fit, which is above 100 %.
+        r.setImage(makeImage(width: 40, height: 30) { _, _ in SIMD4(128, 128, 128, 255) }, key: "small")
+        r.zoom(toRegion: region)
+        XCTAssertEqual(r.effectiveScale, 2.5, accuracy: 1e-9)
+    }
+
     // MARK: Pixel grid
 
     /// The pixel grid (`settings.pixelGrid`, the app's `[view] pixel_grid`, #112) is drawn by the sharp path's present

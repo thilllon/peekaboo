@@ -51,6 +51,9 @@ public struct AppConfig: Sendable, Equatable {
     public var sharpness = 0.0
     /// `view.anti_ringing`: clamp that kernel's halos at hard edges to the neighbouring pixels.
     public var antiRinging = true
+    /// `view.face_zoom`: look for faces in the photo on screen and the two on each side, in the background, for
+    /// `zoom.face` (#105); off, no face is looked for and the key says so.
+    public var faceZoom = true
     /// `general.recursive`: a folder opened alone browses the images of its subfolders too, depth first (#120).
     public var recursive = true
     /// `general.pair_raw_jpeg`: a RAW and a JPEG of the same name stem are one photo, shown as the JPEG; a move, a copy

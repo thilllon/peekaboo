@@ -153,6 +153,7 @@ private struct ConfigReader {
                 if let v = choice(entry, ResampleFilter.allCases.map(\.rawValue)) { config.resampleFilter = ResampleFilter(rawValue: v)! }
             case "view.sharpness": if let v = number(entry, -2...2) { config.sharpness = v }
             case "view.anti_ringing": if let v = bool(entry) { config.antiRinging = v }
+            case "view.face_zoom": if let v = bool(entry) { config.faceZoom = v }
             case "fullscreen.mode":
                 if let v = choice(entry, AppConfig.FullscreenMode.allCases.map(\.rawValue)) {
                     config.fullscreen = AppConfig.FullscreenMode(rawValue: v)!

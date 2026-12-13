@@ -728,6 +728,15 @@ public final class ImagePipeline {
         return slots[i].preview ?? slots[i].screen ?? slots[i].full
     }
 
+    /// The tier of `file` (as listed) its faces are looked for in (`FaceIndex`, #105): its screen tier, else its full
+    /// resolution (an image no larger than the screen has no other); nil while it has neither, and while they are of
+    /// another version of the file.
+    public func faceTier(for file: ImageFile) -> DecodedImage? {
+        guard let i = slotIndex(of: file) else { return nil }
+        if let decoded = slots[i].stamp, let listed = FileStamp(file), decoded != listed { return nil }
+        return slots[i].screen ?? slots[i].full
+    }
+
     /// A sharp tier (screen or full resolution) of `file` is still to come: none is cached, and its screen tier neither
     /// failed nor waits for the file to stop changing. False once the screen tier failed while a preview decoded (the
     /// preview then stays on screen), and for a file outside the browsing set.

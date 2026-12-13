@@ -568,6 +568,40 @@ final class SettingsWindowTests: ViewerTestCase {
         }
     }
 
+    /// The face zoom's action (#105) is listed under Zoom with its built-in key.
+    func testTheFaceZoomActionIsListedWithItsKey() throws {
+        let controller = try makeController(toml: "")
+        let pane = shortcuts(controller)
+        let row = try XCTUnwrap(pane.rows().first { $0.actions == [.zoomFace] })
+        XCTAssertEqual(row.group, "zoom")
+        XCTAssertEqual(row.title, "Zoom to Next Face")
+        XCTAssertEqual(row.id, "zoom.face")
+        XCTAssertEqual(row.sequences, [try KeyChord.parseSequence("shift+f")])
+        XCTAssertFalse(row.modified)
+        controller.window?.close()
+    }
+
+    /// Viewer › Zoom: `[view] face_zoom` (#105), on by default; turned off it is written in place in the full file, and a
+    /// file of the generation before (no such line) gets it at the end of `[view]`, after `fit`.
+    func testTheFaceZoomCheckboxWritesItsSetting() throws {
+        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "face_zoom"] }).generation
+        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: generation - 1)] {
+            let controller = try makeController(toml: text)
+            controller.select(.viewer)
+            let box = try checkbox("Find faces for the face zoom", in: controller.pane(.viewer).view)
+            XCTAssertEqual(box.state, .on)
+            box.performClick(nil)
+            XCTAssertTrue(spin(3) { !self.store.config.faceZoom }, "the click was written and applied")
+            let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix("face_zoom = ") }
+            XCTAssertEqual(lines.count, 1, fileText())
+            let line = try XCTUnwrap(lines.first)
+            XCTAssertTrue(line.hasPrefix("face_zoom = false ") && line.contains("# find faces in the background"), line)
+            XCTAssertTrue(fileText().range(of: "\nfit = \"always\"")!.lowerBound
+                          < fileText().range(of: "\nface_zoom = false")!.lowerBound, "in [view], after fit")
+            controller.window?.close()
+        }
+    }
+
     /// Viewer › Folders: `[view] resume` (#100), on by default; turned off it is written in place in the full file.
     func testTheResumeCheckboxWritesItsSetting() throws {
         let controller = try makeController(toml: ConfigFile.defaultText)

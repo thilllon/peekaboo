@@ -233,6 +233,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `[general] pair_raw_jpeg` changed while a folder was listing, which may have read it before: listed again then.
     private var pairingChangedWhileListing = false
     private var lastAppliedPixelGrid: Bool?
+    /// The faces found around the photo on screen (#105), made at the first search: nothing at launch.
+    private var faceIndexMade: FaceIndex?
+    /// How `FaceIndex` finds faces (tests give their own, before the first search).
+    nonisolated(unsafe) var detectFaces: FaceIndex.Detect = { FaceDetector.faces(in: $0) }
+    /// The face `zoom.face` zoomed in on last, by its place in the photo's faces (left to right).
+    private var faceCursor: (url: URL, index: Int)?
+    /// `zoom.face` waits for the faces of this photo (not found yet when the key was pressed).
+    private var pendingFaceZoom: URL?
     /// Re-lists the browsed folder when Finder (or anything else) adds, removes or renames files.
     private var folderWatcher: FolderWatcher?
 
@@ -465,6 +473,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             lastAppliedPixelGrid = config.pixelGrid
             renderer.settings.pixelGrid = config.pixelGrid
         }
+        if !config.faceZoom { faceIndexMade?.cancel(pipeline: pipeline) }
         let refine = Double(max(config.refineDelayMs, 0))
         if renderer.settings.refineDelayMs != refine { renderer.settings.refineDelayMs = refine }
         // The high-quality pass's kernel (#114): a change re-renders the canvas once, at the next frame.
@@ -1185,6 +1194,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     // MARK: Pipeline → screen
 
     private func decoded(_ image: DecodedImage, for file: ImageFile) {
+        defer { findFaces() }
         // A row of the image list waiting to decode this file draws its thumbnail from the new tier instead.
         if let imageList, !image.isApproximate, Thumbnail.canMake(from: image) { imageList.thumbnails.tierLanded(file) }
         // Pixels arrived (another tier, or a new version of the file): it is no longer a failure.
@@ -1317,6 +1327,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             self.prepareAfterSkim = nil
             self.prepareNeighbours()
             self.prepareNeighbourInfo()
+            self.findFaces()
         }
         prepareAfterSkim = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(remainingMs.rounded(.up)) + 2), execute: work)
@@ -1454,6 +1465,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         guard target != pipeline.index || shownFile == nil else { return }
         beginNavigation()
+        pendingFaceZoom = nil
         if target != pipeline.index { holdsPosition = false }  // browsing: the folder is left on the photo gone to
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
         let leaving = filter != nil ? pipeline.currentFile : nil
@@ -2662,6 +2674,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private static let appMenuActions: Set<Action> = [.open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .close]
 
     func perform(_ action: Action, isRepeat: Bool = false) {
+        if action != .zoomFace { pendingFaceZoom = nil }  // another key: the face zoom waiting for its faces is dropped
         if fileActions.handles(action) {
             if let file = pipeline.currentFile {
                 handle(fileActions.perform(action, context: FileActionContext(
@@ -2703,6 +2716,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .zoomHold:
             // No key is held (a menu, a list of actions): 100 %, and back when run again.
             if zoomHold == nil { beginZoomHold(.toggle, anchor: mouseInView()) } else { endZoomHold() }
+        case .zoomFace: zoomToFace()
         case .zoomKeep:
             renderer.keepZoom.toggle()
             hud.showToast(renderer.keepZoom ? "Keep zoom: on" : "Keep zoom: off")
@@ -3356,6 +3370,66 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         if present { afterGeometryChange() }
+    }
+
+    /// `zoom.face` (#105): 100 % on the first face of the photo, left to right; again (still zoomed in on this photo), on
+    /// the next, round to the first. Faces not found yet are looked for now, and the zoom follows when they are.
+    private func zoomToFace() {
+        pendingFaceZoom = nil
+        guard let file = pipeline.currentFile else { return }
+        guard config.faceZoom else {
+            hud.showToast("Face zoom is off ([view] face_zoom)")
+            return
+        }
+        guard let faces = faceIndex.faces(of: file) else {
+            pendingFaceZoom = file.url
+            // At once, unless the photo has no sharp tier yet: `findFaces` looks as soon as it has.
+            if let tier = pipeline.faceTier(for: file) { faceIndex.find(file, in: tier, pipeline: pipeline, now: true) }
+            return
+        }
+        guard !faces.isEmpty else {
+            faceCursor = nil
+            hud.showToast("No faces found")
+            return
+        }
+        var next = 0
+        if let faceCursor, faceCursor.url == file.url, !renderer.zoomMode.isFit { next = (faceCursor.index + 1) % faces.count }
+        faceCursor = (file.url, next)
+        renderer.zoom(toRegion: faces[next])
+        afterGeometryChange()
+        hud.showToast(faces.count == 1 ? "Face" : "Face \(next + 1) of \(faces.count)")
+    }
+
+    private var faceIndex: FaceIndex {
+        if let faceIndexMade { return faceIndexMade }
+        let made = FaceIndex(detect: detectFaces)
+        made.onFound = { [weak self] file in
+            guard let self, self.pendingFaceZoom == file.url, self.pipeline.currentFile == file else { return }
+            self.zoomToFace()
+        }
+        faceIndexMade = made
+        return made
+    }
+
+    /// Look for the faces of the photo on screen and the two on each side (#105) in their screen tiers once they are
+    /// decoded, after every decode and at the end of a skim: only while the photo on screen is sharp and the user does not
+    /// skim (searches still waiting are dropped then, and those of photos left behind), and each when the pipeline is
+    /// idle, unless `zoom.face` waits for it. A few lookups per decode.
+    private func findFaces() {
+        guard config.faceZoom else { return }
+        guard currentIsSharp, !pipeline.isSkimming else {
+            faceIndexMade?.cancel(pipeline: pipeline)
+            return
+        }
+        let files = pipeline.files
+        var kept = Set<URL>()
+        for j in max(pipeline.index - 2, 0)...min(pipeline.index + 2, files.count - 1) {
+            let file = files[j]
+            kept.insert(file.url)
+            guard let tier = pipeline.faceTier(for: file) else { continue }
+            faceIndex.find(file, in: tier, pipeline: pipeline, now: pendingFaceZoom == file.url)
+        }
+        faceIndex.cancel(except: kept, pipeline: pipeline)
     }
 
     /// Largest magnification, as `Renderer.zoom(by:)` allows (`zoom.set` accepts any positive factor).

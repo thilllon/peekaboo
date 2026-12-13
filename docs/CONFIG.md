@@ -67,6 +67,7 @@ value it lists is the one in effect.
 | 11 | ``"zoom.hold" = "`"``, the key that shows the photo at 100 % around the pointer while it is held |
 | 12 | `[view]` `resample_filter = "lanczos3"`, `sharpness = 0.0` and `anti_ringing = true`, the [high-quality re-render](#settings)'s kernel |
 | 13 | `[general] pair_raw_jpeg = true` ([RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)) |
+| 14 | `[view] face_zoom = true` and `"zoom.face" = "shift+f"`, the [face zoom](#face-zoom)'s setting and key |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -173,6 +174,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[view]` `resample_filter` | `"lanczos3"` | the kernel of the high-quality re-render that draws a settled view zoomed out or in (not at exactly 100 %, nor from 400 %, which draws sharp pixels), shrinking and enlarging alike. It is the final resample: below 50 % the half-size steps before it stay Lanczos-3. One of `"lanczos3"` (Lanczos-3, as a direct offline resample), `"crisp"` (Magic Kernel Sharp 2013: sharpens slightly) or `"soft"` (Mitchell–Netravali: softer, less ringing). Only kernels that re-render a 3456×2234 frame within the 3.5 ms GPU budget are offered: crisp and soft cost less than Lanczos-3. `view.upscale_filter`, which files before [generation](#later-versions) 12 listed as planned, is not read: a value set there is skipped with a warning |
 | `[view]` `sharpness` | `0.0` | −2 to 2: that kernel narrower (sharper, positive) or wider (softer, negative), 5 % per step; −2 costs about 5 % more GPU time |
 | `[view]` `anti_ringing` | `true` | keep that kernel's halos at hard edges within the neighbouring pixels (halves them); `false`: the kernel as it is |
+| `[view]` `face_zoom` | `true` | look for faces in the photo on screen and the two on each side, in the background, for the [face zoom](#face-zoom) (`shift+f`, `zoom.face`); `false`: no face is looked for, and the key says so |
 | `[fullscreen]` `mode` | `"instant"` | `"instant"` (borderless, no Space animation) or `"native"` (macOS full-screen Space) |
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |
@@ -184,7 +186,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`13` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`14` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -324,6 +326,22 @@ too).
 With the [vim layer](#vim-layer) on, `j` pans down while zoomed in (and with `defaults = true` goes to the next image):
 bind another key for `view.raw` if you use both.
 
+### Face zoom
+
+Checking focus in a portrait is looking at the eyes. `shift+f` (`zoom.face`, View › Zoom to Next Face) shows the photo's
+first face, left to right, at 100 % in the middle of the window (as far as the photo's edges allow; a face too large
+for 100 % at the zoom that shows it twice over, and never below fit), and the toast says which (`Face 1 of 4`). Pressed
+again while zoomed in on that photo, it goes on to the next face, and from the last to the first; after fit, or on
+another photo, it starts at the first. A photo without a face says `No faces found`.
+
+Faces are found by Vision on the pixels the viewer already decoded for the screen (the screen tier) of the photo on
+screen and the two on each side, in the background: each once the viewer has nothing else to decode, never while you
+skim (a search still waiting for a photo you moved on from is dropped), and once per file (a file written again is
+searched again). A key pressed before the faces of the photo on screen are found looks at once and zooms when they are
+(8–15 ms for a screen tier; the first search after launch loads Vision's model, 0.1–0.5 s). Nothing of it runs at
+launch: Vision is loaded at the first search. `[view] face_zoom = false` (Settings › Viewer) looks for no face, and
+`shift+f` says so.
+
 ### Updates
 
 Peekaboo reads the manifest of the latest release on GitHub (`latest.json`, a few hundred bytes) — never
@@ -444,6 +462,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `zoom.toggle` | fit ↔ 100 % at the pointer; a photo a shrink-only fit shows at 100 % already: 100 % ↔ the window |
 | `zoom.keep` | toggle keeping zoom and pan across images |
 | `zoom.hold` | 100 % around the pointer while the key is held; letting go shows the zoom and pan from before (a ⌘-click does the same while the button is down, except in the title-bar strip and in a window without an image, where a ⌘-drag moves the window). Run from a list of actions, where no key is held, it shows 100 % and, run again, goes back; another photo ends it |
+| `zoom.face` | 100 % on the photo's first face, left to right; again, on the next ([face zoom](#face-zoom)) |
 | `pan.left`, `pan.right`, `pan.up`, `pan.down` | pan by 10 % of the window |
 | `pan.edge:left`, `pan.edge:right`, `pan.edge:top`, `pan.edge:bottom` | pan to an edge |
 | `pan.center` | centre the image |
@@ -536,6 +555,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `zoom.keep` | `shift+z` |
 | `view.raw` | `j` |
 | `zoom.hold` | `` ` `` (also ⌘-click, held) |
+| `zoom.face` | `shift+f` |
 | `view.fullscreen` | `f` `return` `ctrl+cmd+f` |
 | `app.escape` | `esc` |
 | `view.hud` / `view.hud_hide` | `i` / `tab` |

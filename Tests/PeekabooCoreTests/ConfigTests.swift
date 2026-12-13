@@ -139,6 +139,15 @@ final class ConfigTests: XCTestCase {
         }
     }
 
+    /// `[view] face_zoom` (#105): on by default, a boolean, and a key of `[view]` only.
+    func testTheFaceZoomSetting() throws {
+        XCTAssertTrue(AppConfig.default.faceZoom)
+        XCTAssertFalse(try AppConfig(toml: "[view]\nface_zoom = false\n").faceZoom)
+        XCTAssertTrue(try AppConfig(toml: "[view]\nface_zoom = true\n").faceZoom)
+        XCTAssertEqual(errors("[view]\nface_zoom = 1\n"), ["config.toml:2: view.face_zoom must be true or false, got integer"])
+        XCTAssertEqual(errors("[hud]\nface_zoom = true\n"), ["config.toml:2: unknown key \"hud.face_zoom\" (it belongs under [view])"])
+    }
+
     func testErrorsNameTheLine() {
         let messages = errors("""
         [view]

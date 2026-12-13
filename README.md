@@ -85,6 +85,9 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 - Pinch/scroll zoom around the pointer, pixel-exact 100 %, and a pixel grid when you zoom in to 800 % or more (`'`
   turns it off and on); never at fit or fill, so an icon enlarged that far to fit the window opens without it.
 - A choice of resampling kernel for the sharp re-render (Lanczos-3, crisp or soft), with sharpness and anti-ringing.
+- Face zoom for checking focus on the eyes: ⇧F shows the photo's first face at 100 %, ⇧F again the next one. Faces are
+  found in the background (Vision, on the pixels already decoded for the photo on screen and the two on each side,
+  never while you skim); `[view] face_zoom = false` turns it off.
 
 ## Install
 
@@ -139,6 +142,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | `` ` `` / ⌘-click, held | 100 % around the pointer until you let go |
 | `=` `-` · pinch · ⌘-scroll | zoom around the pointer |
 | `'` | pixel grid from a zoom of 800 %, not at fit or fill (on by default) |
+| ⇧F | 100 % on a face; again: the next face |
 | `f` / Return · Esc | instant full screen · leave |
 | `i` · Tab · `b` · `?` | HUD (minimal → EXIF) · hide overlays · background · all shortcuts |
 | `r` `shift+r` · `\|` `_` | rotate · flip |

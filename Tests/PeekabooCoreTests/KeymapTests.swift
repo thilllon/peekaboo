@@ -434,6 +434,41 @@ final class KeymapTests: XCTestCase {
         XCTAssertTrue(ConfigFile.defaultText.contains("\n\"view.raw\" = \"j\"\n\"zoom.hold\" = \"`\"\n"))
     }
 
+    /// `shift+f` (the face zoom, #105) is bound once, in the default layer: no other layer or context uses it, alone or to
+    /// start a sequence (vim, auto-advance, the zoomed table, which falls back to it, so that it goes on to the next face),
+    /// it is no culling key, and the keymaps of the generations before leave it free, so a full file of those gets it.
+    /// It came after the pixel grid's `'` (read from the binding). `f` stays full screen. The full file lists it once, in
+    /// the Zoom group.
+    func testTheFaceZoomKeyIsFreeInEveryLayer() throws {
+        let key = seq("shift+f")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.zoomFace] })
+        XCTAssertEqual(binding.keys, ["shift+f"])
+        XCTAssertEqual(binding.context, .normal)
+        XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+        XCTAssertGreaterThan(binding.generation, 9)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+            let layer = "vim \(vim), auto-advance \(autoAdvance)"
+            XCTAssertEqual(map.resolve(key, context: .normal), .actions([.zoomFace]), layer)
+            XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([.zoomFace]), layer)
+            XCTAssertNil(map.bindings[.zoomed]?[key], layer)
+            let others = map.bindings.values.flatMap { $0 }.filter { $0.value != [.zoomFace] && $0.key.contains(key[0]) }
+            XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
+            XCTAssertEqual(map.sequences(for: .zoomFace), [key], layer)
+            XCTAssertEqual(map.autoAdvance([.zoomFace], of: key, context: .normal, on: !autoAdvance), [.zoomFace])
+            XCTAssertTrue(map.conflicts().isEmpty, layer)
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key), layer)
+            XCTAssertEqual(Keymap.written(vim: vim, autoAdvance: autoAdvance).resolve(key, context: .normal),
+                           .actions([.zoomFace]), layer)
+        }
+        XCTAssertEqual(resolve(Keymap.default, "f"), .actions([.fullscreen]))
+        let full = ConfigFile.defaultText
+        XCTAssertEqual(full.components(separatedBy: "\"shift+f\"").count, 2, "the full file names shift+f once")
+        XCTAssertTrue(full.contains("\n\"zoom.hold\" = \"`\"\n\"zoom.face\" = \"shift+f\"\n"), "in the Zoom group")
+        XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([.zoomFace]))
+    }
+
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
     /// every other key (shift+key, a moved culling action, navigation) runs what the keymap says.
