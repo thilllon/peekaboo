@@ -73,6 +73,7 @@ value it lists is the one in effect.
 | 17 | `[rating] xmp = false` ([XMP ratings](#xmp-ratings)) |
 | 18 | `[general] sort = "name"` and `wrap = false` ([order and wrap](#order-and-wrap)). A file of an earlier generation keeps its header, whose list of planned settings still names `general.sort` and `general.wrap`: they are read now, as the lines appended to `[general]` say |
 | 19 | `[slideshow]` `interval = 3.0`, `loop = true` and `shuffle = false`, and `"view.slideshow" = "cmd+shift+f"`: the [slideshow](#slideshow)'s settings and key |
+| 20 | `"file.share" = "cmd+shift+s"`, the key of the [share sheet](#share-drag-out-and-the-context-menu) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -198,7 +199,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`19` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`20` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -587,6 +588,8 @@ Nothing of it runs while it is off: no timer, no check per step.
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
 | `file.open_with:<app>` | open with an `[apps]` name, a bundle id, an app name or an app path |
 | `file.open_with_chooser` | pick from the apps that can open the file |
+| `file.share` | the photo on screen to the macOS share sheet (Mail, Messages, AirDrop, Photos…; see [share](#share-drag-out-and-the-context-menu)) |
+| `file.share_picks` | every photo of the folder flagged Pick to the share sheet, in its order |
 
 ### Metadata (Finder tags)
 
@@ -654,6 +657,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `file.reveal` | `cmd+shift+r` |
 | `file.copy_image` / `file.copy_path` | `cmd+c` / `opt+cmd+c` |
 | `file.open_with:editor` / `file.open_with_chooser` | `e` / `shift+e` |
+| `file.share` | `cmd+shift+s` |
 | `meta.rate:0`…`5` | `0`…`5` |
 | `meta.label:red` `yellow` `green` `blue` | `6` `7` `8` `9` |
 | `meta.flag:pick` `reject` `none` | `p` `x` `u` |
@@ -991,6 +995,22 @@ value as code again.
 `/`), a bundle id (`com.apple.Preview`), or an app name (`Pixelmator Pro`, searched in `/Applications`,
 `/System/Applications` and `~/Applications`). `file.open_with_chooser` (`shift+e`) lists the apps that
 can open the file.
+
+### Share, drag out and the context menu
+
+- **Share** (`file.share`, `cmd+shift+s`, File › Share…): the photo on screen (in [compare](#compare), the selected
+  pane's) goes to the macOS share sheet, at the pointer when it is over the viewer, else at its top.
+  `file.share_picks` (File › Share All Picks…) shares every photo of the folder flagged Pick, in its order, as
+  Peekaboo knows them (the folder's read and every mark since).
+- **Drag out**: ⌥-drag the photo out of the window into Finder, Mail or any app that takes files: it drags the file (a
+  copy; the photo stays in the folder), wherever the image is and whatever its zoom. A plain drag still pans a zoomed
+  photo or moves the window. A drag back onto the window opens nothing.
+- **Context menu**: a right-click (or control-click) on the viewer, below the title bar, lists Open With…, Reveal in
+  Finder, Share…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, the rating, label and flag (the photo's own
+  checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
+  compare mode it is about the pane under the pointer, which it selects.
+
+The share picker and the menu are made when you ask for them: nothing of them is built at launch or as you browse.
 
 ### Default viewer
 

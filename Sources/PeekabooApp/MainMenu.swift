@@ -22,22 +22,7 @@ enum MainMenu {
                      windowMenu delegate: NSMenuDelegate? = nil) -> NSMenu {
         let selector = #selector(AppDelegate.performMenuAction(_:))
         func item(_ action: Action, _ title: String? = nil) -> NSMenuItem {
-            let item = NSMenuItem(title: title ?? KeyLabels.title(action), action: selector, keyEquivalent: "")
-            item.target = target
-            item.representedObject = ActionBox(action)
-            if let chord = KeyLabels.menuChord(for: action, in: keymap),
-               let (key, mods) = KeyLabels.menuKeyEquivalent(chord) {
-                item.keyEquivalent = key
-                item.keyEquivalentModifierMask = mods
-            }
-            return item
-        }
-        func submenu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
-            let menu = NSMenu(title: title)
-            for item in items { menu.addItem(item) }
-            let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            holder.submenu = menu
-            return holder
+            Self.item(action, title, keymap: keymap, target: target, selector: selector)
         }
 
         let main = NSMenu()
@@ -74,9 +59,9 @@ enum MainMenu {
             recent.append(holder)
         }
         main.addItem(submenu("File", [item(.open)] + recent + [
-            item(.openWithChooser), .separator(),
+            item(.openWithChooser), item(.share), .separator(),
             item(.trash), item(.reveal), .separator(),
-            item(.copyPicks("ask")), item(.copyFiltered("ask")), .separator(),
+            item(.sharePicks), item(.copyPicks("ask")), item(.copyFiltered("ask")), .separator(),
             item(.trashRejects), item(.moveRejects("ask")), .separator(),
             item(.close),
         ]))
@@ -144,6 +129,31 @@ enum MainMenu {
         main.addItem(helpItem)
         NSApp.helpMenu = helpMenu
         return main
+    }
+}
+
+extension MainMenu {
+    /// A menu item that runs `action` (`selector` on `target`, with the action as its `ActionBox`), showing the action's
+    /// preferred chord in `keymap`.
+    static func item(_ action: Action, _ title: String? = nil, keymap: Keymap, target: AnyObject,
+                     selector: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title ?? KeyLabels.title(action), action: selector, keyEquivalent: "")
+        item.target = target
+        item.representedObject = ActionBox(action)
+        if let chord = KeyLabels.menuChord(for: action, in: keymap),
+           let (key, mods) = KeyLabels.menuKeyEquivalent(chord) {
+            item.keyEquivalent = key
+            item.keyEquivalentModifierMask = mods
+        }
+        return item
+    }
+
+    static func submenu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
+        let menu = NSMenu(title: title)
+        for item in items { menu.addItem(item) }
+        let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        holder.submenu = menu
+        return holder
     }
 }
 

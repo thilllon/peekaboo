@@ -65,6 +65,8 @@ public enum Action: Hashable, Sendable {
     case trash, delete, reveal, copyPath, copyName, copyImage, openWithChooser
     /// Move / copy the current file: a slot name, a path (`~` and `./relative` allowed), `ask` or `last`.
     case move(String), copy(String)
+    /// Share the photo on screen, or every picked photo of the browsing set, with the macOS share sheet (#122).
+    case share, sharePicks
     /// Copy every picked photo of the browsing set to a folder (the targets of `copy`).
     case copyPicks(String)
     /// Copy every photo of the browsing set the filter keeps to a folder (the targets of `copy`).
@@ -113,7 +115,7 @@ public enum Action: Hashable, Sendable {
         "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
-        "file.trash_rejects": .trashRejects,
+        "file.trash_rejects": .trashRejects, "file.share": .share, "file.share_picks": .sharePicks,
         "app.undo": .undo, "app.redo": .redo, "app.config": .config, "app.config_file": .configFile,
         "app.reload_config": .reloadConfig,
         "app.escape": .escape, "app.close": .close, "app.quit": .quit, "app.open": .open,

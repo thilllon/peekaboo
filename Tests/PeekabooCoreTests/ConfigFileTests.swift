@@ -860,8 +860,8 @@ final class ConfigFileTests: XCTestCase {
 
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
-    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'`, compare's `shift+s` and `shift+d` (#104) and
-    /// the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing changes in effect, and a second
+    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'`, compare's `shift+s` and `shift+d` (#104),
+    /// the share sheet's `cmd+shift+s` (#122) and the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing changes in effect, and a second
     /// launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
@@ -876,7 +876,7 @@ final class ConfigFileTests: XCTestCase {
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
                        [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
-                        ["shift+b"]],
+                        ["cmd+shift+s"], ["shift+b"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
@@ -884,7 +884,8 @@ final class ConfigFileTests: XCTestCase {
                        ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
                         "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
-                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.bursts\" = \"shift+b\""], upgraded)
+                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"file.share\" = \"cmd+shift+s\"",
+                        "\"view.bursts\" = \"shift+b\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -942,6 +943,8 @@ final class ConfigFileTests: XCTestCase {
             + ConfigFile.commented("burst_gap = 2.0", setting.comment) + "\n"
         XCTAssertTrue(ConfigFile.defaultText.contains(after), "in [cull], after min_rating")
         let keys = ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"", "\"view.bursts\" = \"shift+b\""]
+        // The appended lines of this generation's bindings (`"view.bursts" = `), whatever later generations append.
+        let ours = Keymap.defaultBindings.filter { $0.generation == generation }.flatMap { $0.actions.map { "\"\($0.id)\" = " } }
         let before = ConfigFile.text(.current, generation: generation - 1)
         for name in ["burst", "opt+right", "opt+left", "\"shift+b\""] { XCTAssertFalse(before.contains(name), name) }
         for vim in [false, true] {
@@ -957,7 +960,8 @@ final class ConfigFileTests: XCTestCase {
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
             XCTAssertTrue(upgraded.contains(after), upgraded)
-            XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"view.slideshow\"") }, keys, upgraded)
+            // Among the keys of later generations, in the order of their groups.
+            XCTAssertEqual(appendedKeys(upgraded).filter { line in ours.contains { line.hasPrefix($0) } }, keys, upgraded)
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
@@ -1149,7 +1153,7 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertTrue(upgraded.contains(table), upgraded)
             XCTAssertGreaterThan(upgraded.range(of: table)!.lowerBound, upgraded.range(of: "\n[keys.zoomed]")!.lowerBound,
                                  "a table the file lacks goes at its end")
-            XCTAssertEqual(appendedKeys(upgraded), [key], upgraded)
+            XCTAssertEqual(appendedKeys(upgraded).filter { $0.hasPrefix("\"view.slideshow\"") }, [key], upgraded)
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")

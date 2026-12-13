@@ -148,6 +148,8 @@ enum KeyLabels {
         case .copyName: return "Copy Name"
         case .copyImage: return "Copy Image"
         case .openWithChooser: return "Open With…"
+        case .share: return "Share…"
+        case .sharePicks: return "Share All Picks…"
         case .move(let t): return "Move to \(t)"
         case .copy(let t): return "Copy to \(t)"
         case .copyPicks(let t):
@@ -216,8 +218,9 @@ enum KeyLabels {
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
              .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare, .slideshow: return 3
-        case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec: return 4
-        case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .filter, .copyFiltered, .trashRejects,
+        case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share:
+            return 4
+        case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .sharePicks, .filter, .copyFiltered, .trashRejects,
              .moveRejects:
             return 5
         default: return 6

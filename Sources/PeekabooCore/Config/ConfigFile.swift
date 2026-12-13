@@ -175,7 +175,8 @@ public enum ConfigFile {
     /// (`view.bursts`, #106).
     /// 17: `rating.xmp` (#108). 18: `general.sort` and `general.wrap` (#118).
     /// 19: the slideshow's `[slideshow]` and its `cmd+shift+f` (`view.slideshow`, #123).
-    public static let generation = 19
+    /// 20: the share sheet's `cmd+shift+s` (`file.share`, #122).
+    public static let generation = 20
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
