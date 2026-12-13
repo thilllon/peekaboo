@@ -82,6 +82,7 @@ final class ConfigFileTests: XCTestCase {
         changed.resampleFilter = .crisp
         changed.sharpness = -0.5
         changed.antiRinging = false
+        changed.faceZoom = false
         changed.fullscreen = .native
         changed.avoidNotch = false
         changed.hud = .full
@@ -866,11 +867,13 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.generation, raw - 1)
         XCTAssertTrue(reading.config.embeddedJPEG)
         XCTAssertTrue(reading.config.pixelGrid)
-        XCTAssertEqual(reading.added.map(\.keys), [["j"], ["`"], ["'"]], "in the order of their groups")
+        // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`).
+        XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys), [["j"], ["`"], ["'"]],
+                       "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
-        XCTAssertEqual(appendedKeys(upgraded), ["\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\""],
-                       upgraded)
+        XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"zoom.face\"") },
+                       ["\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -940,6 +943,71 @@ final class ConfigFileTests: XCTestCase {
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
         XCTAssertFalse(kept.contains("zoom.hold"))
         XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
+    }
+
+    /// The generation of the face zoom's `[view] face_zoom` and its `shift+f` (`zoom.face`, #105), read from the setting:
+    /// a full file of the generation before, as the version before wrote it, looks for faces and has `shift+f` at once,
+    /// and gets both once: the setting at the end of `[view]`, after the setting before it, where the full file of this
+    /// version has it, and the key at the end of `[keys]`, with the vim layer on or off; nothing changes in effect. A
+    /// value the file sets already is kept, and so is a line of its own on the key; a file of overrides is the user's.
+    func testAFileOfTheGenerationBeforeGetsTheFaceZoom() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "face_zoom"] })
+        let generation = setting.generation
+        XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.zoomFace] }.map(\.generation), [generation])
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        XCTAssertGreaterThan(generation, 9)
+        let index = try XCTUnwrap(ConfigFile.settings.firstIndex { $0.path == ["view", "face_zoom"] })
+        let neighbour = ConfigFile.settings[index - 1]
+        XCTAssertEqual(neighbour.table, "view")
+        XCTAssertLessThan(neighbour.generation, generation)
+        let previous = ConfigFile.commented("\(neighbour.key) = \(neighbour.value(.default).tomlText)", neighbour.comment)
+        let line = ConfigFile.commented("face_zoom = true", setting.comment)
+        XCTAssertTrue(ConfigFile.defaultText.contains(previous + "\n" + line + "\n"), "in [view], after \(neighbour.key)")
+        let key = "\"zoom.face\" = \"shift+f\""
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.raw\" = \"j\"\n\"zoom.hold\" = \"`\"\n" + key + "\n"),
+                      "in the Zoom group")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("face_zoom"))
+        XCTAssertFalse(before.contains("zoom.face"))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.generation, generation - 1)
+            XCTAssertTrue(reading.config.faceZoom, "the default, before the file has it")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("shift+f"), context: .normal), .actions([.zoomFace]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["shift+f"]])
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(upgraded.contains(previous + "\n" + line + "\n"), upgraded)
+            XCTAssertTrue(appendedKeys(upgraded).contains(key), upgraded)
+            XCTAssertEqual(upgraded.components(separatedBy: "face_zoom").count, 2, "the setting, once")
+            XCTAssertEqual(upgraded.components(separatedBy: "\"zoom.face\"").count, 2, "the key, once")
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // `face_zoom = false` the file sets already (by hand) and its own line on shift+f: kept.
+        for defaults in [false, true] {
+            var editor = ConfigEditor(text: before)
+            try editor.set("defaults", in: "keymap", to: .bool(defaults))
+            try editor.set("face_zoom", in: "view", to: .bool(false))
+            for mine in ["\"shift+f\" = \"file.reveal\"", "\"shift+f\" = \"none\"", "\"shift+f x\" = \"file.reveal\""] {
+                let label = "\(mine), defaults = \(defaults)"
+                let text = editor.text.replacingOccurrences(of: "\n[keys.zoomed]", with: "\(mine)\n\n[keys.zoomed]")
+                let reading = try AppConfig.read(toml: text)
+                XCTAssertFalse(reading.config.faceZoom, label)
+                XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [], label)
+                XCTAssertNotEqual(reading.config.keymap.resolve(seq("shift+f"), context: .normal), .actions([.zoomFace]), label)
+                let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(text), label)
+                XCTAssertFalse(kept.contains("zoom.face"), label)
+                XCTAssertFalse(kept.contains(line), label)
+                XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config, label)
+            }
+        }
+        let overrides = "[keys]\n\"shift+f\" = \"file.reveal\"\n"
+        XCTAssertEqual(try AppConfig.read(toml: overrides).config.keymap.resolve(seq("shift+f"), context: .normal),
+                       .actions([.reveal]))
+        XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
     }
 
     // MARK: Upgrading the files of earlier versions

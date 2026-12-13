@@ -139,8 +139,13 @@ public enum Thumbnail {
             guard let reduced = sampled(pixels, width: width, height: height, bitmapInfo: info) else { return nil }
             return redraw(reduced, maxPixelSize: size, orientation: decoded.orientation)
         }
-        // The image reads the buffer in place and keeps it alive until it is drawn (a pooled buffer is reused once
-        // released).
+        guard let image = image(over: pixels, bitmapInfo: info) else { return nil }
+        return redraw(image, maxPixelSize: size, orientation: decoded.orientation)
+    }
+
+    /// An image that reads `pixels` in place (no copy) and keeps them alive until it is let go (a pooled buffer is reused
+    /// once released). A surface must stay locked while it is read on the CPU.
+    static func image(over pixels: PixelBuffer, bitmapInfo info: UInt32) -> CGImage? {
         let retained = Unmanaged.passRetained(pixels)
         guard let provider = CGDataProvider(dataInfo: retained.toOpaque(), data: pixels.baseAddress, size: pixels.byteCount,
                                             releaseData: { info, _, _ in
@@ -149,11 +154,10 @@ public enum Thumbnail {
             retained.release()
             return nil
         }
-        guard let image = CGImage(width: pixels.width, height: pixels.height, bitsPerComponent: pixels.layout.bitsPerComponent,
-                                  bitsPerPixel: pixels.layout.bytesPerPixel * 8, bytesPerRow: pixels.bytesPerRow,
-                                  space: pixels.colorSpace, bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider,
-                                  decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
-        return redraw(image, maxPixelSize: size, orientation: decoded.orientation)
+        return CGImage(width: pixels.width, height: pixels.height, bitsPerComponent: pixels.layout.bitsPerComponent,
+                       bitsPerPixel: pixels.layout.bytesPerPixel * 8, bytesPerRow: pixels.bytesPerRow,
+                       space: pixels.colorSpace, bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider,
+                       decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
     /// `pixels` reduced to `width`×`height` (in its own layout and colour space, as stored: not turned) by averaging up
@@ -242,7 +246,7 @@ public enum Thumbnail {
     }
 
     /// CoreGraphics' description of `layout` with `alpha` (an opaque buffer's fourth byte is padding).
-    private static func bitmapInfo(_ layout: PixelLayout, _ alpha: AlphaMode) -> UInt32? {
+    static func bitmapInfo(_ layout: PixelLayout, _ alpha: AlphaMode) -> UInt32? {
         func info(last: Bool) -> CGImageAlphaInfo {
             switch alpha {
             case .opaque: return last ? .noneSkipLast : .noneSkipFirst

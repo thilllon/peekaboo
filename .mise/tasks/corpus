@@ -4,7 +4,7 @@
 # with sips / jpeg-turbo / webp tools. Idempotent: existing files are kept. Needs `brew install jpeg-turbo webp`.
 set -euo pipefail
 C="${PEEKABOO_CORPUS:-$HOME/Library/Caches/peekaboo-corpus}"
-mkdir -p "$C"/{jpeg,formats,hdr,navsrc,raw,anim,nav}
+mkdir -p "$C"/{jpeg,formats,hdr,navsrc,raw,anim,nav,faces}
 UA="peekaboo-corpus-fetch/1.0"
 
 fetch() { # fetch <dest> <url>
@@ -33,6 +33,9 @@ fetch navsrc/nav_src_elephants_50mp.jpg "$W/a/a1/079_Herd_of_African_bush_elepha
 fetch navsrc/nav_src_giraffes_44mp.jpg "$W/d/d2/077_Angolan_giraffes_cuddling_at_sunset_in_Etosha_National_Park_Photo_by_Giles_Laurent.jpg"
 fetch navsrc/nav_src_grandcanyon_11mp.jpg "$W/f/fb/Sunrise_from_Grand_Canyon_Village_-_8349_%2855121088440%29.jpg"
 fetch navsrc/nav_src_jaguar_13mp.jpg "$W/f/f3/129_Jaguar_crossing_the_river_in_Encontro_das_%C3%81guas_State_Park_Photo_by_Giles_Laurent.jpg"
+# Faces for the face zoom (#105): a crew portrait of four and one of five.
+fetch faces/faces_artemis2_crew_43mp.jpg "$W/e/e5/Artemis_2_Crew_Portrait.jpg"
+fetch faces/faces_astp_crews_54mp.jpg "$W/c/cf/Portrait_of_ASTP_crews_-_restoration.jpg"
 fetch anim/gif_rotating_earth.gif "https://commons.wikimedia.org/wiki/Special:FilePath/Rotating_earth_(large).gif"
 fetch formats/jxl_bike_conformance.jxl https://raw.githubusercontent.com/libjxl/conformance/master/testcases/bike/input.jxl
 fetch formats/jxl_cafe_conformance.jxl https://raw.githubusercontent.com/libjxl/conformance/master/testcases/cafe/input.jxl
@@ -71,6 +74,7 @@ var error: Unmanaged<CFError>?
 guard CGImageDestinationCopyImageSource(dst, src, opts, &error) else { exit(1) }
 SWIFT
 derive jpeg/jpeg_12mp_4000x3000_exif_orientation6.jpg sh -c 'swift "$1" "$0" "$OUT"' "$C/jpeg/jpeg_12mp_4000x3000.jpg" "$ORIENT"
+derive faces/faces_artemis2_crew_exif_orientation6.jpg sh -c 'swift "$1" "$0" "$OUT"' "$C/faces/faces_artemis2_crew_43mp.jpg" "$ORIENT"
 rm -f "$ORIENT"
 derive anim/webp_rotating_earth.webp sh -c 'gif2webp -quiet -lossy -q 80 "$0" -o "$OUT"' "$C/anim/gif_rotating_earth.gif"
 
@@ -98,6 +102,8 @@ Not redistributed with the repository; `mise run corpus` downloads and derives i
 - jpeg_pano_22705x3184.jpg — Wikimedia Commons "Hamburg - Binnnenalster 01.jpg", CC BY-SA 3.0
 - nav_src_elephants / giraffes / jaguar — Wikimedia Commons photos by Giles Laurent, CC BY-SA 4.0
 - nav_src_grandcanyon_11mp.jpg — Wikimedia Commons "Sunrise from Grand Canyon Village - 8349", public domain (NPS)
+- faces_artemis2_crew_43mp.jpg — Wikimedia Commons "Artemis 2 Crew Portrait.jpg", public domain (NASA) (the orientation-6 copy derives from it)
+- faces_astp_crews_54mp.jpg — Wikimedia Commons "Portrait of ASTP crews - restoration.jpg", public domain (NASA)
 - gif_rotating_earth.gif — Wikimedia Commons "Rotating earth (large).gif", see its Commons page (webp_rotating_earth derives from it)
 - jxl_*_conformance.jxl — libjxl/conformance test data, BSD-3-Clause
 - jpeg_apple_gainmap_new_small.jpg — google/libultrahdr test data, Apache-2.0

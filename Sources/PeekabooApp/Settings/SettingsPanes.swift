@@ -141,6 +141,8 @@ final class ViewerPane: SettingsForm, SettingsPane {
         note("⇧Z toggles it while viewing.")
         row("", checkbox("Show the pixel grid at 800 % and beyond", "view", "pixel_grid", default: true))
         note("Lines between the image's pixels, not at fit or fill; ' (apostrophe) toggles them while viewing.")
+        row("", checkbox("Find faces for the face zoom", "view", "face_zoom", default: true))
+        note("⇧F zooms to 100 % on a face, and again on the next one; faces are looked for in the background.")
         row("Zoom step:", number("view", "zoom_step", default: 1.25, range: 1.01...8, step: 0.05, integer: false,
                                  unit: "× per zoom in / out"))
         row("Refine after:", number("view", "refine_delay_ms", default: 90, range: 0...2000, step: 10, integer: true,

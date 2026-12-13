@@ -171,6 +171,9 @@ public struct Keymap: Sendable, Equatable {
                 // 100 % around the pointer while held, back on release (#110, Preview's loupe key): generation 11, so a full
                 // file of 1 to 10 gets it once.
                 n(.zoomHold, "`").since(11),
+                // 100 % on a face, then on the next one (#105): F for face, generation 14, so a full file of 1 to 13 gets it
+                // once.
+                n(.zoomFace, "shift+f").since(14),
             ]),
             DefaultGroup(title: "View", bindings: [
                 n(.fullscreen, "f", "return", "ctrl+cmd+f"),

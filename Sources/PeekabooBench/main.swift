@@ -6,6 +6,7 @@ let suites: [String: (ArraySlice<String>) throws -> Void] = [
     "anim": runAnimBench,
     "config": runConfigBench,
     "decode": runDecodeBench,
+    "faces": runFacesBench,
     "metadata": runMetadataBench,
     "picks": runPicksBench,
     "pipeline": runPipelineBench,

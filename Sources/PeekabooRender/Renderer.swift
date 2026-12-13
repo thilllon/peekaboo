@@ -863,6 +863,35 @@ public final class Renderer {
         if effectiveScale != before { zoomDidChange() }
     }
 
+    /// Zoom in on `region`, in fractions of the picture as oriented (origin top left, y down; before the user's rotation
+    /// and flips), at the view centre as far as the image's edges allow: at 100 %, or at the zoom that shows it twice
+    /// over when it is too large for that (a face filling a close-up), never below `fit` (the shrink-only fit: 100 % for
+    /// a photo smaller than the view) (#105).
+    public func zoom(toRegion region: CGRect) {
+        guard let image else { return }
+        let before = effectiveScale
+        let turn = userTurn
+        let size = SIMD2(Double(image.fullWidth), Double(image.fullHeight))
+        let middle = SIMD2(Double(region.midX), Double(region.midY))
+        let extent = abs(turn.apply(SIMD2(Double(region.width), Double(region.height)) * size))
+        let display = displaySize, drawable = drawableSize
+        let fit = ZoomMode.scale(self.fit, display: display, drawable: drawable)
+        let showsTwice = min(drawable.x / max(2 * extent.x, 1), drawable.y / max(2 * extent.y, 1))
+        zoomMode = .scale(max(min(1, showsTwice), fit))
+        center = turn.apply((middle - 0.5) * size) + display / 2
+        clampCenter()
+        if effectiveScale != before { zoomDidChange() }
+    }
+
+    /// The picture's point at the view centre, in fractions of the picture as oriented (`zoom(toRegion:)`'s space; tests).
+    var centerInPicture: CGPoint {
+        guard let image else { return CGPoint(x: 0.5, y: 0.5) }
+        let turn = userTurn
+        let size = SIMD2(Double(image.fullWidth), Double(image.fullHeight))
+        let point = turn.transposed.apply(center - displaySize / 2) / size + 0.5
+        return CGPoint(x: point.x, y: point.y)
+    }
+
     /// Multiply the magnification, keeping the image point under `anchor` fixed.
     public func zoom(by factor: Double, anchor: CGPoint) {
         let target = min(max(effectiveScale * factor, minimumScale), 64)
@@ -1457,8 +1486,11 @@ public final class Renderer {
     }
 
     /// Stored pixels -> display: EXIF orientation, then the user's quarter turns, then flips (in display space).
-    private func orientationPerm(_ image: DecodedImage) -> Perm {
-        var m = Perm.exif(image.orientation)
+    private func orientationPerm(_ image: DecodedImage) -> Perm { userTurn * Perm.exif(image.orientation) }
+
+    /// The user's rotation and flips: the picture as oriented -> as displayed.
+    private var userTurn: Perm {
+        var m = Perm.identity
         for _ in 0..<quarterTurns { m = Perm.clockwise * m }
         if flippedHorizontally { m = Perm.flipH * m }
         if flippedVertically { m = Perm.flipV * m }

@@ -612,6 +612,30 @@ viewers score 21–26 dB and alias 10–25× more.
   cost every click on an undecoded row 0.24 ms of main thread (up to 0.6 ms); now 0.01 ms. Decoded beside the
   prefetch, they had made the next HEIC's screen tier 26 % later on the corpus (44 against 35 ms); now it is 36 against
   34 ms. Cached by file version (`NSCache`, 32 MB); 8-bit BGRA Display P3, which Core Animation composites as it is.
+- Face zoom (#105, `zoom.face`, `[view] face_zoom`): Vision's face rectangles (`VNDetectFaceRectanglesRequest`) on the
+  screen tiers the pipeline already holds of the photo on screen and ±2 (`FaceIndex`), each as the pipeline's deferred
+  idle work (`runWhenIdle(deferred:)`: it never starts beside a decode, one that runs when the user moves on finishes
+  beside the next photo's decode, and it starts after the image list's thumbnails; while it waits it does not hold the
+  metadata sweep back), only while the photo on screen is sharp and the user does not skim (searches still waiting are
+  dropped then, and those of photos left behind, or of a file written again), once per file version (`FileStamp`, 512
+  files kept).
+  The image is the tier's pixels in place (a `CGImage` over the buffer, an IOSurface locked read-only), with its EXIF
+  orientation, so the rectangles are in the picture as shown; the renderer maps one through the user's turns and flips
+  (`Renderer.zoom(toRegion:)`). 8–15 ms per 3456 px screen tier on the M4 Pro, median 12 ms (`peekaboo-bench faces`, 19
+  files; a portrait of four 13 ms), on a utility thread; the first search of a process loads the model, 0.1–0.5 s.
+  Vision's default compute device for it is the Neural Engine (default and pinned to the ANE: 12.4 and 12.3 ms per
+  search; the CPU 24 ms, the GPU 15 ms), so it does not take the GPU from the renderer: a 120 Hz GPU load beside back
+  to back searches has the same p99 and longest frames as without (5 interleaved rounds: GPU time p99 7.3 / max 7.4 ms
+  against 7.1 / 7.1 alone; pinned to the CPU, a search would cost twice the CPU time for nothing). Vision keeps the
+  model and its buffers resident once loaded (a stand-alone process: +165 MB right after the first search, +60 MB two
+  seconds later), which the next search needs to stay at 12 ms.
+  Vision is not linked: `dlopen` and the Objective-C runtime at the first search, since a linked Vision (CoreML, Espresso
+  with it) loads before `main` at every launch (+0.34 ms exec → main, median of 60 interleaved runs of a stand-alone
+  binary). The main thread pays a few lookups per decode (5 slots, a dictionary) and nothing per navigation: the
+  self-test's steps through 64 photos (a quarter of them portraits, 48 searched), 8 rounds interleaved with main, take
+  as much main-thread CPU from one step to the next (3 Hz: 1.91 ms from a performance core, 3.71 from an efficiency
+  core; main 1.91 and 3.84), with no stale step and the same hits. A key pressed before the faces of the photo on screen
+  are found searches at once (user-initiated) and zooms when they land.
 - HUD: the info line and full mode's details are drawn in the Metal frame (`Renderer.overlay`, #147), so they change
   in the image's frame and a step commits no Core Animation layer (a `CATextLayer`'s new text cost 0.7–0.9 ms to commit
   on an efficiency core). Each box is drawn on a queue of its own as a text layer drew it (CoreText into a bitmap: its

@@ -76,6 +76,11 @@ public enum ConfigFile {
         Setting("view", "anti_ringing", "keep that kernel's halos at hard edges within the neighbouring pixels", generation: 12) {
             .bool($0.antiRinging)
         },
+        // Generation 14 (#105): full files written before get it appended once, at the end of [view].
+        Setting("view", "face_zoom", "find faces in the background, for the face zoom (shift+f: 100 % on a face, again: the next)",
+                generation: 14) {
+            .bool($0.faceZoom)
+        },
         Setting("fullscreen", "mode", "instant (borderless, no Space animation) | native (macOS Space)") {
             .string($0.fullscreen.rawValue)
         },
@@ -132,7 +137,8 @@ public enum ConfigFile {
     /// held's `` ` `` (`zoom.hold`, #110).
     /// 12: the high-quality pass's `[view] resample_filter`, `sharpness` and `anti_ringing` (#114).
     /// 13: RAW+JPEG pairs' `[general] pair_raw_jpeg` (#107).
-    public static let generation = 13
+    /// 14: the face zoom's `[view] face_zoom` and its `shift+f` (`zoom.face`, #105).
+    public static let generation = 14
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
