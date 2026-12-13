@@ -228,6 +228,9 @@ struct PlanContext {
     var sweepPaused: Bool
     var decodeLanes: Int
     var reservedLanes: Int
+    /// Compare mode (#104): the other photos on screen (not the cursor's), and those of them whose full tier is wanted.
+    var compared: [Int] = []
+    var comparedFull: [Int] = []
 }
 
 /// The pure body of the P4 scheduler's replan (research a2 §4): what should be queued right now.
@@ -263,6 +266,24 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
         }
     }
     if skim && since.isFinite { plan.wake(after: t.skimIntervalMs - since) }
+    // Compare mode (#104): the other photos on screen are visible too, right after the cursor's, gated by the same dwell
+    // while skimming; then their full tiers, after the cursor's.
+    for j in c.compared where inRange(j) && j != i && !sharp(j) {
+        if !c.cached(j, .preview) && !c.busy(j, .preview) && c.cheapPreview(j) {
+            plan.jobs.append(PlannedJob(index: j, tier: .preview, prio: -1.9, kind: .visible))
+        }
+        if !c.busy(j, .screen) && !c.busy(j, .full) {
+            let dwell = t.dwellMs(ema: nav.emaIntervalMs)
+            if !skim || since >= dwell {
+                plan.jobs.append(PlannedJob(index: j, tier: .screen, prio: -1.8, kind: .visible))
+            } else {
+                plan.wake(after: dwell - since)
+            }
+        }
+    }
+    for j in c.comparedFull where inRange(j) && j != i && !c.cached(j, .full) && !c.busy(j, .full) {
+        plan.jobs.append(PlannedJob(index: j, tier: .full, prio: -0.9, kind: .prefetch))
+    }
     // Zoom intent: full resolution first among prefetch work (it does not gate the neighbours).
     if c.fullRequested && !c.cached(i, .full) && !c.busy(i, .full) {
         plan.jobs.append(PlannedJob(index: i, tier: .full, prio: -1, kind: .prefetch))

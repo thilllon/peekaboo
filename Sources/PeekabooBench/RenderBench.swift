@@ -10,7 +10,8 @@ import QuartzCore
 ///
 /// GPU time per frame of the PPR renderer at fit / 0.5 / 1.0 / 2.5 / 5 / 8× (settle frame = pyramid level + residual
 /// Lanczos-3 into the canvas + present; canvas reuse = present only; gesture = trilinear; 5× and 8× = sharp bilinear,
-/// present only), the pixel grid at 8× off and on, plus the pyramid build and the memory `Renderer.trim` gives back.
+/// present only), the pixel grid at 8× off and on, compare mode's 2 and 4 panes (#104), plus the pyramid build and the
+/// memory `Renderer.trim` gives back.
 /// The default image is `$PEEKABOO_CORPUS/jpeg/jpeg_24mp_5947x3964.jpg`.
 func runRenderBench(_ args: ArraySlice<String>) throws {
     var path: String?
@@ -210,6 +211,59 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
     }
     print(String(format: "next image after prepare(): first frame %.3f ms (%@, %d/%d rasterised)", median(firstFrames),
                  tiered.lastPath, rasterised, frames))
+
+    // Compare mode (#104): 2 panes side by side and 4 in two rows, each a renderer of its own at its pane's size (the
+    // frame split in halves; the app's 2-pt gaps aside), each with a GPU image of its own. GPU time of one frame of
+    // every pane together, against the 3.5 ms budget: a settle (every canvas made again) as the app spreads it, at most
+    // `Renderer.canvasesPerFrame` canvases a frame (the others draw the gesture path, then theirs in the next frame:
+    // the larger of the two frames), the same with every canvas in one frame, and a present-only frame.
+    print("compare | zoom | settle frame ms (spread) | settle frame ms (all at once) | next frame ms | path")
+    for count in [2, 4] {
+        let pane = CGSize(width: size.0 / 2, height: count == 2 ? size.1 : size.1 / 2)
+        let panes: [Renderer] = (0..<count).map { k in
+            let r = Renderer(layer: CAMetalLayer(), monitorsMemoryPressure: false)
+            r.preparedLimit = 1
+            r.setViewSize(pane, backingScale: 1)
+            r.settings.antiRinging = !noAR
+            let copy = DecodedImage(pixels: image.pixels, tier: .full, fullWidth: image.fullWidth, fullHeight: image.fullHeight,
+                                    orientation: image.orientation, isHDR: false, decodeNanos: 0)
+            r.setImage(copy, key: "pane-\(k)")
+            let until = Date().addingTimeInterval(10)
+            while !r.isPyramidComplete(for: copy) && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.001)) }
+            return r
+        }
+        /// One frame of every pane (the app's order: what was held back first), at most `limit` canvases made in it.
+        func paneFrame(limit: Int) -> Double {
+            var sum = 0.0, rasterised = 0
+            for r in panes.filter(\.deferredRaster) + panes.filter({ !$0.deferredRaster }) {
+                r.defersRaster = rasterised >= limit
+                _ = r.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+                r.defersRaster = false
+                if r.lastFrameRasterised { rasterised += 1 }
+                sum += r.lastFrameGPUms
+            }
+            return sum
+        }
+        /// The median over `frames` settles (or present-only frames) of the largest frame until every canvas is made.
+        func frame(discard: Bool, limit: Int = .max) -> Double {
+            var times: [Double] = []
+            for _ in 0..<frames {
+                if discard { for r in panes { r.discardCanvas() } }
+                var worst = paneFrame(limit: limit)
+                for _ in 0..<count where panes.contains(where: \.deferredRaster) { worst = max(worst, paneFrame(limit: limit)) }
+                times.append(worst)
+            }
+            return median(times)
+        }
+        for (name, mode) in [("fit", ZoomMode.fit), ("1.0x", .scale(1)), ("2.5x", .scale(2.5))] {
+            for r in panes { r.setZoom(mode) }
+            let spread = frame(discard: true, limit: Renderer.canvasesPerFrame)
+            let settle = frame(discard: true)
+            let reuse = frame(discard: false)
+            print("\(count) panes".padding(toLength: 7, withPad: " ", startingAt: 0) + " | " + name.padding(toLength: 4, withPad: " ", startingAt: 0)
+                  + String(format: " | %23.3f | %29.3f | %13.3f | ", spread, settle, reuse) + panes[0].lastPath)
+        }
+    }
 
     // Memory pressure / window closed: what `trim` gives back. The shown screen tier plus 3 prepared neighbours that
     // only the renderer still references (as after the pipeline evicted them), each trim followed by the pool drain

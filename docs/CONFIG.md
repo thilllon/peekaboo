@@ -68,6 +68,7 @@ value it lists is the one in effect.
 | 12 | `[view]` `resample_filter = "lanczos3"`, `sharpness = 0.0` and `anti_ringing = true`, the [high-quality re-render](#settings)'s kernel |
 | 13 | `[general] pair_raw_jpeg = true` ([RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)) |
 | 14 | `[view] face_zoom = true` and `"zoom.face" = "shift+f"`, the [face zoom](#face-zoom)'s setting and key |
+| 15 | `"view.compare:2" = "shift+s"` and `"view.compare:4" = "shift+d"`, the keys of [compare](#compare) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -186,7 +187,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`14` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`15` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -479,6 +480,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.picks_only` | browse only the photos flagged Pick, or every photo again (see [picks](#picks)); the [filter](#filters)'s criterion `Picks` |
 | `view.filter:<criterion>` | turn a criterion of the [filter](#filters) on or off: `unflagged`, `rejects`, `no_rejects`, `rating:1`…`rating:5` (that many stars or more), `unrated`, `label:<colour>`; `same` filters by the label of the photo on screen (its flag when it has none), and again shows every photo; `none` clears the filter |
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
+| `view.compare:2`, `view.compare:4` | [compare](#compare) 2 or 4 photos side by side, zoom and pan locked; again (or Esc): one photo; the other count: that many |
 | `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again; a RAW+JPEG pair from its RAW's decode, or its JPEG again (see [RAW at 100 %](#raw-at-100-)) |
 | `view.help` | the key cheat sheet |
 
@@ -495,6 +497,23 @@ rows on screen and, once the image on screen is next to their edge, the row on e
 brings it into view), from what the viewer already decoded (the image on screen, its neighbours, previews) or the files'
 embedded previews; a file with neither is decoded for its thumbnail (QuickLook's thumbnail cache first) only once the
 viewer has nothing else to decode.
+
+#### Compare
+
+**Compare** (`view.compare:2`, `shift+s`, and `view.compare:4`, `shift+d`; View › Compare) shows the photo on screen and
+the ones after it side by side: two panes (one above the other in a window taller than wide) or four in two rows. It
+is for picking the best frame of a burst: the eyes, the expression, the focus.
+
+- The **selected pane** (outlined) is the photo on screen: ratings, labels, flags and every file action apply to it, and
+  the HUD's line is its own, at the pane's bottom left. A pane whose photo cannot be opened says why. The arrows (and every other move) move the selection; past the last or the first pane the
+  panes move on by one, so ⇧X (reject and next) goes through a burst two or four at a time. A click selects a pane.
+- **Zoom and pan are locked**: a zoom key, a pinch, the wheel, a drag or `` ` `` on any pane show the same zoom in every
+  pane, with the same point of each picture (relative to its size: the same pixel in photos of the same size) at its
+  centre; a pane that comes into view takes it too. Zoomed in beyond what the screen tiers hold, every pane gets its
+  photo's full resolution, as many as `[cache]`'s full-resolution share holds together, a camera RAW's full-size JPEG
+  first ([RAW at 100 %](#raw-at-100-)). Rotation and flips are each pane's own; the photo on screen keeps its own
+  into its pane and back to one photo.
+- Again, Esc, or the other key: one photo (the selected one, at the zoom and pan the panes share) or the other count.
 
 ### Files
 
@@ -565,6 +584,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.background` | `b` |
 | `view.image_list` | `t` |
 | `view.pixel_grid` | `'` |
+| `view.compare:2` / `view.compare:4` | `shift+s` / `shift+d` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

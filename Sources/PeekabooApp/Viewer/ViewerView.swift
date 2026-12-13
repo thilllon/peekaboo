@@ -16,6 +16,9 @@ protocol ViewerViewDelegate: AnyObject {
     /// The button of a ⌘-click that began a hold came up (after a drag meanwhile, if any, which pans the 100 % view).
     func viewerEndHoldZoom(_: ViewerView)
     func viewerSmartMagnify(_: ViewerView, at point: CGPoint)
+    /// The mouse button went down at `point` (a first click; before what it goes on to do: a drag, a hold, a move of
+    /// the window).
+    func viewer(_: ViewerView, mouseDownAt point: CGPoint)
     /// Files or folders were dropped on the window. Return false to reject the drop.
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool
     /// The pointer moved inside the window (cursor / traffic-light auto-hide).
@@ -239,6 +242,7 @@ final class ViewerView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { delegate?.viewer(self, doubleClickAt: point(event)); return }
+        if event.clickCount == 1 { delegate?.viewer(self, mouseDownAt: point(event)) }
         if event.modifierFlags.contains(.command), delegate?.viewer(self, beginHoldZoomAt: point(event)) == true {
             holdingZoom = true
             holdPanning = false

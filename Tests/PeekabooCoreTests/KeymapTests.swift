@@ -470,6 +470,36 @@ final class KeymapTests: XCTestCase {
     }
 
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
+    /// Compare's `shift+s` and `shift+d` (`view.compare:2` and `view.compare:4`, #104) are bound once, in
+    /// the default layer, for the normal and the zoomed context alike; no keymap of an earlier generation uses them, nor
+    /// does the vim layer, so a full file of those gets them, vim or not. They came with generation 15 (read from the
+    /// bindings), after 100 % while held's 11. The ids take 2 and 4 only.
+    func testTheCompareKeysAreFree() throws {
+        for (spec, panes) in [("shift+s", 2), ("shift+d", 4)] {
+            let key = seq(spec)
+            let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.compare(panes)] })
+            XCTAssertEqual(binding.keys, [spec])
+            XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+            XCTAssertGreaterThan(binding.generation, 11)
+            let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+            for vim in [false, true] {
+                for autoAdvance in [false, true] {
+                    let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+                    XCTAssertEqual(map.resolve(key, context: .normal), .actions([.compare(panes)]))
+                    XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([.compare(panes)]), "zoomed in too")
+                    let others = map.bindings.values.flatMap { $0 }.filter { $0.value != [.compare(panes)] && $0.key.contains(key[0]) }
+                    XCTAssertTrue(others.isEmpty, "\(others.map { KeyChord.spec(of: $0.key) })")
+                    XCTAssertTrue(map.conflicts().isEmpty)
+                    XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key))
+                }
+            }
+            XCTAssertEqual(Action(id: "view.compare:\(panes)"), .compare(panes))
+            XCTAssertEqual(Action.compare(panes).id, "view.compare:\(panes)")
+        }
+        for id in ["view.compare", "view.compare:1", "view.compare:3", "view.compare:x"] { XCTAssertNil(Action(id: id), id) }
+        XCTAssertTrue(ConfigFile.defaultText.contains("\n\"view.compare:2\" = \"shift+s\"\n\"view.compare:4\" = \"shift+d\"\n"))
+    }
+
     /// Auto-advance turned on or off for the session gives a plain rating, label or flag key its step, or takes it away;
     /// every other key (shift+key, a moved culling action, navigation) runs what the keymap says.
     func testTheSessionAutoAdvanceChangesOnlyThePlainCullingKeys() throws {
