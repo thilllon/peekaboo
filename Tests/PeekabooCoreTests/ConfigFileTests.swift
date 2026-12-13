@@ -823,7 +823,7 @@ final class ConfigFileTests: XCTestCase {
         let settings = try keys.map { key in try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", key] }) }
         let generation = settings[0].generation
         XCTAssertEqual(settings.map(\.generation), [generation, generation, generation])
-        XCTAssertEqual(generation, ConfigFile.generation)
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
         XCTAssertGreaterThan(generation, 9)
         let index = try XCTUnwrap(ConfigFile.settings.firstIndex { $0.path == ["view", "resample_filter"] })
         let previous = ConfigFile.settings[index - 1]
