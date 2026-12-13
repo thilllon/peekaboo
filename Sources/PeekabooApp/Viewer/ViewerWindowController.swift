@@ -1550,8 +1550,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func beginNavigation() { navigationStart = Trace.now() }
 
-    /// `heading`: the way Home, End or a jump moves, which sets the direction of travel (`NavModel.navigate`).
-    private func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil) {
+    /// `heading`: the way Home, End or a jump moves, which sets the direction of travel; `acrossEnd`: a step round the end
+    /// of a set that wraps (`NavModel.navigate`).
+    private func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil, acrossEnd: Bool = false) {
         guard !pipeline.files.isEmpty else { return }
         let target = min(max(index, 0), pipeline.files.count - 1)
         if target != index, target == pipeline.index {
@@ -1581,7 +1582,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let others = compare.files(showing: target, of: pipeline.files).filter { $0 != pipeline.files[target] }
             pipeline.setCompared(others, full: pipeline.comparesFull, replans: false)
         }
-        pipeline.navigate(to: target, isRepeat: isRepeat, heading: heading)
+        pipeline.navigate(to: target, isRepeat: isRepeat, heading: heading, acrossEnd: acrossEnd)
         // Moving on from a photo the filter no longer keeps (one un-picked in the picks-only view) takes it out of the
         // filtered set: one lookup, and the pipeline's removal in place.
         if let leaving, leaving != pipeline.currentFile, !matches(leaving) { dropFromFilteredSet(leaving, at: left) }
@@ -2950,8 +2951,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         switch action {
         // In the burst view, within the burst on screen (#106).
-        case .next: step(to: wrapped(pipeline.index + 1, isRepeat: isRepeat), isRepeat: isRepeat)
-        case .previous: step(to: wrapped(pipeline.index - 1, isRepeat: isRepeat), isRepeat: isRepeat)
+        case .next: step(by: 1, isRepeat: isRepeat)
+        case .previous: step(by: -1, isRepeat: isRepeat)
         case .nextFolder: goToFolder(forward: true, isRepeat: isRepeat)
         case .previousFolder: goToFolder(forward: false, isRepeat: isRepeat)
         case .nextBurst: goToBurst(forward: true, isRepeat: isRepeat)
@@ -5157,15 +5158,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `[general] wrap` (#118): `nav.next` past the last photo of the set goes on at its first, `nav.prev` before the
     /// first at its last, and a toast says so. Not while the key repeats (holding it stops at the end, a new press goes
     /// round), in the burst view (which keeps within its burst), nor while the set is not whole yet (a tree still
-    /// listing, a folder not listed or refused). Else `index`, as it is.
-    private func wrapped(_ index: Int, isRepeat: Bool) -> Int {
+    /// listing, a folder not listed or refused). The step across the end is a step of one image for the navigation
+    /// model (direction and rhythm kept), not a jump.
+    private func step(by delta: Int, isRepeat: Bool) {
+        let index = pipeline.index + delta
         let count = pipeline.files.count
         guard index < 0 || index >= count, pipeline.config.wraps, !isRepeat, count > 1, !burstView, treeListing == nil,
-              !listingPending, refusedListing == nil else { return index }
+              !listingPending, refusedListing == nil else { return step(to: index, isRepeat: isRepeat) }
         let first = index >= count
         let what = filter == .picks ? "pick" : filter != nil ? "photo in \(filterName)" : "image"
         hud.showToast(first ? "Wrapped to the first \(what)" : "Wrapped to the last \(what)")
-        return first ? 0 : count - 1
+        navigate(to: first ? 0 : count - 1, isRepeat: isRepeat, acrossEnd: true)
     }
 
     // MARK: Bursts (#106)

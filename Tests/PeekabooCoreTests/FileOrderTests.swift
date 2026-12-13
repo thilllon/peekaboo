@@ -103,7 +103,7 @@ final class FileOrderTests: XCTestCase {
         nav.navigate(to: 6, now: now, count: 10, isRepeat: false)
         for j in [7, 8, 9, 0, 1] {
             now += 300 * ms
-            nav.navigate(to: j, now: now, count: 10, isRepeat: false)
+            nav.navigate(to: j, now: now, count: 10, isRepeat: false, acrossEnd: j == 0)
             XCTAssertEqual(nav.direction, 1, "\(j)")
         }
         XCTAssertEqual(nav.history.count, 5, "every step a step, across the end too")
@@ -119,10 +119,27 @@ final class FileOrderTests: XCTestCase {
         // A/B across the end: 0, 9, 0, 9.
         for j in [0, 9, 0, 9] {
             now += 300 * ms
-            nav.navigate(to: j, now: now, count: 10, isRepeat: false)
+            nav.navigate(to: j, now: now, count: 10, isRepeat: false, acrossEnd: true)
         }
         XCTAssertTrue(nav.isAB)
         XCTAssertEqual(nav.abPartner, 0)
+        // End from the first file and Home from the last are jumps that way, not steps across the end, and so is a
+        // click on the file across it.
+        nav.navigate(to: 0, now: now + 300 * ms, count: 10, isRepeat: false, acrossEnd: true)
+        nav.navigate(to: 9, now: now + 600 * ms, count: 10, isRepeat: false, heading: 1)
+        XCTAssertTrue(nav.history.isEmpty, "End from the first file is a jump")
+        XCTAssertEqual(nav.direction, 1)
+        nav.navigate(to: 0, now: now + 900 * ms, count: 10, isRepeat: false)
+        XCTAssertTrue(nav.history.isEmpty, "a click on the file across the end is a jump")
+        // A ring of two: next from the second file to the first is a step forwards.
+        var two = NavModel()
+        two.wrap(around: 2)
+        two.navigate(to: 0, now: now, count: 2, isRepeat: false)
+        two.navigate(to: 1, now: now + 300 * ms, count: 2, isRepeat: false)
+        two.navigate(to: 0, now: now + 600 * ms, count: 2, isRepeat: false, acrossEnd: true)
+        XCTAssertEqual(two.direction, 1)
+        XCTAssertEqual(two.history, [1, 1])
+        XCTAssertEqual(two.offset(1), 1, "the other file is ahead")
 
         var ends = NavModel()
         ends.navigate(to: 9, now: now, count: 10, isRepeat: false)
@@ -169,6 +186,34 @@ final class FileOrderTests: XCTestCase {
             }
             XCTAssertTrue(small.jobs.contains { $0.index == 0 && $0.kind != .visible }, "\(count) files")
         }
+        // Skimming at 30 Hz with wrap on a folder of 40: the window ahead keeps the reach it has without wrap (the first
+        // photos across the end counted as ahead, not behind), and behind keeps its own.
+        func skim(count: Int, at last: Int, wraps: Bool) -> Plan {
+            var nav = NavModel()
+            if wraps { nav.wrap(around: count) }
+            var now: UInt64 = 10_000 * ms
+            for j in (last - 9)...last {
+                nav.navigate(to: j, now: now, count: count, isRepeat: false)
+                now += 33 * ms
+            }
+            let c = PlanContext(count: count, listingReady: true,
+                                cached: { _, _ in false }, busy: { _, _ in false },
+                                estimate: { _, t in t == .preview ? 4 : 30 }, cheapPreview: { _ in true }, fullRequested: false,
+                                runningWorkMs: 0, decodeBacklog: false, sweepSlots: 0, sweepPaused: false,
+                                decodeLanes: 6, reservedLanes: 1)
+            return planPrefetch(nav, now: now - 33 * ms + 1 * ms, tuning: PrefetchTuning(), context: c)
+        }
+        // The same photos, by their offset from the cursor: 20 of 80 without wrap, 20 of 40 with it.
+        let unwrapped = skim(count: 80, at: 20, wraps: false)
+        let round = skim(count: 40, at: 20, wraps: true)
+        XCTAssertGreaterThan(unwrapped.previewWindow.filter { $0 > 20 }.count, 20, "the window ahead at 30 Hz")
+        XCTAssertEqual(Set(round.previewWindow), Set(unwrapped.previewWindow.map { $0 % 40 }),
+                       "with wrap the window ahead keeps its reach across the end")
+        XCTAssertEqual(Set(round.screenWindow), Set(unwrapped.screenWindow.map { $0 % 40 }))
+        XCTAssertEqual(Set(round.jobs.map(\.index)), Set(unwrapped.jobs.map { $0.index % 40 }))
+        let windows = round.previewWindow + round.screenWindow
+        XCTAssertEqual(windows.count, Set(windows).count)
+
         // The sweep goes round too.
         let swept = indices(plan(count: 40, wraps: true, sweep: true), .preview, .sweep)
         XCTAssertTrue(swept.contains { $0 < 20 }, "\(swept)")

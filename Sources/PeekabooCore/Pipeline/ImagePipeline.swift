@@ -357,6 +357,18 @@ public final class ImagePipeline {
     /// (`[general] wrap`, #118), else nil past it.
     public func neighbour(_ offset: Int) -> Int? { navigation.index(at: offset, count: files.count) }
 
+    /// `[general] wrap` (#118): the set's ends join in the navigation model (`NavModel.ring`), or not.
+    private func joinEnds() {
+        navigation.wrap(around: config.wraps ? files.count : 0,
+                        behind: max(config.tuning.screenBehind, config.tuning.previewBehind))
+    }
+
+    /// How far file `i` is from file `j` of a set of `count` files: the nearer way round when the set wraps (#118).
+    private func distance(_ i: Int, _ j: Int, count: Int) -> Int {
+        let d = abs(i - j)
+        return navigation.ring == count && count > 0 ? min(d, count - d) : d
+    }
+
     /// Replace the browsing set (e.g. after the folder scan, a sort change or a deletion).
     /// Cached tiers, metadata and running decodes of files that survive are kept, and so are the tiers of files that
     /// leave the set, set aside within the budgets (`setAside`): a file that comes back (a filter or the picks-only view
@@ -389,7 +401,7 @@ public final class ImagePipeline {
             if let j = position(of: oldFiles[i].url, name: oldFiles[i].name) {
                 take(&oldSlots[i], at: j)
             } else if settingAside, oldSlots[i].hasPixels {
-                leaving.append((abs(i - previousIndex), i))
+                leaving.append((distance(i, previousIndex, count: oldFiles.count), i))
             } else {
                 release(oldSlots[i])  // removed: pixels are released
                 oldSlots[i] = Slot()
@@ -454,7 +466,7 @@ public final class ImagePipeline {
         oldSlots = []
         oldFiles = []
         defer { flushReleases() }
-        navigation.wrap(around: config.wraps ? files.count : 0)
+        joinEnds()
         guard !files.isEmpty else {
             self.index = 0
             scheduler.submit([], visible: [])
@@ -531,7 +543,7 @@ public final class ImagePipeline {
         rechecks[file.url] = nil
         if i < index { index -= 1 }
         navigation.reindex(to: index)
-        if config.wraps { navigation.wrap(around: files.count) }
+        joinEnds()
         scheduleReplan()
     }
 
@@ -544,7 +556,7 @@ public final class ImagePipeline {
         let start = files.count
         files.append(contentsOf: added)
         filesRevision &+= 1
-        if config.wraps { navigation.wrap(around: files.count) }
+        joinEnds()
         // Their stamps are this listing's: a decode or a `stat` from before it is older.
         var slot = Slot()
         slot.stampedAt = Trace.now()
@@ -567,11 +579,12 @@ public final class ImagePipeline {
     }
 
     /// The user moved to `index`. `isRepeat` is true for key auto-repeat (skimming); `heading` is the way Home, End or
-    /// a jump moves (`NavModel.navigate`).
-    public func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil) {
+    /// a jump moves; `acrossEnd`: next or previous went round the end of a set that wraps (`NavModel.navigate`).
+    public func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil, acrossEnd: Bool = false) {
         guard !files.isEmpty else { return }
         let target = min(max(index, 0), files.count - 1)
-        navigation.navigate(to: target, now: Trace.now(), count: files.count, isRepeat: isRepeat, heading: heading)
+        navigation.navigate(to: target, now: Trace.now(), count: files.count, isRepeat: isRepeat, heading: heading,
+                            acrossEnd: acrossEnd && navigation.ring == files.count)
         arrive(at: target)
     }
 
@@ -715,7 +728,7 @@ public final class ImagePipeline {
 
     public func updateConfig(_ config: PipelineConfig) {
         self.config = config
-        navigation.wrap(around: config.wraps ? files.count : 0)
+        joinEnds()
         enforceBudgets()
         flushReleases()
         scheduleReplan()
@@ -760,7 +773,7 @@ public final class ImagePipeline {
     }
 
     /// Trim the cache. `.warning`: drop full resolution of other images, keep screen tiers within ±4 and previews
-    /// within ±128, pause the sweeps and halve the budgets for 60 s (`pressureHold`; its end plans again). `.critical`:
+    /// within ±128 (round the ends of a set that wraps, #118), pause the sweeps and halve the budgets for 60 s (`pressureHold`; its end plans again). `.critical`:
     /// keep only the current image's sharp tiers and previews within ±32. Either drops everything set aside.
     public func handleMemoryPressure(critical: Bool) {
         for entry in setAside { release(entry.slot) }
@@ -772,7 +785,7 @@ public final class ImagePipeline {
         let partner = navigation.abPartner
         resolveCompared()
         for i in Array(cachedIndices) {
-            let distance = abs(i - index)
+            let distance = self.distance(i, index, count: files.count)
             // A compared file's tiers stay with the current file's: its pane holds them anyway.
             let current = i == index || comparedIndices.contains(i)
             for tier in Tier.allCases where slots[i][tier] != nil {

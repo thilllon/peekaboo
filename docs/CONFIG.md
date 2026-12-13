@@ -71,7 +71,7 @@ value it lists is the one in effect.
 | 15 | `"view.compare:2" = "shift+s"` and `"view.compare:4" = "shift+d"`, the keys of [compare](#compare) |
 | 16 | `[cull] burst_gap = 2.0`, `"nav.next_burst" = "opt+right"`, `"nav.prev_burst" = "opt+left"` and `"view.bursts" = "shift+b"`: the [bursts](#bursts)' gap and keys |
 | 17 | `[rating] xmp = false` ([XMP ratings](#xmp-ratings)) |
-| 18 | `[general] sort = "name"` and `wrap = false` ([order and wrap](#order-and-wrap)) |
+| 18 | `[general] sort = "name"` and `wrap = false` ([order and wrap](#order-and-wrap)). A file of an earlier generation keeps its header, whose list of planned settings still names `general.sort` and `general.wrap`: they are read now, as the lines appended to `[general]` say |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line

@@ -387,9 +387,11 @@ viewers score 21–26 dB and alias 10–25× more.
   `FileOrder.precedes`, which agrees with the sort. A change of the setting lists the set again off the main thread, as a
   change of `pair_raw_jpeg` does (`rescanFolder`): the new order arrives as one `setFiles`, the photo on screen and
   every decoded tier kept (gate 3). With wrap, the pipeline's `NavModel.ring` is the set's size: offsets, ETAs, the A/B
-  partner and the step from the last file to the first (a step, not a jump: the rhythm and the direction stay) go
-  round, and `planPrefetch` maps its window and sweep offsets across the ends, each file once (the nearer way; at most
-  half the ring each side), so the first photo is prefetched on the last like any next one. The viewer goes round only
+  partner and next or previous across the end (a step, not a jump: the rhythm and the direction stay; End from the
+  first photo and a click on the last stay jumps) go round, and `planPrefetch` maps its window offsets across the ends,
+  each file once: the behind windows' reach (4) counts as behind, every other file as ahead, so the window ahead keeps
+  its reach in a small set; the sweep goes the nearer way, half the ring each side. The first photo is prefetched on
+  the last like any next one, and a memory warning keeps it as a near neighbour. The viewer goes round only
   on a fresh press of `nav.next` / `nav.prev` (a held key stops at the end), not in the burst view nor while a tree is
   still listing; the GPU preparation and the HUD lines drawn ahead take their neighbours across the ends too
   (`ImagePipeline.neighbour`).
