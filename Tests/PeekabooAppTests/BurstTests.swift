@@ -204,7 +204,8 @@ final class BurstTests: ViewerTestCase {
         perform(viewer, .next, expect: 2)
         XCTAssertEqual(toastText(viewer), "Last in burst · ⌥→: next burst")
         perform(viewer, .nextBurst, expect: 3)
-        XCTAssertTrue(viewer.pipeline.isMetadataComplete)
+        // The bursts can be whole before the sweep's last pass marks the index complete.
+        XCTAssertTrue(spin(10) { viewer.pipeline.isMetadataComplete })
         perform(viewer, .last, expect: 4)
         perform(viewer, .last, expect: 4)
         XCTAssertEqual(toastText(viewer), "Last in burst · ⌥→: next burst")
