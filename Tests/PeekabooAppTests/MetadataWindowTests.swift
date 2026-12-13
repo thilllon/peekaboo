@@ -104,14 +104,17 @@ final class MetadataWindowTests: ViewerTestCase {
         let viewer = try makeViewer()
         let urls = try photos(8)
         openAndWait(viewer, [urls[0]])
-        viewer.metadataQuietTime = 0.4
         let window = try openMetadata(viewer)
         let applied = window.applied
+        // A quiet time far longer than the steps, so that a stalled run loop (a loaded parallel run) cannot make a
+        // pause of them; shortened once they are done, which the check already waiting reads when it fires.
+        viewer.metadataQuietTime = 2
         for _ in 0..<5 {
             viewer.perform(.next)
             spin(0.06)
             XCTAssertEqual(window.requestedFile?.url, urls[0], "nothing asked for while browsing")
         }
+        viewer.metadataQuietTime = 0.4
         XCTAssertEqual(viewer.pipeline.currentFile?.url, urls[5])
         XCTAssertTrue(spin(5) { window.shownFile?.url == urls[5] }, "the window did not follow the photo browsing stopped on")
         spin(0.6)
@@ -126,6 +129,50 @@ final class MetadataWindowTests: ViewerTestCase {
         XCTAssertEqual(window.requestedFile?.url, urls[5])
         viewer.perform(.metadata)
         XCTAssertTrue(spin(5) { window.shownFile?.url == urls[6] })
+        closeMetadata(viewer)
+    }
+
+    /// A photo written in place (a new size or date: its `version`) is read again; opened on no photo, the window says so.
+    func testAFileWrittenInPlaceIsReadAgainAndNoPhotoShows() throws {
+        let window = MetadataWindowController(uiState: .inMemory(), presentation: .headless)
+        var reads: [String] = []
+        let lock = NSLock()
+        window.read = { file in
+            lock.withLock { reads.append(file.version) }
+            return MetadataReport(sections: [.init("EXIF", [.init("Lens Model", file.version)])])
+        }
+        window.display(nil)
+        XCTAssertEqual(window.applied, 1, "no photo: shown at once")
+        XCTAssertNil(window.shownFile)
+        XCTAssertNil(window.report)
+        window.display(nil)
+        XCTAssertEqual(window.applied, 1, "asked for already")
+
+        let url = folder.appendingPathComponent("a.jpg")
+        let first = ImageFile(url: url, name: "a.jpg", byteSize: 100, modified: 1, fileID: 1)
+        window.display(first)
+        XCTAssertTrue(spin(5) { window.applied == 2 })
+        window.display(first)
+        let saved = ImageFile(url: url, name: "a.jpg", byteSize: 120, modified: 2, fileID: 1)
+        window.display(saved)
+        XCTAssertTrue(spin(5) { window.applied == 3 }, "the version written in place was not read")
+        XCTAssertEqual(window.report?.sections.first?.fields.first?.value, saved.version)
+        XCTAssertEqual(window.shownFile?.version, saved.version)
+        XCTAssertEqual(lock.withLock { reads }, [first.version, saved.version], "each version read once")
+    }
+
+    /// The photo on screen saved over by another app: the viewer shows the new version, and the window reads it.
+    func testThePhotoOnScreenSavedOverIsReadAgain() throws {
+        let viewer = try makeViewer()
+        let urls = try photos(2)
+        openAndWait(viewer, [urls[0]])
+        viewer.metadataQuietTime = 0.1
+        let window = try openMetadata(viewer)
+        let lens = { window.report?.sections.first { $0.title == "EXIF" }?.fields.first { $0.name == "Lens Model" }?.value }
+        XCTAssertEqual(lens(), "Lens photo00.jpg")
+        let other = try writePhoto("other.jpg", gray: 0.9)
+        _ = try FileManager.default.replaceItemAt(urls[0], withItemAt: other)
+        XCTAssertTrue(spin(10) { lens() == "Lens other.jpg" }, "the window kept the old version's metadata")
         closeMetadata(viewer)
     }
 

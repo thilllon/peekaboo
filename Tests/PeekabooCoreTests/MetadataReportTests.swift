@@ -128,6 +128,47 @@ final class MetadataReportTests: XCTestCase {
         XCTAssertEqual(long?.count, MetadataReport.maximumLength + 1)
     }
 
+    /// A RAW's XMP sidecar (Lightroom's rating, label, flag and keywords, its develop settings) is a section of its own,
+    /// every tag of it, also for the RAW+JPEG pair the JPEG stands for; a sidecar that is no XMP is none.
+    func testTheXMPSidecarIsASectionOfItsOwn() throws {
+        let jpeg = directory.appendingPathComponent("pair.jpg")
+        try Self.writePhoto(jpeg)
+        let sidecar = directory.appendingPathComponent("pair.xmp")
+        try Data("""
+            <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+              xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/" xmlns:dc="http://purl.org/dc/elements/1.1/"
+              xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+              xmp:Rating="4" xmp:Label="Red" xmpDM:pick="1" exif:FNumber="28/10" crs:Exposure2012="+0.35">
+            <dc:subject><rdf:Bag><rdf:li>harbour</rdf:li><rdf:li>night</rdf:li></rdf:Bag></dc:subject>
+            </rdf:Description></rdf:RDF></x:xmpmeta>
+            """.utf8).write(to: sidecar)
+        let pair = ImageFile(url: jpeg, name: "pair.jpg", byteSize: 0, modified: 0, fileID: 0,
+                             companions: ["pair.CR3", "pair.xmp"])
+        XCTAssertEqual(MetadataReport.sidecars(of: pair).map(\.lastPathComponent), ["pair.xmp"])
+        let report = try XCTUnwrap(MetadataReport.read(pair))
+        XCTAssertEqual(report.sections.last?.title, MetadataReport.sidecarSection)
+        XCTAssertEqual(value(report, "XMP Sidecar", "xmp:Rating"), "4")
+        XCTAssertEqual(value(report, "XMP Sidecar", "xmp:Label"), "Red")
+        XCTAssertEqual(value(report, "XMP Sidecar", "xmpDM:pick"), "1")
+        XCTAssertEqual(value(report, "XMP Sidecar", "dc:subject"), "harbour, night")
+        XCTAssertEqual(value(report, "XMP Sidecar", "exif:FNumber"), "28/10", "a sidecar's EXIF is its own")
+        XCTAssertEqual(value(report, "XMP Sidecar", "crs:Exposure2012"), "+0.35")
+        XCTAssertEqual(value(report, "XMP", "xmp:CreatorTool"), "Peekaboo Tests", "the file's own XMP stays")
+
+        // A RAW alone: its sidecar by name, also one the listing has not seen; any other file: none, nothing read.
+        let raw = ImageFile(url: directory.appendingPathComponent("IMG_0001.CR3"), name: "IMG_0001.CR3", byteSize: 0,
+                            modified: 0, fileID: 0)
+        XCTAssertEqual(MetadataReport.sidecars(of: raw).map(\.lastPathComponent), ["IMG_0001.xmp"])
+        XCTAssertEqual(MetadataReport.sidecars(of: ImageFile(url: jpeg, name: "pair.jpg", byteSize: 0, modified: 0,
+                                                             fileID: 0)), [])
+        // A missing or unparsable sidecar adds no section.
+        let junk = directory.appendingPathComponent("junk.xmp")
+        try Data("not xmp".utf8).write(to: junk)
+        let plain = try XCTUnwrap(MetadataReport.read(jpeg, sidecars: [junk, directory.appendingPathComponent("gone.xmp")]))
+        XCTAssertEqual(plain.sections.last?.title, "XMP")
+    }
+
     func testAFileImageIOCannotReadHasNoReport() throws {
         let url = directory.appendingPathComponent("text.jpg")
         try Data("not an image".utf8).write(to: url)

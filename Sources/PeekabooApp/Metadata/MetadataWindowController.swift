@@ -23,8 +23,8 @@ final class MetadataWindowController: NSWindowController, NSWindowDelegate {
 
     let presentation: Presentation
     private let uiState: ViewerUIState
-    /// Reads a file's metadata (tests pass their own); called on `queue`.
-    var read: (URL) -> MetadataReport? = MetadataReport.read
+    /// Reads a file's metadata and its sidecars' (tests pass their own); called on `queue`.
+    var read: (ImageFile) -> MetadataReport? = { MetadataReport.read($0) }
     /// Makes the map (tests pass their own); nil: no map.
     var makeMap: (NSRect) -> MapPane? = MapPane.make
     /// Called when the window closes (its close button, ⌘I, the viewer's close).
@@ -36,8 +36,9 @@ final class MetadataWindowController: NSWindowController, NSWindowDelegate {
     private var collapsed: Set<String>
     private var offScreenObserver: NSObjectProtocol?
 
-    /// The file asked for last, and the report shown (of `shownFile`).
+    /// The file asked for last (`asked`: anything was, nil included), and the report shown (of `shownFile`).
     private(set) var requestedFile: ImageFile?
+    private var asked = false
     private(set) var shownFile: ImageFile?
     private(set) var report: MetadataReport?
     /// The map, made the first time one shows (tests).
@@ -119,10 +120,11 @@ final class MetadataWindowController: NSWindowController, NSWindowDelegate {
         onClose?()
     }
 
-    /// Show `file`'s metadata (nil: none): read on the utility queue unless it is shown or asked for already; a later
-    /// call wins over one still reading.
+    /// Show `file`'s metadata (nil: none): read on the utility queue unless this version of it (a file written in place
+    /// is read again) is shown or asked for already; a later call wins over one still reading.
     func display(_ file: ImageFile?) {
-        guard file != requestedFile else { return }
+        guard !asked || file != requestedFile || file?.version != requestedFile?.version else { return }
+        asked = true
         requestedFile = file
         guard let file else {
             apply(nil, of: nil)
@@ -130,9 +132,9 @@ final class MetadataWindowController: NSWindowController, NSWindowDelegate {
         }
         let read = self.read
         queue.async { [weak self] in
-            let report = read(file.url)
+            let report = read(file)
             DispatchQueue.main.async {
-                guard let self, self.requestedFile == file else { return }
+                guard let self, self.requestedFile == file, self.requestedFile?.version == file.version else { return }
                 self.apply(report, of: file)
             }
         }

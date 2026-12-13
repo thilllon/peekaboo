@@ -22,7 +22,8 @@ final class MapPane {
     let view: NSView
     private let annotation: NSObject
 
-    /// Load MapKit (30–40 ms the first time): on a utility queue, before `make`. False when it cannot be loaded.
+    /// Load MapKit (about 1 ms the first time; making the `MKMapView` then costs about 40 ms on the main thread): on a
+    /// utility queue, before `make`. False when it cannot be loaded.
     static func loadFramework() -> Bool { dlopen(frameworkPath, RTLD_NOW) != nil }
 
     /// A map view of `frame` (main thread), MapKit loaded first if it is not yet; nil when it cannot be (a macOS

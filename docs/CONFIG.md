@@ -644,14 +644,18 @@ Nothing of it runs while it is off: no timer, no check per step.
 screen, as ImageIO reads it: the image's own values (pixel size, depth, colour model, profile, orientation), then EXIF,
 EXIF Aux, TIFF, GPS, IPTC and the other dictionaries the file has (the camera's maker notes ImageIO reads, JFIF, PNG,
 HEIF…), each sorted by name, then the XMP (the tags ImageIO fills from EXIF and TIFF left out, as those have their
-sections). A photo with a GPS position shows it on a map at the top of its GPS section, with a pin.
+sections), then the XMP sidecar of a camera RAW (`IMG_0001.xmp`: Lightroom's, or the rating, label and flag Peekaboo
+writes with [`[rating] xmp`](#xmp-ratings)), every tag of it. A RAW+JPEG pair shows its JPEG's fields and the RAW's
+sidecar, not the RAW's own fields. A photo with a GPS position shows it on a map at the top of its GPS section, with a
+pin.
 
 - **Sections** collapse and expand with their triangles and stay as you left them, for every photo and across launches,
   in Peekaboo's defaults (`PeekabooMetadataCollapsedSections`), not in this file. A collapsed GPS section makes no map.
 - **It follows the photo on screen once browsing pauses** (half a second after the last step), never while you skim or step: the
-  file's metadata is read in the background and only the photo you stopped on is shown. Its keys stay with the viewer:
-  the window takes them only when you click a value (to select and copy it). It floats above the viewer, hides when
-  Peekaboo is in the background, and closes with the viewer window.
+  file's metadata is read in the background and only the photo you stopped on is shown; a photo saved over by another
+  app is read again. The window never takes the keys from the viewer: a right-click on a field copies its value, or its
+  name and value. It floats above the viewer, hides when Peekaboo is in the background, and closes with the viewer
+  window.
 - Nothing of it is built until you first open it, and the map framework (MapKit) is loaded only when a map first shows.
 
 ### Files

@@ -520,9 +520,11 @@ viewers score 21–26 dB and alias 10–25× more.
   drag pans a zoomed photo and moves the window at fit, and ⌘ holds 100 %. The window ignores a drop from its own view.
 - Metadata window (#121, `view.metadata`, ⌘I): built the first time it opens, never at launch; closed, a step pays one
   branch for it. Open, it follows the photo on screen only at a pause (0.5 s after the last step, the resume pause's
-  `quietTime`: never in a skim or between the steps of a 3 Hz cull), as the title does: the file's properties and XMP
-  are read on a utility queue (`MetadataReport.read`: 0.1–2 ms warm for most files, 4–8 ms for 250 XMP fields, no
-  embedded preview read) and only the latest photo's report lands. The list is one view that draws the rows in view
+  `quietTime`: never in a skim or between the steps of a 3 Hz cull), as the title does: the file's properties and XMP,
+  and its XMP sidecars (a camera RAW's, or the pair's RAW's: `MetadataReport.sidecars`, one extension test for any other
+  file), are read on a utility queue (`MetadataReport.read`: 0.06–2 ms warm for most files, 4–8.5 ms for 250 XMP fields,
+  no embedded preview read) and only the latest photo's report lands; a file written in place (a new `version`) is read
+  again. The list is one view that draws the rows in view
   (`MetadataListView`): an update sets ~100 rows in 0.04–1 ms of the main thread and the next commit draws ~30 of them in
   ~0.9 ms, where an `NSOutlineView` cost 7–11 ms per photo to expand its sections and an `NSTableView` of labels 6–8 ms of
   layout. MapKit is never linked (a test reads the binary's load commands): the first map to show (a photo with GPS,

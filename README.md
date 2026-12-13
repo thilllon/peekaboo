@@ -85,8 +85,9 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   image is sharp); thumbnails come from what the viewer already decoded or the files' embedded previews, in the
   background, for the rows on screen and, once the image on screen is next to their edge, the row on each side, and a
   file is decoded for one only when the viewer has nothing else to decode.
-- A metadata window (⌘I): every EXIF, IPTC and XMP field of the photo on screen and a map for its GPS position, in
-  sections that stay collapsed as you left them; it follows the photo once you stop browsing, read in the background.
+- A metadata window (⌘I): every EXIF, IPTC and XMP field of the photo on screen (a RAW's XMP sidecar too) and a map for
+  its GPS position, in sections that stay collapsed as you left them; it follows the photo once you stop browsing, read
+  in the background.
 - Trash with undo, move/copy to configurable slots, reveal, copy path or image, open with your editor, shell templates.
 - Instant (non-animated) full screen that respects the notch; HDR/EDR photos on XDR displays.
 - Pinch/scroll zoom around the pointer, pixel-exact 100 %, and a pixel grid when you zoom in to 800 % or more (`'`

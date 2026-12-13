@@ -141,8 +141,8 @@ public enum XMPSidecar {
     /// A sidecar is a few KB (Lightroom's develop settings: up to some 100 KB); one larger than this is not read.
     static let maxSize = 4 << 20
 
-    /// The bytes of the regular file at `url` (not a symbolic link), nil when there is none.
-    private static func contents(of url: URL) -> Data? {
+    /// The bytes of the regular file at `url` (not a symbolic link, at most `maxSize`), nil when there is none.
+    static func contents(of url: URL) -> Data? {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { return nil }
         defer { close(fd) }

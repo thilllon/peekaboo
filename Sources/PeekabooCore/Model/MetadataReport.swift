@@ -3,8 +3,9 @@ import Foundation
 import ImageIO
 
 /// Every metadata field of a photo, for the metadata window (#121): its EXIF, TIFF, GPS, IPTC and maker-note
-/// dictionaries and the other property dictionaries ImageIO reads, then its XMP, each as a titled section of named
-/// values, and where it was taken. Read from the file's properties and metadata (`read`), no pixels decoded.
+/// dictionaries and the other property dictionaries ImageIO reads, then its XMP and its XMP sidecars, each as a titled
+/// section of named values, and where it was taken. Read from the file's properties and metadata (`read`), no pixels
+/// decoded.
 public struct MetadataReport: Sendable, Equatable {
     public struct Field: Sendable, Equatable {
         public var name: String
@@ -51,10 +52,19 @@ public struct MetadataReport: Sendable, Equatable {
     /// The title of the GPS section, where the map goes.
     public static let gpsSection = "GPS"
 
+    /// The title of the section of an XMP sidecar (`IMG_0001.xmp`); a second sidecar's adds its file name.
+    public static let sidecarSection = "XMP Sidecar"
+
+    /// The metadata of `file`: `read(_:sidecars:)` with its XMP sidecars (`sidecars(of:)`).
+    public static func read(_ file: ImageFile) -> MetadataReport? {
+        read(file.url, sidecars: sidecars(of: file))
+    }
+
     /// The metadata of the file at `url`: the properties of its first image (the primary one of a HEIF), as
-    /// `CaptureMetadata.read` takes them (no embedded preview read), and its XMP. Nil when ImageIO cannot read the file.
-    /// Thread-safe; never on the main thread.
-    public static func read(_ url: URL) -> MetadataReport? {
+    /// `CaptureMetadata.read` takes them (no embedded preview read), its XMP, then each of `sidecars` that is a readable
+    /// XMP file (`XMPSidecar.maxSize` at most), every tag of it, as a section of its own. Nil when ImageIO cannot read
+    /// the file. Thread-safe; never on the main thread.
+    public static func read(_ url: URL, sidecars: [URL] = []) -> MetadataReport? {
         autoreleasepool { () -> MetadataReport? in
             guard let source = CGImageSourceCreateWithURL(url as CFURL, DecodeProbe.sourceOptions) else { return nil }
             let type = (CGImageSourceGetType(source) as String?) ?? ""
@@ -62,8 +72,32 @@ public struct MetadataReport: Sendable, Equatable {
             guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, DecodeProbe.sourceOptions)
                 as? [String: Any] else { return nil }
             let metadata = CGImageSourceCopyMetadataAtIndex(source, index, DecodeProbe.sourceOptions)
-            return MetadataReport(properties: properties, xmp: metadata.map(xmpFields) ?? [])
+            var report = MetadataReport(properties: properties, xmp: metadata.map { xmpFields($0) } ?? [])
+            for sidecar in sidecars {
+                guard let data = XMPSidecar.contents(of: sidecar),
+                      let xmp = CGImageMetadataCreateFromXMPData(data as CFData) else { continue }
+                let fields = xmpFields(xmp, skippingMirrors: false)
+                guard !fields.isEmpty else { continue }
+                let title = report.sections.contains { $0.title == sidecarSection }
+                    ? "\(sidecarSection) (\(sidecar.lastPathComponent))" : sidecarSection
+                report.sections.append(Section(title, fields))
+            }
+            return report
         }
+    }
+
+    /// The XMP sidecars of `file` (#107, #108): its `.xmp` companions (a camera RAW's, or the RAW's of the RAW+JPEG pair
+    /// it stands for), and the sidecar of that RAW (`XMPSidecar.subject(of:)`) when the listing has not seen it yet (one
+    /// Peekaboo wrote since). Empty for nearly every file: one extension test.
+    public static func sidecars(of file: ImageFile) -> [URL] {
+        var urls = file.companionURLs.filter { $0.pathExtension.lowercased() == "xmp" }
+        if let subject = XMPSidecar.subject(of: file) {
+            let own = XMPSidecar.url(for: subject)
+            if !urls.contains(where: { $0.lastPathComponent.lowercased() == own.lastPathComponent.lowercased() }) {
+                urls.insert(own, at: 0)
+            }
+        }
+        return urls
     }
 
     /// The properties' sections in a fixed order (the image's own values first, then EXIF, its auxiliary values, TIFF,
@@ -198,13 +232,14 @@ public struct MetadataReport: Sendable, Equatable {
     /// The XMP namespaces ImageIO fills from the EXIF and TIFF dictionaries, which have sections of their own.
     private static let mirroredPrefixes: Set<String> = ["exif", "exifEX", "tiff"]
 
-    /// Every XMP tag of `metadata` but those mirroring EXIF and TIFF, as `prefix:Name`, a structure's fields as
-    /// `prefix:Name › field` and an array's items joined, sorted by name.
-    static func xmpFields(_ metadata: CGImageMetadata) -> [Field] {
+    /// Every XMP tag of `metadata` (but those mirroring EXIF and TIFF, unless `skippingMirrors` is false: a sidecar's
+    /// are its own), as `prefix:Name`, a structure's fields as `prefix:Name › field` and an array's items joined, sorted
+    /// by name.
+    static func xmpFields(_ metadata: CGImageMetadata, skippingMirrors: Bool = true) -> [Field] {
         var fields: [Field] = []
         CGImageMetadataEnumerateTagsUsingBlock(metadata, nil, nil) { _, tag in
             let prefix = CGImageMetadataTagCopyPrefix(tag) as String? ?? ""
-            guard !mirroredPrefixes.contains(prefix) else { return true }
+            guard !skippingMirrors || !mirroredPrefixes.contains(prefix) else { return true }
             fields += Self.fields(of: tag, name: Self.qualifiedName(tag))
             return true
         }
