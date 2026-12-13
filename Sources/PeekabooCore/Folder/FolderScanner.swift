@@ -78,10 +78,15 @@ public enum FolderScanner {
         if !sidecars.isEmpty { heads.reserveCapacity(images.count) }
         // Runs of names with one stem: Finder order puts them next to each other.
         var start = 0
+        var next = images.isEmpty ? ""[...] : Self.stem(images[0].name)
         while start < images.count {
-            let stem = Self.stem(images[start].name)
+            let stem = next
             var end = start + 1
-            while end < images.count, Self.stem(images[end].name) == stem { end += 1 }
+            while end < images.count {
+                next = Self.stem(images[end].name)
+                guard next == stem else { break }
+                end += 1
+            }
             var jpeg = -1, raw = -1
             if end - start > 1 {
                 for i in start..<end {
@@ -126,16 +131,17 @@ public enum FolderScanner {
         return out
     }
 
-    /// `name` without its extension.
+    /// `name` without its extension (its UTF-8 bytes searched for the last dot: no grapheme breaking).
     private static func stem(_ name: String) -> Substring {
-        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return name[...] }
+        guard let dot = name.utf8.lastIndex(of: UInt8(ascii: ".")), dot != name.startIndex else { return name[...] }
         return name[..<dot]
     }
 
     /// The extension of `name`, lower-cased; nil when it has none (or is a dot file's name).
     private static func lowercasedExtension(_ name: String) -> String? {
-        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return nil }
-        return name[name.index(after: dot)...].lowercased()
+        let utf8 = name.utf8
+        guard let dot = utf8.lastIndex(of: UInt8(ascii: ".")), dot != utf8.startIndex else { return nil }
+        return name[utf8.index(after: dot)...].lowercased()
     }
 
     private static func isJPEG(_ ext: String) -> Bool { ext == "jpg" || ext == "jpeg" || ext == "jpe" }
