@@ -124,6 +124,17 @@ public enum ConfigFile {
                 generation: 16) {
             .float($0.burstGap)
         },
+        // Generation 19 (#123): full files written before get them appended once, in a [slideshow] table of their own.
+        Setting("slideshow", "interval", "seconds each photo stays on screen (cmd+shift+f starts and stops it)",
+                generation: 19) {
+            .float($0.slideshowInterval)
+        },
+        Setting("slideshow", "loop", "after the last photo, start again at the first (false: stop there)", generation: 19) {
+            .bool($0.slideshowLoop)
+        },
+        Setting("slideshow", "shuffle", "play the photos browsed in a random order", generation: 19) {
+            .bool($0.slideshowShuffle)
+        },
         Setting("decode", "hdr", "gain-map and PQ / HLG photos in HDR (10-15x the SDR decode time; PEEKABOO_HDR=1 forces it)") {
             .bool($0.decodeHDR)
         },
@@ -163,7 +174,8 @@ public enum ConfigFile {
     /// 16: the bursts' `cull.burst_gap`, `opt+right` / `opt+left` (`nav.next_burst`, `nav.prev_burst`) and `shift+b`
     /// (`view.bursts`, #106).
     /// 17: `rating.xmp` (#108). 18: `general.sort` and `general.wrap` (#118).
-    public static let generation = 18
+    /// 19: the slideshow's `[slideshow]` and its `cmd+shift+f` (`view.slideshow`, #123).
+    public static let generation = 19
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
@@ -217,8 +229,8 @@ public enum ConfigFile {
     }
 
     /// The tables of settings, in file order (`[keymap]` comes with the keys).
-    private static let settingTables = ["general", "view", "fullscreen", "hud", "cache", "rating", "cull", "decode", "debug",
-                                        "updates"]
+    private static let settingTables = ["general", "view", "fullscreen", "hud", "cache", "rating", "cull", "slideshow",
+                                        "decode", "debug", "updates"]
 
     private static let header = [
         "# Peekaboo configuration: every setting at its built-in default, and the whole keymap.",

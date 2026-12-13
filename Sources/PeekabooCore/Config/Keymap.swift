@@ -194,6 +194,8 @@ public struct Keymap: Sendable, Equatable {
                 // generation 15, so a full file of 1 to 14 gets them once.
                 n(.compare(2), "shift+s").since(15),
                 n(.compare(4), "shift+d").since(15),
+                // The slideshow (#123), on Preview's key for it: generation 19, so a full file of 1 to 18 gets it once.
+                n(.slideshow, "cmd+shift+f").since(19),
                 n(.rotateClockwise, "r", "cmd+r", ">"),
                 n(.rotateCounterClockwise, "shift+r", "cmd+l", "<"),
                 n(.flipHorizontal, "|"),

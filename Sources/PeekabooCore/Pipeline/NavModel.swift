@@ -150,6 +150,9 @@ public struct NavModel: Sendable, Equatable {
                 direction = (count > 1 && j == count - 1) ? -1 : 1
             }
             history.removeAll()
+        } else if let heading {
+            // No move, only the way browsing goes on from here (the slideshow starts, #123): the direction, nothing else.
+            direction = heading < 0 ? -1 : 1
         }
         cursor = j
         lastNav = now

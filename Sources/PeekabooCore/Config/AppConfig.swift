@@ -84,6 +84,12 @@ public struct AppConfig: Sendable, Equatable {
     /// `cull.burst_gap`: photos one camera took at most this many seconds apart, next to each other in the browsing set,
     /// are one burst (#106: `nav.next_burst`, the burst view).
     public var burstGap = 2.0
+    /// `slideshow.interval`: seconds each photo stays on screen in the slideshow (#123, `view.slideshow`).
+    public var slideshowInterval = 3.0
+    /// `slideshow.loop`: after the last photo the slideshow starts again at the first; off, it stops there.
+    public var slideshowLoop = true
+    /// `slideshow.shuffle`: the slideshow plays the browsing set in a random order, starting at the photo on screen.
+    public var slideshowShuffle = false
     /// `decode.hdr`: decode gain-map photos and PQ / HLG images to HDR (10–15× the SDR cost). `PEEKABOO_HDR=1` turns it
     /// on whatever this says.
     public var decodeHDR = false

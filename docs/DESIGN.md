@@ -555,6 +555,17 @@ viewers score 21–26 dB and alias 10–25× more.
   nothing left and no decode runs, and kept while hinted, so `opt+right` lands sharp from anywhere in a burst without
   delaying a step. Its neighbours' HUD lines are drawn again only when a landing changes the bursts (`Bursts.isSame`,
   compared off the main thread).
+- Slideshow (#123, `view.slideshow`): a main-queue work item every `[slideshow] interval` seconds runs an ordinary
+  step to the next photo (`navigate`: the burst view's clamp, the filter's set and the prefetch as for →), so each step
+  is a prefetch hit: at a step the rhythm the plan sees is at most 2 s (`NavModel` caps the interval it learns), within
+  the 2.5 s screen horizon, so the next photo is decoded while the one before shows. The start plans forwards at once
+  (`NavModel.navigate` with no move and a heading sets the direction alone), whatever the user did before, and a
+  looping show hints the first photo while the last shows (`prefetchHints`). Shuffle is one `setFiles` of the set in a
+  random order from the photo on screen (`ShuffledSet`, a walk without hashing), which keeps every decoded photo
+  (#149), so `nav.next` and the prefetch work unchanged; the stop puts the set back in one walk and one `setFiles`.
+  Folder rescans compare a listing with the set in its order, so they wait while it is shuffled (held as during a
+  file action's move, then run), and the set changes that cannot wait (a filtered set refreshed, a file action's late
+  result) stop the show first. Off, nothing exists: no timer, and one nil check on a key, a click and an action.
 - Resume (#100, `[view] resume`): a folder opened again starts at the photo it was left on; a file opens as itself, and
   several folders opened together start at their first image and remember nothing. A position is the photo as it was
   (name, file ID, size, modification time), in one value of the app's defaults (`PeekabooResumePositions`: a compact
