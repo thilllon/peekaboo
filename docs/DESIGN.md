@@ -273,13 +273,16 @@ viewers score 21–26 dB and alias 10–25× more.
 - **Per frame** (reduction f): level `L = ⌊log2 f⌋`, residual `r = f/2^L ∈ [1,2)` resampled by Lanczos-3 stretched by *r*
   (≤ 13 taps/axis, separable, per-row/column weight tables) → **constant cost ≤ 2.7–3.1 ms at 3456×2234**.
   Shrinking in linear light with anti-ringing 0.5; enlarging in sigmoidal light (centre 0.75, slope 6.5) with
-  anti-ringing 0.6; exactly 100 % with integer offset = exact copy; ≥ 400 % sharp-bilinear (+ pixel grid at a zoom
+  anti-ringing 0.6; exactly 100 % with integer offset = exact copy (a zoom of 100 % or a fit at 100 % of the
+  full-resolution tier snaps a half-pixel offset, edges included, so an odd-sized photo centred is one too); ≥ 400 % sharp-bilinear (+ pixel grid at a zoom
   ≥ 800 % of the full-resolution tier, never at fit or fill, `[view] pixel_grid`, on by default: a few ALU operations in
   the same present pass, 0.719 ms per 3456×2234 frame with or without it).
 - **Interaction**: during pinch/zoom animation draw trilinear over the HQ pyramid (0.3–1.2 ms); **90 ms after the
   gesture settles re-rasterise once** with the HQ kernel into a canvas; panning at fixed zoom reuses the canvas.
   Neighbours get pre-rendered fit canvases (all three prepared ones, ±1 and +2), so next/prev is a ~0.4 ms present,
-  a step back too; each is the drawable's size in `rgba16Float` (7 MB at 1280×730, 155 MB at 6016×3384), released
+  a step back too, at either fit (`ZoomMode.fit`, or `.shrinkToFit` for `[view] fit = "shrink"`: `min(fit, 1)`, so a
+  photo smaller than the view opens as the exact 1:1 copy and needs no canvas, 0.24–0.37 ms for its first frame at
+  3456×2234 where an HQ canvas took 0.7–1.0 ms); each is the drawable's size in `rgba16Float` (7 MB at 1280×730, 155 MB at 6016×3384), released
   under memory pressure and when the window closes.
 - **Colour**: working space linear Display P3; source → working conversion on the GPU (3×3 matrix + transfer function),
   never on the CPU. SDR: `bgra8Unorm` drawable tagged Display P3, sRGB-curve encode + TPDF ±1 LSB dither in the present

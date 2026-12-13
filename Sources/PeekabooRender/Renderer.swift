@@ -10,10 +10,28 @@ import simd
 public enum ZoomMode: Equatable, Sendable {
     /// Whole image visible.
     case fit
+    /// Whole image visible, never above 100 %: a larger image fits, a smaller one shows at 100 % (`view.fit = "shrink"`,
+    /// #113). The renderer's `fit` names which of the two fits is in use.
+    case shrinkToFit
     /// View completely covered.
     case fill
     /// Fixed magnification: device pixels per image pixel (1 = 100 %).
     case scale(Double)
+
+    /// `.fit` or `.shrinkToFit`.
+    public var isFit: Bool { self == .fit || self == .shrinkToFit }
+
+    /// Device pixels per full-resolution image pixel of an image of `display` pixels (after rotation) in a view of
+    /// `drawable` device pixels.
+    static func scale(_ mode: ZoomMode, display: SIMD2<Double>, drawable: SIMD2<Double>) -> Double {
+        guard display.x > 0, display.y > 0 else { return 1 }
+        switch mode {
+        case .fit: return min(drawable.x / display.x, drawable.y / display.y)
+        case .shrinkToFit: return min(drawable.x / display.x, drawable.y / display.y, 1)
+        case .fill: return max(drawable.x / display.x, drawable.y / display.y)
+        case .scale(let s): return s
+        }
+    }
 }
 
 public enum Background: String, Sendable, CaseIterable {
@@ -356,6 +374,14 @@ public final class Renderer {
     public var onNeedsDisplay: (() -> Void)?
 
     public private(set) var zoomMode: ZoomMode = .fit
+    /// The fit another file opens with and `zoom.fit` goes to: `.fit` or `.shrinkToFit` (`view.fit`, #113). The host
+    /// sets the zoom on screen itself; the neighbours' prepared fit canvases are made again.
+    public var fit: ZoomMode = .fit {
+        didSet {
+            assert(fit.isFit, "fit is .fit or .shrinkToFit")
+            if fit != oldValue { invalidateFitCanvases() }
+        }
+    }
     public private(set) var image: DecodedImage?
     public private(set) var quarterTurns = 0
     public private(set) var flippedHorizontally = false
@@ -583,7 +609,7 @@ public final class Renderer {
             if keepZoom {
                 center = relativeCenter * displaySize
             } else {
-                zoomMode = .fit
+                zoomMode = fit
                 center = displaySize / 2
             }
         }
@@ -782,28 +808,24 @@ public final class Renderer {
     }
 
     /// Device pixels per full-resolution image pixel right now.
-    public var effectiveScale: Double {
-        let display = displaySize
-        guard display.x > 0, display.y > 0 else { return 1 }
-        let drawable = drawableSize
-        switch zoomMode {
-        case .fit: return min(drawable.x / display.x, drawable.y / display.y)
-        case .fill: return max(drawable.x / display.x, drawable.y / display.y)
-        case .scale(let s): return s
-        }
+    public var effectiveScale: Double { ZoomMode.scale(zoomMode, display: displaySize, drawable: drawableSize) }
+
+    /// The `effectiveScale` `image` opens with as another file (`setImage` with a new key): `fit`, or with `keepZoom`
+    /// the zoom mode on screen; no rotation. The HUD's line of a neighbour is drawn ahead with it.
+    public func openingScale(of image: DecodedImage) -> Double {
+        ZoomMode.scale(keepZoom ? zoomMode : fit, display: SIMD2(Double(image.fullWidth), Double(image.fullHeight)),
+                       drawable: drawableSize)
     }
 
-    /// The `effectiveScale` `image` opens with as another file (`setImage` with a new key): fit, or with `keepZoom` the
-    /// zoom mode on screen; no rotation. The HUD's line of a neighbour is drawn ahead with it.
-    public func openingScale(of image: DecodedImage) -> Double {
-        let display = SIMD2(Double(image.fullWidth), Double(image.fullHeight))
-        guard display.x > 0, display.y > 0 else { return 1 }
-        let drawable = drawableSize
-        switch keepZoom ? zoomMode : .fit {
-        case .fit: return min(drawable.x / display.x, drawable.y / display.y)
-        case .fill: return max(drawable.x / display.x, drawable.y / display.y)
-        case .scale(let s): return s
-        }
+    /// Where `zoom.toggle` (a double click, a smart magnify) goes: from a fit to 100 %, from anything else to `fit`.
+    /// When that leaves the scale as it is (a photo smaller than the window, under the shrink-only fit), to the fit
+    /// that enlarges it instead, so the toggle always does something.
+    public var toggledZoom: ZoomMode {
+        let target: ZoomMode = zoomMode.isFit ? .scale(1) : fit
+        let display = displaySize, drawable = drawableSize
+        guard fit == .shrinkToFit,
+              ZoomMode.scale(target, display: display, drawable: drawable) == effectiveScale else { return target }
+        return .fit
     }
 
     /// True when the view shows more detail than the current tier holds (ask the pipeline for `.full`).
@@ -826,7 +848,7 @@ public final class Renderer {
         zoomMode = mode
         if let anchor, let anchorImage {
             keep(anchorImage, at: anchor)
-        } else if mode == .fit || mode == .fill {
+        } else if mode.isFit || mode == .fill {
             center = displaySize / 2
         }
         clampCenter()
@@ -1025,7 +1047,9 @@ public final class Renderer {
             let exactScale = abs(f * ts.x - 1) < 1e-6 && abs(f * ts.y - 1) < 1e-6
             let tReal = SIMD2(At.0.x * 0.5 + At.0.y * 0.5, At.1.x * 0.5 + At.1.y * 0.5) + bt - 0.5
             let tRound = SIMD2(tReal.x.rounded(), tReal.y.rounded())
-            let snapAllowed = g.isFullResolution && zoomMode == .scale(1)
+            // 100 % of the full-resolution image snaps to whole device pixels: a zoom of 100 %, and a fit at 100 % (the
+            // shrink-only fit of a photo smaller than the view, #113), whose centred odd-sized image sits half a pixel off.
+            let snapAllowed = g.isFullResolution && (zoomMode == .scale(1) || zoomMode.isFit)
             let integral = abs(tReal.x - tRound.x) < 0.01 && abs(tReal.y - tRound.y) < 0.01
 
             if !visible {
@@ -1033,6 +1057,10 @@ public final class Renderer {
             } else if exactScale && (integral || snapAllowed) {
                 mode = .exact
                 q.t = SIMD2(Int32(tRound.x), Int32(tRound.y))
+                // The edges move with the snapped texels, so that the copy has whole pixels at its edges too, not a
+                // half-covered texel outside the image at each side.
+                let shift = m.apply(tReal - tRound)
+                q.imageRect += SIMD4(Float(shift.x), Float(shift.y), Float(shift.x), Float(shift.y))
             } else if g.isFullResolution && s >= 4 {
                 mode = .sharp
                 // Only at a zoom the user set: fit and fill also enlarge a small image (an icon, a sprite) this far.
@@ -1333,17 +1361,17 @@ public final class Renderer {
 
     // MARK: Prepared fit canvases
 
-    /// Render the HQ canvas of the view `g` opens with (fit, no user rotation or flip) at the current drawable size,
+    /// Render the HQ canvas of the view `g` opens with (a fit, no user rotation or flip) at the current drawable size,
     /// in its own command buffer, so that showing `g` next is a present-only frame. Waits (via `onLevelReady` /
     /// `onColorReady`) for the pyramid level and the colour transform it needs.
     private func renderFitCanvas(_ g: GPUImage) {
-        guard g.wantsFitCanvas, g.fitCanvas == nil, g !== gpu, g.isUsable, g.colorReady, !keepZoom || zoomMode == .fit
-        else { return }
+        let opening = keepZoom ? zoomMode : fit
+        guard g.wantsFitCanvas, g.fitCanvas == nil, g !== gpu, g.isUsable, g.colorReady, opening.isFit else { return }
         let D = drawableSize
         let image = g.image
         let disp = SIMD2(Double(image.fullWidth), Double(image.fullHeight))
         guard disp.x > 0, disp.y > 0 else { return }
-        let s = min(D.x / disp.x, D.y / disp.y)   // `effectiveScaleFor` at .fit, quarterTurns 0
+        let s = ZoomMode.scale(opening, display: disp, drawable: D)   // `effectiveScaleFor` at that fit, quarterTurns 0
         let f = 1 / s
         let ts = SIMD2(g.scaleX, g.scaleY)
         let fT = f * max(ts.x, ts.y)
@@ -1417,13 +1445,7 @@ public final class Renderer {
     }
 
     private func effectiveScaleFor(drawable: SIMD2<Double>) -> Double {
-        let display = displaySize
-        guard display.x > 0, display.y > 0 else { return 1 }
-        switch zoomMode {
-        case .fit: return min(drawable.x / display.x, drawable.y / display.y)
-        case .fill: return max(drawable.x / display.x, drawable.y / display.y)
-        case .scale(let s): return s
-        }
+        ZoomMode.scale(zoomMode, display: displaySize, drawable: drawable)
     }
 
     /// Stored pixels -> display: EXIF orientation, then the user's quarter turns, then flips (in display space).

@@ -37,7 +37,7 @@ extension AppConfig {
 
     /// Parse a `config.toml` the way the app loads it: unknown tables and keys (a typo, a setting from a
     /// newer version) are skipped and returned as warnings such as `config.toml:3: ignored unknown key
-    /// "view.fit"`, and the rest of the file applies. Throws `ConfigError` for everything else (bad
+    /// "view.upscale_filter"`, and the rest of the file applies. Throws `ConfigError` for everything else (bad
     /// values, chords, actions, TOML syntax), listing each problem with its line.
     public static func parse(toml text: String, fileName: String = "config.toml") throws -> (config: AppConfig, warnings: [String]) {
         let reading = try read(toml: text, fileName: fileName)
@@ -146,6 +146,8 @@ private struct ConfigReader {
             case "view.refine_delay_ms": if let v = integer(entry, 0...2000) { config.refineDelayMs = v }
             case "view.resume": if let v = bool(entry) { config.resume = v }
             case "view.pixel_grid": if let v = bool(entry) { config.pixelGrid = v }
+            case "view.fit":
+                if let v = choice(entry, AppConfig.FitMode.allCases.map(\.rawValue)) { config.fit = AppConfig.FitMode(rawValue: v)! }
             case "fullscreen.mode":
                 if let v = choice(entry, AppConfig.FullscreenMode.allCases.map(\.rawValue)) {
                     config.fullscreen = AppConfig.FullscreenMode(rawValue: v)!

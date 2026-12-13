@@ -838,6 +838,37 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
     }
 
+    /// The generation of `[view] fit` (#113): 10, or the number it got when another change took it first (the test reads
+    /// it from the setting). A full file of the generation before, as the version before wrote it, fits as before and
+    /// gets the setting once, at its default, in `[view]` after `pixel_grid`, as the file of this version has it; nothing
+    /// changes in effect. A value the file sets already is kept.
+    func testAFileOfTheGenerationBeforeGetsTheFit() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "fit"] })
+        let generation = setting.generation
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("\nfit = "))
+        let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] })
+        XCTAssertLessThan(grid.generation, generation)
+        let after = ConfigFile.commented("pixel_grid = true", grid.comment) + "\n"
+            + ConfigFile.commented("fit = \"always\"", setting.comment) + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(after), "in [view], after pixel_grid")
+        let reading = try AppConfig.read(toml: before)
+        XCTAssertEqual(reading.config.fit, .always, "the default, before the file has it")
+        let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
+        XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+        XCTAssertTrue(upgraded.contains(after), upgraded)
+        XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+        XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        // `fit = "shrink"` the file sets already (by hand, a warning then): kept.
+        var editor = ConfigEditor(text: before)
+        try editor.set("fit", in: "view", to: .string("shrink"))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(editor.text))
+        XCTAssertEqual(kept.components(separatedBy: "\nfit = ").count, 2, kept)
+        XCTAssertEqual(try AppConfig.read(toml: kept).config.fit, .shrink)
+    }
+
     // MARK: Upgrading the files of earlier versions
 
     /// Every starter file a version wrote, untouched, becomes the full file; a byte order mark, CRLF line ends and the

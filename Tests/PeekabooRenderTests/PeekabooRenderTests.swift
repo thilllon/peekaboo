@@ -387,6 +387,65 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertEqual(differing(.fit), 0, "a grid at fit after a zoom")
     }
 
+    /// The shrink-only fit (`view.fit = "shrink"`, #113): a photo larger than the view fits it, a smaller one opens at
+    /// 100 % (a 1:1 copy, centred) where `.fit` enlarges it; `zoom.toggle` from there goes to the enlarging fit, and the
+    /// opening scale of a neighbour (its HUD line) is the one it opens at.
+    func testShrinkToFitNeverEnlarges() {
+        let r = makeRenderer(width: 200, height: 150)
+        let small = coordinateImage(width: 40, height: 30), large = coordinateImage(width: 800, height: 600)
+        r.setImage(small, key: "small")
+        XCTAssertEqual(r.effectiveScale, 5, "the default fit enlarges")
+        XCTAssertEqual(r.toggledZoom, .scale(1))
+
+        r.fit = .shrinkToFit
+        XCTAssertEqual(r.openingScale(of: small), 1)
+        XCTAssertEqual(r.openingScale(of: large), 0.25)
+        r.setImage(coordinateImage(width: 40, height: 30), key: "small 2")
+        XCTAssertEqual(r.zoomMode, .shrinkToFit)
+        XCTAssertEqual(r.effectiveScale, 1)
+        XCTAssertFalse(r.isZoomedBeyondFit)
+        let out = render(r)
+        XCTAssertEqual(r.lastPath, "exact")
+        XCTAssertEqual(sourcePixel(out, x: 80, y: 60), SIMD2(0, 0), "centred at 100 %")
+        XCTAssertEqual(sourcePixel(out, x: 119, y: 89), SIMD2(39, 29))
+        XCTAssertEqual(r.toggledZoom, .fit, "100 % again would change nothing: the toggle enlarges")
+        r.setZoom(.fit)
+        XCTAssertEqual(r.effectiveScale, 5)
+        XCTAssertEqual(r.toggledZoom, .scale(1))
+        r.setZoom(.scale(1))
+        XCTAssertEqual(r.toggledZoom, .fit)
+
+        r.setImage(large, key: "large")
+        XCTAssertEqual(r.zoomMode, .shrinkToFit)
+        XCTAssertEqual(r.effectiveScale, 0.25, "a larger photo still fits")
+        XCTAssertEqual(r.toggledZoom, .scale(1))
+        r.setZoom(.scale(1))
+        XCTAssertEqual(r.toggledZoom, .shrinkToFit)
+
+        // Odd and even sizes in each axis: centred, an image whose size differs in parity from the view's sits half a
+        // pixel off; it is still the exact 1:1 copy, snapped to whole pixels with its edges, the same frame as a zoom of
+        // 100 %, and needs no canvas.
+        for (w, h) in [(41, 31), (41, 30), (40, 31)] {
+            r.setImage(coordinateImage(width: w, height: h), key: "\(w)x\(h)")
+            XCTAssertEqual(r.zoomMode, .shrinkToFit)
+            let shrunk = render(r)
+            XCTAssertEqual(r.lastPath, "exact", "\(w)×\(h)")
+            let corner = SIMD2(Int((100 - Double(w) / 2).rounded()), Int((75 - Double(h) / 2).rounded()))
+            XCTAssertEqual(sourcePixel(shrunk, x: corner.x, y: corner.y), SIMD2(0, 0), "\(w)×\(h)")
+            XCTAssertEqual(sourcePixel(shrunk, x: corner.x + w - 1, y: corner.y + h - 1), SIMD2(w - 1, h - 1), "\(w)×\(h)")
+            // Whole pixels at the edges: the background right outside, no half-covered texel.
+            let background = shrunk[x: 0, y: 0]
+            for (x, y) in [(corner.x - 1, corner.y + 5), (corner.x + w, corner.y + 5), (corner.x + 5, corner.y - 1),
+                           (corner.x + 5, corner.y + h)] {
+                XCTAssertEqual(shrunk[x: x, y: y], background, "\(w)×\(h) at (\(x), \(y))")
+            }
+            r.setZoom(.scale(1))
+            let actual = render(r)
+            XCTAssertEqual(r.lastPath, "exact")
+            XCTAssertEqual(shrunk.px, actual.px, "\(w)×\(h): the frame of 100 %")
+        }
+    }
+
     // MARK: Alpha
 
     func testAlphaCompositingOverBackground() {
