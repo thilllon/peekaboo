@@ -176,6 +176,7 @@ private struct ConfigReader {
             case "rating.auto_advance": if let v = bool(entry) { config.autoAdvance = v }
             case "cull.target": if let v = integer(entry, 0...100_000) { config.cullTarget = v }
             case "cull.min_rating": if let v = integer(entry, 0...5) { config.cullMinRating = v }
+            case "cull.burst_gap": if let v = number(entry, 0...3600) { config.burstGap = v }
             case "keymap.defaults": if let v = bool(entry) { config.keymapDefaults = v }
             case "keymap.vim": if let v = bool(entry) { config.vimKeys = v }
             case "keymap.generation": if let v = integer(entry, 1...1_000_000) { generation = v }

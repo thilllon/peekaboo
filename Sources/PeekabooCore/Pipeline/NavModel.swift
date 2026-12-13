@@ -231,6 +231,8 @@ struct PlanContext {
     /// Compare mode (#104): the other photos on screen (not the cursor's), and those of them whose full tier is wanted.
     var compared: [Int] = []
     var comparedFull: [Int] = []
+    /// Where a key may jump next (`ImagePipeline.prefetchHints`): screen tiers planned once nothing else is.
+    var hints: [Int] = []
 }
 
 /// The pure body of the P4 scheduler's replan (research a2 §4): what should be queued right now.
@@ -344,6 +346,14 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
         }
         work += cost
         plan.jobs.append(PlannedJob(index: candidate.j, tier: candidate.tier, prio: candidate.eta, kind: .prefetch))
+    }
+
+    // Where a key may jump next (the next and previous burst's first photo, #106): their screen tiers, only once the
+    // image on screen is sharp, the windows have nothing left to plan and no decode runs, so they never delay a step.
+    if !skim && candidates.isEmpty && c.runningWorkMs == 0 && sharp(i) {
+        for (n, j) in c.hints.enumerated() where inRange(j) && j != i && !sharp(j) && !c.busy(j, .screen) {
+            plan.jobs.append(PlannedJob(index: j, tier: .screen, prio: 1e5 + Double(n), kind: .prefetch))
+        }
     }
 
     // Folder-wide preview sweep on the utility lanes, ring order, cheap previews only. Not in the pass that answers a

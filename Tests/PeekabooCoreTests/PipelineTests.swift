@@ -279,6 +279,38 @@ final class PipelineTests: PipelineTestCase {
         XCTAssertLessThanOrEqual(pipeline.cachedBytes(for: .screen), 3 << 20)
     }
 
+    /// `prefetchHints` (the next and previous burst's first photos, #106): once the neighbours are decoded and nothing
+    /// runs, the hinted photos' screen tiers are prefetched (far as they are, they are kept), and a step there is a hit.
+    /// Without hints nothing that far is decoded.
+    func testHintedPhotosArePrefetchedOnceTheNeighboursAre() {
+        let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 5, .full: 10])
+        let pipeline = makePipeline(decoder)
+        let files = makeFiles(200)
+        pipeline.setFiles(files, index: 50)
+        XCTAssertTrue(spin { self.has(pipeline, files[51], .screen) })
+        spin(for: 0.3)
+        XCTAssertFalse(decoder.calls(.screen).contains { $0.url == files[150].url || $0.url == files[5].url },
+                       "nothing far is decoded without hints")
+        var asked = 0
+        pipeline.prefetchHints = { i in asked += 1; return [i + 100, i - 45] }
+        XCTAssertTrue(spin { self.has(pipeline, files[150], .screen) && self.has(pipeline, files[5], .screen) })
+        XCTAssertGreaterThan(asked, 0)
+        let screens = decoder.calls(.screen).map(\.url)
+        let firstHinted = screens.firstIndex(of: files[150].url) ?? 0
+        XCTAssertTrue(screens.prefix(firstHinted).contains(files[51].url), "the neighbours came first")
+        spin(for: 0.3)
+        XCTAssertTrue(has(pipeline, files[150], .screen), "kept, far as it is")
+        let hits = pipeline.stats.hits
+        pipeline.navigate(to: 150, isRepeat: false)
+        XCTAssertEqual(pipeline.stats.hits, hits + 1, "the step to a hinted photo is a hit")
+        XCTAssertEqual(pipeline.best(for: files[150])?.tier, .screen)
+        // No hints: nothing that far is asked for any more.
+        pipeline.prefetchHints = nil
+        let calls = decoder.calls(.screen).count
+        spin(for: 0.3)
+        XCTAssertFalse(decoder.calls(.screen).dropFirst(calls).contains { $0.url == files[105].url })
+    }
+
     func testEvictionKeepsBudgetAndDropsFarthestETA() {
         let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 5, .full: 10])
         let pipeline = makePipeline(decoder) { config in

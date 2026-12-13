@@ -71,6 +71,9 @@ public struct AppConfig: Sendable, Equatable {
     public var cullTarget = 0
     /// `cull.min_rating`: the HUD counts the photos rated this many stars or more (`★3+ 112`); 0: no such count.
     public var cullMinRating = 3
+    /// `cull.burst_gap`: photos one camera took at most this many seconds apart, next to each other in the browsing set,
+    /// are one burst (#106: `nav.next_burst`, the burst view).
+    public var burstGap = 2.0
     /// `decode.hdr`: decode gain-map photos and PQ / HLG images to HDR (10–15× the SDR cost). `PEEKABOO_HDR=1` turns it
     /// on whatever this says.
     public var decodeHDR = false
