@@ -943,6 +943,8 @@ final class ConfigFileTests: XCTestCase {
             + ConfigFile.commented("burst_gap = 2.0", setting.comment) + "\n"
         XCTAssertTrue(ConfigFile.defaultText.contains(after), "in [cull], after min_rating")
         let keys = ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"", "\"view.bursts\" = \"shift+b\""]
+        // The appended lines of this generation's bindings (`"view.bursts" = `), whatever later generations append.
+        let ours = Keymap.defaultBindings.filter { $0.generation == generation }.flatMap { $0.actions.map { "\"\($0.id)\" = " } }
         let before = ConfigFile.text(.current, generation: generation - 1)
         for name in ["burst", "opt+right", "opt+left", "\"shift+b\""] { XCTAssertFalse(before.contains(name), name) }
         for vim in [false, true] {
@@ -958,9 +960,8 @@ final class ConfigFileTests: XCTestCase {
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
             XCTAssertTrue(upgraded.contains(after), upgraded)
-            // Then the keys of later generations in the order of their groups: the share sheet's (#122), the slideshow's (#123).
-            XCTAssertEqual(Array(appendedKeys(upgraded).filter { !$0.hasPrefix("\"file.share\"") && !$0.hasPrefix("\"view.slideshow\"") }
-                .suffix(3)), keys, upgraded)
+            // Among the keys of later generations, in the order of their groups.
+            XCTAssertEqual(appendedKeys(upgraded).filter { line in ours.contains { line.hasPrefix($0) } }, keys, upgraded)
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")

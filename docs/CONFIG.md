@@ -999,15 +999,16 @@ can open the file.
 ### Share, drag out and the context menu
 
 - **Share** (`file.share`, `cmd+shift+s`, File › Share…): the photo on screen (in [compare](#compare), the selected
-  pane's) goes to the macOS share sheet, at the pointer when it is over the image. `file.share_picks` (File › Share All
-  Picks…) shares every photo of the folder flagged Pick, in its order, as Peekaboo knows them (the folder's read and
-  every mark since).
-- **Drag out**: ⌥-drag the photo out of the window into Finder, Mail or any app that takes files: it drags the file
-  (a copy; the photo stays in the folder), wherever the image is and whatever its zoom. A plain drag still pans a zoomed
+  pane's) goes to the macOS share sheet, at the pointer when it is over the viewer, else at its top.
+  `file.share_picks` (File › Share All Picks…) shares every photo of the folder flagged Pick, in its order, as
+  Peekaboo knows them (the folder's read and every mark since).
+- **Drag out**: ⌥-drag the photo out of the window into Finder, Mail or any app that takes files: it drags the file (a
+  copy; the photo stays in the folder), wherever the image is and whatever its zoom. A plain drag still pans a zoomed
   photo or moves the window. A drag back onto the window opens nothing.
-- **Context menu**: a right-click (or control-click) on the image lists Open With…, Reveal in Finder, Share…, Copy
-  Image, Copy Path, Copy Name, Move to…, Copy to…, the rating, label and flag (the photo's own checked) and Move to
-  Trash, with their keys. In compare mode it is about the pane under the pointer, which it selects.
+- **Context menu**: a right-click (or control-click) on the viewer, below the title bar, lists Open With…, Reveal in
+  Finder, Share…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, the rating, label and flag (the photo's own
+  checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
+  compare mode it is about the pane under the pointer, which it selects.
 
 The share picker and the menu are made when you ask for them: nothing of them is built at launch or as you browse.
 

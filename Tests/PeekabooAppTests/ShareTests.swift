@@ -116,6 +116,76 @@ final class ShareTests: ViewerTestCase {
         XCTAssertEqual(dragged.count, 1)
     }
 
+    /// At fit, where a plain drag moves the window, an ⌥-drag on the image drags the photo out and leaves the window where
+    /// it is; in the title-bar strip an ⌥-click drags nothing out and makes no menu (the strip is the window's).
+    func testOptionDragAtFitDragsOutAndTheTitleBarStripDoesNot() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(2)
+        openAndWait(viewer, [urls[0]])
+        let view = viewerView(viewer)
+        let window = try XCTUnwrap(viewer.window)
+        var dragged: [NSDraggingItem] = []
+        view.beginDragOut = { item, _ in dragged.append(item) }
+        let point = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        XCTAssertTrue(viewer.viewer(view, dragMovesWindowAt: point), "at fit, a plain drag moves the window")
+        let frame = window.frame
+
+        view.mouseDown(with: mouse(.leftMouseDown, viewer, at: point, modifiers: .option))
+        view.mouseDragged(with: mouse(.leftMouseDragged, viewer, at: CGPoint(x: point.x + 30, y: point.y + 20),
+                                      modifiers: .option))
+        view.mouseUp(with: mouse(.leftMouseUp, viewer, at: point, modifiers: .option))
+        XCTAssertEqual(dragged.map { $0.item as? NSURL }, [urls[0] as NSURL])
+        XCTAssertEqual(window.frame, frame, "an ⌥-drag moves no window")
+
+        let strip = window.frame.height - window.contentLayoutRect.height
+        guard strip > 1 else { throw XCTSkip("the window has no title-bar strip") }
+        let top = CGPoint(x: view.bounds.midX, y: strip / 2)
+        XCTAssertNil(viewer.viewer(view, dragOutFileAt: top))
+        XCTAssertNil(viewer.viewer(view, menuAt: top))
+    }
+
+    /// The window opens nothing that its own view drags out, but still takes a file dragged in from elsewhere.
+    func testTheWindowRefusesTheDragOutOfItsOwnView() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(1)
+        openAndWait(viewer, [urls[0]])
+        let root: ViewerRootView = try XCTUnwrap(property(viewer, "rootView"))
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("peekaboo-share-tests-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([urls[0] as NSURL]))
+
+        XCTAssertEqual(root.draggingEntered(DragInfo(pasteboard, source: viewerView(viewer))), [])
+        XCTAssertEqual(root.draggingEntered(DragInfo(pasteboard, source: nil)), .copy)
+        root.draggingExited(nil)
+    }
+
+    /// Before the folder's tag read lands (held here), the menu checks the marks of the photo's own tag read, which the
+    /// HUD shows already: Pick and ★★★, not "none".
+    func testContextMenuChecksThePhotosOwnTagsBeforeTheFoldersRead() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3)
+        try FileOperations.write(FileOperations.Tags(names: [FileOperations.pickTag, "★★★"]), to: urls[1])
+        guard FileOperations.isPicked(urls[1]) else { throw XCTSkip("volume does not store Finder tags") }
+        let held = DispatchQueue(label: "share-tests.picks-read")
+        held.suspend()
+        defer { held.resume() }
+        viewer.picksReadQueue = held
+        openAndWait(viewer, [urls[1]])
+        XCTAssertTrue(spin(10) { (self.property(viewer, "tags") as [URL: FileTags]?)?[urls[1]] != nil },
+                      "the photo's tags were not read")
+        let listing: [ImageFile]? = property(viewer, "picksListing")
+        XCTAssertEqual(listing?.isEmpty, true, "the folder's read is held")
+
+        let view = viewerView(viewer)
+        let menu = try XCTUnwrap(view.menu(for: mouse(.rightMouseDown, viewer, at: CGPoint(x: view.bounds.midX,
+                                                                                          y: view.bounds.midY))))
+        let rating = try XCTUnwrap(menu.items.first { $0.title == "Rating" }?.submenu)
+        XCTAssertEqual(rating.items.map(\.state), [.off, .off, .off, .on, .off, .off])
+        let flags = try XCTUnwrap(menu.items.first { $0.title == "Flag" }?.submenu)
+        XCTAssertEqual(flags.items.map(\.state), [.on, .off, .off])
+    }
+
     /// A right-click makes the menu then, with the file actions and the photo's marks checked; its items run the actions,
     /// and its Share… shows the picker at the click.
     func testContextMenuOffersTheFileActionsAndMarks() throws {
@@ -146,11 +216,13 @@ final class ShareTests: ViewerTestCase {
         XCTAssertTrue(spin(5) { FileOperations.rating(of: FileOperations.tags(of: urls[1]), star: AppConfig.default.starCharacter) == 3 }, "the menu's rating was not written")
     }
 
-    /// In compare mode, a right-click selects the pane under the pointer first: the menu is about its photo.
+    /// In compare mode, a right-click selects the pane under the pointer first: the menu is about its photo (unflagged:
+    /// the Flag submenu checks "none").
     func testContextMenuInCompareIsAboutThePaneUnderThePointer() throws {
         let viewer = try makeViewer()
         let urls = writeSequence(3)
         openAndWait(viewer, [urls[0]])
+        waitForTags(viewer)
         viewer.perform(.compare(2))
         XCTAssertTrue(spin(5) { viewer.comparePanesForTests?.count == 2 })
         let view = viewerView(viewer)
@@ -158,8 +230,34 @@ final class ShareTests: ViewerTestCase {
         let menu = try XCTUnwrap(view.menu(for: mouse(.rightMouseDown, viewer, at: right)))
         XCTAssertEqual(menu.title, urls[1].lastPathComponent)
         XCTAssertEqual(viewer.pipeline.currentFile?.url, urls[1])
+        XCTAssertEqual(menu.items.first { $0.title == "Flag" }?.submenu?.items.map(\.state), [.off, .off, .on])
         let shared = sharing(viewer)
         menu.performActionForItem(at: menu.indexOfItem(withTitle: "Share…"))
         XCTAssertEqual(shared().map(\.urls), [[urls[1]]])
     }
+}
+
+/// A drag that enters the window: only its pasteboard and source are read.
+private final class DragInfo: NSObject, NSDraggingInfo {
+    let draggingPasteboard: NSPasteboard
+    let draggingSource: Any?
+    init(_ pasteboard: NSPasteboard, source: Any?) {
+        draggingPasteboard = pasteboard
+        draggingSource = source
+    }
+    var draggingDestinationWindow: NSWindow? { nil }
+    var draggingSourceOperationMask: NSDragOperation { .copy }
+    var draggingLocation: NSPoint { .zero }
+    var draggedImageLocation: NSPoint { .zero }
+    var draggedImage: NSImage? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    func enumerateDraggingItems(options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?,
+                                classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+                                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func resetSpringLoading() {}
 }

@@ -2203,6 +2203,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// (utility QoS) after this run-loop turn, so at launch after the first frame. Files of the listing read last keep
     /// their known state while they are unchanged on disk; new, changed and returning files are read. The metadata sweep
     /// (#168) waits for the read, then covers the same listing; without tags it starts in the next turn.
+    /// Where the folder-wide tag read runs (internal for tests, which hold it to see the viewer before it lands).
+    var picksReadQueue = DispatchQueue.global(qos: .utility)
+
     private func readPicks() {
         guard config.ratingStorage == .finderTags, !browsingSet.isEmpty else { return sweepMetadataSoon() }
         let listing = browsingSet
@@ -2221,7 +2224,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 Retired.release(listing, previous)  // possibly the last references to a replaced listing
                 return
             }
-            DispatchQueue.global(qos: .utility).async { [weak self] in
+            self.picksReadQueue.async { [weak self] in
                 let started = Trace.now()
                 var unknown = forgotten
                 for batch in forgottenBatches { for file in batch { unknown.insert(file.url) } }
@@ -2702,13 +2705,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func viewer(_: ViewerView, dragOutFileAt point: CGPoint) -> URL? {
         // The title-bar strip moves the window, as on any Mac window.
-        if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return nil }
+        if inTitleBarStrip(point) { return nil }
         return pipeline.currentFile?.url
+    }
+
+    /// `point` of the viewer view is in the strip the title bar takes at the top of a window out of full screen.
+    private func inTitleBarStrip(_ point: CGPoint) -> Bool {
+        guard !isFullscreen, let window else { return false }
+        return point.y < window.frame.height - window.contentLayoutRect.height
     }
 
     /// The context menu: the file actions on the photo under the pointer (in compare mode, its pane is selected first),
     /// its rating, label and flag (checked as they are), made at the click: nothing of it exists before.
     func viewer(_ view: ViewerView, menuAt point: CGPoint) -> NSMenu? {
+        // The title-bar strip is the window's, as for the drag out: no menu, and no pane selected.
+        if inTitleBarStrip(point) { return nil }
         if compare != nil { viewer(view, mouseDownAt: point) }
         guard let file = pipeline.currentFile else { return nil }
         contextMenuPoint = point
@@ -2723,7 +2734,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                      item(.copyImage), item(.copyPath), item(.copyName), .separator(),
                      item(.move("ask"), "Move to…"), item(.copy("ask"), "Copy to…"), .separator()]
         if config.ratingStorage == .finderTags {
-            let marks: CullMarks? = picksKnown ? picks.marks(of: file) : nil
+            // Known once the folder's tag read or the photo's own has landed (the HUD shows the latter's at once).
+            let marks: CullMarks? = picksKnown || tags[file.url] != nil ? picks.marks(of: file) : nil
             items += [
                 MainMenu.submenu("Rating", (0...5).map { item(.rate($0), on: $0 > 0 && marks?.stars == $0) }),
                 MainMenu.submenu("Label", Action.labels.map { color in
@@ -2731,7 +2743,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 }),
                 MainMenu.submenu("Flag", [
                     item(.flag("pick"), on: marks?.pick == true), item(.flag("reject"), on: marks?.reject == true),
-                    item(.flag("none")),
+                    item(.flag("none"), on: marks.map { !$0.pick && !$0.reject } ?? false),
                 ]),
                 .separator(),
             ]
@@ -5768,16 +5780,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Windowed only: the title-bar strip always moves the window; elsewhere a drag moves it when there is nothing to
     /// pan (no image, or the image fits).
     func viewer(_: ViewerView, dragMovesWindowAt point: CGPoint) -> Bool {
-        guard !isFullscreen, let window else { return false }
-        let titleBar = window.frame.height - window.contentLayoutRect.height
-        if point.y < titleBar { return true }
+        guard !isFullscreen, window != nil else { return false }
+        if inTitleBarStrip(point) { return true }
         return renderer.image == nil || !renderer.isZoomedBeyondFit
     }
 
     /// A ⌘-click: 100 % around `point` while the button is down, unless it is in the title-bar strip (a ⌘-drag there
     /// moves the window without bringing it forward, as on any Mac window) or there is no image.
     func viewer(_: ViewerView, beginHoldZoomAt point: CGPoint) -> Bool {
-        if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return false }
+        if inTitleBarStrip(point) { return false }
         return beginZoomHold(.mouse, anchor: anchor(point))
     }
 
@@ -5813,7 +5824,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if slideshow != nil { stopSlideshow(); return true }
         guard let compare else { return false }
         // A press in the title-bar strip moves the window, as on any Mac window: it selects nothing.
-        if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return false }
+        if inTitleBarStrip(point) { return false }
         guard let hit = compare.pane(at: point), hit.index != compare.selected,
               let file = compare.panes[hit.index].file, let i = pipeline.index(of: file.url, name: file.name) else { return false }
         navigate(to: i, isRepeat: false)
