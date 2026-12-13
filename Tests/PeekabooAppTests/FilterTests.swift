@@ -581,11 +581,14 @@ final class FilterTests: ViewerTestCase {
     /// against the picks-only view's best put the start of a filter that keeps a quarter or more of the folder past its
     /// bound in 2 runs of 8 on efficiency cores under load: there one round of the picks-only view could come in at 0.7
     /// of its others, and a longer action seldom gets a round as lucky as that.) When an action's median of 9 rounds
-    /// breaks its bound, 9 more rounds of every action follow, and the median of all 18 decides. The time blocked, the
-    /// best of the rounds, may be 1 ms longer than the picks-only view's, where that one waits for next to nothing
-    /// itself (not on CI's virtual machine). And counted in every action's turn: one set handed to the pipeline and one
-    /// lookup of it built, never one per file, and as many info lines as the picks-only view draws (the photo's and its
-    /// neighbours').
+    /// breaks its bound, 9 more rounds of every action follow, and the median of all 18 decides. The time blocked is
+    /// judged the same way, where the picks-only view waits for next to nothing itself: in the median round, 1 ms more
+    /// at most than the picks-only view's start (for a start) or end (for an end) in the same round. (The best of each
+    /// action's rounds against the picks-only view's best failed the start of Unflagged on CI twice, 1.06 and 1.10 ms
+    /// against a best of 0 for the picks-only view, #178: on a busy machine a round is now and then blocked for 5–20 ms,
+    /// and one round of the shorter action that escaped set the bound for all, as it once did for the CPU time.) And
+    /// counted in every action's turn: one set handed to the pipeline and one lookup of it built, never one per file,
+    /// and as many info lines as the picks-only view draws (the photo's and its neighbours').
     func testStartingAndEndingAFilterCostsWhatThePicksOnlyViewDoes() throws {
         let viewer = try makeViewer()
         // Every preview counts as cheap, whatever this machine measures: the sweep tries the files itself, as on a
@@ -707,17 +710,29 @@ final class FilterTests: ViewerTestCase {
             }.sorted()
             return fractions.isEmpty ? .infinity : fractions[fractions.count / 2]
         }
+        // How much longer a filter's action was blocked than the picks-only view's start (for a start) or end (for an
+        // end) of the same round, in ms: the median of the rounds (of an even number, the higher of the middle two).
+        func waits(_ a: Int) -> Double {
+            let blocked = NavigationCosts.Part.blocked.rawValue, own = samples[a % 2][blocked]
+            let excess = samples[a][blocked].indices.map { samples[a][blocked][$0] - own[$0] }.sorted()
+            return excess.isEmpty ? .infinity : excess[excess.count / 2]
+        }
+        // A wait (a lock or a queue it shares with another thread, a sleep) costs no CPU time and holds the frame back
+        // all the same. Bounded where the picks-only view waits for next to nothing itself (not on every machine).
+        func waitsBounded() -> Bool { max(best(0, .blocked), best(1, .blocked)) < 0.5 }
         let filterActions = 2..<actions - 1
         guard play(-1..<rounds) else { return }
-        if filterActions.contains(where: { fraction($0) >= 1 }) {
+        if filterActions.contains(where: { fraction($0) >= 1 || waitsBounded() && waits($0) >= 1 }) {
             print("filter: an action's median of \(rounds) rounds broke its bound: \(rounds) rounds more")
             guard play(rounds..<2 * rounds) else { return }
         }
         let measured = samples[0][NavigationCosts.Part.cpu.rawValue].count
         func report(_ a: Int) -> String {
             let bound = filterActions.contains(a) ? String(format: " (median %.2f of its bound)", fraction(a)) : ""
-            return String(format: "%.3f ms CPU%@, blocked %.3f ms (wall %.3f ms)", best(a, .cpu), bound,
-                          best(a, .blocked), best(a, .wall))
+            let wait = filterActions.contains(a) ? String(format: " (median %+.3f ms on the picks-only view's)", waits(a))
+                : ""
+            return String(format: "%.3f ms CPU%@, blocked %.3f ms%@ (wall %.3f ms)", best(a, .cpu), bound,
+                          best(a, .blocked), wait, best(a, .wall))
         }
         for (f, filter) in filters.enumerated() {
             print("filter \(filter.name) on \(photos) photos (\(kept[f]) kept), main thread, best of \(measured) "
@@ -736,18 +751,13 @@ final class FilterTests: ViewerTestCase {
                         "built \(count) info lines, the picks-only view \(lines)"][k])
             }
         }
-        let blockedPicks = max(best(0, .blocked), best(1, .blocked))
         for a in filterActions {
             XCTAssertLessThan(fraction(a), 1, "\(name(a)) costs more than the picks-only view")
-            // A wait (a lock or a queue it shares with another thread, a sleep) costs no CPU time and holds the frame
-            // back all the same.
-            if blockedPicks < 0.5 {
-                XCTAssertLessThan(best(a, .blocked), best(a % 2, .blocked) + 1, "\(name(a)) waits longer")
-            }
+            if waitsBounded() { XCTAssertLessThan(waits(a), 1, "\(name(a)) waits longer than the picks-only view") }
         }
-        if blockedPicks >= 0.5 {
+        if !waitsBounded() {
             print(String(format: "filter: the picks-only view is blocked %.3f ms here: the time blocked is not bounded",
-                         blockedPicks))
+                         max(best(0, .blocked), best(1, .blocked))))
         }
     }
 

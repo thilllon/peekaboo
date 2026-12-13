@@ -8,12 +8,19 @@ import XCTest
 /// (`thread_basic_info.run_state`) every 40 µs or so meanwhile, at a few percent of a core (a small runner keeps its
 /// cores for the work measured). To the scheduler, a thread that a busy machine keeps waiting to run is running: a load
 /// is not counted, as CPU time does not count it. Only a span between two readings that both saw the thread waiting
-/// counts: a reader that a load keeps off the CPU misses part of a wait rather than counting the thread's work.
+/// counts, less the CPU time the thread took in it (exact there: a thread's times are brought up to date when it stops
+/// running, and it had stopped at both readings), and only between the first and the last mark: a reader that a load
+/// keeps off the CPU misses part of a wait rather than counting the thread's work. (Before, a reading that caught a
+/// wait of some µs near the end of the work and the reading after it, which always finds the thread waiting for the
+/// reader in `measure`, counted all the work between them as blocked: with a reading every 0.5–1 ms, as a busy or
+/// virtual machine may give, 0.4–1.4 ms of an action, #178.)
 final class BlockedTime: @unchecked Sendable {
     private enum Phase { case idle, start, sampling, stop, done, quit }
     private struct Reading {
         var time: UInt64
         var waiting: Bool
+        /// The thread's CPU time (user and system), in ns, as its last stop left it.
+        var cpu: UInt64
     }
 
     private let thread: mach_port_t
@@ -53,14 +60,23 @@ final class BlockedTime: @unchecked Sendable {
         phase = .idle
         let read = count
         condition.unlock()
-        var blocked = [UInt64](repeating: 0, count: marks.count - 1)
+        var blocked = [Double](repeating: 0, count: marks.count - 1)
         for i in 1..<max(read, 1) where readings[i - 1].waiting && readings[i].waiting {
+            let (before, after) = (readings[i - 1], readings[i])
+            // At a reading before the first mark or after the last one, the thread waits in `measure` itself.
+            guard before.time >= marks[0], after.time <= marks[marks.count - 1], after.time > before.time else {
+                continue
+            }
+            // The part of the span the thread did not run, spread over the parts the span covers.
+            let span = after.time - before.time, ran = after.cpu > before.cpu ? after.cpu - before.cpu : 0
+            guard span > ran else { continue }
+            let share = Double(span - ran) / Double(span)
             for part in blocked.indices {
-                let start = max(readings[i - 1].time, marks[part]), end = min(readings[i].time, marks[part + 1])
-                if end > start { blocked[part] += end - start }
+                let start = max(before.time, marks[part]), end = min(after.time, marks[part + 1])
+                if end > start { blocked[part] += Double(end - start) * share }
             }
         }
-        return blocked.map { Double($0) / 1e6 }
+        return blocked.map { $0 / 1e6 }
     }
 
     /// Ends the reading thread.
@@ -84,10 +100,10 @@ final class BlockedTime: @unchecked Sendable {
             while !stopping {
                 condition.unlock()
                 if count > 0 { usleep(20) }
-                let waiting = isWaiting(), time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let (waiting, cpu) = state(), time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 condition.lock()
                 if count < readings.count {
-                    readings[count] = Reading(time: time, waiting: waiting)
+                    readings[count] = Reading(time: time, waiting: waiting, cpu: cpu)
                     count += 1
                 }
                 stopping = phase == .stop
@@ -97,8 +113,9 @@ final class BlockedTime: @unchecked Sendable {
         }
     }
 
-    /// The thread waits for something (`TH_STATE_WAITING`, or uninterruptibly): it neither runs nor is ready to.
-    private func isWaiting() -> Bool {
+    /// Whether the thread waits for something (`TH_STATE_WAITING`, or uninterruptibly: it neither runs nor is ready
+    /// to), and its CPU time in ns.
+    private func state() -> (waiting: Bool, cpu: UInt64) {
         var info = thread_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) {
@@ -106,8 +123,11 @@ final class BlockedTime: @unchecked Sendable {
                 thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
             }
         }
-        guard result == KERN_SUCCESS else { return false }
-        return info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE
+        guard result == KERN_SUCCESS else { return (false, 0) }
+        let us = (Int64(info.user_time.seconds) + Int64(info.system_time.seconds)) * 1_000_000
+            + Int64(info.user_time.microseconds) + Int64(info.system_time.microseconds)
+        let waiting = info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE
+        return (waiting, UInt64(max(us, 0)) * 1000)
     }
 }
 
