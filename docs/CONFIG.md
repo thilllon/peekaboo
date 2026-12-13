@@ -745,11 +745,18 @@ Lightroom, Capture One and Bridge read:
   ratings in the files by the background metadata sweep, so they appear over the first seconds of a large folder. A
   sidecar another app changes while the folder is open is read again when its photo changes or the folder is opened
   again.
-- **Writing.** A rating, label or flag set on a camera RAW (not DNG) also goes to its sidecar, made if there is none:
-  `xmp:Rating` (0 for none, as Lightroom writes it), `xmp:Label` (the colour's English name: `Red`) and the flag as
-  `xmpDM:pick` (`1` pick, `-1` reject; Lightroom Classic 13.2 and later), and so do undo and redo. Everything else in
-  the sidecar (develop settings, keywords) stays; one Peekaboo cannot read is left alone, and a toast says so. The
-  writes run in the background and never list the folder again.
+- **Writing.** A rating, label or flag set on a camera RAW (not DNG), or on a [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars)
+  (its RAW's sidecar, `IMG_0001.xmp`), also goes to its sidecar, made if there is none: `xmp:Rating` (0 for none, as
+  Lightroom writes it), `xmp:Label` (the colour's English name) and the flag as `xmpDM:pick` (`1` pick, `-1` reject;
+  Lightroom Classic 13.2 and later). A sidecar Peekaboo makes always holds a rating, the RAW's own when you set a label
+  or a flag (0 when the camera stored none), since Lightroom and Capture One read the sidecar instead of the RAW. Undo
+  puts back what the sidecar held before (Lightroom's rating, label or flag), and redo writes the change again.
+  Everything else in the sidecar (develop settings, keywords) stays; one Peekaboo cannot read is left alone, and a
+  toast says so. The writes run in the background and never list the folder again; a sidecar Peekaboo makes moves,
+  copies and goes to the Trash with its photo from then on, and a quit waits for the writes still running.
+- **Labels.** Finder's seven colours are written by their English names: `Red`, `Yellow`, `Green`, `Blue`, `Purple`,
+  `Gray` and `Orange`. Lightroom's default label set (Red, Yellow, Green, Blue, Purple) has no Gray and no Orange, so
+  Lightroom shows those two as a custom (white) label.
 - **Originals are never rewritten**: a JPEG, HEIC or DNG keeps its rating in the file, which Peekaboo shows but
   does not change; clearing its Finder tag rating shows the file's own again.
 

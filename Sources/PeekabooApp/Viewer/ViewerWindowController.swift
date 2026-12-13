@@ -79,7 +79,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Work that finishes later (exec:, open-with, make-default) still updates the list and shows its toast.
         actions.onLateResult = { [weak self] result in self?.handle(result) }
         actions.onIdle = { [weak self] in self?.onFileOperationsEnded?() }
-        actions.onSidecarWritten = { [weak self] folder, stamp in self?.sidecarWritten(in: folder, leaving: stamp) }
+        actions.onSidecarWriteBegins = { [weak self] folder in self?.watcher(of: folder)?.ownChangeBegins() }
+        actions.onSidecarWritten = { [weak self] write in self?.sidecarWritten(write) }
         // Tests answer it themselves: a headless viewer never shows the destination picker.
         if presentation == .headless {
             actions.pickDestination = { _ in nil }
@@ -2193,14 +2194,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// A batch of the metadata sweep landed (#108): with `[rating] xmp`, the ratings it found in the files (or found
     /// changed) join their marks, unless a RAW's sidecar has one, which Lightroom reads instead. As many lookups as there
-    /// are such files in the batch (every rated file of the set in the first batch after a listing); nothing without the
-    /// setting.
+    /// are such files in the batch (every rated file of the set in the first batch after a listing), and with a filter
+    /// on one rebuild of the filtered set at most, when a photo joins or leaves it; nothing without the setting.
     private func takeCapturedRatings() {
         let ratings = pipeline.capturedRatings
         guard configStore.config.ratingXMP, configStore.config.ratingStorage == .finderTags, !ratings.isEmpty,
               picksKnown else { return }
+        let started = Trace.now()
         let current = pipeline.currentFile?.url
-        var changed = false
+        var changed = 0
+        var refilter = false
         for rating in ratings {
             let name = rating.url.lastPathComponent
             // A file the browsing set no longer has (moved away since the sweep listed it) gets no marks.
@@ -2208,21 +2211,56 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             var marks = picks.marks(of: rating.url)
             guard !marks.fromSidecar, marks.fileRating != rating.stars else { continue }
             marks.fileRating = rating.stars
-            guard setMarks(rating.url, marks) else { continue }
-            changed = true
+            guard let flips = setMarks(rating.url, marks, refiltering: false) else { continue }
+            changed += 1
+            if flips { refilter = true }
             if rating.url != current, marks.rating == 0 { neighbourInfoChanged(rating.url) }
         }
-        guard changed else { return }
-        Trace.log("xmp: \(ratings.count) file ratings from the metadata sweep")
+        guard changed > 0 else { return }
+        if refilter { refreshFilteredSet() }
         // The cull counter may count them, and the photo on screen show one.
         updateHUD()
+        Trace.log(String(format: "xmp: %d of %d file ratings from the metadata sweep taken in %.3f ms", changed,
+                         ratings.count, Trace.ms(since: started)))
     }
 
-    /// An XMP sidecar was written into `folder` (#108), leaving it at `stamp`: its watcher drops the events of it, which
-    /// no listing shows, so no rescan follows.
-    private func sidecarWritten(in folder: URL, leaving stamp: timespec) {
-        if let watcher = folderWatcher, watcher.directory == folder { return watcher.ownChange(left: stamp) }
-        for watcher in folderWatchers.values where watcher.directory == folder { watcher.ownChange(left: stamp) }
+    /// The watcher of `folder` when it is one the viewer watches alone (the folder browsed, a folder of a set of
+    /// several); a tree's stream needs none (`TreeWatcher.expectOwnWrite`).
+    private func watcher(of folder: URL) -> FolderWatcher? {
+        let path = folder.path
+        if let watcher = folderWatcher, watcher.directory.path == path { return watcher }
+        return folderWatchers.values.first { $0.directory.path == path }
+    }
+
+    /// An XMP sidecar write ended (#108): its folder's watcher takes its events for the app's own, so no rescan follows;
+    /// the photo's companions name a sidecar it made, as a listing would, so that a move, a copy or the Trash take it
+    /// along; and its rating is the file's own.
+    private func sidecarWritten(_ write: FileActions.SidecarWrite) {
+        watcher(of: write.folder)?.ownChange(from: write.before, left: write.after)
+        guard write.wrote else { return }
+        let name = write.file.lastPathComponent
+        if let sidecar = write.created {
+            if let i = pipeline.index(of: write.file, name: name), !pipeline.files[i].companions.contains(sidecar) {
+                let file = pipeline.files[i]
+                pipeline.updateCompanions(of: file.with(companions: file.companions + [sidecar]))
+            }
+            // With a filter on, every photo of the set too (the filter's end returns to it): a walk of the names, once
+            // per sidecar made.
+            if filter != nil, let j = allFiles.firstIndex(where: { $0.name == name && $0.url == write.file }),
+               !allFiles[j].companions.contains(sidecar) {
+                allFiles[j] = allFiles[j].with(companions: allFiles[j].companions + [sidecar])
+            }
+        }
+        guard configStore.config.ratingXMP, picksKnown else { return }
+        var marks = picks.marks(of: write.file)
+        if let rating = write.rating {
+            marks = marks.sidecarRating(rating)
+        } else {
+            marks.fileRating = 0
+            marks.fromSidecar = false
+        }
+        guard setMarks(write.file, marks, refiltering: true) != nil else { return }
+        if write.file == pipeline.currentFile?.url { updateHUD() } else { neighbourInfoChanged(write.file) }
     }
 
     /// The metadata sweep over the browsing set without a tag read before it (`[rating] storage = "none"`, an empty set),
@@ -2273,17 +2311,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func setMarks(_ file: ImageFile, _ marks: CullMarks) -> Bool {
         // The tags say nothing of the rating the file carries (#108), unless a sidecar was just written.
         let marks = configStore.config.ratingXMP ? marks.keepingFileRating(of: picks.marks(of: file)) : marks
-        return setMarks(file.url, marks)
+        return setMarks(file.url, marks, refiltering: true) != nil
     }
 
-    /// `setMarks(_:_:)` of the file at `url`, with these very marks.
-    private func setMarks(_ url: URL, _ marks: CullMarks) -> Bool {
+    /// `setMarks(_:_:)` of the file at `url`, with these very marks. Nil when nothing changed, else whether the photo
+    /// joins or leaves the filtered set (not the photo on screen), which `refiltering` rebuilds at once.
+    @discardableResult
+    private func setMarks(_ url: URL, _ marks: CullMarks, refiltering: Bool) -> Bool? {
         let before = picks.set(url, marks: marks)
-        guard before != marks else { return false }
+        guard before != marks else { return nil }
         if before.pick != marks.pick { picksRevision &+= 1 }
-        if let filter, filter.matches(before) != filter.matches(marks), url != pipeline.currentFile?.url {
-            refreshFilteredSet()
+        guard let filter, filter.matches(before) != filter.matches(marks), url != pipeline.currentFile?.url else {
+            return false
         }
+        if refiltering { refreshFilteredSet() }
         return true
     }
 
@@ -2571,7 +2612,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let generation = picksReadGeneration
         picks.beginRead()
         let started = Trace.now()
-        handle(fileActions.copy(photos, of: browsingSet, count: count, to: folder) { [weak self] read in
+        handle(fileActions.copy(photos, of: browsingSet, count: count, to: folder, known: picks) { [weak self] read in
             guard let self, generation == self.picksReadGeneration else {
                 Retired.release(read)
                 return

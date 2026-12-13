@@ -5,8 +5,8 @@ import ImageIO
 /// The XMP sidecar of a camera RAW (#108, `[rating] xmp`): `<stem>.xmp` next to the photo (`IMG_0001.CR3` →
 /// `IMG_0001.xmp`), the file Lightroom, Capture One and Bridge read a proprietary RAW's rating, colour label and flag
 /// from, since they never rewrite the RAW itself. DNG, JPEG, HEIC and the other formats keep their XMP inside the file,
-/// which Peekaboo never rewrites: they take no sidecar. RAW+JPEG pairs (#107) move the sidecar with the photo by the
-/// same name.
+/// which Peekaboo never rewrites: they take no sidecar. A RAW+JPEG pair (#107), shown as its JPEG, takes its RAW's
+/// (`subject(of:)`), which the listing folds into the pair's companions, so that it moves with the photo.
 ///
 /// Reading takes the rating alone, from the bytes (`rating(in:)`: microseconds, where ImageIO's XMP parse costs
 /// 0.1–0.3 ms a file). Writing changes only the properties an action set (`Edit`), through ImageIO's XMP parser and
@@ -15,14 +15,15 @@ import ImageIO
 public enum XMPSidecar {
     /// What a write sets: nil leaves a property as the sidecar has it.
     public struct Edit: Equatable, Sendable {
-        /// `xmp:Rating`, 0–5 (0: unrated, as Lightroom writes it).
-        public var rating: Int?
+        /// `xmp:Rating`, 0–5 (0: unrated, as Lightroom writes it); `.some(nil)` removes it (an undo, where the sidecar had
+        /// none).
+        public var rating: Int??
         /// `xmp:Label`: a colour's name (`"Red"`); `.some(nil)` removes it.
         public var label: String??
         /// `xmpDM:pick`: 1 picked, −1 rejected (Lightroom Classic 13.2 and later); `.some(nil)` removes it (unflagged).
         public var pick: Int??
 
-        public init(rating: Int? = nil, label: String?? = nil, pick: Int?? = nil) {
+        public init(rating: Int?? = nil, label: String?? = nil, pick: Int?? = nil) {
             self.rating = rating
             self.label = label
             self.pick = pick
@@ -41,13 +42,14 @@ public enum XMPSidecar {
                     setting property: Property? = nil) {
             self.init()
             let stars = FileOperations.rating(of: after, star: star)
-            if property == .rating || stars != FileOperations.rating(of: before, star: star) { rating = stars }
+            if property == .rating || stars != FileOperations.rating(of: before, star: star) { rating = .some(stars) }
             if property == .label || after.label != before.label { label = .some(Self.labelName(after.label)) }
             let flag = Self.pick(of: after)
             if property == .pick || flag != Self.pick(of: before) { pick = .some(flag) }
         }
 
-        /// Finder's label number 1–7 as the English colour name Lightroom and Capture One use; nil for none.
+        /// Finder's label number 1–7 by its English colour name; nil for none. Lightroom's default label set (Red, Yellow,
+        /// Green, Blue, Purple) has no Gray and no Orange: it shows those two as a custom label (docs/CONFIG.md).
         static func labelName(_ number: Int) -> String? {
             (1...7).contains(number) ? FileOperations.englishLabelNames[number] : nil
         }
@@ -67,6 +69,14 @@ public enum XMPSidecar {
     public static func takesSidecar(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return ext != "dng" && CostModel.rawExtensions.contains(ext)
+    }
+
+    /// The camera RAW whose sidecar holds the marks of `file`: the file itself, or the RAW of the RAW+JPEG pair it
+    /// stands for (#107); nil when it takes none. One extension test for nearly every file.
+    public static func subject(of file: ImageFile) -> URL? {
+        if takesSidecar(file.url) { return file.url }
+        guard let raw = file.pairedRAW, takesSidecar(raw) else { return nil }
+        return raw
     }
 
     /// `<stem>.xmp` next to the photo at `image`.
@@ -146,14 +156,29 @@ public enum XMPSidecar {
 
     static let dynamicMediaNamespace = "http://ns.adobe.com/xmp/1.0/DynamicMedia/"
 
+    /// What `write` did.
+    public struct Written: Sendable {
+        public let sidecar: URL
+        /// There was no sidecar: this write made it.
+        public let created: Bool
+        /// The values the write replaced, of the properties it set: writing them back undoes it (a property the sidecar
+        /// did not have is removed, but for the rating of a sidecar it made, which stays the photo's own).
+        public let replaced: Edit
+        /// The sidecar's rating now (0–5; nil: it has none).
+        public let rating: Int?
+    }
+
     /// Apply `edit` to the sidecar of the photo at `image`, made when it has none: written to a hidden file in the same
-    /// folder, then renamed over the sidecar, so another app never reads half a file. Returns the sidecar's URL.
+    /// folder, then renamed over the sidecar, so another app never reads half a file. A sidecar it makes always holds a
+    /// rating, the edit's or else the one the photo carries (`CaptureMetadata.rating`, 0 for none), since Lightroom and
+    /// Capture One read the sidecar instead of the photo.
     @discardableResult
-    public static func write(_ edit: Edit, for image: URL) throws -> URL {
+    public static func write(_ edit: Edit, for image: URL) throws -> Written {
         let sidecar = url(for: image)
         let name = sidecar.lastPathComponent
         var metadata: CGMutableImageMetadata
         var st = stat()
+        let created: Bool
         if lstat(sidecar.path, &st) == 0 {
             guard st.st_mode & S_IFMT == S_IFREG, let data = contents(of: sidecar),
                   let parsed = CGImageMetadataCreateFromXMPData(data as CFData),
@@ -161,12 +186,31 @@ public enum XMPSidecar {
                 throw Failure(description: "Cannot read \(name): left as it is")
             }
             metadata = copy
+            created = false
         } else {
             guard errno == ENOENT else { throw Failure(description: "Cannot read \(name): \(String(cString: strerror(errno)))") }
             metadata = CGImageMetadataCreateMutable()
+            created = true
+        }
+        var edit = edit
+        var replaced = Edit()
+        if created {
+            let own = CaptureMetadata.read(image)?.rating ?? 0
+            let seed = max(0, min(own, 5))
+            if edit.rating == nil { edit.rating = .some(seed) }
+            replaced = Edit(rating: .some(seed), label: edit.label.map { _ in nil },
+                            pick: edit.pick.map { _ in nil })
+        } else {
+            if edit.rating != nil { replaced.rating = .some(string(metadata, "xmp:Rating").flatMap { Int($0) }) }
+            if edit.label != nil { replaced.label = .some(string(metadata, "xmp:Label")) }
+            if edit.pick != nil { replaced.pick = .some(string(metadata, "xmpDM:pick").flatMap { Int($0) }) }
         }
         if let rating = edit.rating {
-            CGImageMetadataSetValueWithPath(metadata, nil, "xmp:Rating" as CFString, String(rating) as CFString)
+            if let rating {
+                CGImageMetadataSetValueWithPath(metadata, nil, "xmp:Rating" as CFString, String(rating) as CFString)
+            } else {
+                CGImageMetadataRemoveTagWithPath(metadata, nil, "xmp:Rating" as CFString)
+            }
         }
         if let label = edit.label {
             if let label {
@@ -186,17 +230,28 @@ public enum XMPSidecar {
         guard let data = CGImageMetadataCreateXMPData(metadata, nil) as Data? else {
             throw Failure(description: "Cannot write \(name)")
         }
-        let temporary = sidecar.deletingLastPathComponent().appendingPathComponent(".\(name).peekaboo-\(getpid())")
-        do {
-            try data.write(to: temporary)
-        } catch {
-            throw Failure(description: "Cannot write \(name): \((error as NSError).localizedDescription)")
+        // A name no other writer uses (another window's, another process's), made with `O_EXCL`.
+        let folder = sidecar.deletingLastPathComponent()
+        var temporary = folder
+        var fd: Int32 = -1
+        for _ in 0..<4 where fd < 0 {
+            temporary = folder.appendingPathComponent(".\(name).peekaboo-\(getpid())-\(UInt32.random(in: 0...UInt32.max))")
+            fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o644)
         }
-        guard rename(temporary.path, sidecar.path) == 0 else {
+        guard fd >= 0 else { throw Failure(description: "Cannot write \(name): \(String(cString: strerror(errno)))") }
+        let wrote = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        let closed = close(fd)
+        guard wrote == data.count, closed == 0, rename(temporary.path, sidecar.path) == 0 else {
             let reason = String(cString: strerror(errno))
             unlink(temporary.path)
             throw Failure(description: "Cannot write \(name): \(reason)")
         }
-        return sidecar
+        let rating = string(metadata, "xmp:Rating").flatMap { Int($0) }.map { max(0, min($0, 5)) }
+        return Written(sidecar: sidecar, created: created, replaced: replaced, rating: rating)
+    }
+
+    /// The string value of `path` in `metadata`.
+    private static func string(_ metadata: CGImageMetadata, _ path: String) -> String? {
+        CGImageMetadataCopyStringValueWithPath(metadata, nil, path as CFString) as String?
     }
 }

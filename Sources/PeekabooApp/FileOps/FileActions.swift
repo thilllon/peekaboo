@@ -73,11 +73,58 @@ final class FileActions {
     /// File operations running in the background (main thread): copies, moves to another volume, undos and redos that
     /// copy across volumes or are batches, copying the picks, trashing or moving the rejects, XMP sidecar writes.
     private var running = 0
-    /// Main thread: an XMP sidecar was written into `folder` (#108), which it left at that modification time: the
-    /// folder's watcher takes the change for the app's own, which no listing shows.
-    var onSidecarWritten: ((_ folder: URL, _ stamp: timespec) -> Void)?
-    /// XMP sidecar writes, in the order the marks were set (the last one wins).
-    private let sidecarQueue = DispatchQueue(label: "peekaboo.xmp-sidecars", qos: .utility)
+    /// Main thread: an XMP sidecar write into `folder` is queued (#108): its watcher takes the events of it for the
+    /// app's own (`FolderWatcher.ownChangeBegins`), until `onSidecarWritten` reports it.
+    var onSidecarWriteBegins: ((_ folder: URL) -> Void)?
+    /// Main thread: an XMP sidecar write ended (#108), done or failed.
+    var onSidecarWritten: ((SidecarWrite) -> Void)?
+    /// XMP sidecar writes of every window, in the order the marks were set (the last one wins); the quit waits for them
+    /// (`finishSidecarWrites`).
+    private static let sidecarQueue = DispatchQueue(label: "peekaboo.xmp-sidecars", qos: .utility)
+    /// The sidecar writes of the marks set on each file (by the URL its tags are on), for their undo, and those undone,
+    /// for their redo (#108). Main thread.
+    private var sidecarUndo: [URL: [SidecarStep]] = [:]
+    private var sidecarRedo: [URL: [SidecarStep]] = [:]
+
+    /// An XMP sidecar write that ended (#108).
+    struct SidecarWrite {
+        /// The file whose tags were set: a RAW, or the JPEG of a RAW+JPEG pair.
+        let file: URL
+        let folder: URL
+        /// The sidecar's name, when the write made it: the photo's companions name it from now on.
+        let created: String?
+        /// The write was made; then the sidecar's rating after it (0–5; nil: it has none).
+        let wrote: Bool
+        let rating: Int?
+        /// The folder's modification time right before and right after the write.
+        let before: timespec?
+        let after: timespec?
+    }
+
+    /// The sidecar write of a mark set on one file, its undo and its redo (#108). `replaced` is filled and read on the
+    /// sidecar queue only: what the last write of `edit` replaced, which its undo writes back.
+    private final class SidecarStep: @unchecked Sendable {
+        let raw: URL
+        let before: FileOperations.Tags
+        let after: FileOperations.Tags
+        let edit: XMPSidecar.Edit
+        var replaced: XMPSidecar.Edit?
+
+        init(raw: URL, before: FileOperations.Tags, after: FileOperations.Tags, edit: XMPSidecar.Edit) {
+            self.raw = raw
+            self.before = before
+            self.after = after
+            self.edit = edit
+        }
+    }
+
+    /// At quit: wait (at most `timeout` seconds) for the XMP sidecar writes queued (#108), so that a rating set just
+    /// before ⌘Q reaches its sidecar and no temporary file is left behind.
+    static func finishSidecarWrites(timeout: TimeInterval = 3) {
+        let done = DispatchSemaphore(value: 0)
+        sidecarQueue.async { done.signal() }
+        _ = done.wait(timeout: .now() + timeout)
+    }
 
     init(config: @escaping () -> AppConfig) {
         self.config = config
@@ -394,13 +441,10 @@ final class FileActions {
         case .copied(_, let to):
             return FileActionResult(toast: "\(verb): Copy to \(to.deletingLastPathComponent().lastPathComponent)")
         case .tagged(let url, let before, let after):
-            let tags = undo ? before : after
-            var marks = marks(of: tags)
-            // The sidecar follows the tags back (or forward again).
-            if let edit = writeSidecar(of: url, { XMPSidecar.Edit(from: undo ? after : before, to: tags, star: $0) }) {
-                marks = marks.sidecarSays(edit)
-            }
-            return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks),
+            // The sidecar the action wrote goes back to what it held (or gets the action's values again): its rating
+            // reaches the marks once written (`onSidecarWritten`).
+            if !sidecarUndo.isEmpty || !sidecarRedo.isEmpty { sidecarFollows(url, before: before, after: after, undo: undo) }
+            return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks(of: undo ? before : after)),
                                     toast: "\(verb): Tags")
         case .batch(let changes):
             // Batches run in the background (`takeSlowUndo`, `takeSlowRedo`): not expected here.
@@ -741,7 +785,9 @@ final class FileActions {
     /// The tags are read again first (≈ 40 ms for 5,000 files): another app may have changed them since the viewer
     /// read them, and what is copied is what the files say; `onRead` gets that read on the main thread. A toast shows
     /// the progress, then a summary. The copies join the undo stack as one change: ⌘Z puts them all in the Trash.
-    func copy(_ photos: CopiedPhotos, of listing: [ImageFile], count: Int, to folder: URL,
+    /// With `[rating] xmp` (#108) the read takes the RAW sidecars' ratings too, and the ratings the files carry from
+    /// `known` (the viewer's marks: the metadata sweep found them), so that a rating filter copies what it shows.
+    func copy(_ photos: CopiedPhotos, of listing: [ImageFile], count: Int, to folder: URL, known: PickSet,
               onRead: @escaping (PicksRead) -> Void) -> FileActionResult {
         lastDestination = folder
         let folderName = folder.lastPathComponent
@@ -755,11 +801,13 @@ final class FileActions {
         let onRead = MainThreadCallback(call: onRead)
         let started = Trace.now()
         let star = config().starCharacter
+        let sidecars = config().ratingXMP
         let filter = photos.filter
         // The changes recorded while it copies (a photo flagged meanwhile) stay above its own: they came after it.
         let since = operations.recordedChanges
         DispatchQueue.global(qos: .utility).async {
-            let read = FileOperations.readPicks(of: listing, star: star)
+            var read = FileOperations.readPicks(of: listing, star: star, sidecars: sidecars)
+            if sidecars { read.marks.takeFileRatings(from: known) }
             let chosen = read.marks.filter(listing, by: filter)
             job.setTotal(chosen.count)
             DispatchQueue.main.async { onRead.call(read) }
@@ -1035,7 +1083,7 @@ final class FileActions {
             let tags = change(before)
             try operations.setTags(tags, of: url)
             var marks = marks(of: tags)
-            if let edit = writeSidecar(of: url, { XMPSidecar.Edit(from: before, to: tags, star: $0, setting: property) }) {
+            if let edit = writeSidecar(of: context.file, before: before, after: tags, setting: property) {
                 marks = marks.sidecarSays(edit)
             }
             return FileActionResult(outcome: .changed(context.file, marks: marks), toast: done)
@@ -1044,37 +1092,77 @@ final class FileActions {
         }
     }
 
-    /// With `[rating] xmp` (#108): write the edit `make` gives (with the star character) to the XMP sidecar of the camera
-    /// RAW at `url`, in the background, and report it to the folder's watcher (`onSidecarWritten`); a failure is a late
-    /// toast. Returns the edit, nil when no sidecar is written (the setting is off, the file takes none, nothing changed):
-    /// without the setting, one flag read.
-    private func writeSidecar(of url: URL, _ make: (String) -> XMPSidecar.Edit) -> XMPSidecar.Edit? {
+    /// With `[rating] xmp` (#108): the marks set on `file` (Finder tags `before` → `after`) also go to the XMP sidecar of
+    /// its camera RAW (a RAW+JPEG pair's RAW), in the background, recorded for undo. Returns the edit, nil when no
+    /// sidecar is written (the setting is off, the file takes none, nothing changed): without the setting, one flag read.
+    private func writeSidecar(of file: ImageFile, before: FileOperations.Tags, after: FileOperations.Tags,
+                              setting property: XMPSidecar.Edit.Property) -> XMPSidecar.Edit? {
         let config = config()
-        guard config.ratingXMP, config.ratingStorage == .finderTags, XMPSidecar.takesSidecar(url) else { return nil }
-        let edit = make(config.starCharacter)
+        guard config.ratingXMP, config.ratingStorage == .finderTags, let raw = XMPSidecar.subject(of: file) else { return nil }
+        let edit = XMPSidecar.Edit(from: before, to: after, star: config.starCharacter, setting: property)
         guard !edit.isEmpty else { return nil }
+        let step = SidecarStep(raw: raw, before: before, after: after, edit: edit)
+        sidecarUndo[file.url, default: []].append(step)
+        sidecarRedo[file.url] = nil
+        write(step, edit: { edit }, for: file.url)
+        return edit
+    }
+
+    /// The undo (or redo) of the tags of `url` from `before` to `after` was made: the sidecar write of that change, if
+    /// it made one, is undone (or done again).
+    private func sidecarFollows(_ url: URL, before: FileOperations.Tags, after: FileOperations.Tags, undo: Bool) {
+        let from = undo ? sidecarUndo[url] : sidecarRedo[url]
+        guard let step = from?.last, step.before == before, step.after == after else { return }
+        if undo {
+            sidecarUndo[url]?.removeLast()
+            sidecarRedo[url, default: []].append(step)
+            write(step, edit: { step.replaced }, for: url)
+        } else {
+            sidecarRedo[url]?.removeLast()
+            sidecarUndo[url, default: []].append(step)
+            write(step, edit: { step.edit }, for: url)
+        }
+    }
+
+    /// Write the edit `edit` gives on the sidecar queue (nil: nothing to write) to `step`'s sidecar, noting what it
+    /// replaced, and report it to the folder's watcher (`onSidecarWriteBegins`, `onSidecarWritten`); a failure is a
+    /// late toast.
+    private func write(_ step: SidecarStep, edit: @escaping @Sendable () -> XMPSidecar.Edit?, for url: URL) {
+        let folder = step.raw.deletingLastPathComponent()
         began()
-        sidecarQueue.async { [weak self] in
+        onSidecarWriteBegins?(folder)
+        Self.sidecarQueue.async { [weak self] in
             let started = Trace.now()
-            let folder = url.deletingLastPathComponent()
-            let result = Result { try XMPSidecar.write(edit, for: url) }
-            // Right after the rename: what the folder's watcher will find, unless another app changed it since.
-            let stamp = FolderWatcher.modificationTime(of: folder)
+            let before = FolderWatcher.modificationTime(of: folder)
+            var result: Result<XMPSidecar.Written, Error>?
+            if let edit = edit() {
+                TreeWatcher.expectOwnWrite(at: XMPSidecar.url(for: step.raw))
+                result = Result { try XMPSidecar.write(edit, for: step.raw) }
+                if case .success(let written) = result { step.replaced = written.replaced }
+            }
+            // Right after the rename: what the folder's watcher finds, unless another app changed it meanwhile.
+            let after = FolderWatcher.modificationTime(of: folder)
             let ms = Trace.ms(since: started)
             DispatchQueue.main.async {
-                guard let self else { return }
+                var written: XMPSidecar.Written?
                 switch result {
-                case .success(let sidecar):
-                    Trace.log(String(format: "xmp: %@ written in %.2f ms", sidecar.lastPathComponent, ms))
-                    if let stamp { self.onSidecarWritten?(folder, stamp) }
-                case .failure(let error):
+                case .success(let done)?:
+                    written = done
+                    Trace.log(String(format: "xmp: %@ %@ in %.2f ms", done.sidecar.lastPathComponent,
+                                     done.created ? "made" : "written", ms))
+                case .failure(let error)?:
                     Trace.log("xmp: \(error)")
-                    self.onLateResult?(FileActionResult(toast: "\(error)"))
+                    self?.onLateResult?(FileActionResult(toast: "\(error)"))
+                case nil:
+                    break
                 }
+                guard let self else { return }
+                self.onSidecarWritten?(SidecarWrite(
+                    file: url, folder: folder, created: written?.created == true ? written?.sidecar.lastPathComponent : nil,
+                    wrote: written != nil, rating: written?.rating, before: before, after: after))
                 self.ended()
             }
         }
-        return edit
     }
 
     /// What the picks, the cull counter and the filter know of a file with `tags`.

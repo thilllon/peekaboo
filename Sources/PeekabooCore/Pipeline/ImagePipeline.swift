@@ -834,6 +834,16 @@ public final class ImagePipeline {
     /// `index(of:)` of a file whose name (`ImageFile.name`) is known: no name to take from the URL, a fifth of the cost.
     public func index(of url: URL, name: String) -> Int? { position(of: url, name: name) }
 
+    /// The file of the set with `file`'s identity takes its companions (an XMP sidecar the app wrote, #108): O(1), as a
+    /// restamp; the decodes, tiers and lookup stay. False when the set does not have it.
+    @discardableResult
+    public func updateCompanions(of file: ImageFile) -> Bool {
+        guard let i = position(of: file.url, name: file.name), files[i].companions != file.companions else { return false }
+        files[i] = files[i].with(companions: file.companions)
+        filesRevision &+= 1
+        return true
+    }
+
     /// The user is skimming (fast navigation or key repeat): only previews are decoded for the visible image.
     public var isSkimming: Bool { navigation.isSkimming(now: Trace.now(), tuning: config.tuning) }
 

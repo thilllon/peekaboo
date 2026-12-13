@@ -54,7 +54,12 @@ public struct CullMarks: Equatable, Hashable, Sendable {
 
     /// These marks of the Finder tags once `edit` is in the file's XMP sidecar: its rating is the file's own.
     public func sidecarSays(_ edit: XMPSidecar.Edit) -> CullMarks {
-        guard let rating = edit.rating else { return self }
+        guard case .some(let rating?) = edit.rating else { return self }
+        return sidecarRating(rating)
+    }
+
+    /// These marks with the rating a camera RAW's sidecar holds (0–5) as the file's own.
+    public func sidecarRating(_ rating: Int) -> CullMarks {
         var marks = self
         marks.fileRating = Int8(clamping: max(0, min(rating, 5)))
         marks.fromSidecar = true
@@ -171,6 +176,21 @@ public struct PickSet: Equatable, Sendable {
             apply(url, change.name, change.marks.keepingFileRating(of: marks(url, change.name)))
         }
         changedDuringRead = nil
+    }
+
+    /// The ratings the files carry that `known` has from the metadata sweep (`[rating] xmp`, #108: the camera's or an
+    /// editor's in the file, which a tag read never finds) for the files these marks know no such rating of, nor a
+    /// sidecar's: a read that replaces the marks keeps them. O(the files `known` marks); off the main thread.
+    public mutating func takeFileRatings(from known: PickSet) {
+        func take(_ url: URL, _ name: String, _ theirs: CullMarks) {
+            guard theirs.fileRating > 0, !theirs.fromSidecar else { return }
+            var marks = self.marks(url, name)
+            guard marks.fileRating == 0, !marks.fromSidecar else { return }
+            marks.fileRating = theirs.fileRating
+            apply(url, name, marks)
+        }
+        for (name, entry) in known.marked { take(entry.url, name, entry.marks) }
+        for (url, marks) in known.sharing { take(url, url.lastPathComponent, marks) }
     }
 
     /// One file's marks, as just written, read, or cleared (the file left the set). Returns the marks it had before.

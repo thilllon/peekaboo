@@ -158,4 +158,102 @@ final class XMPRatingTests: ViewerTestCase {
         spin(0.3)
         XCTAssertFalse(FileManager.default.fileExists(atPath: XMPSidecar.url(for: raws[0]).path))
     }
+
+    /// Undo puts back what the sidecar held: Lightroom's rating, label and flag, not what the Finder tags had before.
+    func testUndoPutsBackWhatLightroomsSidecarHeld() throws {
+        let viewer = try makeViewer(toml: Self.on, decoder: RAWFullTierTests.CameraRAWDecoder())
+        let raw = folder.appendingPathComponent("c.nef")
+        try Data("RAW".utf8).write(to: raw)
+        try Data("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"4\" xmp:Label=\"Red\"/></rdf:RDF></x:xmpmeta>".utf8)
+            .write(to: XMPSidecar.url(for: raw))
+        try requireTags(raw)
+        openAndWait(viewer, [raw])
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("★★★★ XMP") }, "\(hudParts(viewer))")
+
+        viewer.perform(.rate(2))
+        XCTAssertTrue(spin(5) { self.value(raw, "xmp:Rating") == "2" })
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(5) { self.value(raw, "xmp:Rating") == "4" }, "Lightroom's rating is back")
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("★★★★ XMP") }, "\(hudParts(viewer))")
+        XCTAssertTrue(spin(5) { self.picks(viewer).ratedCount(atLeast: 4) == 1 })
+        viewer.perform(.redo)
+        XCTAssertTrue(spin(5) { self.value(raw, "xmp:Rating") == "2" }, "the redo")
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(5) { self.value(raw, "xmp:Rating") == "4" })
+
+        // 0 on a photo whose Finder tags have no rating: the tags do not change, the sidecar does, and undo restores it.
+        viewer.perform(.rate(0))
+        XCTAssertTrue(spin(5) { self.value(raw, "xmp:Rating") == "0" })
+        XCTAssertTrue(spin(5) { !self.hudParts(viewer).contains("★★★★ XMP") }, "\(hudParts(viewer))")
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(5) { self.value(raw, "xmp:Rating") == "4" }, "the undo of 0")
+
+        viewer.perform(.label("green"))
+        XCTAssertTrue(spin(5) { self.value(raw, "xmp:Label") == "Green" })
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(5) { self.value(raw, "xmp:Label") == "Red" }, "Lightroom's label is back")
+        XCTAssertTrue(spin(5) { !viewer.isRunningFileOperation })
+    }
+
+    /// A RAW+JPEG pair, shown as its JPEG, writes its RAW's sidecar, which joins the pair's companions at once (no
+    /// listing): copying the picks takes it along.
+    func testAPairWritesItsRAWsSidecarAndCopyingThePicksTakesIt() throws {
+        let selects = root.appendingPathComponent("selects", isDirectory: true)
+        let viewer = try makeViewer(toml: Self.on + "[slots]\nselects = \"\(selects.path)\"\n")
+        let jpegs = (0..<3).map { i in
+            writeImage(folder.appendingPathComponent(String(format: "IMG_%02d.JPG", i)), width: 600, height: 400,
+                       gray: CGFloat(i) / 4 + 0.1)
+        }
+        for i in 0..<3 {
+            try Data("raw \(i)".utf8).write(to: folder.appendingPathComponent(String(format: "IMG_%02d.CR3", i)))
+        }
+        try requireTags(jpegs[0])
+        openAndWait(viewer, [jpegs[0]])
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), ["IMG_00.JPG", "IMG_01.JPG", "IMG_02.JPG"])
+        XCTAssertTrue(spin(5) { !self.picks(viewer).isReading })
+        spin(0.3)  // the listing's own events
+        let compared = viewer.rescanStats.compared
+
+        let raw = folder.appendingPathComponent("IMG_00.CR3")
+        viewer.perform(.rate(3))
+        viewer.perform(.flag("pick"))
+        XCTAssertTrue(spin(5) { self.value(raw, "xmpDM:pick") == "1" }, "the pair's RAW's sidecar was not written")
+        XCTAssertEqual(value(raw, "xmp:Rating"), "3")
+        XCTAssertTrue(spin(5) { viewer.pipeline.files[0].companions == ["IMG_00.CR3", "IMG_00.xmp"] },
+                      "\(viewer.pipeline.files[0].companions)")
+        spin(0.4)
+        XCTAssertEqual(viewer.rescanStats.compared, compared, "the sidecar made listed the folder again")
+
+        viewer.perform(.copyPicks("selects"))
+        XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied") == true }, toastText(viewer) ?? "no toast")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: selects.path).sorted(),
+                       ["IMG_00.CR3", "IMG_00.JPG", "IMG_00.xmp"])
+    }
+
+    /// Copying the photos a ★3+ filter keeps copies those rated in a sidecar or in the file, as the filter shows them,
+    /// and the read it makes keeps their ratings.
+    func testCopyingAFilterCopiesThePhotosRatedInASidecarOrInTheFile() throws {
+        let selects = root.appendingPathComponent("selects", isDirectory: true)
+        // The JPEGs' own decoder: the stand-in's would note no rating for the photo on screen (the RAW cannot open).
+        let viewer = try makeViewer(toml: Self.on + "[slots]\nselects = \"\(selects.path)\"\n")
+        let rated = writePhoto("a.jpg", rating: 4)
+        writePhoto("b.jpg", rating: nil)
+        let raw = folder.appendingPathComponent("c.nef")
+        try Data("RAW".utf8).write(to: raw)
+        try Data("<x xmp:Rating=\"5\"/>".utf8).write(to: XMPSidecar.url(for: raw))
+        try requireTags(rated)
+        openAndWait(viewer, [rated])
+        waitForSweep(viewer, files: 3)
+        XCTAssertTrue(spin(5) { self.picks(viewer).ratedCount(atLeast: 3) == 2 }, "\(hudParts(viewer))")
+        viewer.perform(.filter("rating:3"))
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), ["a.jpg", "c.nef"])
+        viewer.perform(.copyFiltered("selects"))
+        XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied") == true }, toastText(viewer) ?? "no toast")
+        XCTAssertEqual(toastText(viewer), "Copied 2 photos to selects · ⌘Z")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: selects.path).sorted(),
+                       ["a.jpg", "c.nef", "c.xmp"])
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 3), 2, "the copy's read kept them")
+        XCTAssertEqual(picks(viewer).marks(of: raw), CullMarks(fileRating: 5, fromSidecar: true))
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), ["a.jpg", "c.nef"])
+    }
 }

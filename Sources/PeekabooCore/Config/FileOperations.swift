@@ -1392,7 +1392,8 @@ public final class FileOperations {
     /// through `NSURLLabelNumberKey` alone carries): a list of each file's attributes, and a read of those it has
     /// (`tagAttributes(atPath:)`), four files at a time (more lanes only contend in the file system). Thread-safe; slow
     /// on a large folder (≈ 1–4 µs per file), so never call it on the main thread. `sidecars` (`[rating] xmp`, #108): a
-    /// camera RAW's rating in its XMP sidecar too (`XMPSidecar.rating(for:)`: one `open` for a RAW without one).
+    /// camera RAW's rating in its XMP sidecar too, a RAW+JPEG pair's its RAW's (`XMPSidecar.subject(of:)`,
+    /// `rating(for:)`: one `open` for a RAW without one).
     public static func marks(of files: [ImageFile], star: Character, sidecars: Bool = false) -> [CullMarks] {
         guard !files.isEmpty else { return [] }
         let marks = UnsafeMutableBufferPointer<CullMarks>.allocate(capacity: files.count)
@@ -1404,7 +1405,7 @@ public final class FileOperations {
                 let (tags, label) = tagAttributes(atPath: files[i].url.path)
                 if let tags { marks[i] = self.marks(ofTags: tags, star: star) }
                 if label != 0 { marks[i].labels.formUnion(ColorLabels(number: label)) }
-                if sidecars, XMPSidecar.takesSidecar(files[i].url), let stars = XMPSidecar.rating(for: files[i].url) {
+                if sidecars, let raw = XMPSidecar.subject(of: files[i]), let stars = XMPSidecar.rating(for: raw) {
                     marks[i].fileRating = Int8(stars)
                     marks[i].fromSidecar = true
                 }

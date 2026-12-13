@@ -104,7 +104,10 @@ final class XMPSidecarTests: XCTestCase {
         let raw = try make("IMG_0001.CR3")
         let sidecar = XMPSidecar.url(for: raw)
         try Data(Self.lightroom.utf8).write(to: sidecar)
-        try XMPSidecar.write(XMPSidecar.Edit(rating: 4, pick: .some(1)), for: raw)
+        let first = try XMPSidecar.write(XMPSidecar.Edit(rating: 4, pick: .some(1)), for: raw)
+        XCTAssertFalse(first.created)
+        XCTAssertEqual(first.rating, 4)
+        XCTAssertEqual(first.replaced, XMPSidecar.Edit(rating: 2, pick: .some(nil)), "what Lightroom had, for the undo")
         var xmp = try metadata(sidecar)
         XCTAssertEqual(value(xmp, "xmp:Rating"), "4")
         XCTAssertEqual(value(xmp, "xmpDM:pick"), "1")
@@ -129,11 +132,82 @@ final class XMPSidecarTests: XCTestCase {
     func testAWriteMakesTheSidecarWhenThereIsNone() throws {
         let raw = try make("b.nef")
         let written = try XMPSidecar.write(XMPSidecar.Edit(rating: 3, label: .some("Red"), pick: .some(-1)), for: raw)
-        XCTAssertEqual(written, XMPSidecar.url(for: raw))
-        let xmp = try metadata(written)
+        XCTAssertEqual(written.sidecar, XMPSidecar.url(for: raw))
+        XCTAssertTrue(written.created)
+        XCTAssertEqual(written.replaced, XMPSidecar.Edit(rating: 0, label: .some(nil), pick: .some(nil)))
+        let xmp = try metadata(written.sidecar)
         XCTAssertEqual(value(xmp, "xmp:Rating"), "3")
         XCTAssertEqual(value(xmp, "xmp:Label"), "Red")
         XCTAssertEqual(value(xmp, "xmpDM:pick"), "-1")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root.path).sorted(), ["b.nef", "b.xmp"], "no temporary file left")
+    }
+
+    /// A sidecar made for a label or a flag alone holds a rating too, the photo's own (0 for none): Lightroom reads the
+    /// sidecar instead of the RAW.
+    func testASidecarMadeForALabelHoldsThePhotosOwnRating() throws {
+        let raw = try make("e.nef")
+        let written = try XMPSidecar.write(XMPSidecar.Edit(label: .some("Green")), for: raw)
+        XCTAssertTrue(written.created)
+        XCTAssertEqual(written.rating, 0)
+        XCTAssertEqual(value(try metadata(written.sidecar), "xmp:Rating"), "0")
+        XCTAssertEqual(written.replaced, XMPSidecar.Edit(rating: 0, label: .some(nil)))
+        // A RAW the camera rated: its rating (ImageIO reads a JPEG under a RAW's name by its bytes).
+        let rated = root.appendingPathComponent("f.nef")
+        try Self.jpeg(rating: 4).write(to: rated)
+        guard CaptureMetadata.read(rated)?.rating == 4 else { throw XCTSkip("ImageIO does not read this stand-in's rating") }
+        let seeded = try XMPSidecar.write(XMPSidecar.Edit(pick: .some(1)), for: rated)
+        XCTAssertEqual(seeded.rating, 4)
+        XCTAssertEqual(value(try metadata(seeded.sidecar), "xmp:Rating"), "4")
+        XCTAssertEqual(XMPSidecar.rating(for: rated), 4)
+    }
+
+    /// A small JPEG the camera rated `rating`.
+    private static func jpeg(rating: Int) -> Data {
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let context = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        let data = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, context.makeImage()!, [
+            kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCStarRating: rating],
+        ] as CFDictionary)
+        CGImageDestinationFinalize(destination)
+        return data as Data
+    }
+
+    /// Writing back what a write replaced undoes it: Lightroom's rating, label and flag return, what it lacked goes.
+    func testWritingBackWhatAWriteReplacedUndoesIt() throws {
+        let raw = try make("g.nef")
+        let sidecar = XMPSidecar.url(for: raw)
+        try Data(Self.lightroom.utf8).write(to: sidecar)
+        let written = try XMPSidecar.write(XMPSidecar.Edit(rating: 5, label: .some("Red"), pick: .some(-1)), for: raw)
+        XCTAssertEqual(written.replaced, XMPSidecar.Edit(rating: 2, label: .some("Blue"), pick: .some(nil)))
+        let undone = try XMPSidecar.write(written.replaced, for: raw)
+        XCTAssertEqual(undone.rating, 2)
+        let xmp = try metadata(sidecar)
+        XCTAssertEqual(value(xmp, "xmp:Rating"), "2")
+        XCTAssertEqual(value(xmp, "xmp:Label"), "Blue")
+        XCTAssertNil(value(xmp, "xmpDM:pick"))
+        XCTAssertEqual(value(xmp, "crs:Exposure2012"), "+0.35")
+        // A sidecar without a rating gets none back.
+        try Data("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"Red\"/></rdf:RDF></x:xmpmeta>".utf8).write(to: sidecar)
+        let rated = try XMPSidecar.write(XMPSidecar.Edit(rating: 3), for: raw)
+        XCTAssertEqual(rated.replaced, XMPSidecar.Edit(rating: .some(nil)))
+        XCTAssertNil(try XMPSidecar.write(rated.replaced, for: raw).rating)
+        XCTAssertNil(XMPSidecar.rating(for: raw))
+    }
+
+    /// A RAW+JPEG pair, shown as its JPEG, takes its RAW's sidecar; a JPEG alone and a DNG pair take none.
+    func testAPairTakesItsRAWsSidecar() {
+        let folder = URL(fileURLWithPath: "/p")
+        func file(_ name: String, _ companions: [String] = []) -> ImageFile {
+            ImageFile(url: folder.appendingPathComponent(name), name: name, byteSize: 1, modified: 1, fileID: 1,
+                      companions: companions)
+        }
+        XCTAssertEqual(XMPSidecar.subject(of: file("IMG_1.JPG", ["IMG_1.NEF", "IMG_1.xmp"]))?.lastPathComponent, "IMG_1.NEF")
+        XCTAssertEqual(XMPSidecar.subject(of: file("IMG_2.CR3"))?.lastPathComponent, "IMG_2.CR3")
+        XCTAssertNil(XMPSidecar.subject(of: file("IMG_3.JPG")))
+        XCTAssertNil(XMPSidecar.subject(of: file("IMG_4.JPG", ["IMG_4.DNG"])))
     }
 
     func testASidecarThatIsNoXMPIsLeftAsItIs() throws {
@@ -215,6 +289,34 @@ final class XMPSidecarTests: XCTestCase {
         XCTAssertEqual(set.marks(of: a), CullMarks(pick: true, fileRating: 4, fromSidecar: true))
         XCTAssertEqual(set.marks(of: b), CullMarks(rating: 1, fileRating: 1, fromSidecar: true), "the write is newer")
         XCTAssertEqual(set.ratedCount(atLeast: 4), 1)
+    }
+
+    /// A read that replaces the marks (copying the filtered photos) keeps the ratings the sweep found in the files, but
+    /// where a sidecar has one.
+    func testAReadTakesTheFileRatingsTheViewerKnows() {
+        let a = URL(fileURLWithPath: "/p/a.jpg"), b = URL(fileURLWithPath: "/p/b.nef"), c = URL(fileURLWithPath: "/p/c.jpg")
+        var known = PickSet()
+        known.set(a, marks: CullMarks(fileRating: 4))
+        known.set(b, marks: CullMarks(fileRating: 5))
+        known.set(c, marks: CullMarks(fileRating: 3, fromSidecar: true))
+        var read = PickSet()
+        read.set(a, marks: CullMarks(pick: true))
+        read.set(b, marks: CullMarks(fileRating: 1, fromSidecar: true))
+        read.takeFileRatings(from: known)
+        XCTAssertEqual(read.marks(of: a), CullMarks(pick: true, fileRating: 4))
+        XCTAssertEqual(read.marks(of: b), CullMarks(fileRating: 1, fromSidecar: true), "the sidecar's, read now")
+        XCTAssertEqual(read.marks(of: c), CullMarks(), "a sidecar's rating is the read's to find")
+        XCTAssertEqual(read.ratedCount(atLeast: 3), 1)
+    }
+
+    /// The folder-wide read takes a pair's rating from its RAW's sidecar.
+    func testTheFolderWideReadTakesAPairsSidecar() throws {
+        let jpeg = try make("IMG_7.JPG", "jpeg")
+        _ = try make("IMG_7.NEF")
+        try Data("<x xmp:Rating=\"3\"/>".utf8).write(to: root.appendingPathComponent("IMG_7.xmp"))
+        let pair = FileOperations.imageFile(at: jpeg).with(companions: ["IMG_7.NEF", "IMG_7.xmp"])
+        XCTAssertEqual(FileOperations.readPicks(of: [pair], sidecars: true).marks.marks(of: pair),
+                       CullMarks(fileRating: 3, fromSidecar: true))
     }
 
     /// The folder-wide read takes the RAWs' sidecar ratings with the setting, and only then.
@@ -303,37 +405,79 @@ final class XMPSidecarTests: XCTestCase {
 
     // MARK: Watching
 
+    /// Writes a sidecar as the app does: announced, written, reported with the folder's times around it.
+    private func ownWrite(_ watcher: FolderWatcher, _ edit: XMPSidecar.Edit, for raw: URL) throws {
+        watcher.ownChangeBegins()
+        let before = FolderWatcher.modificationTime(of: root)
+        try XMPSidecar.write(edit, for: raw)
+        watcher.ownChange(from: before, left: FolderWatcher.modificationTime(of: root))
+    }
+
+    private func run(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
     /// The app's own sidecar write, reported, calls nothing; another app's change after it does.
     func testTheFolderWatcherLeavesTheAppsOwnChangeAlone() throws {
         var fired = 0
         let watcher = try XCTUnwrap(FolderWatcher(directory: root, debounce: 0.03) { fired += 1 })
         defer { watcher.cancel() }
         let raw = try make("a.nef")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        run(0.2)
         fired = 0
-        try XMPSidecar.write(XMPSidecar.Edit(rating: 3), for: raw)
-        watcher.ownChange(left: try XCTUnwrap(FolderWatcher.modificationTime(of: root)))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        try ownWrite(watcher, XMPSidecar.Edit(rating: 3), for: raw)
+        run(0.25)
         XCTAssertEqual(fired, 0, "the app's own sidecar started a rescan")
         XCTAssertEqual(watcher.ownChangesIgnored, 1)
         // Written again (renamed over the one there): the same.
-        try XMPSidecar.write(XMPSidecar.Edit(rating: 4), for: raw)
-        watcher.ownChange(left: try XCTUnwrap(FolderWatcher.modificationTime(of: root)))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        try ownWrite(watcher, XMPSidecar.Edit(rating: 4), for: raw)
+        run(0.25)
         XCTAssertEqual(fired, 0)
         _ = try make("b.nef")
         let deadline = Date().addingTimeInterval(1)
-        while fired == 0, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        while fired == 0, Date() < deadline { run(0.01) }
         XCTAssertEqual(fired, 1, "another app's change is listed")
     }
 
-    /// The tree's stream drops sidecars, whoever writes them: no listing shows one.
-    func testTheTreeWatcherDropsSidecars() {
+    /// Another app's change in the same burst as the app's own write is listed: one made just before it (an import
+    /// adding a photo), and one between two of the app's writes.
+    func testTheFolderWatcherListsAnotherAppsChangeInTheSameBurst() throws {
+        var fired = 0
+        let watcher = try XCTUnwrap(FolderWatcher(directory: root, debounce: 0.05) { fired += 1 })
+        defer { watcher.cancel() }
+        let raw = try make("a.nef")
+        run(0.2)
+        fired = 0
+        _ = try make("IMG_0042.NEF")
+        run(0.005)  // its event arrives, the burst has begun
+        try ownWrite(watcher, XMPSidecar.Edit(rating: 3), for: raw)
+        run(0.3)
+        XCTAssertEqual(fired, 1, "the photo added just before the write was not listed")
+
+        // One write, then another app's change and a second write in the same burst, events delivered after both.
+        fired = 0
+        try ownWrite(watcher, XMPSidecar.Edit(rating: 4), for: raw)
+        _ = try make("IMG_0043.NEF")
+        try ownWrite(watcher, XMPSidecar.Edit(rating: 5), for: raw)
+        run(0.3)
+        XCTAssertEqual(fired, 1, "the photo added between two writes was not listed")
+
+        // A burst that holds the app's writes alone stays quiet.
+        fired = 0
+        try ownWrite(watcher, XMPSidecar.Edit(rating: 1), for: raw)
+        try ownWrite(watcher, XMPSidecar.Edit(rating: 2), for: raw)
+        run(0.3)
+        XCTAssertEqual(fired, 0)
+    }
+
+    /// The tree's stream drops the sidecars the app writes itself, and lists another app's.
+    func testTheTreeWatcherDropsTheAppsOwnSidecars() {
         let flags = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemCreated
             | kFSEventStreamEventFlagItemRenamed)
-        XCTAssertNil(TreeWatcher.folder(changedBy: "/w/Ceremony/IMG_0001.xmp", flags: flags))
-        XCTAssertNil(TreeWatcher.folder(changedBy: "/w/Ceremony/IMG_0001.XMP", flags: flags))
-        XCTAssertEqual(TreeWatcher.folder(changedBy: "/w/Ceremony/IMG_0001.CR3", flags: flags), "/w/Ceremony")
-        XCTAssertEqual(TreeWatcher.folder(changedBy: "/w/Ceremony/.xmp", flags: flags), nil, "hidden")
+        let folder = "/peekaboo-xmp-\(UUID().uuidString)"
+        XCTAssertEqual(TreeWatcher.folder(changedBy: "\(folder)/IMG_0001.xmp", flags: flags), folder, "another app's")
+        TreeWatcher.expectOwnWrite(at: URL(fileURLWithPath: "\(folder)/IMG_0001.xmp"))
+        XCTAssertNil(TreeWatcher.folder(changedBy: "\(folder)/IMG_0001.xmp", flags: flags))
+        XCTAssertEqual(TreeWatcher.folder(changedBy: "\(folder)/IMG_0002.XMP", flags: flags), folder)
+        XCTAssertEqual(TreeWatcher.folder(changedBy: "\(folder)/IMG_0001.CR3", flags: flags), folder)
+        XCTAssertNil(TreeWatcher.folder(changedBy: "\(folder)/.IMG_0001.xmp.peekaboo-1-2", flags: flags), "hidden")
     }
 }
