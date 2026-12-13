@@ -131,7 +131,7 @@ public struct NavModel: Sendable, Equatable {
     /// move of ±1 is a step, which sets the direction and the rhythm, and any other move is a jump (first open, an
     /// image opened or clicked): forwards, backwards on the last image. `acrossEnd`: next or previous went round the
     /// end of a set that wraps (`[general] wrap`, #118), a step of one image the way it went (last → first: +1); a
-    /// click or a jump to the file across the end stays a jump.
+    /// click or a jump to the file across the end stays a jump. No move with a heading sets the direction alone.
     public mutating func navigate(to j: Int, now: UInt64, count: Int, isRepeat: Bool, heading: Int? = nil,
                                   acrossEnd: Bool = false) {
         let step = acrossEnd && j != cursor ? (j < cursor ? 1 : -1) : j - cursor
