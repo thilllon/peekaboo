@@ -2251,7 +2251,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 allFiles[j] = allFiles[j].with(companions: allFiles[j].companions + [sidecar])
             }
         }
-        guard configStore.config.ratingXMP, picksKnown else { return }
+        // An undo can reach a photo of the folder browsed before, whose marks are not this set's.
+        let file = ImageFile(url: write.file, name: name, byteSize: 0, modified: 0, fileID: 0)
+        guard configStore.config.ratingXMP, picksKnown, isBrowsed(file) else { return }
         var marks = picks.marks(of: write.file)
         if let rating = write.rating {
             marks = marks.sidecarRating(rating)
