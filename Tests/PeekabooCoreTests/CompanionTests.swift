@@ -194,9 +194,12 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(listing(keep), ["IMG_0001.CR3", "IMG_0002.CR3", "IMG_0002.JPG", "IMG_0002.xmp", "IMG_0003 2.NEF",
                                        "IMG_0003 3.JPG", "IMG_0003 3.NEF", "IMG_0003.NEF"])
 
-        // Copying the picks: the copy of the JPEG takes the stem its RAW's copy can have too.
+        // Copying the picks: the copy of the JPEG takes the stem its RAW's copy can have too. The other shot's RAW there
+        // has bytes of its own: with this RAW's size and bytes, a modification time ending in 00 ns (1 run in 100) made
+        // `freeName` take it for an earlier copy of this RAW, and the copy keep its name.
         let selects = root.appendingPathComponent("Selects", isDirectory: true)
         try make("IMG_0001.CR3", in: selects)
+        try Data("bytes of another shot's IMG_0001.CR3".utf8).write(to: selects.appendingPathComponent("IMG_0001.CR3"))
         let copied = FileOperations.copyAll([files[0].url], companions: [files[0].companionURLs], toFolder: selects)
         XCTAssertEqual(copied.renamed, 1)
         XCTAssertEqual(copied.firstRenamed, "IMG_0001 2.JPG")
