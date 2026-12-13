@@ -220,6 +220,9 @@ public struct Keymap: Sendable, Equatable {
                 n(.copyPath, "opt+cmd+c"),
                 n(.openWith("editor"), "e"),
                 n(.openWithChooser, "shift+e"),
+                // The share sheet for the photo on screen (#122; no app has a standard key for it, and Peekaboo saves
+                // nothing): generation 20, so a full file of 1 to 19 gets it once.
+                n(.share, "cmd+shift+s").since(20),
             ]),
             DefaultGroup(title: "Move to (opt+N) and copy to (opt+shift+N) the slots named 1 to 9",
                          bindings: (1...9).flatMap { [n(.move("\($0)"), "opt+\($0)"), n(.copy("\($0)"), "opt+shift+\($0)")] }),

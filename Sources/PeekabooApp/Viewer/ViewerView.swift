@@ -1,5 +1,6 @@
 import AppKit
 import QuartzCore
+import UniformTypeIdentifiers
 
 /// Receives pointer gestures from the viewer view (view points, origin top-left).
 protocol ViewerViewDelegate: AnyObject {
@@ -24,6 +25,10 @@ protocol ViewerViewDelegate: AnyObject {
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool
     /// The pointer moved inside the window (cursor / traffic-light auto-hide).
     func viewerPointerMoved(_: NSView)
+    /// An ⌥-click went down at `point`: the file an ⌥-drag from there drags out of the window, nil for none (#122).
+    func viewer(_: ViewerView, dragOutFileAt point: CGPoint) -> URL?
+    /// A right-click or a control-click at `point`: the context menu, made now (#122); nil for none.
+    func viewer(_: ViewerView, menuAt point: CGPoint) -> NSMenu?
 }
 
 /// `CAMetalLayer` that can report when each drawable it vends reaches the glass.
@@ -137,7 +142,8 @@ final class ViewerRootView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !fileURLs(sender).isEmpty else { return [] }
+        // The photo dragged out of this window (#122) opens nothing here.
+        guard !(sender.draggingSource is ViewerView), !fileURLs(sender).isEmpty else { return [] }
         dropHighlight = true
         return .copy
     }
@@ -163,7 +169,7 @@ final class ViewerRootView: NSView {
 
 /// Layer-backed view whose backing layer is the renderer's `CAMetalLayer`; the HUD layers
 /// are its sublayers, composited above the Metal content (no blur views).
-final class ViewerView: NSView {
+final class ViewerView: NSView, NSDraggingSource {
     weak var delegate: ViewerViewDelegate?
     let metalLayer = PresentationTrackingLayer()
     /// Container for HUD / toast / help layers (origin top-left, sized to the view).
@@ -236,6 +242,33 @@ final class ViewerView: NSView {
                          precise: event.hasPreciseScrollingDeltas, modifiers: event.modifierFlags, phase: phase)
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? { delegate?.viewer(self, menuAt: point(event)) }
+
+    /// An ⌥-drag drags the photo out of the window, as a file (#122): an ⌥-click with a photo waits for the first move
+    /// to begin it, and neither pans nor moves the window.
+    private enum DragOut { case none, pending(URL, CGPoint), started }
+    private var dragOut = DragOut.none
+
+    /// Replaces the drag session of the photo dragged out (nil: `beginDraggingSession`): a headless viewer never begins
+    /// one, and tests see what it would drag.
+    var beginDragOut: ((_ item: NSDraggingItem, _ event: NSEvent) -> Void)?
+
+    private func beginDraggingOut(_ url: URL, from start: CGPoint, with event: NSEvent) {
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        // The file type's icon: nothing is read or rendered for it.
+        let icon = NSWorkspace.shared.icon(for: UTType(filenameExtension: url.pathExtension) ?? .image)
+        let side: CGFloat = 64
+        item.setDraggingFrame(NSRect(x: start.x - side / 2, y: start.y - side / 2, width: side, height: side), contents: icon)
+        if let beginDragOut { beginDragOut(item, event) } else { beginDraggingSession(with: [item], event: event, source: self) }
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        // A copy: the photo stays in the folder being browsed (a move is the viewer's own, undoable `m`).
+        .copy
+    }
+
+    func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
+
     /// A ⌘-click holds 100 % until the button comes up (`zoom.hold`, Photo Mechanic's ⌘-click).
     private var holdingZoom = false
     /// The held ⌘-click has moved: it pans, as a drag (a still one never begins the drag's display-synced interaction).
@@ -249,8 +282,14 @@ final class ViewerView: NSView {
         if event.clickCount > 1, swallowingPress { return }
         swallowingPress = false
         if event.clickCount == 2 { delegate?.viewer(self, doubleClickAt: point(event)); return }
+        dragOut = .none
         if event.clickCount == 1, delegate?.viewer(self, mouseDownAt: point(event)) == true {
             swallowingPress = true
+            return
+        }
+        if event.modifierFlags.contains(.option), !event.modifierFlags.contains(.command),
+           let url = delegate?.viewer(self, dragOutFileAt: point(event)) {
+            dragOut = .pending(url, point(event))
             return
         }
         if event.modifierFlags.contains(.command), delegate?.viewer(self, beginHoldZoomAt: point(event)) == true {
@@ -269,6 +308,14 @@ final class ViewerView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         if swallowingPress { return }
+        switch dragOut {
+        case .none: break
+        case .pending(let url, let start):
+            dragOut = .started
+            beginDraggingOut(url, from: start, with: event)
+            return
+        case .started: return
+        }
         if holdingZoom, !holdPanning {
             holdPanning = true
             delegate?.viewer(self, dragBy: .zero, phase: .began)
@@ -278,6 +325,10 @@ final class ViewerView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         if swallowingPress { return }
+        if case .none = dragOut {} else {
+            dragOut = .none
+            return
+        }
         if holdingZoom {
             holdingZoom = false
             delegate?.viewerEndHoldZoom(self)

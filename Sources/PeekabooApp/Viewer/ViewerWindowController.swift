@@ -486,8 +486,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             configStore.config, base: PipelineConfig(screenLongSide: Self.largestScreenLongSide()))
         pipeline = ImagePipeline(decoder: decoder, pool: pool, config: pipelineConfig)
         super.init(window: window)
-        // Tests answer it themselves: a headless viewer never shows an alert.
-        if presentation == .headless { confirm = { _, _, _ in false } }
+        // Tests answer it themselves: a headless viewer never shows an alert, the share picker or a drag.
+        if presentation == .headless {
+            confirm = { _, _, _ in false }
+            showSharePicker = { _, _, _ in }
+            viewerView.beginDragOut = { _, _ in }
+        }
         window.delegate = self
         rootView.delegate = self
         viewerView.delegate = self
@@ -2640,15 +2644,113 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         handle(fileActions.removeRejects(rejects, to: destination))
     }
 
-    /// The browsing set's photos flagged Reject, in its order: through the pipeline's lookup when no filter is on (the
-    /// cost of the marked files, while they are fewer than half the folder), else a walk that hashes each photo's name.
-    private func browsingRejects() -> [ImageFile] {
-        let rejects = BrowseFilter(flag: .rejects)
+    /// The browsing set's photos flagged Reject, in its order.
+    private func browsingRejects() -> [ImageFile] { browsing(flagged: .rejects) }
+
+    /// The browsing set's photos with `flag`, in its order: through the pipeline's lookup when no filter is on (the cost
+    /// of the marked files, while they are fewer than half the folder), else a walk that hashes each photo's name.
+    private func browsing(flagged flag: BrowseFilter.Flag) -> [ImageFile] {
+        let flagged = BrowseFilter(flag: flag)
         guard filter != nil else {
-            return picks.subset(of: pipeline.files, by: rejects, keeping: nil) { self.pipeline.index(of: $0, name: $1) }.files
+            return picks.subset(of: pipeline.files, by: flagged, keeping: nil) { self.pipeline.index(of: $0, name: $1) }.files
         }
         mergeViewIntoAllFiles()
-        return picks.filter(allFiles, by: rejects)
+        return picks.filter(allFiles, by: flagged)
+    }
+
+    // MARK: Share, drag out, context menu (#122)
+
+    /// Shows the macOS share picker for `urls` at `rect` of `view`. Made when asked for, never before; a headless viewer
+    /// shows none (tests see what it would share).
+    var showSharePicker: (_ urls: [URL], _ rect: NSRect, _ view: NSView) -> Void = { urls, rect, view in
+        NSSharingServicePicker(items: urls).show(relativeTo: rect, of: view, preferredEdge: .minY)
+    }
+
+    /// `file.share`: the photo on screen (in compare mode, the selected pane's) to the share picker, at `point` of the
+    /// view (the context menu's click), else under the pointer, else at the top of the view.
+    private func share(at point: CGPoint?) {
+        guard let file = pipeline.currentFile else { return }
+        presentSharePicker([file.url], at: point)
+    }
+
+    /// `file.share_picks`: every pick of the browsing set, in its order, to the share picker. The picks are those the
+    /// viewer knows (the folder's tag read and every mark since), as for the rejects.
+    private func sharePicks() {
+        guard config.ratingStorage == .finderTags else {
+            hud.showToast("Picks are off ([rating] storage = \"none\")")
+            return
+        }
+        guard pipeline.currentFile != nil else { return }
+        guard !listingPending, picksKnown else {
+            hud.showToast("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+            return
+        }
+        let shared = browsing(flagged: .picks)
+        guard !shared.isEmpty else {
+            hud.showToast("No picks: P picks the photo on screen")
+            return
+        }
+        presentSharePicker(shared.map(\.url), at: nil)
+    }
+
+    private func presentSharePicker(_ urls: [URL], at point: CGPoint?) {
+        let bounds = viewerView.bounds
+        let window = window.map { viewerView.convert($0.mouseLocationOutsideOfEventStream, from: nil) }
+        let at = point ?? window.flatMap { bounds.contains($0) ? $0 : nil } ?? CGPoint(x: bounds.midX, y: bounds.minY + 40)
+        showSharePicker(urls, NSRect(x: at.x, y: at.y, width: 1, height: 1), viewerView)
+    }
+
+    func viewer(_: ViewerView, dragOutFileAt point: CGPoint) -> URL? {
+        // The title-bar strip moves the window, as on any Mac window.
+        if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return nil }
+        return pipeline.currentFile?.url
+    }
+
+    /// The context menu: the file actions on the photo under the pointer (in compare mode, its pane is selected first),
+    /// its rating, label and flag (checked as they are), made at the click: nothing of it exists before.
+    func viewer(_ view: ViewerView, menuAt point: CGPoint) -> NSMenu? {
+        if compare != nil { viewer(view, mouseDownAt: point) }
+        guard let file = pipeline.currentFile else { return nil }
+        contextMenuPoint = point
+        let keymap = config.keymap
+        let selector = #selector(performContextMenuAction(_:))
+        func item(_ action: Action, _ title: String? = nil, on: Bool = false) -> NSMenuItem {
+            let item = MainMenu.item(action, title, keymap: keymap, target: self, selector: selector)
+            if on { item.state = .on }
+            return item
+        }
+        var items = [item(.openWithChooser), item(.reveal), item(.share), NSMenuItem.separator(),
+                     item(.copyImage), item(.copyPath), item(.copyName), .separator(),
+                     item(.move("ask"), "Move to…"), item(.copy("ask"), "Copy to…"), .separator()]
+        if config.ratingStorage == .finderTags {
+            let marks: CullMarks? = picksKnown ? picks.marks(of: file) : nil
+            items += [
+                MainMenu.submenu("Rating", (0...5).map { item(.rate($0), on: $0 > 0 && marks?.stars == $0) }),
+                MainMenu.submenu("Label", Action.labels.map { color in
+                    item(.label(color), on: ColorLabels(color: color).map { marks?.labels.contains($0) == true } ?? false)
+                }),
+                MainMenu.submenu("Flag", [
+                    item(.flag("pick"), on: marks?.pick == true), item(.flag("reject"), on: marks?.reject == true),
+                    item(.flag("none")),
+                ]),
+                .separator(),
+            ]
+        }
+        items.append(item(.trash))
+        let menu = NSMenu(title: file.name)
+        menu.autoenablesItems = false
+        for item in items { menu.addItem(item) }
+        return menu
+    }
+
+    /// Where the context menu was opened, for its Share… item's picker; nil once an item ran.
+    private var contextMenuPoint: CGPoint?
+
+    @objc private func performContextMenuAction(_ sender: NSMenuItem) {
+        guard let action = (sender.representedObject as? ActionBox)?.action else { return }
+        let point = contextMenuPoint
+        contextMenuPoint = nil
+        if action == .share { share(at: point) } else { perform(action) }
     }
 
     /// Asks before every reject goes to the Trash (`message`, `information`, the button that goes on): true goes on. An
@@ -3049,6 +3151,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .copyFiltered(let target): copyFiltered(target)
         case .trashRejects: removeRejects(to: nil)
         case .moveRejects(let target): removeRejects(to: target)
+        case .share: share(at: nil)
+        case .sharePicks: sharePicks()
         case .bursts: toggleBurstView()
         case .slideshow: if slideshow != nil { stopSlideshow() } else { startSlideshow() }
         case .autoAdvance:

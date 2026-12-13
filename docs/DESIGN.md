@@ -479,6 +479,11 @@ viewers score 21–26 dB and alias 10–25× more.
   0.08 / 0.02 ms for the commented starter file it replaces; the built-in keymap, built from the same table, takes
   0.23 ms instead of 0.33, so the config work before the first frame went from 0.41 to 0.51 ms. Decoder and trace
   switches are process-wide flags set once per config apply, never looked up per decode.
+- Share, drag out, context menu (#122): `NSSharingServicePicker` and the context menu (`ViewerView.menu(for:)`) are made
+  when asked for (`file.share` / `file.share_picks`, a right-click), so launch and navigation pay nothing for them; the
+  menu's marks are read from the picks the viewer already holds. An ⌥-drag begins an `NSDraggingSession` with the file
+  URL (copy only) and the file type's icon as its image (nothing read or rendered): ⌥ is free on the mouse, while a plain
+  drag pans a zoomed photo and moves the window at fit, and ⌘ holds 100 %. The window ignores a drop from its own view.
 - File actions: trash with ⌘Z undo, move/copy to slots with undo, reveal, copy path/name/image, open with;
   stars/labels/flags as Finder tags. An action on many files is one entry of the undo stack (`FileOperations.Batch`):
   the file work (`trashAll`, `moveAll`, `copyAll`) runs on a utility queue and notes each file's identity (`Stamp`, one

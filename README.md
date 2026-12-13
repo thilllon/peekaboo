@@ -161,6 +161,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⌘⌫ · ⌘Z | move to Trash · undo |
 | `m` · `c` · ⌥1–9 | move / copy to a slot |
 | ⌘C · ⌥⌘C · ⇧⌘R · `e` | copy image · copy path · reveal in Finder · open in editor |
+| ⇧⌘S · ⌥-drag · right-click | share sheet (File › Share All Picks… shares every pick) · drag the photo out into Finder or another app · file actions and marks |
 
 Every binding is configurable; the full table is in [docs/CONFIG.md](docs/CONFIG.md#default-keymap).
 

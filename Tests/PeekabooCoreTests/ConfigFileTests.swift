@@ -860,8 +860,8 @@ final class ConfigFileTests: XCTestCase {
 
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
-    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'`, compare's `shift+s` and `shift+d` (#104) and
-    /// the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing changes in effect, and a second
+    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'`, compare's `shift+s` and `shift+d` (#104),
+    /// the share sheet's `cmd+shift+s` (#122) and the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing changes in effect, and a second
     /// launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
@@ -875,8 +875,8 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(reading.config.pixelGrid)
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
-                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
-                        ["shift+b"]],
+                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+s"],
+                        ["cmd+shift+f"], ["shift+b"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
@@ -884,7 +884,8 @@ final class ConfigFileTests: XCTestCase {
                        ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
                         "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
-                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.bursts\" = \"shift+b\""], upgraded)
+                        "\"file.share\" = \"cmd+shift+s\"", "\"view.slideshow\" = \"cmd+shift+f\"",
+                        "\"view.bursts\" = \"shift+b\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -957,7 +958,9 @@ final class ConfigFileTests: XCTestCase {
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
             XCTAssertTrue(upgraded.contains(after), upgraded)
-            XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"view.slideshow\"") }, keys, upgraded)
+            // Then the keys of later generations in the order of their groups: the share sheet's (#122), the slideshow's (#123).
+            XCTAssertEqual(Array(appendedKeys(upgraded).filter { !$0.hasPrefix("\"file.share\"") && !$0.hasPrefix("\"view.slideshow\"") }
+                .suffix(3)), keys, upgraded)
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
