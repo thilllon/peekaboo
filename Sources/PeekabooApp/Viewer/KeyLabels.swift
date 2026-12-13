@@ -135,6 +135,7 @@ enum KeyLabels {
         case .picksOnly: return "Show Picks Only"
         case .bursts: return "Browse Within Bursts"
         case .slideshow: return "Slideshow"
+        case .syncClock: return "Sync Camera Clock"
         case .filter("none"): return "Clear Filter"
         case .filter(let criterion): return "Filter: " + filterTitle(criterion)
         case .imageList: return "Show Image List"
@@ -211,7 +212,8 @@ enum KeyLabels {
     /// Help-overlay section of an action.
     static func section(_ action: Action) -> Int {
         switch action {
-        case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder, .nextBurst, .previousBurst: return 0
+        case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder, .nextBurst, .previousBurst, .syncClock:
+            return 0
         case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomHold, .zoomSet, .zoomFace, .raw:
             return 1
         case .pan, .panEdge, .panCenter: return 2

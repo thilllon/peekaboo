@@ -53,6 +53,15 @@ public enum FolderScanner {
     }
     private static let ordering = OSAllocatedUnfairLock(initialState: FileOrder.name)
 
+    /// The capture times a capture-time order arranges by (#119): set by the viewer once the metadata sweep has read the
+    /// whole browsing set (and when a camera's clock offset changes), nil otherwise (name order then). Read by a listing
+    /// only when the order is by capture time.
+    public static var captures: CaptureTimes? {
+        get { captureTimes.withLock { $0 } }
+        set { captureTimes.withLock { $0 = newValue } }
+    }
+    private static let captureTimes = OSAllocatedUnfairLock<CaptureTimes?>(initialState: nil)
+
     /// The images among a folder's `entries` (its visible regular files), in Finder order (#107). A RAW and a JPEG of the
     /// same name stem (`IMG_0042.CR3`, `IMG_0042.JPG`) are one entry when `pairs`: the JPEG's, which shows sooner (the
     /// camera's JPEG decodes at the screen's size straight away; the RAW's embedded preview is the same JPEG or a smaller

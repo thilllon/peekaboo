@@ -47,7 +47,7 @@ public enum ConfigFile {
         },
         // Generation 18 (#118): full files written before get them appended once, at the end of [general].
         Setting("general", "sort",
-                "name | modified | size (oldest, smallest first), each with -desc for the reverse: \"modified-desc\" is newest first",
+                "name | modified | size | captured (oldest, smallest first), each with -desc for the reverse: \"modified-desc\" is newest first",
                 generation: 18) {
             .string($0.sort.rawValue)
         },
@@ -176,7 +176,8 @@ public enum ConfigFile {
     /// 17: `rating.xmp` (#108). 18: `general.sort` and `general.wrap` (#118).
     /// 19: the slideshow's `[slideshow]` and its `cmd+shift+f` (`view.slideshow`, #123).
     /// 20: the share sheet's `cmd+shift+s` (`file.share`, #122).
-    public static let generation = 20
+    /// 21: the camera clock's `shift+o` (`view.sync_clock`, #119).
+    public static let generation = 21
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

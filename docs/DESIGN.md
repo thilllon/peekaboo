@@ -395,6 +395,20 @@ viewers score 21–26 dB and alias 10–25× more.
   on a fresh press of `nav.next` / `nav.prev` (a held key stops at the end), not in the burst view nor while a tree is
   still listing; the GPU preparation and the HUD lines drawn ahead take their neighbours across the ends too
   (`ImagePipeline.neighbour`).
+- Capture-time order (#119, `[general] sort = "captured"`, `CaptureTimes`): the listing arranges by the capture times
+  the metadata sweep (#168) read, `FolderScanner.captures`, a process-wide snapshot like `FolderScanner.order`, which the
+  viewer sets only once the sweep has read the whole browsing set (`isMetadataComplete`) and clears when another set
+  opens. Until then the order is name order: an order of the photos read so far would move the ones the sweep has not
+  reached (it starts at the photo on screen) behind the others. The batch that completes a pass lists the set again
+  through `rescanFolder`, the path a change of the setting takes: the listing and the comparison run off the main
+  thread, and the main thread takes one `setFiles` (photo on screen and every decoded tier kept, gate 3), or nothing
+  when the order is unchanged, which ends the cycle (the new set given to the sweep is all known, its batch lists once
+  more and finds nothing new). The key of a photo is its UTC moment when every timed photo of the index gives
+  `OffsetTimeOriginal`, else its clock time (one walk of the index when the snapshot is made), plus its camera's offset
+  (`view.sync_clock`, by `CaptureMetadata.camera`, held by the viewer for the session); photos without a time follow, in
+  Finder order. `FileOrder.precedes` agrees with it, so a file put back finds its place. Bursts are made from the
+  browsing set as it is, so they follow the new order with the batch after it. A tree or several folders order each
+  folder in place, as for the other orders.
 - A folder with its subfolders (#120, `FolderTree`, `[general] recursive`, on by default): its own images, then each
   subfolder's, depth first, Finder order at every level. It is a `BrowseSet` whose items are its folders (`tree`: each
   item's path under the root and its depth), so picks, the picks-only view, copying the picks, file operations with

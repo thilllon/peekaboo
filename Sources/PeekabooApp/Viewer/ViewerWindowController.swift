@@ -260,6 +260,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Where bursts are made: a walk of the set, one lookup per photo (~1 ms for 5,000), never on the main thread.
     private static let burstQueue = DispatchQueue(label: "peekaboo.bursts", qos: .utility)
 
+    // Capture-time order (#119)
+    /// Seconds added to each camera's capture times for the capture-time order (`view.sync_clock`), by
+    /// `CaptureMetadata.camera`: in memory only, for the session.
+    private var clockOffsets: [String: Double] = [:]
+    /// The photo `view.sync_clock` took as the reference: its camera and its capture time as the order counts it.
+    private var clockReference: (file: ImageFile, camera: String, time: Double)?
+
     // Slideshow (#123)
     /// The slideshow while it plays (`view.slideshow`); nil, as it is unless started, costs nothing: no timer runs.
     private var slideshow: Slideshow?
@@ -506,11 +513,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
         // A batch of capture times and ratings (at most every 0.5 s while the sweep reads, #168): the ratings it found
-        // (#108), and the bursts, if asked for (#106).
+        // (#108), the bursts, if asked for (#106), and the capture-time order once every time is read (#119).
         pipeline.onCaptureMetadata = { [weak self] in
             guard let self else { return }
             self.takeCapturedRatings()
             if self.burstsWanted { self.makeBursts() }
+            if self.sortsByCapture { self.orderByCapture() }
         }
         // In compare mode a pan key moves each pane by its own share (the panes follow the selected one).
         motion.viewport = { [weak self] in
@@ -621,6 +629,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let changed = lastAppliedSort != nil
             lastAppliedSort = config.sort
             FolderScanner.order = config.sort
+            // By capture time (#119): the times the sweep has read, if it has read them all (else name order until then).
+            setCaptureTimes(config.sort.isByCapture && pipeline.isMetadataComplete)
             if changed, listingPending { listingRulesChangedWhileListing = true } else if changed { rescanFolder() }
         }
         if lastAppliedEmbeddedJPEG != config.embeddedJPEG {
@@ -697,6 +707,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         unlistedFile = nil
         refusedListing = nil
         forgetPicks(replacingFiles: true)
+        // Another set: in name order until the sweep has read its capture times (#119).
+        if FolderScanner.captures != nil { setCaptureTimes(false) }
         listingPending = true
         if urls.count > 1 { return openSet(urls, generation: generation, opened: opened) }
         // First pixel first: decode the opened file before listing its folder, and submit that decode before the
@@ -3167,6 +3179,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .sharePicks: sharePicks()
         case .bursts: toggleBurstView()
         case .slideshow: if slideshow != nil { stopSlideshow() } else { startSlideshow() }
+        case .syncClock: syncClock()
         case .autoAdvance:
             // A flag of the session, checked as keys are handled: nothing is written, reloaded or rebuilt.
             autoAdvance.toggle()
@@ -5504,6 +5517,88 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             else { return bursts }
             return bursts + [0]
         }
+    }
+
+    // MARK: Capture-time order (#119)
+
+    /// `[general] sort` is by capture time, as applied.
+    private var sortsByCapture: Bool { lastAppliedSort?.isByCapture == true }
+
+    /// `[general] sort = "captured"` (or `"captured-desc"`): the metadata sweep has read the whole browsing set (a batch
+    /// that completes a pass, or a set given again whose files it knew): the listings arrange by these times from now on,
+    /// and the set is listed again off the main thread (`rescanFolder`), which keeps the photo on screen and every decoded
+    /// tier, and takes nothing when the order is the same. Batches while the sweep reads change nothing: an order of the
+    /// photos read so far would put those before the photo on screen, not read yet, after the others.
+    private func orderByCapture() {
+        guard pipeline.isMetadataComplete, !listingPending else { return }
+        setCaptureTimes(true)
+        rescanFolder()
+    }
+
+    /// The capture times the listings arrange by (`FolderScanner.captures`): the sweep's index with the clocks' offsets, or
+    /// none. The times replaced are freed off the main thread.
+    private func setCaptureTimes(_ on: Bool) {
+        let replaced = FolderScanner.captures
+        FolderScanner.captures = on ? CaptureTimes(index: pipeline.captureIndex, offsets: clockOffsets) : nil
+        Retired.release(replaced)
+    }
+
+    /// `view.sync_clock`: on a photo, take its capture time as the reference; on a photo of another camera taken at the
+    /// same moment, set that camera's clock offset so that the two agree; on the reference photo again, clear its
+    /// camera's offset. A capture-time order follows at once (the set is listed again off the main thread).
+    private func syncClock() {
+        guard let file = pipeline.currentFile else { return }
+        let index = pipeline.captureIndex
+        guard let metadata = index.metadata(of: file) ?? pipeline.info(for: file)?.capture, metadata.time != nil else {
+            hud.showToast("No capture time in this photo")
+            return
+        }
+        let camera = metadata.camera ?? ""
+        let times = CaptureTimes(index: index, offsets: clockOffsets)
+        let name = camera.isEmpty ? "this camera" : camera
+        guard let reference = clockReference, reference.file != file, reference.camera != camera else {
+            if clockReference?.file == file {
+                clockReference = nil
+                guard clockOffsets.removeValue(forKey: camera) != nil else {
+                    hud.showToast("Clock reference cleared")
+                    return
+                }
+                hud.showToast("Clock of \(name): as the camera set it")
+                return clockOffsetsChanged()
+            }
+            clockReference = (file, camera, times.time(of: metadata)!)
+            hud.showToast("Clock reference: \(name) · go to a photo of another camera taken at the same moment and sync again",
+                          seconds: 3)
+            return
+        }
+        clockReference = nil
+        let offset = (clockOffsets[camera] ?? 0) + reference.time - times.time(of: metadata)!
+        clockOffsets[camera] = offset
+        hud.showToast("Clock of \(name): \(Self.clockOffsetText(offset)) to match \(reference.camera.isEmpty ? "the reference" : reference.camera)",
+                      seconds: 3)
+        clockOffsetsChanged()
+    }
+
+    /// A camera's clock offset changed: a capture-time order takes it at once.
+    private func clockOffsetsChanged() {
+        Trace.log("clock offsets: \(clockOffsets)")
+        guard sortsByCapture else { return }
+        orderByCapture()
+    }
+
+    /// `+1 h 02 min 03 s`, `-4.5 s`: an offset as a toast says it.
+    static func clockOffsetText(_ seconds: Double) -> String {
+        let sign = seconds < 0 ? "−" : "+"
+        var rest = abs(seconds)
+        guard rest >= 60 else { return sign + String(format: rest == rest.rounded() ? "%.0f s" : "%.2f s", rest) }
+        rest = rest.rounded()
+        let days = Int(rest) / 86_400, hours = Int(rest) / 3_600 % 24, minutes = Int(rest) / 60 % 60, secs = Int(rest) % 60
+        var parts: [String] = []
+        if days > 0 { parts.append("\(days) d") }
+        if days > 0 || hours > 0 { parts.append("\(hours) h") }
+        parts.append(String(format: "%02d min", minutes))
+        parts.append(String(format: "%02d s", secs))
+        return sign + parts.joined(separator: " ")
     }
 
     // MARK: Bursts (#106)
