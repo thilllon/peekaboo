@@ -794,7 +794,7 @@ final class ImageListCell: NSView {
             sublayer.actions = Self.noActions
             layer?.addSublayer(sublayer)
         }
-        // Text is rasterised off the main thread when the layer tree is committed (as the HUD's).
+        // Text is rasterised off the main thread when the layer tree is committed.
         name.drawsAsynchronously = true
         flag.drawsAsynchronously = true
         thumbnail.contentsGravity = .resize
