@@ -477,9 +477,29 @@ final class PeekabooRenderTests: XCTestCase {
 
     // MARK: Quality
 
-    /// CPU float64 direct Lanczos-3 (kernel stretched by 1/s when reducing; sigmoidal light when enlarging).
-    private func reference(_ src: Img, scale s: Double, drawable: (Int, Int), crop: (Int, Int, Int, Int)) -> Img {
-        let f = 1 / s, k = max(1, f), R = 3 * k
+    /// A kernel of the high-quality pass in float64 (the shader's `kern`).
+    private func kernel(_ filter: ResampleFilter, _ x: Double) -> Double {
+        let x = abs(x)
+        switch filter {
+        case .lanczos3: return lanczos3(x)
+        case .crisp:   // Magic Kernel Sharp 2013
+            if x <= 0.5 { return 17.0 / 16 - 1.75 * x * x }
+            if x <= 1.5 { return (1 - x) * (1.75 - x) }
+            if x <= 2.5 { return -0.125 * (2.5 - x) * (2.5 - x) }
+            return 0
+        case .soft:    // Mitchell–Netravali, B = C = 1/3
+            let b = 1.0 / 3, c = 1.0 / 3
+            if x < 1 { return ((12 - 9 * b - 6 * c) * x * x * x + (-18 + 12 * b + 6 * c) * x * x + (6 - 2 * b)) / 6 }
+            if x < 2 { return ((-b - 6 * c) * x * x * x + (6 * b + 30 * c) * x * x + (-12 * b - 48 * c) * x + (8 * b + 24 * c)) / 6 }
+            return 0
+        }
+    }
+
+    /// CPU float64 direct resample with `filter` (default Lanczos-3; kernel stretched by 1/s when reducing and by the
+    /// sharpness's blur `1 − 0.05·sharpness`; sigmoidal light when enlarging).
+    private func reference(_ src: Img, scale s: Double, drawable: (Int, Int), crop: (Int, Int, Int, Int),
+                           filter: ResampleFilter = .lanczos3, sharpness: Double = 0) -> Img {
+        let f = 1 / s, k = max(1, f) * (1 - 0.05 * sharpness), R = filter.radius * k
         let cx = Double(src.width) / 2, cy = Double(src.height) / 2
         let sigmoid = s > 1
         func sigFwd(_ x: Double) -> Double {
@@ -495,7 +515,7 @@ final class PeekabooRenderTests: XCTestCase {
         func taps(_ out: Int, _ centre: Double, _ d: Int, _ n: Int) -> (Int, [Double]) {
             let p = centre + (Double(out) + 0.5 - Double(d) / 2) * f - 0.5
             let i0 = Int(ceil(p - R)), i1 = Int(floor(p + R))
-            var w = (i0...i1).map { lanczos3((Double($0) - p) / k) }
+            var w = (i0...i1).map { kernel(filter, (Double($0) - p) / k) }
             let sum = w.reduce(0, +); w = w.map { $0 / sum }
             return (i0, w)
         }
@@ -537,15 +557,20 @@ final class PeekabooRenderTests: XCTestCase {
         return 10 * log10(1 / max(mse, 1e-12))
     }
 
-    func testPSNRAgainstCPULanczos3() {
-        let w = 640, h = 480
+    /// The test pattern in Display P3 (the working space, so no matrix), and as linear light for the CPU references.
+    private func patternImage(width w: Int, height h: Int) -> (DecodedImage, Img) {
         let image = makeImage(width: w, height: h, space: CGColorSpace(name: CGColorSpace.displayP3)!, fill: pattern)
-        // Linear source (Display P3 = working space, so no matrix).
         var src = Img(width: w, height: h, px: Array(repeating: .zero, count: w * h))
         for y in 0..<h { for x in 0..<w {
             let e = pattern(x, y)
             src.px[y * w + x] = SIMD4(srgbToLinear(Double(e.x) / 255), srgbToLinear(Double(e.y) / 255), srgbToLinear(Double(e.z) / 255), 1)
         } }
+        return (image, src)
+    }
+
+    func testPSNRAgainstCPULanczos3() {
+        let w = 640, h = 480
+        let (image, src) = patternImage(width: w, height: h)
         let dw = 256, dh = 200
         for scale in [0.3, 0.5, 0.73, 2.5] {
             let r = makeRenderer(width: dw, height: dh)
@@ -562,6 +587,83 @@ final class PeekabooRenderTests: XCTestCase {
             let p = psnr(got, ref)
             print("PPR vs CPU Lanczos-3 at \(scale): \(String(format: "%.2f", p)) dB")
             XCTAssertGreaterThan(p, 40, "scale \(scale)")
+        }
+    }
+
+    /// Every kernel `[view] upscale_filter` offers (#114), at sharpness 0, −2 and +2, matches a direct float64 resample
+    /// with that kernel when shrinking at level 0 (r = 1.37 and 1.82) and when enlarging (2.5×), and is told apart from
+    /// the others: a change of kernel or sharpness re-renders the canvas of the same renderer.
+    func testEveryKernelMatchesItsCPUResample() {
+        let w = 640, h = 480
+        let (image, src) = patternImage(width: w, height: h)
+        let dw = 256, dh = 200
+        let r = makeRenderer(width: dw, height: dh)
+        r.settings.antiRinging = false
+        r.setImage(image, key: "k")
+        waitForPyramid(r, image)
+        let crop = (dw / 2 - 24, dh / 2 - 24, 48, 48)
+        for scale in [0.73, 0.55, 2.5] {
+            r.setZoom(.scale(scale))
+            for sharpness in [0.0, -2, 2] {
+                let refs = ResampleFilter.allCases.map {
+                    reference(src, scale: scale, drawable: (dw, dh), crop: crop, filter: $0, sharpness: sharpness)
+                }
+                for (i, filter) in ResampleFilter.allCases.enumerated() {
+                    r.settings.filter = filter
+                    r.settings.sharpness = sharpness
+                    let out = render(r)
+                    let label = "\(filter) at \(scale), sharpness \(sharpness)"
+                    XCTAssertEqual(r.lastPath, "canvas", label)
+                    var got = Img(width: crop.2, height: crop.3, px: [])
+                    for y in 0..<crop.3 { for x in 0..<crop.2 { got.px.append(out[x: crop.0 + x, y: crop.1 + y]) } }
+                    let own = psnr(got, refs[i])
+                    print("PPR \(label) vs its CPU resample: \(String(format: "%.2f", own)) dB")
+                    XCTAssertGreaterThan(own, 40, label)
+                    for (j, other) in ResampleFilter.allCases.enumerated() where j != i {
+                        XCTAssertGreaterThan(own, psnr(got, refs[j]) + 3, "\(label) looks like \(other)")
+                    }
+                    if sharpness != 0 {
+                        let plain = reference(src, scale: scale, drawable: (dw, dh), crop: crop, filter: filter)
+                        XCTAssertGreaterThan(own, psnr(got, plain) + 1, "\(label) looks like sharpness 0")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Anti-ringing (`[view] anti_ringing`, #114) keeps every kernel's halos at a hard edge within the neighbouring
+    /// pixels, shrinking and enlarging: on, the overshoot beyond the two levels of a 0.2 / 0.8 step is a fraction of what
+    /// it is off.
+    func testAntiRingingTamesEveryKernelsHalos() {
+        let w = 400, h = 64
+        let image = makeImage(width: w, height: h) { x, _ in x < w / 2 + 3 ? SIMD4(51, 51, 51, 255) : SIMD4(204, 204, 204, 255) }
+        let lo = srgbToLinear(0.2), hi = srgbToLinear(0.8)
+        let r = makeRenderer(width: 200, height: 40)
+        r.setImage(image, key: "edge")
+        waitForPyramid(r, image)
+        func overshoot() -> Double {
+            let out = render(r)
+            var worst = 0.0
+            for x in 0..<out.width {
+                let v = out[x: x, y: out.height / 2].y
+                worst = max(worst, lo - v, v - hi)
+            }
+            return worst
+        }
+        for scale in [0.73, 2.5] {
+            r.setZoom(.scale(scale))
+            for filter in ResampleFilter.allCases {
+                r.settings.filter = filter
+                r.settings.antiRinging = false
+                let off = overshoot()
+                r.settings.antiRinging = true
+                let on = overshoot()
+                let label = "\(filter) at \(scale): overshoot \(off) off, \(on) on"
+                print(label)
+                XCTAssertEqual(r.lastPath, "canvas", label)
+                XCTAssertGreaterThan(off, 0.002, label)
+                XCTAssertLessThan(on, off * 0.6, label)
+            }
         }
     }
 

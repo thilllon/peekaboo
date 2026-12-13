@@ -79,6 +79,9 @@ final class ConfigFileTests: XCTestCase {
         changed.refineDelayMs = 250
         changed.resume = false
         changed.pixelGrid = false
+        changed.upscaleFilter = .crisp
+        changed.sharpness = -0.5
+        changed.antiRinging = false
         changed.fullscreen = .native
         changed.avoidNotch = false
         changed.hud = .full
@@ -809,6 +812,44 @@ final class ConfigFileTests: XCTestCase {
         let overrides = "[keys]\n\"'\" = \"file.reveal\"\n"
         XCTAssertEqual(try AppConfig.read(toml: overrides).config.keymap.resolve(seq("'"), context: .normal), .actions([.reveal]))
         XCTAssertNil(ConfigStore.upgraded(overrides), "a file without a generation is the user's")
+    }
+
+    /// The generation of the high-quality pass's `[view] upscale_filter`, `sharpness` and `anti_ringing` (#114), read
+    /// from the settings: a full file of the generation before, as the version before wrote it, gets the three once, at
+    /// the end of `[view]` after the setting before them, where the full file of this version has them; nothing changes in
+    /// effect. A value the file sets already is kept.
+    func testAFileOfTheGenerationBeforeGetsTheResamplingSettings() throws {
+        let keys = ["upscale_filter", "sharpness", "anti_ringing"]
+        let settings = try keys.map { key in try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", key] }) }
+        let generation = settings[0].generation
+        XCTAssertEqual(settings.map(\.generation), [generation, generation, generation])
+        XCTAssertEqual(generation, ConfigFile.generation)
+        XCTAssertGreaterThan(generation, 9)
+        let index = try XCTUnwrap(ConfigFile.settings.firstIndex { $0.path == ["view", "upscale_filter"] })
+        let previous = ConfigFile.settings[index - 1]
+        XCTAssertEqual(previous.table, "view")
+        XCTAssertLessThan(previous.generation, generation)
+        let lines = ([previous] + settings).map { ConfigFile.commented("\($0.key) = \($0.value(.default).tomlText)", $0.comment) }
+        let block = lines.joined(separator: "\n") + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(block), "in [view], after \(previous.key)")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        for key in keys { XCTAssertFalse(before.contains(key), key) }
+        let reading = try AppConfig.read(toml: before)
+        XCTAssertEqual(reading.config.upscaleFilter, .lanczos3, "the default, before the file has it")
+        let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
+        XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+        XCTAssertTrue(upgraded.contains(block), upgraded)
+        for key in keys { XCTAssertEqual(upgraded.components(separatedBy: "\n" + key + " = ").count, 2, "\(key) once") }
+        XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+        XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        // `upscale_filter = "soft"` the file sets already (by hand, a warning then): kept, the other two appended.
+        var editor = ConfigEditor(text: before)
+        try editor.set("upscale_filter", in: "view", to: .string("soft"))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(editor.text))
+        XCTAssertEqual(try AppConfig.read(toml: kept).config.upscaleFilter, .soft)
+        XCTAssertEqual(kept.components(separatedBy: "upscale_filter = ").count, 2, kept)
+        XCTAssertTrue(kept.contains(lines[2] + "\n" + lines[3] + "\n"), kept)
     }
 
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote

@@ -136,6 +136,40 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
         }
     }
     renderer.settings.pixelGrid = grid
+    // The high-quality pass's kernels (`[view] upscale_filter`, #114): the settle frame (residual pass + present) of
+    // every kernel at sharpness 0, −2 (widest: most taps) and +2, at fit, at 0.51× (residual r ≈ 1.96 at level 0: the
+    // most taps per pixel) and at 2.5× (enlarging). Frames interleave the variants, so that a GPU clock change hits all
+    // alike; medians.
+    let base = renderer.settings
+    let variants = ResampleFilter.allCases.flatMap { filter in
+        [0.0, -2, 2].map { sharpness -> (String, RenderSettings) in
+            var s = base
+            s.filter = filter
+            s.sharpness = sharpness
+            return (filter.rawValue + (sharpness == 0 ? "" : String(format: " %+.0f", sharpness)), s)
+        }
+    }
+    let kernelZooms: [(String, ZoomMode)] = [("fit", .fit), ("0.51x", .scale(0.51)), ("2.5x", .scale(2.5))]
+    var kernelTimes = [[Double]](repeating: [], count: variants.count * kernelZooms.count)
+    for (z, (_, mode)) in kernelZooms.enumerated() {
+        renderer.setZoom(mode)
+        for _ in 0..<frames {
+            for (v, variant) in variants.enumerated() {
+                renderer.settings = variant.1
+                renderer.discardCanvas()
+                _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+                kernelTimes[v * kernelZooms.count + z].append(renderer.lastFrameGPUms)
+            }
+        }
+    }
+    renderer.settings = base
+    print("kernel (sharpness) | " + kernelZooms.map { ($0.0 + " ms").padding(toLength: 9, withPad: " ", startingAt: 0) }
+        .joined(separator: " | "))
+    for (v, variant) in variants.enumerated() {
+        print(variant.0.padding(toLength: 18, withPad: " ", startingAt: 0) + " | "
+              + kernelZooms.indices.map { String(format: "%9.3f", median(kernelTimes[v * kernelZooms.count + $0])) }
+              .joined(separator: " | "))
+    }
     // Gesture path: interaction in progress and the zoom just changed.
     renderer.settings.refineDelayMs = 1_000_000
     for (name, mode) in [("fit", ZoomMode.fit), ("0.5x", .scale(0.5)), ("2.5x", .scale(2.5))] {

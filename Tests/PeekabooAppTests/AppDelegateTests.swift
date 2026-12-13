@@ -17,7 +17,7 @@ final class AppDelegateTests: ViewerTestCase {
     /// toast callbacks are installed), over the drop hint of a launch without documents, which orders the window in.
     func testConfigWarningsAtLaunchAreToasted() throws {
         let config = root.appendingPathComponent("launch.toml")
-        try Data("[view]\nupscale_filter = \"lanczos\"\n".utf8).write(to: config)
+        try Data("[view]\nactual = \"pixels\"\n".utf8).write(to: config)
         let previous = ProcessInfo.processInfo.environment["PEEKABOO_CONFIG"]
         setenv("PEEKABOO_CONFIG", config.path, 1)
         defer { if let previous { setenv("PEEKABOO_CONFIG", previous, 1) } else { unsetenv("PEEKABOO_CONFIG") } }
@@ -35,7 +35,7 @@ final class AppDelegateTests: ViewerTestCase {
         XCTAssertNotEqual(viewer.window?.isVisible, true, "the window was ordered in before the drop hint")
         drainMainQueue()  // the drop hint of a launch without documents
         let toast = try XCTUnwrap(toastText(viewer), "no toast at launch")
-        XCTAssertTrue(toast.contains("view.upscale_filter"), toast)
+        XCTAssertTrue(toast.contains("view.actual"), toast)
         // The only empty set that orders the window in (`showEmpty`).
         XCTAssertEqual(viewer.window?.isVisible, true, "the drop hint did not order the window in")
         XCTAssertEqual(hudMessage(viewer), "Drop images or a folder here\nor press ⌘O to open")

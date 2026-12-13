@@ -109,11 +109,33 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(errors("[hud]\npixel_grid = true\n"), ["config.toml:2: unknown key \"hud.pixel_grid\" (it belongs under [view])"])
     }
 
+    /// The high-quality pass's `[view] upscale_filter`, `sharpness` and `anti_ringing` (#114): Lanczos-3, 0 and on by
+    /// default; only the kernels that fit the GPU budget (no `flat`), a sharpness of −2…+2, keys of `[view]` only.
+    func testTheResamplingSettings() throws {
+        XCTAssertEqual(AppConfig.default.upscaleFilter, .lanczos3)
+        XCTAssertEqual(AppConfig.default.sharpness, 0)
+        XCTAssertTrue(AppConfig.default.antiRinging)
+        XCTAssertEqual(ResampleFilter.allCases.map(\.rawValue), ["lanczos3", "crisp", "soft"])
+        for filter in ResampleFilter.allCases {
+            XCTAssertEqual(try AppConfig(toml: "[view]\nupscale_filter = \"\(filter.rawValue)\"\n").upscaleFilter, filter)
+        }
+        let config = try AppConfig(toml: "[view]\nupscale_filter = \"soft\"\nsharpness = -1.5\nanti_ringing = false\n")
+        XCTAssertEqual(config.upscaleFilter, .soft)
+        XCTAssertEqual(config.sharpness, -1.5)
+        XCTAssertFalse(config.antiRinging)
+        XCTAssertEqual(try AppConfig(toml: "[view]\nsharpness = 2\n").sharpness, 2, "an integer")
+        XCTAssertEqual(errors("[view]\nupscale_filter = \"flat\"\n"),
+                       ["config.toml:2: view.upscale_filter must be one of \"lanczos3\", \"crisp\", \"soft\""])
+        XCTAssertEqual(errors("[view]\nsharpness = 2.5\n"), ["config.toml:2: view.sharpness must be a number in -2.0…2.0"])
+        XCTAssertEqual(errors("[view]\nanti_ringing = 1\n"), ["config.toml:2: view.anti_ringing must be true or false, got integer"])
+        XCTAssertEqual(errors("[hud]\nsharpness = 1\n"), ["config.toml:2: unknown key \"hud.sharpness\" (it belongs under [view])"])
+    }
+
     func testErrorsNameTheLine() {
         let messages = errors("""
         [view]
         background = "pink"
-        upscale_filter = "lanczos"
+        actual = "pixels"
         keep_zoom = "yes"
         [loading]
         [keys]
@@ -129,7 +151,7 @@ final class ConfigTests: XCTestCase {
         """)
         XCTAssertEqual(messages, [
             "config.toml:2: view.background must be one of \"black\", \"gray\", \"checker\"",
-            "config.toml:3: unknown key \"view.upscale_filter\"",
+            "config.toml:3: unknown key \"view.actual\"",
             "config.toml:4: view.keep_zoom must be true or false, got string",
             "config.toml:5: unknown table [loading]",
             "config.toml:7: unknown action \"nav.nxt\" (did you mean \"nav.next\"?)",
@@ -156,7 +178,7 @@ final class ConfigTests: XCTestCase {
         sort = "name"
         [view]
         background = "gray"
-        upscale_filter = "lanczos"
+        actual = "pixels"
         [hud]
         mode = "full"
         position = "bottom-left"
@@ -173,21 +195,21 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(warnings, [
             // [general] is read (`recursive`); its planned keys are not yet.
             "config.toml:2: ignored unknown key \"general.sort\"",
-            "config.toml:5: ignored unknown key \"view.upscale_filter\"",
+            "config.toml:5: ignored unknown key \"view.actual\"",
             "config.toml:8: ignored unknown key \"hud.position\"",
             "config.toml:10: ignored unknown key \"rating.star_char\"",
             "config.toml:13: ignored unknown table [keys.other]",
             "config.toml:14: ignored unknown key \"keys.other.a\" (bindings go in [keys] or [keys.zoomed])",
         ])
         // Anything else still rejects the whole file, listing the warnings' lines too.
-        XCTAssertThrowsError(try AppConfig.parse(toml: "[view]\nupscale_filter = \"lanczos\"\nbackground = \"pink\"\n")) { error in
+        XCTAssertThrowsError(try AppConfig.parse(toml: "[view]\nactual = \"pixels\"\nbackground = \"pink\"\n")) { error in
             XCTAssertEqual((error as? ConfigError)?.messages, [
-                "config.toml:2: unknown key \"view.upscale_filter\"",
+                "config.toml:2: unknown key \"view.actual\"",
                 "config.toml:3: view.background must be one of \"black\", \"gray\", \"checker\"",
             ])
         }
         // The strict initializer still rejects unknown keys.
-        XCTAssertThrowsError(try AppConfig(toml: "[view]\nupscale_filter = \"lanczos\"\n"))
+        XCTAssertThrowsError(try AppConfig(toml: "[view]\nactual = \"pixels\"\n"))
     }
 
     /// The file `app.config_file` creates is the full file, and the store loads it as the built-in configuration with
@@ -207,7 +229,7 @@ final class ConfigTests: XCTestCase {
 
     func testStoreAppliesAFileWithUnknownKeysAndReportsThem() throws {
         let url = directory.appendingPathComponent("config.toml")
-        try Data("[view]\nbackground = \"checker\"\nupscale_filter = \"lanczos\"\n[loading]\npreview_max_px = 1024\n".utf8).write(to: url)
+        try Data("[view]\nbackground = \"checker\"\nactual = \"pixels\"\n[loading]\npreview_max_px = 1024\n".utf8).write(to: url)
         let store = ConfigStore(url: url)
         var messages: [String] = []
         var changes = 0
@@ -218,11 +240,11 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(changes, 1)
         XCTAssertNil(store.lastError)
         XCTAssertEqual(store.warnings, [
-            "config.toml:3: ignored unknown key \"view.upscale_filter\"",
+            "config.toml:3: ignored unknown key \"view.actual\"",
             "config.toml:4: ignored unknown table [loading]",
             "config.toml:5: ignored unknown key \"loading.preview_max_px\"",
         ])
-        XCTAssertEqual(messages, ["config.toml:3: ignored unknown key \"view.upscale_filter\" (+2 more)"])
+        XCTAssertEqual(messages, ["config.toml:3: ignored unknown key \"view.actual\" (+2 more)"])
         XCTAssertEqual(store.lastWarning, messages.first)
         // A clean file clears the warnings.
         try Data("[view]\nbackground = \"gray\"\n".utf8).write(to: url)

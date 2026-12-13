@@ -16,7 +16,7 @@ enum Shaders {
     constant float PI_F = 3.14159265358979f;
 
     // ---------------- 1-D kernels ----------------
-    enum : int { F_LANCZOS3 = 0, F_CUBIC = 1, F_MKS2013 = 2, F_MKS2021 = 3 };
+    enum : int { F_LANCZOS3 = 0, F_CUBIC = 1, F_MKS2013 = 2 };
     inline float sincf(float x) { x = fabs(x); if (x < 1e-5f) return 1.0f; float px = PI_F * x; return precise::sin(px) / px; }
     inline float lanczos(float x, float a) { x = fabs(x); return x < a ? sincf(x) * sincf(x / a) : 0.0f; }
     inline float bccubic(float x, float B, float C) {
@@ -32,21 +32,11 @@ enum Shaders {
         if (x <= 2.5f) { float t = 2.5f - x; return -0.125f*t*t; }
         return 0.0f;
     }
-    inline float mks2021(float x) {
-        x = fabs(x);
-        if (x <= 0.5f) return 577.0f/576.0f - (239.0f/144.0f)*x*x;
-        if (x <= 1.5f) return (140.0f*x*x - 379.0f*x + 239.0f) * (1.0f/144.0f);
-        if (x <= 2.5f) return -(24.0f*x*x - 113.0f*x + 130.0f) * (1.0f/144.0f);
-        if (x <= 3.5f) return (4.0f*x*x - 27.0f*x + 45.0f) * (1.0f/144.0f);
-        if (x <= 4.5f) { float t = 2.0f*x - 9.0f; return -t*t * (1.0f/1152.0f); }
-        return 0.0f;
-    }
     inline float kern(int f, float x, float B, float C) {
         switch (f) {
             case F_LANCZOS3: return lanczos(x, 3.0f);
             case F_CUBIC:    return bccubic(x, B, C);
             case F_MKS2013:  return mks2013(x);
-            case F_MKS2021:  return mks2021(x);
             default:         return 0.0f;
         }
     }

@@ -65,6 +65,7 @@ value it lists is the one in effect.
 | 9 | `[view] pixel_grid = true` and `"view.pixel_grid" = "'"`, the pixel grid's setting and key |
 | 10 | `[view] fit = "always"`, the [fit](#settings) that enlarges a photo smaller than the window (`"shrink"` shows it at 100 %) |
 | 11 | ``"zoom.hold" = "`"``, the key that shows the photo at 100 % around the pointer while it is held |
+| 12 | `[view]` `upscale_filter = "lanczos3"`, `sharpness = 0.0` and `anti_ringing = true`, the [high-quality re-render](#settings)'s kernel |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -99,7 +100,7 @@ Unknown tables and unknown keys (a typo, or a setting from a newer version) are 
 skipped, the rest of the file is applied, and a toast names them with their line numbers:
 
 ```
-config.toml:3: ignored unknown key "view.upscale_filter" (+1 more)
+config.toml:3: ignored unknown key "view.actual" (+1 more)
 ```
 
 The file names the settings that are planned but not read yet (such as `[general]` `sort`) only in
@@ -167,6 +168,9 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[view]` `resume` | `true` | a folder opens at the photo last shown in it, a file as itself (see [resume](#resume)); `false`: at its first image, and nothing is remembered |
 | `[view]` `pixel_grid` | `true` | a grid between the image's pixels at a zoom of 800 % and beyond (once the full-resolution image is on screen; never below 800 %). Never at fit or fill, which also enlarge an image smaller than the window, such as an icon, that far: it opens without the grid, which appears when you zoom in; `false`: none. `'` (`view.pixel_grid`) turns it on and off for the session, without writing this file |
 | `[view]` `fit` | `"always"` | the fit a photo opens at and `zoom.fit` goes to: `"always"` fits every photo to the window, enlarging a smaller one; `"shrink"` shrinks a larger photo to the window and shows a smaller one at 100 % (`zoom.toggle` then enlarges it to the window, and back) |
+| `[view]` `upscale_filter` | `"lanczos3"` | the kernel of the high-quality re-render that draws a settled view zoomed out or in (not at exactly 100 %, nor from 400 %, which draws sharp pixels): `"lanczos3"` (Lanczos-3, as a direct offline resample), `"crisp"` (Magic Kernel Sharp 2013: sharpens slightly) or `"soft"` (Mitchell–Netravali: softer, less ringing). Only kernels that re-render a 3456×2234 frame within the 3.5 ms GPU budget are offered: crisp and soft cost less than Lanczos-3 |
+| `[view]` `sharpness` | `0.0` | −2 to 2: that kernel narrower (sharper, positive) or wider (softer, negative), 5 % per step; −2 costs about 5 % more GPU time |
+| `[view]` `anti_ringing` | `true` | keep that kernel's halos at hard edges within the neighbouring pixels (halves them); `false`: the kernel as it is |
 | `[fullscreen]` `mode` | `"instant"` | `"instant"` (borderless, no Space animation) or `"native"` (macOS full-screen Space) |
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |

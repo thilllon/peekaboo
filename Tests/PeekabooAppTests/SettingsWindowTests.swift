@@ -508,7 +508,8 @@ final class SettingsWindowTests: ViewerTestCase {
     /// Viewer › Zoom: `[view] pixel_grid` (#112), on by default; turned off it is written in place in the full file, and
     /// a file of the generation before (no such line) gets it at the end of `[view]`.
     func testThePixelGridCheckboxWritesItsSetting() throws {
-        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: ConfigFile.generation - 1)] {
+        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
+        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: generation - 1)] {
             let controller = try makeController(toml: text)
             controller.select(.viewer)
             let grid = try checkbox("Show the pixel grid at 800 % and beyond", in: controller.pane(.viewer).view)
@@ -521,6 +522,48 @@ final class SettingsWindowTests: ViewerTestCase {
             XCTAssertTrue(line.hasPrefix("pixel_grid = false ") && line.contains("# draw the pixel grid at 800 % and beyond"), line)
             XCTAssertTrue(fileText().contains("\nresume = true") && fileText().range(of: "\nresume = true")!.lowerBound
                           < fileText().range(of: "\npixel_grid = false")!.lowerBound, "in [view], after resume")
+            controller.window?.close()
+        }
+    }
+
+    /// Viewer › Zoom: the high-quality pass's kernel, sharpness and anti-ringing (#114), written in place in the full file
+    /// (a file of the generation before gets them at the end of `[view]`); a sharpness out of −2…+2 is not written.
+    func testTheResamplingControlsWriteTheirSettings() throws {
+        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "upscale_filter"] }).generation
+        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: generation - 1)] {
+            let controller = try makeController(toml: text)
+            controller.select(.viewer)
+            let view = controller.pane(.viewer).view
+            let popup = try XCTUnwrap(controls(NSPopUpButton.self, in: view).first { $0.itemTitles.contains("Lanczos-3") })
+            XCTAssertEqual(popup.itemTitles, ["Lanczos-3", "Crisp (Magic Kernel Sharp)", "Soft (Mitchell)"])
+            XCTAssertEqual(popup.titleOfSelectedItem, "Lanczos-3")
+            popup.selectItem(withTitle: "Soft (Mitchell)")
+            _ = popup.target?.perform(popup.action, with: popup)
+            XCTAssertTrue(spin(3) { self.store.config.upscaleFilter == .soft }, "the choice was written and applied")
+            let ringing = try checkbox("Reduce ringing at hard edges", in: view)
+            XCTAssertEqual(ringing.state, .on)
+            ringing.performClick(nil)
+            XCTAssertTrue(spin(3) { !self.store.config.antiRinging })
+            let field = try XCTUnwrap(controls(NSTextField.self, in: view).first { $0.isEditable && $0.toolTip == "-2–2" })
+            XCTAssertEqual(field.stringValue, "0")
+            func commit(_ text: String) throws {
+                field.stringValue = text
+                try XCTUnwrap(field.delegate as? FieldCommitter)
+                    .controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+            }
+            try commit("1.5")
+            XCTAssertTrue(spin(3) { self.store.config.sharpness == 1.5 })
+            try commit("-3")
+            XCTAssertFalse(spin(0.3) { self.store.config.sharpness != 1.5 }, "out of range: not written")
+            for (key, value) in [("upscale_filter", "\"soft\""), ("sharpness", "1.5"), ("anti_ringing", "false")] {
+                let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix(key + " = ") }
+                XCTAssertEqual(lines.count, 1, fileText())
+                XCTAssertTrue(lines.first?.hasPrefix("\(key) = \(value) ") ?? false, "\(lines)")
+            }
+            let file = fileText()
+            XCTAssertTrue(file.range(of: "\npixel_grid = ")!.lowerBound < file.range(of: "\nupscale_filter = ")!.lowerBound
+                          && file.range(of: "\nanti_ringing = ")!.upperBound < file.range(of: "\n[fullscreen]")!.lowerBound,
+                          "in [view], after pixel_grid")
             controller.window?.close()
         }
     }
