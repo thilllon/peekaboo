@@ -214,8 +214,10 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
 
     // Compare mode (#104): 2 panes side by side and 4 in two rows, each a renderer of its own at its pane's size (the
     // frame split in halves; the app's 2-pt gaps aside), each with a GPU image of its own. GPU time of one frame of
-    // every pane together, at a settle frame (canvas made again) and a present-only one, against the 3.5 ms budget.
-    print("compare | zoom | settle frame ms (all panes) | next frame ms (all panes) | path")
+    // every pane together, against the 3.5 ms budget: a settle (every canvas made again) as the app spreads it, at most
+    // `Renderer.canvasesPerFrame` canvases a frame (the others draw the gesture path, then theirs in the next frame:
+    // the larger of the two frames), the same with every canvas in one frame, and a present-only frame.
+    print("compare | zoom | settle frame ms (spread) | settle frame ms (all at once) | next frame ms | path")
     for count in [2, 4] {
         let pane = CGSize(width: size.0 / 2, height: count == 2 ? size.1 : size.1 / 2)
         let panes: [Renderer] = (0..<count).map { k in
@@ -230,25 +232,36 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
             while !r.isPyramidComplete(for: copy) && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.001)) }
             return r
         }
-        func frame(discard: Bool) -> Double {
+        /// One frame of every pane (the app's order: what was held back first), at most `limit` canvases made in it.
+        func paneFrame(limit: Int) -> Double {
+            var sum = 0.0, rasterised = 0
+            for r in panes.filter(\.deferredRaster) + panes.filter({ !$0.deferredRaster }) {
+                r.defersRaster = rasterised >= limit
+                _ = r.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+                r.defersRaster = false
+                if r.lastFrameRasterised { rasterised += 1 }
+                sum += r.lastFrameGPUms
+            }
+            return sum
+        }
+        /// The median over `frames` settles (or present-only frames) of the largest frame until every canvas is made.
+        func frame(discard: Bool, limit: Int = .max) -> Double {
             var times: [Double] = []
             for _ in 0..<frames {
-                var sum = 0.0
-                for r in panes {
-                    if discard { r.discardCanvas() }
-                    _ = r.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
-                    sum += r.lastFrameGPUms
-                }
-                times.append(sum)
+                if discard { for r in panes { r.discardCanvas() } }
+                var worst = paneFrame(limit: limit)
+                for _ in 0..<count where panes.contains(where: \.deferredRaster) { worst = max(worst, paneFrame(limit: limit)) }
+                times.append(worst)
             }
             return median(times)
         }
         for (name, mode) in [("fit", ZoomMode.fit), ("1.0x", .scale(1)), ("2.5x", .scale(2.5))] {
             for r in panes { r.setZoom(mode) }
+            let spread = frame(discard: true, limit: Renderer.canvasesPerFrame)
             let settle = frame(discard: true)
             let reuse = frame(discard: false)
             print("\(count) panes".padding(toLength: 7, withPad: " ", startingAt: 0) + " | " + name.padding(toLength: 4, withPad: " ", startingAt: 0)
-                  + String(format: " | %27.3f | %25.3f | ", settle, reuse) + panes[0].lastPath)
+                  + String(format: " | %23.3f | %29.3f | %13.3f | ", spread, settle, reuse) + panes[0].lastPath)
         }
     }
 

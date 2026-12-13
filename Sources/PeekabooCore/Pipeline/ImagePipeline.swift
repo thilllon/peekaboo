@@ -579,15 +579,20 @@ public final class ImagePipeline {
     /// tier of theirs is kept like the current file's (`pinnedFiles`). With `full` (the view shows more detail than a
     /// screen tier holds) their full tiers decode too, after the current file's, as many as `fullBudget` holds with it:
     /// pinned tiers are never evicted, so the budget bounds them. A camera RAW's full tier is its full-size JPEG first, as
-    /// for the current file (#97). Empty: compare mode is over. Unchanged: nothing is planned.
-    public func setCompared(_ files: [ImageFile], full: Bool) {
+    /// for the current file (#97). Empty: compare mode is over. Unchanged: nothing is planned. `replans` false: the
+    /// navigation that follows in this turn plans them (a step in compare mode plans once, not twice).
+    public func setCompared(_ files: [ImageFile], full: Bool, replans: Bool = true) {
         let wantsFull = full && !files.isEmpty
         guard files != comparedFiles || wantsFull != comparedWantsFull else { return }
         comparedFiles = files
         comparedWantsFull = wantsFull
+        guard replans else { return }
         resolveCompared()
         replan()
     }
+
+    /// The compared files' full tiers are wanted (`setCompared`).
+    public var comparesFull: Bool { comparedWantsFull }
 
     /// The compared files' positions now (a few lookups by name).
     private func resolveCompared() {

@@ -383,7 +383,8 @@ public final class Renderer {
     private let frameGPUTime = GPUTime()
     /// Which path drew the last frame (tracing, tests).
     public var lastPath: String { frames == 0 ? "none" : "\(lastMode)" }
-    private var frames = 0
+    /// Frames encoded (tests: a compare pane that has nothing new draws none).
+    public private(set) var frames = 0
     /// The present pass's descriptor, the same for every frame but its target.
     private let passDescriptor: MTLRenderPassDescriptor = {
         let pass = MTLRenderPassDescriptor()
@@ -395,6 +396,16 @@ public final class Renderer {
     public private(set) var lastFrameDisplaySync = false
     /// The last frame ran a resampling pass (HQ canvas or preview conversion); false = present only (tests, bench).
     public private(set) var lastFrameRasterised = false
+    /// The next frames may not re-rasterise the canvas: one that would draws the gesture path instead and sets
+    /// `deferredRaster`, so that a later frame makes it. Compare mode spreads its panes' settle frames this way
+    /// (`canvasesPerFrame`, #104).
+    public var defersRaster = false
+    /// The last frame drew the gesture path in place of the canvas `defersRaster` held back.
+    public private(set) var deferredRaster = false
+    /// Canvases that compare mode's panes re-rasterise in one frame: the selected pane's first, then those held back
+    /// before; the rest in the next frame (#104). Two of four panes are half the view, which re-rasterises within
+    /// the single view's settle frame; two panes side by side never wait.
+    public static let canvasesPerFrame = 2
     /// An animation drives frames (besides gestures between `beginInteraction()` and `endInteraction()`): present
     /// vsync-aligned while it runs so continuous motion never tears.
     public var isAnimating = false { didSet { updatePresentMode() } }
@@ -448,7 +459,7 @@ public final class Renderer {
     /// Image-space point (display orientation, full-resolution pixels) at the view centre.
     private var center = SIMD2<Double>(0, 0)
     /// `center` as a fraction of the last image's display size: the pan `keepZoom` carries to the next file (also
-    /// across an image-less file, e.g. one that failed to decode).
+    /// across an image-less file, e.g. one that failed to decode), and the one a file's first pixels take.
     private var relativeCenter = SIMD2<Double>(0.5, 0.5)
 
     private typealias Canvas = HQCanvas
@@ -480,8 +491,8 @@ public final class Renderer {
     // Prepared neighbours (GPU resources built ahead of time).
     /// The shown image and the prepared ones, least recently used first, at most `preparedLimit`.
     private var prepared: [(id: ObjectIdentifier, gpu: GPUImage)] = []
-    /// GPU images kept, the shown one included: 4 (it and three neighbours); a pane of compare mode, which is given one
-    /// image at a time and prepares none, keeps 1 (#104).
+    /// GPU images kept, the shown one included: 4 (it and three neighbours); a pane of compare mode keeps 2 (the one it
+    /// shows and the one a slide would bring into it, #104).
     public var preparedLimit = 4
     /// Images whose GPU image `prepare` is making off the main thread (by pixel buffer).
     private var preparing: Set<ObjectIdentifier> = []
@@ -576,7 +587,8 @@ public final class Renderer {
     /// the same key with a better tier swaps pixels in place without moving anything.
     public func setImage(_ image: DecodedImage?, key: AnyHashable?) {
         let isNewFile = key != imageKey
-        if self.image != nil { relativeCenter = center / displaySize }
+        let hadImage = self.image != nil
+        if hadImage { relativeCenter = center / displaySize }
         self.image = image
         imageKey = key
         let previous = gpu
@@ -604,7 +616,12 @@ public final class Renderer {
             } else {
                 zoomMode = fit
                 center = displaySize / 2
+                relativeCenter = SIMD2(0.5, 0.5)
             }
+        } else if !hadImage, image != nil {
+            // The file's first pixels: the pan it had without any (`relativeCenter`: kept, or given by `follow`) at
+            // their size, not the top-left corner a centre of an image-less view clamps to.
+            center = relativeCenter * displaySize
         }
         configureDynamicRange(hdr: image?.isHDR ?? false)
         clampCenter()
@@ -953,6 +970,20 @@ public final class Renderer {
         if horizontal { flippedHorizontally.toggle() } else { flippedVertically.toggle() }
     }
 
+    /// The user's rotation and flips, as another renderer showing the same photo has them (compare mode's switch
+    /// between the single view and a pane, #104). The view centres, as after `rotate`; nothing when they are the same.
+    public func setOrientation(quarterTurns: Int, flippedHorizontally: Bool, flippedVertically: Bool) {
+        let turns = (quarterTurns % 4 + 4) % 4
+        guard turns != self.quarterTurns || flippedHorizontally != self.flippedHorizontally
+                || flippedVertically != self.flippedVertically else { return }
+        self.quarterTurns = turns
+        self.flippedHorizontally = flippedHorizontally
+        self.flippedVertically = flippedVertically
+        center = displaySize / 2
+        relativeCenter = SIMD2(0.5, 0.5)
+        clampCenter()
+    }
+
     /// Gestures (pinch, scroll, drag) in progress: the renderer uses its cheap path while the zoom changes and
     /// re-rasterises at full quality `refineDelayMs` after the zoom settles or `endInteraction()`.
     public func beginInteraction() {
@@ -1074,6 +1105,7 @@ public final class Renderer {
         var g = gpu?.isUsable == true ? gpu : nil
         lastFrameWasCheap = false
         lastFrameRasterised = false
+        deferredRaster = false
         lastFrameDisplaySync = layer.displaySyncEnabled
         waitingForLevel = false
         // A new tier whose pyramid level is still building: keep drawing the previous tier of the same file
@@ -1178,10 +1210,14 @@ public final class Renderer {
                     q.t = SIMD2(Int32(t.x), Int32(t.y))
                     q.canvasSize = SIMD2(Int32(c.width), Int32(c.height))
                     if c.source != ObjectIdentifier(g) || c.level < wanted { waitingForLevel = true }
-                } else if Trace.now() < cheapUntil || g.bestLevel(atMost: wanted) < wanted && image.tier != .preview && wanted > 0 {
-                    // Gesture path (or the wanted level is still building): trilinear over the pyramid.
+                } else if case let cheap = Trace.now() < cheapUntil
+                            || g.bestLevel(atMost: wanted) < wanted && image.tier != .preview && wanted > 0,
+                          cheap || defersRaster {
+                    // Gesture path (or the wanted level is still building, or the canvas waits for a later frame):
+                    // trilinear over the pyramid.
                     mode = .trilinear
                     lastFrameWasCheap = true
+                    if !cheap { deferredRaster = true }
                     let lod = max(0, log2(fT))
                     q.lod = Float(lod)
                     let la = g.bestLevel(atMost: Int(floor(lod)))

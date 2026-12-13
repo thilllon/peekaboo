@@ -167,6 +167,223 @@ final class CompareTests: ViewerTestCase {
         XCTAssertEqual(compare.panes.map(\.renderer.zoomMode), [.scale(2), .scale(2)])
     }
 
+    /// The HUD line (and full mode's details) is drawn at the selected pane's bottom-left corner, inside its drawable,
+    /// whichever pane is selected: side by side, one above the other and in two rows.
+    func testTheHUDLineIsDrawnInTheSelectedPane() throws {
+        let viewer = try makeViewer(toml: "[hud]\nmode = \"full\"\n")
+        let urls = writeSequence(4, width: 1200, height: 800)
+        openAndWait(viewer, [urls[0]])
+        let window = try XCTUnwrap(viewer.window)
+        let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
+        for (count, size) in [(2, NSSize(width: 1100, height: 700)), (2, NSSize(width: 640, height: 900)),
+                              (4, NSSize(width: 1100, height: 800))] {
+            window.setContentSize(size)
+            viewer.perform(.first)
+            viewer.perform(.compare(count))
+            let compare = try panes(viewer)
+            let scale = window.backingScaleFactor
+            let frames = ComparePanes.frames(count: count, in: view.bounds.size)
+            for k in 0..<count {
+                let what = "\(count) panes in \(size), pane \(k)"
+                if k > 0 { viewer.perform(.next) }
+                XCTAssertEqual(compare.selected, k, what)
+                let r = compare.selectedRenderer
+                XCTAssertTrue(spin(10) {
+                    viewer.redraw()
+                    return r.overlay.count == 2 + 4 && !hud(viewer).isDrawing
+                }, "\(what): no line (and the selection's four edges)")
+                let pane = CGRect(origin: .zero, size: CGSize(width: frames[k].width * scale, height: frames[k].height * scale))
+                for box in r.overlay {
+                    XCTAssertTrue(pane.contains(box.rect), "\(what): \(box.rect) outside \(pane)")
+                }
+                let edges = r.overlay.suffix(4).map(\.rect)
+                XCTAssertEqual(edges.reduce(CGRect.null) { $0.union($1) }, pane, "\(what): the selection along the pane's edges")
+                let line = try XCTUnwrap(r.overlay.first)
+                XCTAssertEqual(line.rect.maxY, pane.maxY - 12 * scale, accuracy: 0.5, "\(what): at the bottom, 12 points in")
+                XCTAssertEqual(line.rect.minX, 12 * scale, accuracy: 0.5, "\(what): at the left, 12 points in")
+                for other in compare.panes where other.renderer !== r { XCTAssertTrue(other.renderer.overlay.isEmpty, what) }
+            }
+            viewer.perform(.escape)
+            XCTAssertNil(viewer.comparePanesForTests)
+        }
+    }
+
+    /// Zoomed in and panned, a jump to a photo that has no pixels yet keeps the shared view when its pixels land: the
+    /// selected pane (the one the others follow) does not snap to the picture's top-left corner.
+    func testAJumpToAnUndecodedPhotoKeepsTheZoomAndPan() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(30, width: 2400, height: 1600)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.compare(2))
+        let compare = try panes(viewer)
+        XCTAssertTrue(spin(10) { self.allSharp(compare) })
+        let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
+        viewer.perform(.zoomActual)
+        viewer.viewer(view, dragBy: .zero, phase: .began)
+        viewer.viewer(view, dragBy: CGVector(dx: -120, dy: 60), phase: .changed)
+        viewer.viewer(view, dragBy: .zero, phase: .ended)
+        let before = compare.selectedRenderer.sharedView
+        XCTAssertEqual(before.zoomMode, .scale(1))
+        XCTAssertGreaterThan(abs(before.relativeCenter.x - 0.5), 0.01, "panned off the centre")
+        viewer.perform(.last)
+        XCTAssertEqual(names(compare), ["img28.jpg", "img29.jpg"])
+        XCTAssertNil(compare.selectedRenderer.image, "the photo jumped to has no pixels yet")
+        XCTAssertTrue(spin(15) { self.allSharp(compare) }, "both panes sharp")
+        viewer.redraw()
+        for pane in compare.panes {
+            XCTAssertTrue(pane.renderer.sharedView.matches(before, tolerance: 1e-6),
+                          "\(pane.file?.name ?? "-"): \(pane.renderer.sharedView) after \(before)")
+        }
+    }
+
+    /// The photo's rotation and flips go with it into its pane and back to the single view, also onto another photo's
+    /// pane the selection moved to; the other panes keep their own.
+    func testRotationAndFlipsCarryBetweenTheSingleViewAndThePane() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.rotateClockwise)
+        viewer.perform(.flipHorizontal)
+        viewer.perform(.compare(2))
+        let compare = try panes(viewer)
+        XCTAssertEqual(compare.selectedRenderer.quarterTurns, 1)
+        XCTAssertTrue(compare.selectedRenderer.flippedHorizontally)
+        XCTAssertEqual(compare.panes[1].renderer.quarterTurns, 0, "the other pane keeps its own")
+        viewer.perform(.rotateClockwise)
+        viewer.perform(.escape)
+        let main = renderer(viewer)
+        XCTAssertEqual(main.quarterTurns, 2, "the turn made in the pane")
+        XCTAssertTrue(main.flippedHorizontally)
+        viewer.perform(.compare(2))
+        viewer.perform(.next)
+        viewer.perform(.flipVertical)
+        viewer.perform(.escape)
+        XCTAssertEqual(current(viewer), "img01.jpg")
+        XCTAssertEqual(main.quarterTurns, 0)
+        XCTAssertFalse(main.flippedHorizontally)
+        XCTAssertTrue(main.flippedVertically, "the selected pane's flip, on its photo")
+    }
+
+    /// A pan key moves by the pane's share of the view, not the whole view's (each pane follows the selected one).
+    func testPanKeysUseThePaneSize() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(4)
+        openAndWait(viewer, [urls[0]])
+        let motion: MotionDriver = try XCTUnwrap(property(viewer, "$__lazy_storage_$_motion"))
+        let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
+        XCTAssertEqual(motion.viewport(), view.bounds.size)
+        viewer.perform(.compare(4))
+        let compare = try panes(viewer)
+        XCTAssertEqual(motion.viewport(), compare.paneSize)
+        viewer.perform(.escape)
+        XCTAssertEqual(motion.viewport(), view.bounds.size)
+    }
+
+    /// A pane whose photo cannot be decoded says so; it goes when the pane shows another photo.
+    func testAPaneWhosePhotoFailedSaysSo() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(4)
+        try Data("not a jpeg".utf8).write(to: urls[1])
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.compare(2))
+        let compare = try panes(viewer)
+        XCTAssertTrue(spin(10) { compare.panes[1].showsFailure }, "the damaged photo's pane says why")
+        XCTAssertFalse(compare.panes[0].showsFailure)
+        viewer.perform(.last)
+        XCTAssertEqual(names(compare), ["img02.jpg", "img03.jpg"])
+        XCTAssertFalse(compare.panes.contains { $0.showsFailure })
+    }
+
+    /// Four panes settling at once (entering, a zoom settling, a resize) make at most `Renderer.canvasesPerFrame`
+    /// canvases in a frame, the selected pane's first; the others draw the gesture path, and their canvases come in the
+    /// frame after. Two panes make both at once.
+    func testFourPanesSpreadTheirCanvasesOverTwoFrames() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(6, width: 2400, height: 1600)
+        openAndWait(viewer, [urls[1]])
+        for count in [4, 2] {
+            viewer.perform(.compare(count))
+            let compare = try panes(viewer)
+            XCTAssertTrue(spin(10) { self.allSharp(compare) })
+            XCTAssertTrue(spin(5) { !compare.renderers.contains(where: \.deferredRaster) })
+            viewer.perform(.next)
+            spin(0.2)
+            for r in compare.renderers { r.discardCanvas() }
+            viewer.redraw()
+            let rasterised = compare.renderers.filter(\.lastFrameRasterised)
+            XCTAssertEqual(rasterised.count, min(count, Renderer.canvasesPerFrame), "\(count) panes")
+            XCTAssertTrue(compare.selectedRenderer.lastFrameRasterised, "the selected pane's canvas first")
+            let held = compare.renderers.filter(\.deferredRaster)
+            XCTAssertEqual(held.count, count - rasterised.count)
+            if !held.isEmpty {
+                XCTAssertTrue(spin(2) { held.allSatisfy { $0.lastFrameRasterised } }, "the held-back canvases in a later frame")
+                XCTAssertFalse(compare.renderers.contains(where: \.deferredRaster))
+            }
+            viewer.perform(.escape)
+        }
+    }
+
+    /// The photos a slide by one brings in are prepared ahead, off the main thread, in the pane renderer that takes
+    /// them: the step that slides shows a GPU image made before it, as a step of the single view shows a prepared
+    /// neighbour.
+    func testTheIncomingPhotosArePreparedInTheirPanes() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(6)
+        openAndWait(viewer, [urls[2]])
+        viewer.perform(.compare(2))
+        let compare = try panes(viewer)
+        XCTAssertTrue(spin(10) { self.allSharp(compare) })
+        let files = viewer.pipeline.files
+        func sharp(_ i: Int) -> DecodedImage? { viewer.pipeline.best(for: files[i]).flatMap { $0.tier == .preview ? nil : $0 } }
+        let first = compare.panes[0].renderer, last = compare.panes[1].renderer
+        XCTAssertTrue(spin(10) {
+            sharp(4).map(first.isPrepared) == true && sharp(1).map(last.isPrepared) == true
+        }, "img04 in the first pane's renderer, img01 in the last one's")
+        let next = try XCTUnwrap(sharp(4))
+        viewer.perform(.next)
+        viewer.perform(.next)   // past the last pane: img04 comes in
+        XCTAssertEqual(names(compare), ["img03.jpg", "img04.jpg"])
+        XCTAssertTrue(compare.panes[1].renderer === first, "the renderer that prepared it shows it")
+        XCTAssertTrue(first.image?.pixels === next.pixels)
+    }
+
+    /// A step draws only the panes whose picture changed: the selected one and the one it left (the HUD line moves),
+    /// a photo coming in; a pane that keeps its photo, or only moves, keeps its last frame on screen. A zoom draws them
+    /// all.
+    func testAStepDrawsOnlyThePanesThatChanged() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(8)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.compare(4))
+        let compare = try panes(viewer)
+        XCTAssertTrue(spin(10) { self.allSharp(compare) })
+        spin(0.3)
+        func counts() -> [Int] { compare.panes.map(\.renderer.frames) }
+        var before = counts()
+        viewer.perform(.next)   // pane 0 → pane 1
+        var drawn = zip(counts(), before).map { $0 - $1 }
+        XCTAssertGreaterThan(drawn[0], 0, "the pane left: its HUD line goes")
+        XCTAssertGreaterThan(drawn[1], 0, "the selected pane")
+        XCTAssertEqual(drawn[2], 0, "unchanged")
+        XCTAssertEqual(drawn[3], 0, "unchanged")
+        viewer.perform(.next)
+        viewer.perform(.next)
+        spin(0.3)
+        let shown = compare.panes.map(\.renderer)
+        before = counts()
+        viewer.perform(.next)   // past the last pane: img04 comes in, the others move
+        XCTAssertEqual(names(compare), ["img01.jpg", "img02.jpg", "img03.jpg", "img04.jpg"])
+        drawn = compare.panes.map { pane in pane.renderer.frames - before[shown.firstIndex { $0 === pane.renderer }!] }
+        XCTAssertEqual(drawn[0], 0, "moved only")
+        XCTAssertEqual(drawn[1], 0, "moved only")
+        XCTAssertGreaterThan(drawn[2], 0, "the pane left")
+        XCTAssertGreaterThan(drawn[3], 0, "the photo come in, selected")
+        spin(0.3)
+        before = counts()
+        viewer.perform(.zoomIn)
+        XCTAssertTrue(zip(counts(), before).allSatisfy { $0 > $1 }, "a zoom draws every pane")
+    }
+
     /// The layout: two panes side by side, or one above the other in a view taller than wide; four in two rows of two;
     /// whole points, `gap` apart. A point maps to its pane and the point in it; a gap to none.
     func testThePaneLayout() {

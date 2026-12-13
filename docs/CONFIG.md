@@ -505,13 +505,14 @@ the ones after it side by side: two panes (one above the other in a window talle
 is for picking the best frame of a burst: the eyes, the expression, the focus.
 
 - The **selected pane** (outlined) is the photo on screen: ratings, labels, flags and every file action apply to it, and
-  the HUD's line is its own. The arrows (and every other move) move the selection; past the last or the first pane the
+  the HUD's line is its own, at the pane's bottom left. A pane whose photo cannot be opened says why. The arrows (and every other move) move the selection; past the last or the first pane the
   panes move on by one, so ⇧X (reject and next) goes through a burst two or four at a time. A click selects a pane.
 - **Zoom and pan are locked**: a zoom key, a pinch, the wheel, a drag or `` ` `` on any pane show the same zoom in every
   pane, with the same point of each picture (relative to its size: the same pixel in photos of the same size) at its
   centre; a pane that comes into view takes it too. Zoomed in beyond what the screen tiers hold, every pane gets its
   photo's full resolution, as many as `[cache]`'s full-resolution share holds together, a camera RAW's full-size JPEG
-  first ([RAW at 100 %](#raw-at-100-)). Rotation and flips are each pane's own.
+  first ([RAW at 100 %](#raw-at-100-)). Rotation and flips are each pane's own; the photo on screen keeps its own
+  into its pane and back to one photo.
 - Again, Esc, or the other key: one photo (the selected one, at the zoom and pan the panes share) or the other count.
 
 ### Files

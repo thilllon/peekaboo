@@ -642,19 +642,30 @@ viewers score 21–26 dB and alias 10–25× more.
   (its neighbours and canvases are trimmed). The selected pane is the pipeline's current file, so navigation, marks,
   file actions and the HUD line work unchanged on it; moving past the last or first pane moves the panes by one, and a
   photo that stays in view keeps its renderer (texture, pyramid, canvas) and only moves its layer. Each pane renderer
-  keeps one GPU image (`Renderer.preparedLimit = 1`): the panes never evict each other's, nor the single view's LRU of 4.
-  The controller zooms and pans the selected pane's renderer through the same code as the single view; before each
-  frame the others `follow` its `sharedView` (zoom mode and the centre relative to the image size), and its gesture
-  state, so the gesture path and the refine run in every pane. The pipeline treats the other panes' files as visible
+  keeps two GPU images (`Renderer.preparedLimit = 2`): the one it shows, and the photo a slide by one would bring into
+  it (the next photo in the first pane's renderer, the previous one in the last pane's: `prepareIncoming`, made off
+  the main thread with its fit canvas, as the single view prepares its neighbours), so the step that slides makes no
+  GPU image; the panes never evict each other's, nor the single view's LRU of 4. The controller zooms and pans the
+  selected pane's renderer through the same code as the single view; before each frame the others `follow` its
+  `sharedView` (zoom mode and the centre relative to the image size; a pane whose photo has no pixels yet keeps it for
+  them), and its gesture state, so the gesture path and the refine run in every pane. A frame re-rasterises at most
+  `Renderer.canvasesPerFrame` (2) canvases, the selected pane's first: the other panes draw the gesture path in it
+  (`Renderer.defersRaster`) and their canvases one display refresh later, so four panes settling at once (entering,
+  a zoom settling at fit, a resize) never put more GPU work in one refresh than half the view's area of canvases. The
+  HUD's boxes, laid out for the whole view, are moved to the selected pane's bottom-left corner, and the selection is
+  four boxes along its edges in the same overlay, so a step commits no Core Animation layer unless the panes move. A
+  frame draws only the panes whose picture changed (the selected one, the one it left, a photo coming in, a follow
+  that moved the view, a level or refine its renderer asked for): a pane that only moved keeps its last drawable. The pipeline treats the other panes' files as visible
   (`setCompared`): screen tiers right after the current one's, gating prefetch, pinned like the current file; with the
   view beyond the screen tiers, their full tiers after the current one's, as many as `fullBudget` holds (a RAW's
   full-size JPEG first, #97). Navigation outside the mode pays one optional check per `renderer` access and frame.
-  Measured on M4 Pro (release, headless, a loaded Mac): entering takes 2.7 ms of the main thread for 2 panes and
-  3.3 ms for 4 (panes and renderers made, the photos assigned), leaving 0.8–1.2 ms; a step within the mode 0.52–0.57 ms
-  on a performance core (1.3–1.4 ms on an efficiency core; the single view's step: 0.38 / 0.71 ms). GPU per frame of
-  every pane together (`peekaboo-bench render`, 3456×2234 split, 24 MP): present-only 0.31 ms (2) and 0.38 ms (4),
-  100 % 0.41 / 0.48 ms; a settle frame that re-rasterises every pane at fit (entering, a zoom settling, a resize)
-  2.2 ms (2) and 4.3 ms (4), against 3.3 ms for the single view's in the same run.
+  Measured on M4 Pro (release, headless, ≥ 85 % idle, interleaved with the build before these changes): entering
+  takes 1.5 ms of the main thread for 2 panes and 1.5 ms for 4, leaving 0.5–0.9 ms; a step within the mode 0.32 ms
+  on a performance core and 1.07–1.14 ms on an efficiency core (before: 0.38–0.44 / 1.29 ms; the single view's step
+  in the same runs: 0.26 / 0.82 ms), of which a Core Animation commit for the selection's border layer was 0.12 ms,
+  now drawn in the frame. GPU per frame of every pane together (`peekaboo-bench render`, 3456×2234 split, 24 MP):
+  present-only 0.25 ms (2) and 0.34 ms (4), 100 % 0.34 / 0.36 ms; a settle frame at fit 2.1 ms (2) and 2.5 ms (4,
+  spread over two frames; 3.9 ms at once), against 3.1 ms for the single view's in the same run.
 - HUD: the info line and full mode's details are drawn in the Metal frame (`Renderer.overlay`, #147), so they change
   in the image's frame and a step commits no Core Animation layer (a `CATextLayer`'s new text cost 0.7–0.9 ms to commit
   on an efficiency core). Each box is drawn on a queue of its own as a text layer drew it (CoreText into a bitmap: its

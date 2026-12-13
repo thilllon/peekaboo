@@ -397,7 +397,45 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertFalse(b.layer.displaySyncEnabled)
     }
 
-    /// A renderer with `preparedLimit` 1 (a compare pane) keeps only the image it shows: the one before is let go of
+    /// A pane whose photo has no pixels yet follows the shared view meanwhile; when its first pixels land under the
+    /// same key, it shows them at that view (#104), not at the top-left corner a view without an image clamps to.
+    func testFirstPixelsOfAFileKeepTheViewFollowedMeanwhile() {
+        let a = makeRenderer(width: 200, height: 150), b = makeRenderer(width: 200, height: 150)
+        a.setImage(coordinateImage(width: 800, height: 600), key: "a")
+        a.setZoom(.scale(1))
+        a.pan(by: CGVector(dx: -50, dy: 0))
+        let view = a.sharedView
+        XCTAssertNotEqual(view.relativeCenter.x, 0.5, accuracy: 0.01)
+        b.setImage(nil, key: "b")
+        b.follow(view, interacting: false)
+        b.setImage(coordinateImage(width: 800, height: 600), key: "b")
+        XCTAssertTrue(b.sharedView.matches(view, tolerance: 1e-9), "\(b.sharedView) after \(view)")
+        // Without keepZoom, an image-less new file then its pixels: the picture at fit, centred.
+        let c = makeRenderer(width: 200, height: 150)
+        c.setImage(coordinateImage(width: 800, height: 600), key: "a")
+        c.setZoom(.scale(1))
+        c.pan(by: CGVector(dx: 1e6, dy: 1e6))
+        c.setImage(nil, key: "b")
+        c.setImage(coordinateImage(width: 800, height: 600), key: "b")
+        XCTAssertEqual(c.zoomMode, .fit)
+        XCTAssertEqual(c.sharedView.relativeCenter, SIMD2(0.5, 0.5))
+    }
+
+    /// `setOrientation` takes another renderer's rotation and flips, centring the view as a turn does.
+    func testSetOrientationTakesTheTurnsAndFlips() {
+        let r = makeRenderer(width: 200, height: 150)
+        r.setImage(coordinateImage(width: 800, height: 600), key: "a")
+        r.setOrientation(quarterTurns: 5, flippedHorizontally: true, flippedVertically: false)
+        XCTAssertEqual(r.quarterTurns, 1)
+        XCTAssertTrue(r.flippedHorizontally)
+        XCTAssertFalse(r.flippedVertically)
+        XCTAssertEqual(r.sharedView.relativeCenter, SIMD2(0.5, 0.5))
+        r.setOrientation(quarterTurns: -1, flippedHorizontally: false, flippedVertically: true)
+        XCTAssertEqual(r.quarterTurns, 3)
+        XCTAssertTrue(r.flippedVertically && !r.flippedHorizontally)
+    }
+
+    /// A renderer with `preparedLimit` 1 keeps only the image it shows: the one before is let go of
     /// when another is shown.
     func testAPreparedLimitOfOneKeepsTheShownImageOnly() {
         let r = makeRenderer(width: 64, height: 48)

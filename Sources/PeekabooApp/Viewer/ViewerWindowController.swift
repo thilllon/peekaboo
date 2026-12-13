@@ -66,6 +66,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private let mainRenderer: Renderer
     /// Compare mode (#104; nil: off): 2 or 4 photos side by side, made when it begins.
     private var compare: ComparePanes?
+    /// The frame for the panes' canvases held back by the last one (`renderDeferredPanes`).
+    private var deferredPanesFrame: DispatchWorkItem?
     /// The renderer of the photo on screen: the single view's, or in compare mode the selected pane's, which the other
     /// panes follow. Zoom, pan, the HUD's zoom and the keys' context go through it.
     private var renderer: Renderer { compare?.selectedRenderer ?? mainRenderer }
@@ -425,7 +427,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         hud.onNeedsFrame = { [weak self] in self?.overlayChanged() }
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
-        motion.viewport = { [weak self] in self?.viewerView.bounds.size ?? CGSize(width: 1000, height: 700) }
+        // In compare mode a pan key moves each pane by its own share (the panes follow the selected one).
+        motion.viewport = { [weak self] in
+            self?.compare?.paneSize ?? self?.viewerView.bounds.size ?? CGSize(width: 1000, height: 700)
+        }
         motion.onPan = { [weak self] delta in
             guard let self else { return }
             self.renderer.pan(by: delta)
@@ -1211,12 +1216,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Pixels arrived (another tier, or a new version of the file): it is no longer a failure.
         let hadFailed = failures.removeValue(forKey: file.url) != nil
         guard file == pipeline.currentFile else {
-            // Another pane of compare mode shows it: there if it is better than what that pane shows.
             if let compare {
-                if compare.offer(image, of: file, key: RenderKey(url: file.url, revision: contentRevision)) { setNeedsRender() }
-                return
+                // Another pane of compare mode shows it: there if it is better than what that pane shows; a photo a
+                // slide would bring in is prepared in its pane. The line drawn ahead for it is stale either way (below).
+                if compare.offer(image, of: file, key: RenderKey(url: file.url, revision: contentRevision)) {
+                    setNeedsRender()
+                } else if image.tier != .preview,
+                          [true, false].contains(where: { compare.incoming(files: pipeline.files, forward: $0) == file }) {
+                    prepareNeighbours()
+                }
+            } else {
+                prepareIfNeighbour(image, for: file)
             }
-            prepareIfNeighbour(image, for: file)
             // Its first pixels, or a better tier: the line drawn ahead for it (its zoom, full mode's tier) is not the one a
             // step will show.
             if let prepared = neighbourInfo[file.url], let best = pipeline.best(for: file),
@@ -1316,10 +1327,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// the ones already prepared its most recent entries before it makes the missing ones (off the main thread), so a
     /// step makes and evicts one GPU image, not three (#147).
     private func prepareNeighbours() {
-        // The panes of compare mode show their photos themselves; a pane's renderer keeps no neighbour.
-        guard currentIsSharp, compare == nil else { return }
+        guard currentIsSharp else { return }
         guard !pipeline.isSkimming else {
             prepareNeighboursWhenSkimEnds()
+            return
+        }
+        // Compare mode: the panes show their photos themselves; what a slide would bring in is prepared in its pane.
+        if let compare {
+            compare.prepareIncoming(files: pipeline.files) { [pipeline] file in
+                pipeline.best(for: file).flatMap { $0.tier == .preview ? nil : $0 }
+            }
             return
         }
         let files = pipeline.files
@@ -1365,6 +1382,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         failures[file.url] = Failure(version: Self.knownVersion(file), reason: reason)
         guard file == pipeline.currentFile else {
             neighbourInfoChanged(file)   // its line says it cannot be opened
+            if compare?.failed(file, reason: reason) == true { setNeedsRender() }
             return
         }
         showFailure(file, reason: reason)
@@ -1494,6 +1512,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
         let leaving = filter != nil ? pipeline.currentFile : nil
         let left = pipeline.index
+        // Compare mode: the photos the panes will show beside the target, planned with it by this navigation.
+        if let compare {
+            let others = compare.files(showing: target, of: pipeline.files).filter { $0 != pipeline.files[target] }
+            pipeline.setCompared(others, full: pipeline.comparesFull, replans: false)
+        }
         pipeline.navigate(to: target, isRepeat: isRepeat, heading: heading)
         // Moving on from a photo the filter no longer keeps (one un-picked in the picks-only view) takes it out of the
         // filtered set: one lookup, and the pipeline's removal in place.
@@ -2535,13 +2558,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         renderScheduled = false
         framesRendered &+= 1
         guard tracksFrames else {
-            if let compare { compare.render(tag: nil) } else { mainRenderer.render() }
+            if let compare {
+                if compare.render(tag: nil) { renderDeferredPanes() }
+            } else {
+                mainRenderer.render()
+            }
             return
         }
         frameCounter += 1
         let tag = frameCounter
         if let compare {
-            compare.render(tag: tag)
+            if compare.render(tag: tag) { renderDeferredPanes() }
         } else {
             viewerView.metalLayer.nextTag = tag
             mainRenderer.render()
@@ -2558,7 +2585,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private(set) var lastCommittedFrame: FrameRecord?
 
     /// Present the current state again.
-    func redraw() { renderFrame() }
+    func redraw() {
+        compare?.invalidate()
+        renderFrame()
+    }
 
     private func configureFrameTracking() {
         guard tracksFrames else {
@@ -3689,10 +3719,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         stopAnimation()
         let view = mainRenderer.sharedView
         let panes = ComparePanes(count: count, in: viewerView)
-        for renderer in panes.renderers {
-            Self.copyViewOptions(from: mainRenderer, to: renderer)
-            renderer.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
-        }
+        for renderer in panes.renderers { Self.copyViewOptions(from: mainRenderer, to: renderer) }
+        panes.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
         panes.layout(size: viewerView.bounds.size, scale: window?.backingScaleFactor ?? 2,
                      flipped: viewerView.overlayLayer.isGeometryFlipped)
         panes.overlay = mainRenderer.overlay
@@ -3702,20 +3730,27 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         mainRenderer.trim(critical: false)
         let revision = contentRevision
         panes.update(files: pipeline.files, index: pipeline.index, starting: true, view: view,
-                     image: { [pipeline] in pipeline.best(for: $0) }, key: { RenderKey(url: $0.url, revision: revision) })
-        // The photo on screen as the pane shows it (its best tier now).
+                     image: { [pipeline] in pipeline.best(for: $0) }, key: { RenderKey(url: $0.url, revision: revision) },
+                     failure: { [weak self] in self?.failureReason(for: $0) })
+        // The photo on screen as the pane shows it (its best tier now), turned and flipped as it was.
         if isShowing(file), let best = pipeline.best(for: file) { setShown(file, best) }
+        if isShowing(file) {
+            Self.copyOrientation(from: mainRenderer, to: panes.selectedRenderer)
+            panes.selectedRenderer.follow(view, interacting: false)
+        }
         updateInfo()
         renderFrame()
         requestFullResolutionIfNeeded()
+        prepareNeighbours()
         afterHUD()
         hud.showToast("Compare \(count) · click or arrows select · Esc: one photo")
         Trace.log(String(format: "compare %d on: %.3f ms", count, Trace.ms(since: start)))
     }
 
-    /// Back to the single view, of the selected pane's photo at the zoom and pan the panes share. `present` false: the
-    /// caller shows what comes next (another folder, nothing, a closed window).
-    private func leaveCompare(present: Bool = true) {
+    /// Back to the single view, of the selected pane's photo at the zoom and pan the panes share, turned and flipped as
+    /// that pane shows it. `present` false: the caller shows what comes next (another folder, nothing); `closing`: the
+    /// window closes, so the single view is given nothing (no GPU image made for a window going away).
+    private func leaveCompare(present: Bool = true, closing: Bool = false) {
         guard let panes = compare else { return }
         let start = Trace.now()
         let selected = panes.selectedRenderer
@@ -3726,7 +3761,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         compare = nil
         panes.remove()
         pipeline.setCompared([], full: false)
+        guard !closing else { return }
         mainRenderer.setImage(image, key: shownFile.map { RenderKey(url: $0.url, revision: contentRevision) })
+        Self.copyOrientation(from: selected, to: mainRenderer)
         mainRenderer.follow(view, interacting: false)
         guard present else { return }
         renderFrame()
@@ -3744,7 +3781,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard let compare else { return }
         let revision = contentRevision
         compare.update(files: pipeline.files, index: pipeline.index, view: compare.selectedRenderer.sharedView,
-                       image: { [pipeline] in pipeline.best(for: $0) }, key: { RenderKey(url: $0.url, revision: revision) })
+                       image: { [pipeline] in pipeline.best(for: $0) }, key: { RenderKey(url: $0.url, revision: revision) },
+                       failure: { [weak self] in self?.failureReason(for: $0) })
         requestComparedTiers(compare)
     }
 
@@ -3754,6 +3792,26 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if target.settings != source.settings { target.settings = source.settings }
         if target.fit != source.fit { target.fit = source.fit }
         target.keepZoom = source.keepZoom
+    }
+
+    /// The rotation and flips of the photo on screen, from the renderer that showed it to the one that shows it next.
+    private static func copyOrientation(from source: Renderer, to target: Renderer) {
+        target.setOrientation(quarterTurns: source.quarterTurns, flippedHorizontally: source.flippedHorizontally,
+                              flippedVertically: source.flippedVertically)
+    }
+
+    /// Some panes held their canvas back for a later frame (`ComparePanes.render`): a frame one display refresh from
+    /// now makes them, so that its GPU work lands in the next refresh interval, not in this one.
+    private func renderDeferredPanes() {
+        guard deferredPanesFrame == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.deferredPanesFrame = nil
+            if self.compare != nil { self.setNeedsRender() }
+        }
+        deferredPanesFrame = work
+        let interval = window?.screen?.minimumRefreshInterval ?? 1.0 / 120
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(interval, 1.0 / 240), execute: work)
     }
 
     /// The panes of compare mode (tests; nil: off).
@@ -3998,7 +4056,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func windowWillClose(_ notification: Notification) {
         rememberPosition()
-        leaveCompare(present: false)
+        leaveCompare(present: false, closing: true)
         stopAnimation()
         exitInstantFullscreen(reorder: false)
         motion.releaseAllKeys()
@@ -5086,7 +5144,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// In compare mode, a click selects its pane: that photo is on screen (a navigation to it); a drag from there pans
     /// every pane. One check otherwise.
     func viewer(_: ViewerView, mouseDownAt point: CGPoint) {
-        guard let compare, let hit = compare.pane(at: point), hit.index != compare.selected,
+        guard let compare else { return }
+        // A press in the title-bar strip moves the window, as on any Mac window: it selects nothing.
+        if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return }
+        guard let hit = compare.pane(at: point), hit.index != compare.selected,
               let file = compare.panes[hit.index].file, let i = pipeline.index(of: file.url, name: file.name) else { return }
         navigate(to: i, isRepeat: false)
     }
