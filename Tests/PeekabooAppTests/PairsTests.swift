@@ -124,6 +124,78 @@ final class PairsTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { viewer.pipeline.files.count == 2 }, "\(names(viewer))")
     }
 
+    /// `j` (`view.raw`) on a pair shows its RAW's decode as the full tier (the entry stays the JPEG), and pressed again
+    /// the JPEG's; the HUD says `RAW` at 100 %. Opening the RAW from Finder opens the pair set to its RAW's decode. The
+    /// stand-in RAW is a JPEG of another size and grey under a `.CR3` name: ImageIO decodes it by content.
+    func testViewRAWOnAPairShowsTheRAWsDecodeAndOpeningTheRAWAsksForIt() throws {
+        let viewer = try makeViewer()
+        let jpeg = writeImage(folder.appendingPathComponent("IMG_00.JPG"), width: 600, height: 400, gray: 0.2)
+        let raw = writeImage(folder.appendingPathComponent("IMG_00.CR3"), width: 900, height: 600, gray: 0.8)
+        writeImage(folder.appendingPathComponent("IMG_01.JPG"), width: 600, height: 400, gray: 0.5)
+        openAndWait(viewer, [jpeg])
+        XCTAssertEqual(names(viewer), ["IMG_00.JPG", "IMG_01.JPG"])
+        let file = try XCTUnwrap(viewer.pipeline.currentFile)
+        XCTAssertEqual(file.pairedRAW, raw)
+        XCTAssertEqual(viewer.menuState(for: .raw), .off)
+        func full(_ viewer: ViewerWindowController) -> (width: Int, source: RAWSource?)? {
+            guard let image = self.renderer(viewer).image, image.tier == .full else { return nil }
+            return (image.pixels.width, image.rawSource)
+        }
+
+        viewer.perform(.raw)
+        XCTAssertEqual(toastText(viewer), "RAW decode")
+        XCTAssertEqual(viewer.menuState(for: .raw), .on)
+        XCTAssertTrue(spin(10) { full(viewer)?.source == .raw }, "the RAW's decode did not show")
+        XCTAssertEqual(full(viewer)?.width, 900, "the RAW's pixels")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "IMG_00.JPG", "the photo stays the pair's JPEG")
+
+        viewer.perform(.raw)
+        XCTAssertEqual(toastText(viewer), "Camera JPEG")
+        XCTAssertEqual(viewer.menuState(for: .raw), .off)
+        XCTAssertTrue(spin(10) { full(viewer).map { $0.source == nil && $0.width == 600 } == true },
+                      "the JPEG's full tier did not come back")
+
+        // The other photo has no RAW: the key says so.
+        viewer.perform(.next)
+        viewer.perform(.raw)
+        XCTAssertEqual(toastText(viewer), "Not a RAW file")
+
+        // Opening the RAW opens the pair, set to its RAW's decode.
+        openAndWait(viewer, [raw], file: "IMG_00.JPG")
+        XCTAssertEqual(viewer.pipeline.files.count, 2)
+        XCTAssertEqual(viewer.menuState(for: .raw), .on)
+    }
+
+    /// `file.delete` on a pair deletes the JPEG after an alert that names its companions, and moves the RAW and the sidecar
+    /// to the Trash (never deleted); ⌘Z puts those back, the RAW a photo of its own now, with its sidecar.
+    func testDeletingAPairDeletesThePhotoAndTrashesItsCompanionsWhichUndoPutsBack() throws {
+        let viewer = try makeViewer()
+        let jpegs = try writePairs(2)
+        openAndWait(viewer, [jpegs[0]])
+        var asked: (message: String, informative: String)?
+        viewer.confirm = { message, informative, _ in
+            asked = (message, informative)
+            return true
+        }
+        var compared = viewer.rescanStats.compared
+        viewer.perform(.delete)
+        XCTAssertEqual(asked?.message, "Delete “IMG_00.JPG” permanently?")
+        XCTAssertTrue(asked?.informative.contains("IMG_00.CR3 and IMG_00.xmp go to the Trash") == true,
+                      asked?.informative ?? "not asked")
+        XCTAssertEqual(names(viewer), ["IMG_01.JPG"])
+        settle(viewer, since: compared)
+        XCTAssertEqual(listing(trash), ["IMG_00.CR3", "IMG_00.xmp"], "the companions in the Trash, the photo deleted")
+        XCTAssertFalse(listing(folder).contains { $0.hasPrefix("IMG_00") })
+
+        compared = viewer.rescanStats.compared
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(10) { self.names(viewer).contains("IMG_00.CR3") }, "\(self.names(viewer))")
+        XCTAssertEqual(viewer.pipeline.files.first?.companions, ["IMG_00.xmp"], "with its sidecar before any listing")
+        settle(viewer, since: compared)
+        XCTAssertEqual(listing(trash), [])
+        XCTAssertEqual(names(viewer), ["IMG_00.CR3", "IMG_01.JPG"])
+    }
+
     /// The picks-only view browses the picked pairs; copying the picks copies their RAWs and sidecars too, and every
     /// reject at once (#109) takes the rejected pairs' RAWs to the Trash with them. The metadata sweep (#168) reads one
     /// photo per pair.

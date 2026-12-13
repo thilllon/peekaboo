@@ -30,8 +30,18 @@ public struct ImageFile: Hashable, Sendable {
     }
 
     /// The same file with other companions.
-    func with(companions: [String]) -> ImageFile {
+    public func with(companions: [String]) -> ImageFile {
         ImageFile(url: url, name: name, byteSize: byteSize, modified: modified, fileID: fileID, companions: companions)
+    }
+
+    /// The RAW of the RAW+JPEG pair this file stands for (#107): its companion that is a camera RAW; nil for nearly every
+    /// file (no companions: one test).
+    public var pairedRAW: URL? {
+        guard !companions.isEmpty else { return nil }
+        guard let raw = companions.first(where: {
+            CostModel.rawExtensions.contains(($0 as NSString).pathExtension.lowercased())
+        }) else { return nil }
+        return url.deletingLastPathComponent().appendingPathComponent(raw, isDirectory: false)
     }
 
     /// The companions' URLs, next to this file.

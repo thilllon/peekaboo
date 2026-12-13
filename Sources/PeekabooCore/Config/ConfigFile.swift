@@ -41,7 +41,7 @@ public enum ConfigFile {
         },
         // Generation 13 (#107): full files written before get it appended once, at the end of [general].
         Setting("general", "pair_raw_jpeg",
-                "a RAW and a JPEG of the same name are one photo, shown as the JPEG; moves and the Trash take the RAW along",
+                "a RAW and a JPEG of the same name are one photo, shown as the JPEG; moves, copies and the Trash take the RAW along",
                 generation: 13) {
             .bool($0.pairRawJPEG)
         },

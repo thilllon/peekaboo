@@ -168,7 +168,8 @@ public final class FileOperations {
         if let entry = undoEntries.last, entry.isBatch, let slow = takeSlowUndo() { return try settleNow(slow) }
         guard let entry = undoEntries.popLast() else { return nil }
         let removal = copyRemoval
-        return try settle(entry, undo: true, Result { try Self.undone(entry, removal) })
+        var failures: [String] = []
+        return try settle(entry, undo: true, Result { try Self.undone(entry, removal, failures: &failures) })
     }
 
     /// Redo the most recently undone change; returns the change as redone. Throws when it cannot, dropping
@@ -176,7 +177,8 @@ public final class FileOperations {
     public func redo() throws -> Change? {
         if let entry = redoEntries.last, entry.isBatch, let slow = takeSlowRedo() { return try settleNow(slow) }
         guard let entry = redoEntries.popLast() else { return nil }
-        return try settle(entry, undo: false, Result { try Self.redone(entry) })
+        var failures: [String] = []
+        return try settle(entry, undo: false, Result { try Self.redone(entry, failures: &failures) })
     }
 
     /// A batch taken off its stack, undone or redone on this thread.
@@ -188,8 +190,8 @@ public final class FileOperations {
     }
 
     /// The file work of undoing one change (thread-safe: no stacks): the entry of its redo, with the identity of the item
-    /// the redo acts on.
-    private static func undone(_ entry: Entry, _ removal: CopyRemoval) throws -> Entry {
+    /// the redo acts on. `failures`: why each of its companions that could not follow it failed (#107).
+    private static func undone(_ entry: Entry, _ removal: CopyRemoval, failures: inout [String]) throws -> Entry {
         let redo: Change
         switch entry.change {
         case .trashed(let original, let trashed):
@@ -210,13 +212,15 @@ public final class FileOperations {
             throw Failure("Cannot undo this change here")
         }
         var done = Entry(change: redo, stamp: stamp(redoing: redo))
-        // The companions follow the file; one that cannot (gone from the Trash, say) stays where it is.
-        done.companions = entry.companions.compactMap { try? undone($0, removal) }
+        // The companions follow the file; one that cannot (gone from the Trash, say) stays where it is, and says why.
+        for companion in entry.companions {
+            do { done.companions.append(try undone(companion, removal, failures: &failures)) } catch { failures.append("\(error)") }
+        }
         return done
     }
 
-    /// The file work of redoing one change (thread-safe: no stacks): the entry of its undo.
-    private static func redone(_ entry: Entry) throws -> Entry {
+    /// The file work of redoing one change (thread-safe: no stacks): the entry of its undo. `failures`: as `undone`'s.
+    private static func redone(_ entry: Entry, failures: inout [String]) throws -> Entry {
         let redone: Change
         switch entry.change {
         case .trashed(let original, _):
@@ -232,7 +236,9 @@ public final class FileOperations {
             throw Failure("Cannot redo this change here")
         }
         var done = Entry(change: redone, stamp: stamp(undoing: redone))
-        done.companions = entry.companions.compactMap { try? Self.redone($0) }
+        for companion in entry.companions {
+            do { done.companions.append(try Self.redone(companion, failures: &failures)) } catch { failures.append("\(error)") }
+        }
         return done
     }
 
@@ -379,17 +385,36 @@ public final class FileOperations {
         /// stack, for another try.
         fileprivate var kept: [Entry] = []
         /// A batch's: why each file it did not do failed (`IMG_0042.jpg is no longer in the Trash`), in its order.
+        /// Also, for one change or a batch, why each companion (#107) that could not follow its photo failed.
         public private(set) var failures: [String] = []
         /// A batch's trashed or moved files that are in their own folders as it ends, as named there: those its undo put
         /// back, and those its redo left where they were (a few may be gone). The rest of each batch is elsewhere.
         public private(set) var inPlace: [URL] = []
+
+        /// An undo's of one change (not a batch's): the companions (#107) it put back next to the photo, by name, for the
+        /// photo's entry until the folder is listed again.
+        public var companionsBack: [String] {
+            guard case .success(let entry) = result, !entry.isBatch, let photo = ownPlace(entry.change) else {
+                return []
+            }
+            let folder = photo.deletingLastPathComponent().standardizedFileURL.path
+            return entry.companions.compactMap { companion in
+                guard let url = ownPlace(companion.change),
+                      url.deletingLastPathComponent().standardizedFileURL.path == folder else { return nil }
+                return url.lastPathComponent
+            }
+        }
     }
 
     /// The file work of a taken undo or redo. Thread-safe: it touches no stack. A batch's files go one after another (in
     /// reverse for an undo), each with the checks of its own change; `progress` gets the number done after each one.
     public static func perform(_ slow: SlowChange, progress: (Int) -> Void = { _ in }) -> SlowResult {
         guard slow.entry.isBatch else {
-            return SlowResult(result: Result { slow.isUndo ? try undone(slow.entry, slow.removal) : try redone(slow.entry) })
+            var failures: [String] = []
+            let result = Result {
+                slow.isUndo ? try undone(slow.entry, slow.removal, failures: &failures) : try redone(slow.entry, failures: &failures)
+            }
+            return SlowResult(result: result, failures: failures)
         }
         var done: [Entry] = [], kept: [Entry] = [], failures: [String] = [], inPlace: [URL] = []
         done.reserveCapacity(slow.entry.parts.count)
@@ -397,7 +422,8 @@ public final class FileOperations {
         for (i, part) in parts.enumerated() {
             defer { progress(i + 1) }
             do {
-                let entry = slow.isUndo ? try undone(part, slow.removal) : try redone(part)
+                let entry = slow.isUndo ? try undone(part, slow.removal, failures: &failures)
+                    : try redone(part, failures: &failures)
                 done.append(entry)
                 // Put back: the redo's change names where.
                 if slow.isUndo, let url = ownPlace(entry.change) { inPlace.append(url) }
@@ -536,11 +562,13 @@ public final class FileOperations {
     }
 
     /// Move or copy `url` into `folder`, then its `companions` (thread-safe, not recorded), each with the rules of
-    /// `transfer`: a companion takes the name the photo got (`IMG_0042 2.JPG` takes `IMG_0042 2.CR3` along). Throws when
-    /// the photo itself cannot go, leaving the companions as they are.
+    /// `transfer`, under one name stem that is free there for all of them (`freeName`): a companion takes the name the
+    /// photo got (`IMG_0042 2.JPG` takes `IMG_0042 2.CR3` along). Throws when the photo itself cannot go, leaving the
+    /// companions as they are.
     public static func transfer(_ url: URL, companions: [URL], toFolder folder: URL, copy: Bool) throws -> Grouped {
         let mode: Mode = copy ? .copy : .move
-        let change = try transfer(url, toFolder: folder, mode: mode)
+        let change = try transfer(url, toFolder: folder, mode: mode,
+                                  as: freeName(for: url, companions: companions, in: folder, copy: copy))
         var failures: [String] = []
         let entry = grouped(change, of: url, companions: companions, failures: &failures) { companion, name in
             try transfer(companion, toFolder: folder, mode: mode, as: name)
@@ -575,6 +603,43 @@ public final class FileOperations {
             }
         }
         return entry
+    }
+
+    /// The name to give `url` in `folder` so that it and each of its `companions`, under the name that follows the
+    /// photo's, are free there (#107): its own, else "stem 2.ext", "stem 3.ext", …; nil without companions (the photo's
+    /// own rules). The photo's name alone being free is not enough: its RAW would become "IMG_0001 2.CR3" beside another
+    /// shot's "IMG_0001.CR3", which the listing would pair with the photo. For a copy, a companion's name held by a copy
+    /// of it made earlier counts as free (`copyAll` skips that companion). A few `lstat`s, off the main thread; `place`
+    /// still never replaces anything, should a name be taken meanwhile.
+    static func freeName(for url: URL, companions: [URL], in folder: URL, copy: Bool) -> String? {
+        guard !companions.isEmpty else { return nil }
+        let name = url.lastPathComponent
+        let stem = Self.stem(name)
+        let followers = companions.filter { $0.lastPathComponent.hasPrefix(stem) }
+        var n = 1
+        while true {
+            let photo = numberedURL(name, n, in: folder)
+            n += 1
+            guard !itemExists(photo) else { continue }
+            let newStem = Self.stem(photo.lastPathComponent)
+            let free = followers.allSatisfy { companion in
+                let target = folder.appendingPathComponent(newStem + companion.lastPathComponent.dropFirst(stem.count))
+                guard itemExists(target) else { return true }
+                return copy && isCopy(of: companion, at: target)
+            }
+            if free { return photo.lastPathComponent }
+        }
+    }
+
+    /// The item at `target` is a copy of `url` (`copyMatch`, as `holdsCopy` decides).
+    private static func isCopy(of url: URL, at target: URL) -> Bool {
+        var source = stat(), st = stat()
+        guard lstat(url.path, &source) == 0, lstat(target.path, &st) == 0 else { return false }
+        switch copyMatch(source: source, candidate: st) {
+        case .same: return true
+        case .likely: return sameSamples(url, target, size: Int(source.st_size))
+        case .different: return false
+        }
     }
 
     /// `name` without its extension.
@@ -627,14 +692,17 @@ public final class FileOperations {
     /// `companions`, and return what it did as one batch, as `trashAll` does.
     public static func moveAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: (URL) -> URL,
                                skipping: (URL) -> Bool = { _ in false }, progress: (Int) -> Void = { _ in }) -> Batch {
-        batch(urls, companions: companions, skipping: skipping, progress: progress) { url, name in
+        batch(urls, companions: companions, skipping: skipping, progress: progress, photoName: { url, together in
+            freeName(for: url, companions: together, in: folder(url), copy: false)
+        }) { url, name in
             try transfer(url, toFolder: folder(url), mode: .move, as: name)
         }
     }
 
     /// `work(url, name)` done to each of `urls`, then to its companions (`name`: the one to give it, nil for the file's
-    /// own).
+    /// own; `photoName` gives each file's, from its companions).
     private static func batch(_ urls: [URL], companions: [[URL]], skipping: (URL) -> Bool, progress: (Int) -> Void,
+                              photoName: (_ url: URL, _ companions: [URL]) -> String? = { _, _ in nil },
                               _ work: (_ url: URL, _ name: String?) throws -> Change) -> Batch {
         var batch = Batch()
         batch.parts.reserveCapacity(urls.count)
@@ -646,8 +714,8 @@ public final class FileOperations {
                 continue
             }
             do {
-                let change = try work(url, nil)
                 let together = i < companions.count ? companions[i] : []
+                let change = try work(url, together.isEmpty ? nil : photoName(url, together))
                 batch.append(grouped(change, of: url, companions: together, failures: &batch.failures) {
                     companion, name in try work(companion, name)
                 })
@@ -695,9 +763,10 @@ public final class FileOperations {
                 continue
             }
             do {
-                let change = try transfer(url, toFolder: folder, mode: .copy)
-                // Its companions too (#107), each unless the folder holds a copy of it already.
+                // Its companions too (#107), under one free stem, each unless the folder holds a copy of it already.
                 let together = i < companions.count ? companions[i] : []
+                let change = try transfer(url, toFolder: folder, mode: .copy,
+                                          as: freeName(for: url, companions: together, in: folder, copy: true))
                 result.batch.append(grouped(change, of: url, companions: together, failures: &result.failures) {
                     companion, name in
                     holdsCopy(of: companion, in: folder) ? nil : try transfer(companion, toFolder: folder, mode: .copy, as: name)

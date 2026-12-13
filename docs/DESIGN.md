@@ -346,7 +346,12 @@ viewers score 21–26 dB and alias 10–25× more.
   / `transfer(_:companions:…)`: the companions follow the photo's new name, only ever to the Trash, and one undo puts
   them all back, off the main thread); the batches (every reject, copying the picks) take each photo's along. While it
   runs, the folder's rescans are held (`FileActions.isChangingFolders`), so that no listing shows the RAW alone; the
-  folders they named are listed when it ends.
+  folders they named are listed when it ends. A move or a copy picks one name stem free for the photo and every
+  companion in the destination (`FileOperations.freeName`, a few `lstat`s off the main thread), so a moved JPEG never
+  pairs with another shot's RAW there. `view.raw` on a pair switches its slot (`pairRAW`): its full-tier job decodes the
+  RAW (`DecodeJob.source`) under the JPEG entry's key and stamp, kept out of the cost model and the sweep; the entry,
+  its tags and its moves stay the JPEG's. File items of a set (files opened on their own) are not paired: pairing them
+  would mean listing each one's folder.
 - A folder with its subfolders (#120, `FolderTree`, `[general] recursive`, on by default): its own images, then each
   subfolder's, depth first, Finder order at every level. It is a `BrowseSet` whose items are its folders (`tree`: each
   item's path under the root and its depth), so picks, the picks-only view, copying the picks, file operations with

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 
 /// Lists the images of a folder in Finder order.
@@ -37,8 +38,12 @@ public enum FolderScanner {
     }
 
     /// `[general] pair_raw_jpeg` (#107): a RAW and a JPEG of the same name stem are one photo. Set when the config is
-    /// applied (on the main thread, before the first listing), read by every listing.
-    nonisolated(unsafe) public static var pairsRawJPEG = true
+    /// applied (on the main thread, before the first listing), read once by every listing, on its thread (a lock).
+    public static var pairsRawJPEG: Bool {
+        get { pairing.withLock { $0 } }
+        set { pairing.withLock { $0 = newValue } }
+    }
+    private static let pairing = OSAllocatedUnfairLock(initialState: true)
 
     /// The images among a folder's `entries` (its visible regular files), in Finder order (#107). A RAW and a JPEG of the
     /// same name stem (`IMG_0042.CR3`, `IMG_0042.JPG`) are one entry when `pairs`: the JPEG's, which shows sooner (the

@@ -61,7 +61,7 @@ value it lists is the one in effect.
 | 5 | `"view.filter:same" = "shift+v"`, the [filter](#filters)'s key: the photos with the label of the photo on screen |
 | 6 | `[general] recursive = true` ([subfolders](#subfolders)); `"nav.next_folder" = "opt+down"` and `"nav.prev_folder" = "opt+up"` |
 | 7 | `"file.trash_rejects" = "cmd+shift+backspace"`, the key that moves [every reject](#picks) to the Trash |
-| 8 | `[decode] embedded_jpeg = true` ([RAW at 100 %](#raw-at-100-)); `"view.raw" = "j"`, the key that shows the photo's RAW decode (not added with the vim layer on, whose `j` it is) |
+| 8 | `[decode] embedded_jpeg = true` ([RAW at 100 %](#raw-at-100-)); `"view.raw" = "j"`, the key that shows the photo's RAW decode, a RAW+JPEG pair's too (not added with the vim layer on, whose `j` it is) |
 | 9 | `[view] pixel_grid = true` and `"view.pixel_grid" = "'"`, the pixel grid's setting and key |
 | 10 | `[view] fit = "always"`, the [fit](#settings) that enlarges a photo smaller than the window (`"shrink"` shows it at 100 %) |
 | 11 | ``"zoom.hold" = "`"``, the key that shows the photo at 100 % around the pointer while it is held |
@@ -162,7 +162,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | Key | Default | Values |
 |---|---|---|
 | `[general]` `recursive` | `true` | a folder opened alone browses the photos of its subfolders too, its own first (see [subfolders](#subfolders)); `false`: the folder's own photos only |
-| `[general]` `pair_raw_jpeg` | `true` | a RAW and a JPEG of the same name are one photo, shown as the JPEG; a move, a copy or the Trash takes the RAW along (see [RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)); `false`: two photos |
+| `[general]` `pair_raw_jpeg` | `true` | a RAW and a JPEG of the same name are one photo, shown as the JPEG (`j`: the RAW's decode); a move, a copy or the Trash takes the RAW along (see [RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)); `false`: two photos |
 | `[view]` `background` | `"black"` | `"black"`, `"gray"`, `"checker"` (cycle with `b`) |
 | `[view]` `keep_zoom` | `false` | keep zoom and pan when moving to another image (toggle with `shift+z`) |
 | `[view]` `zoom_step` | `1.25` | factor of one `zoom.in` / `zoom.out` step, 1.01–8 |
@@ -243,9 +243,9 @@ Finder tag) lists nothing again.
 Shot RAW+JPEG, a RAW and a JPEG with the same name stem (`IMG_0042.CR3` and `IMG_0042.JPG`, any RAW Peekaboo opens and
 `.jpg`, `.jpeg` or `.jpe`) are one photo (`[general] pair_raw_jpeg`, on by default; Settings › Viewer › Folders): one
 step, one decision. The JPEG is the one shown: the camera's JPEG decodes at the screen's size at once, while the RAW's
-embedded preview is the same JPEG behind the RAW's container, or a smaller one. Opening the RAW from Finder opens the
-pair. The HUD, the image list and the counters name the JPEG; Finder tags (ratings, labels, Pick and Reject) are written
-to it.
+embedded preview is the same JPEG behind the RAW's container, or a smaller one. `j` (`view.raw`) shows the RAW's decode
+instead (see [RAW at 100 %](#raw-at-100-)). Opening the RAW from Finder opens the pair, set to its RAW's decode. The HUD,
+the image list and the counters name the JPEG; Finder tags (ratings, labels, Pick and Reject) are written to it.
 
 An `.xmp` sidecar goes with the photo it describes, paired or not: `IMG_0042.xmp` with the pair, else with the RAW of
 that stem, else with the one image of that stem; `IMG_0042.CR3.xmp` with that file (its pair, when it has one).
@@ -253,10 +253,16 @@ that stem, else with the one image of that stem; `IMG_0042.CR3.xmp` with that fi
 The Trash, a move, a copy, [every reject](#picks) at once and copying the picks take the photo's RAW and sidecars along,
 in the background: the next photo shows at once, the folder's listings wait until they are done (none shows the RAW
 alone meanwhile), and one ⌘Z puts them all back. They go to the Trash only, never deleted: `file.delete` deletes the
-photo on screen and moves its RAW and sidecars to the Trash. A move to a folder that has the name already gives the
-companions the photo's new name (`IMG_0042 2.JPG` takes `IMG_0042 2.CR3` along). A companion that cannot follow (it is
-locked, say) stays where it is, and the toast says why. Pairs are matched by name at listing time, off the main thread:
-navigation sees one entry per pair, and a folder of pairs lists half as many photos.
+photo on screen (its alert names the companions) and moves its RAW and sidecars to the Trash, and ⌘Z puts those back.
+A move or a copy keeps the photo and its companions under one name stem: when the destination has any of their names
+already, all of them take the first free one (`IMG_0042 2.JPG` with `IMG_0042 2.CR3`), so that the photo never pairs
+with another shot's RAW there. A companion that cannot follow (it is locked, say) stays where it is, and the toast says
+why; an undo or a redo says so too. Pairs are matched by name at listing time, off the main thread: navigation sees one
+entry per pair, and a folder of pairs lists half as many photos.
+
+Only folder listings pair files. Files opened on their own (several selected in Finder, or dropped together) are each a
+photo of their own, without companions: the Trash or a move takes only that file. Open the folder, or one photo of it,
+to browse its pairs.
 
 With `pair_raw_jpeg = false`, the RAW and the JPEG are two photos again (the set is listed again at once), and a move
 takes only the file on screen (and its sidecars).
@@ -308,6 +314,12 @@ choice while you browse. A RAW without a full-size JPEG shows its RAW decode eit
 ARW at once, as no JPEG in it covers even the screen; a Fujifilm RAF once its full resolution is decoded) `j` says so and
 decodes nothing. With `embedded_jpeg = false` every RAW shows its RAW decode at 100 % and beyond, and `j` shows the
 photo's JPEG.
+
+A [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) shows its JPEG at every zoom, whatever `embedded_jpeg` says; `j` switches
+it to its RAW's decode the same way (the full resolution, at any zoom; `j` again: the JPEG), and the HUD then says `RAW`
+at 100 % and beyond. The photo stays the pair: its tags, a move or the Trash are the pair's. Opening the pair's RAW from
+Finder sets it to its RAW's decode, which shows once you zoom in (at fit: the camera's JPEG, which the RAW's preview is
+too).
 
 With the [vim layer](#vim-layer) on, `j` pans down while zoomed in (and with `defaults = true` goes to the next image):
 bind another key for `view.raw` if you use both.
@@ -445,7 +457,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.picks_only` | browse only the photos flagged Pick, or every photo again (see [picks](#picks)); the [filter](#filters)'s criterion `Picks` |
 | `view.filter:<criterion>` | turn a criterion of the [filter](#filters) on or off: `unflagged`, `rejects`, `no_rejects`, `rating:1`…`rating:5` (that many stars or more), `unrated`, `label:<colour>`; `same` filters by the label of the photo on screen (its flag when it has none), and again shows every photo; `none` clears the filter |
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
-| `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again (see [RAW at 100 %](#raw-at-100-)) |
+| `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again; a RAW+JPEG pair from its RAW's decode, or its JPEG again (see [RAW at 100 %](#raw-at-100-)) |
 | `view.help` | the key cheat sheet |
 
 The **image list** (`view.image_list`, `t`, View › Show Image List) shows every image being browsed at the right edge

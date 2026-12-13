@@ -163,6 +163,68 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(listing(selects), [], "the undo puts every copy away")
     }
 
+    /// The destination has another shot's RAW of the photo's name, but not its JPEG (two bodies, a card counter reset):
+    /// the photo and its companions all take the first stem free for every one of them, so that the moved JPEG never
+    /// pairs with that other RAW. The same for `moveAll` (every reject) and `copyAll` (copying the picks).
+    func testAMoveWhereOnlyACompanionsNameIsTakenRenamesThemAll() throws {
+        try make("IMG_0001.CR3", "IMG_0001.JPG", "IMG_0001.xmp", "IMG_0002.CR3", "IMG_0002.JPG", "IMG_0003.JPG",
+                 "IMG_0003.NEF")
+        let keep = shoot.appendingPathComponent("_keep", isDirectory: true)
+        try make("IMG_0001.CR3", "IMG_0002.xmp", "IMG_0003.NEF", "IMG_0003 2.NEF", in: keep)
+        let files = try FolderScanner.scan(shoot)
+        XCTAssertEqual(entries(files), ["IMG_0001.JPG + IMG_0001.CR3 + IMG_0001.xmp", "IMG_0002.JPG + IMG_0002.CR3",
+                                        "IMG_0003.JPG + IMG_0003.NEF"])
+        let operations = FileOperations()
+        let moved = try FileOperations.transfer(files[0].url, companions: files[0].companionURLs, toFolder: keep, copy: false)
+        operations.record(moved)
+        XCTAssertEqual(moved.failures, [])
+        XCTAssertEqual(listing(keep), ["IMG_0001 2.CR3", "IMG_0001 2.JPG", "IMG_0001 2.xmp", "IMG_0001.CR3",
+                                       "IMG_0002.xmp", "IMG_0003 2.NEF", "IMG_0003.NEF"])
+        XCTAssertEqual(try String(contentsOf: keep.appendingPathComponent("IMG_0001.CR3"), encoding: .utf8),
+                       "bytes of IMG_0001.CR3", "the other RAW as it was")
+        XCTAssertEqual(entries(try FolderScanner.scan(keep)).first, "IMG_0001 2.JPG + IMG_0001 2.CR3 + IMG_0001 2.xmp")
+        XCTAssertNotNil(try operations.undo())
+        XCTAssertEqual(listing(shoot).filter { $0.hasPrefix("IMG_0001") }, ["IMG_0001.CR3", "IMG_0001.JPG", "IMG_0001.xmp"])
+
+        // Every reject at once: a sidecar's name taken there (the pair has none) changes nothing; the NEF's name taken,
+        // and its next one, give the pair the third.
+        let batch = FileOperations.moveAll(files[1...].map(\.url), companions: files[1...].map(\.companionURLs),
+                                           toFolder: { _ in keep })
+        XCTAssertEqual(batch.failures, [])
+        XCTAssertEqual(listing(keep), ["IMG_0001.CR3", "IMG_0002.CR3", "IMG_0002.JPG", "IMG_0002.xmp", "IMG_0003 2.NEF",
+                                       "IMG_0003 3.JPG", "IMG_0003 3.NEF", "IMG_0003.NEF"])
+
+        // Copying the picks: the copy of the JPEG takes the stem its RAW's copy can have too.
+        let selects = root.appendingPathComponent("Selects", isDirectory: true)
+        try make("IMG_0001.CR3", in: selects)
+        let copied = FileOperations.copyAll([files[0].url], companions: [files[0].companionURLs], toFolder: selects)
+        XCTAssertEqual(copied.renamed, 1)
+        XCTAssertEqual(copied.firstRenamed, "IMG_0001 2.JPG")
+        XCTAssertEqual(listing(selects), ["IMG_0001 2.CR3", "IMG_0001 2.JPG", "IMG_0001 2.xmp", "IMG_0001.CR3"])
+    }
+
+    /// An undo whose companion cannot follow the photo (gone from the Trash) still puts the photo back, says why the
+    /// companion stayed, and names the companions it did put back, for the photo's entry.
+    func testAnUndoSaysWhichCompanionCouldNotFollow() throws {
+        try make("IMG_0001.CR3", "IMG_0001.JPG", "IMG_0001.xmp")
+        let file = try XCTUnwrap(try FolderScanner.scan(shoot).first)
+        let operations = FileOperations()
+        operations.record(try FileOperations.trash(file.url, companions: file.companionURLs))
+        try fm.removeItem(at: trash.appendingPathComponent("IMG_0001.CR3"))
+        let slow = try XCTUnwrap(operations.takeSlowUndo())
+        let result = FileOperations.perform(slow)
+        try operations.finish(slow, with: result)
+        XCTAssertEqual(listing(shoot), ["IMG_0001.JPG", "IMG_0001.xmp"])
+        XCTAssertEqual(result.failures, ["IMG_0001.CR3 is no longer in the Trash"])
+        XCTAssertEqual(result.companionsBack, ["IMG_0001.xmp"])
+        // The redo trashes what came back, and says nothing of the RAW it no longer has.
+        let redo = try XCTUnwrap(operations.takeSlowRedo())
+        let redone = FileOperations.perform(redo)
+        try operations.finish(redo, with: redone)
+        XCTAssertEqual(redone.failures, [])
+        XCTAssertEqual(listing(shoot), [])
+    }
+
     /// The photo itself cannot go: nothing moves, the companions stay.
     func testThePhotoFailingLeavesTheCompanions() throws {
         try make("IMG_0001.CR3", "IMG_0001.JPG")

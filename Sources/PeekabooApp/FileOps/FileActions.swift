@@ -198,6 +198,16 @@ final class FileActions {
                     if let leaving, case .copied = change, FileManager.default.fileExists(atPath: leaving.url.path) {
                         finished.outcome = .restored(FileOperations.imageFile(at: leaving.url))
                     }
+                    // A photo put back with its companions (#107) comes back with those that followed it, as the next
+                    // listing has it; one that could not follow says why.
+                    if slow.isUndo, case .restored(let file) = finished.outcome, !result.companionsBack.isEmpty {
+                        finished.outcome = .restored(file.with(companions: result.companionsBack))
+                    }
+                    if let first = result.failures.first {
+                        let failed = result.failures.count == 1 ? first : "\(first) (+\(result.failures.count - 1) more)"
+                        finished.toast = finished.toast.map { $0 + " · " + failed } ?? failed
+                        finished.toastSeconds = 6
+                    }
                     actions.onLateResult?(finished)
                 } catch {
                     var outcome = FileActionOutcome.unchanged
@@ -390,22 +400,31 @@ final class FileActions {
 
     // MARK: Trash, delete, move, copy
 
-    private func deletePermanently(_ context: FileActionContext) -> FileActionResult {
+    /// Asks before `file.delete`: its message and informative text, true to delete. An alert; tests answer it.
+    var confirmDelete: (_ message: String, _ informative: String) -> Bool = { message, informative in
         let alert = NSAlert()
-        alert.messageText = "Delete “\(context.file.name)” permanently?"
-        alert.informativeText = "This cannot be undone. Use Move to Trash (⌘⌫) to keep the option."
+        alert.messageText = message
+        alert.informativeText = informative
         alert.alertStyle = .critical
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return FileActionResult() }
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func deletePermanently(_ context: FileActionContext) -> FileActionResult {
+        let companions = context.file.companionURLs
+        // A photo's companions (#107) never go for good: the Trash, as a change ⌘Z puts back. The alert says so.
+        let informative = companions.isEmpty ? "This cannot be undone. Use Move to Trash (⌘⌫) to keep the option."
+            : "This cannot be undone. \(Self.names(context.file.companions)) "
+                + "\(companions.count == 1 ? "goes" : "go") to the Trash (⌘Z puts \(companions.count == 1 ? "it" : "them") "
+                + "back). Use Move to Trash (⌘⌫) to keep the option."
+        guard confirmDelete("Delete “\(context.file.name)” permanently?", informative) else { return FileActionResult() }
         do {
             try FileManager.default.removeItem(at: context.file.url)
-            // Its companions (#107) never go for good: the Trash, in the background.
-            let companions = context.file.companionURLs
             guard !companions.isEmpty else {
                 return FileActionResult(outcome: .removed(context.file), toast: "Deleted \(context.file.name)")
             }
-            inBackground(removes: nil, records: false, work: {
+            inBackground(removes: nil, work: {
                 try FileOperations.trash(companions[0], companions: Array(companions.dropFirst()))
             })
             return FileActionResult(outcome: .removed(context.file), toast: "Deleted \(context.file.name), "
@@ -537,6 +556,8 @@ final class FileActions {
     private func transferWithCompanions(_ file: ImageFile, to folder: URL, copy: Bool, placed: FileActionResult.Destination,
                                         toast: @escaping (FileOperations.Change) -> String) -> FileActionResult {
         let companions = file.companionURLs
+        // Across volumes the bytes take a while: say so now, and that it is done when it is.
+        let slow = !copy && FileOperations.crossesVolumes(file.url, folder)
         inBackground(removes: copy ? nil : file, work: {
             try FileOperations.transfer(file.url, companions: companions, toFolder: folder, copy: copy)
         }, finished: { change in
@@ -545,22 +566,24 @@ final class FileActions {
                 // A move that ended as a copy: the photo stayed.
                 return FileActionResult(outcome: .restored(FileOperations.imageFile(at: file.url)), toast: toast(change))
             case .moved(_, let to), .copied(_, let to):
-                return to.lastPathComponent == file.name ? nil : FileActionResult(toast: toast(change))  // renamed
+                // Renamed, or a move across volumes, which said only that it began.
+                return to.lastPathComponent == file.name && !slow ? nil : FileActionResult(toast: toast(change))
             default:
                 return nil
             }
         })
         return FileActionResult(outcome: copy ? .unchanged : .removed(file),
-                                toast: "\(copy ? "Copied" : "Moved") to \(folder.lastPathComponent) with "
+                                toast: slow ? "Moving to \(folder.lastPathComponent) with \(Self.names(file.companions))…"
+                                    : "\(copy ? "Copied" : "Moved") to \(folder.lastPathComponent) with "
                                     + "\(Self.names(file.companions)) · ⌘Z",
                                 destinations: [placed])
     }
 
     /// Run `work` (a photo's files: renames, copies) on a utility queue, as a file operation of the folders
-    /// (`isChangingFolders`), then on the main thread record its change (unless `records` is false) and report what
+    /// (`isChangingFolders`), then on the main thread record its change and report what
     /// `finished` makes of it, with the companions that failed. When `work` throws (the photo itself could not go),
     /// `removes`, the photo the viewer took out as it began, comes back, with the reason.
-    private func inBackground(removes: ImageFile?, records: Bool = true,
+    private func inBackground(removes: ImageFile?,
                               work: @escaping @Sendable () throws -> FileOperations.Grouped,
                               finished: @escaping (FileOperations.Change) -> FileActionResult? = { _ in nil }) {
         groupsInFlight += 1
@@ -576,7 +599,7 @@ final class FileActions {
                 Trace.log(String(format: "photo with companions: done in %.1f ms", Trace.ms(since: started)))
                 switch result {
                 case .success(let grouped):
-                    if records { actions.operations.record(grouped) }
+                    actions.operations.record(grouped)
                     var late = finished(grouped.change) ?? FileActionResult()
                     if let first = grouped.failures.first {
                         let failed = grouped.failures.count == 1 ? first : "\(first) (+\(grouped.failures.count - 1) more)"

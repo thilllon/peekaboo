@@ -174,6 +174,9 @@ public final class ImagePipeline {
         /// The file's own switch of a camera RAW's full tier (`setDecodesRAW`): its RAW decode (true) or its full-size
         /// JPEG (false); nil: as `PipelineConfig.embeddedJPEG` says.
         var raw: Bool?
+        /// The switch of a RAW+JPEG pair's full tier (#107, `setDecodesRAW` on the JPEG entry): the RAW's decode (true)
+        /// or the JPEG's pixels (false); nil: never switched, the JPEG's.
+        var pairRAW: Bool?
         /// Whether the file (a camera RAW) holds a full-size JPEG, as far as its tiers decoded so far tell: true once a
         /// full tier came from one or was its RAW decode asked for beside one, false once a tier was its RAW decode for
         /// want of a JPEG (`RAWSource.rawOnly`); nil: not known (`holdsNoFullSizeJPEG`, `expectsFullSizeJPEG`).
@@ -193,7 +196,7 @@ public final class ImagePipeline {
         var hasPixels: Bool { preview != nil || screen != nil || full != nil }
         /// Something was decoded from the file (that a change on disk makes stale).
         var hasDecoded: Bool { hasPixels || failed != 0 || deferred != 0 }
-        var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 || raw != nil }
+        var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 || raw != nil || pairRAW != nil }
     }
 
     private var slots: [Slot] = []
@@ -301,7 +304,7 @@ public final class ImagePipeline {
         scheduler = DecodeScheduler(decoder: decoder, pool: pool, limits: config.laneLimits, quickLook: quickLook) { outcome in
             // The probe of a first decode read what the metadata sweep reads: the sweep takes it rather than read the
             // file again (a file `stat` could not see goes by its listing).
-            if outcome.probed, !outcome.changedDuringDecode, let info = outcome.info,
+            if outcome.probed, outcome.job.source == nil, !outcome.changedDuringDecode, let info = outcome.info,
                let stamp = outcome.stamp ?? FileStamp(outcome.job.file) {
                 sweep.note(outcome.job.key.url, stamp: stamp, metadata: info.capture)
             }
@@ -567,9 +570,11 @@ public final class ImagePipeline {
     }
 
     /// Whether a camera RAW's full tier comes from its RAW data: the file's own switch (`setDecodesRAW`), else
-    /// `PipelineConfig.embeddedJPEG` off. Only a RAW that holds a full-size JPEG has a choice (`RAWSource`).
+    /// `PipelineConfig.embeddedJPEG` off. Only a RAW that holds a full-size JPEG has a choice (`RAWSource`). The JPEG
+    /// entry of a RAW+JPEG pair (#107): its full tier is its RAW's decode, only once its switch asks for it.
     public func decodesRAW(_ file: ImageFile) -> Bool {
-        slotIndex(of: file).map(wantsRAW) ?? !config.embeddedJPEG
+        guard let i = slotIndex(of: file) else { return file.pairedRAW == nil && !config.embeddedJPEG }
+        return files[i].pairedRAW != nil ? slots[i].pairRAW == true : wantsRAW(i)
     }
 
     /// `file` (a camera RAW) holds no full-size JPEG, as far as its tiers decoded so far tell (`RAWSource.rawOnly`: no
@@ -580,13 +585,20 @@ public final class ImagePipeline {
     }
 
     /// Switch the full tier of `file` (a camera RAW) to its RAW decode (`raw`) or to its full-size JPEG, whatever
-    /// `PipelineConfig.embeddedJPEG` says, while the file stays as it is (`view.raw`). The image on screen gets that full
-    /// tier now, at any zoom: it is decoded next, and the tier shown stays until it lands. A full tier of the other
-    /// kind that lands later is dropped.
-    public func setDecodesRAW(_ raw: Bool, for file: ImageFile) {
+    /// `PipelineConfig.embeddedJPEG` says, while the file stays as it is (`view.raw`). The JPEG entry of a RAW+JPEG pair
+    /// (#107) switches between its RAW's decode and its own pixels the same way: the entry stays the JPEG (its tags, its
+    /// moves), only the full tier comes from the RAW. The image on screen gets that full tier now (`now`), at any zoom:
+    /// it is decoded next, and the tier shown stays until it lands; else when the view asks for full resolution. A full
+    /// tier of the other kind that lands later is dropped.
+    public func setDecodesRAW(_ raw: Bool, for file: ImageFile, now: Bool = true) {
         guard let i = slotIndex(of: file) else { return }
-        slots[i].raw = raw
-        guard i == index else { return }
+        if files[i].pairedRAW != nil {
+            slots[i].pairRAW = raw
+            slots[i].failed &= ~(1 << Tier.full.rawValue)  // a RAW that failed leaves the JPEG's full tier free, and back
+        } else {
+            slots[i].raw = raw
+        }
+        guard now, i == index else { return }
         fullRequested = file.url
         replan()
     }
@@ -984,6 +996,18 @@ public final class ImagePipeline {
             case .screen: target = config.screenLongSide
             case .full: target = slots[j].info.map { max($0.pixelWidth, $0.pixelHeight) } ?? config.screenLongSide
             }
+            // A pair switched to its RAW (#107): the RAW's decode, a RAW's cost on a RAW's lane, its own probe.
+            if planned.tier == .full, slots[j].pairRAW == true {
+                if let raw = file.pairedRAW {
+                    jobs.append(DecodeJob(
+                        key: JobKey(url: file.url, tier: .full), file: file, prio: planned.prio, kind: planned.kind,
+                        lane: decoder.lane(for: raw, info: nil, tier: .full), targetLongSide: target,
+                        estimateMs: costs.estimate(family: .raw, megapixels: slots[j].megapixels, tier: .full),
+                        fromRAW: true, source: raw))
+                    continue
+                }
+                slots[j].pairRAW = nil  // its RAW left the pair: the JPEG's full tier
+            }
             jobs.append(DecodeJob(
                 key: JobKey(url: file.url, tier: planned.tier), file: file, prio: planned.prio, kind: planned.kind,
                 lane: planned.quickLook ? .general : lane(j, planned.tier), targetLongSide: target,
@@ -1097,7 +1121,7 @@ public final class ImagePipeline {
             return
         }
         let file = files[i]
-        if slots[i].info == nil, let info = outcome.info {
+        if slots[i].info == nil, outcome.job.source == nil, let info = outcome.info {
             slots[i].info = info
             slots[i].megapixels = CostModel.megapixels(info)
             slots[i].rawKind = nil  // its size bucket
@@ -1114,12 +1138,14 @@ public final class ImagePipeline {
             if outcome.job.kind == .sweep { stats.sweepDecodes += 1 }
             // QuickLook's latency is not our decoder's cost: keep it out of the cost model. A RAW's full tier from its
             // full-size JPEG is learnt apart from its RAW decode (`fullFamily`).
-            if !outcome.job.quickLook {
+            if !outcome.job.quickLook, outcome.job.source == nil {
                 let jpeg = key.tier == .full && image.rawSource == .jpeg
                 costs.record(family: jpeg ? .rawJPEG : family(i), megapixels: slots[i].megapixels, tier: key.tier,
                              ms: outcome.wallMs, concurrency: outcome.concurrency)
             }
-            if let source = image.rawSource, key.tier == .full || source == .rawOnly { noteFullSizeJPEG(source, at: i) }
+            if let source = image.rawSource, outcome.job.source == nil, key.tier == .full || source == .rawOnly {
+                noteFullSizeJPEG(source, at: i)
+            }
             // A QuickLook preview that lands after a sharp tier is of no use, even for the image on screen; nor is a RAW's
             // full tier of the other kind than its switch now asks for (`setDecodesRAW`, `embeddedJPEG`).
             guard keep(i, key.tier), !(outcome.job.quickLook && isCached(i, .screen)),
@@ -1340,6 +1366,8 @@ public final class ImagePipeline {
     /// (`wantsRAW`), a RAW decode made on request while the switch asks for it, and anything else always (a RAW decode
     /// of a file without a full-size JPEG is its only full tier either way).
     private func accepts(_ source: RAWSource?, at j: Int) -> Bool {
+        // A pair's switch (#107): its RAW's decode, or the JPEG's own pixels (no RAW source).
+        if let pair = slots[j].pairRAW { return pair == (source == .raw || source == .rawOnly) }
         switch source {
         case .jpeg?: return !wantsRAW(j)
         case .raw?: return wantsRAW(j)
