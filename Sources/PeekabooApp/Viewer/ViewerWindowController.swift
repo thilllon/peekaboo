@@ -3391,10 +3391,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func requestFullResolutionIfNeeded() {
         guard let image = renderer.image else { return }
         let full = Self.isFullResolution(image)
-        // (A RAW+JPEG pair, #107, likewise: its switch may ask for its RAW's decode where the JPEG is on screen.)
+        // (A photo with companions, #107, likewise: a pair's switch may ask for its RAW's decode where the JPEG is on
+        // screen. Tested last, and only for being non-empty: most photos have none.)
         if renderer.wantsFullResolution && !full
-            || (image.rawSource != nil || pipeline.currentFile?.pairedRAW != nil) && (full || image.tier == .full)
-                && (renderer.isZoomedBeyondFit || Self.isActualSizeOrBeyond(renderer.effectiveScale)) {
+            || (full || image.tier == .full)
+                && (renderer.isZoomedBeyondFit || Self.isActualSizeOrBeyond(renderer.effectiveScale))
+                && (image.rawSource != nil || pipeline.currentFile?.companions.isEmpty == false) {
             pipeline.requestFullResolution()
         }
     }
