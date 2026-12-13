@@ -129,6 +129,39 @@ final class HeadlessTests: ViewerTestCase {
         assertWindowServerShowsNothing()
     }
 
+    /// A headless viewer neither restores nor saves a window frame (#182): a frame saved under the app's autosave name
+    /// does not size it, and its resizes, instant full screen included, are saved under no name, so no test leaves a
+    /// size to the next tests' windows. The app's viewer keeps its autosave name.
+    func testAHeadlessViewerNeitherRestoresNorSavesItsFrame() throws {
+        let name = ViewerWindowController.frameAutosaveName(for: .interactive)
+        XCTAssertEqual(name, "PeekabooViewer")
+        XCTAssertEqual(ViewerWindowController.frameAutosaveName(for: .headless), "")
+        let key = "NSWindow Frame \(name)"
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let saved = NSRect(x: 100, y: 100, width: 700, height: 500)
+        let other = NSWindow(contentRect: saved, styleMask: [.titled, .resizable], backing: .buffered, defer: true)
+        other.isReleasedWhenClosed = false
+        other.saveFrame(usingName: name)
+        let written = try XCTUnwrap(defaults.string(forKey: key))
+        let savedSize = other.frame.size
+        other.close()
+
+        let viewer = try makeViewer()
+        let window = try XCTUnwrap(viewer.window)
+        XCTAssertEqual(window.frameAutosaveName, "")
+        XCTAssertNotEqual(window.frame.size, savedSize, "the frame saved under \(name) sized a headless window")
+
+        openAndWait(viewer, [writeImage(folder.appendingPathComponent("a.jpg"), width: 900, height: 600, gray: 0.4)])
+        viewer.perform(.fullscreen)
+        viewer.perform(.fullscreen)
+        XCTAssertEqual(window.frameAutosaveName, "", "leaving instant full screen gave the headless window a name")
+        window.setContentSize(NSSize(width: 640, height: 400))
+        spin(0.1)
+        XCTAssertEqual(defaults.string(forKey: key), written, "a headless window's resize was saved under \(name)")
+    }
+
     /// Out of sight, a window still renders: the viewer's frames are encoded (`Renderer.render()` skips a frame when
     /// the layer has no drawable), and its layer keeps vending drawables whose presents complete (a throttled layer
     /// would hold each `nextDrawable()` for a second, then return nil).
