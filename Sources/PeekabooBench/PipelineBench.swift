@@ -293,16 +293,26 @@ private func fmt(_ value: Double) -> String {
     return value < 10 ? String(format: "%.1f", value) : String(format: "%.0f", value)
 }
 
-/// `--listing N`: folder listing and Finder-order sorting on N synthetic files in a temporary directory.
+/// `--listing N`: folder listing and Finder-order sorting on N synthetic files in a temporary directory, and the other
+/// orders of `[general] sort`.
 private func runListingBench(count: Int) throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("peekaboo-listing-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
     let stems = ["IMG_", "DSC0", "photo (", "Screenshot 2026-11-24 at ", "스크린샷 2026-11-24 오후 ", "P10", "_MG_"]
+    // Dates and sizes shuffled against the names (sparse lengths: nothing is written), so that the other orders of
+    // `[general] sort` sort as for a real folder, not an array already in order (#118).
+    var generator = SystemRandomNumberGenerator()
+    let ranks = Array(0..<count).shuffled(using: &generator)
     for i in 0..<count {
         let stem = stems[i % stems.count]
         let name = stem.hasSuffix("(") ? "\(stem)\(i)).jpg" : "\(stem)\(i).\(i % 5 == 0 ? "heic" : "jpg")"
-        FileManager.default.createFile(atPath: directory.appendingPathComponent(name).path, contents: nil)
+        let path = directory.appendingPathComponent(name).path
+        FileManager.default.createFile(atPath: path, contents: nil)
+        truncate(path, off_t(1 + (ranks[i] * 7_919) % count) * 1_024)
+        var times = [timespec(tv_sec: 1_700_000_000 + ranks[i] * 61, tv_nsec: 0),
+                     timespec(tv_sec: 1_700_000_000 + ranks[i] * 61, tv_nsec: 0)]
+        utimensat(AT_FDCWD, path, &times, 0)
     }
     func measure(_ label: String, _ body: () throws -> Int) rethrows {
         var times: [Double] = []
@@ -325,6 +335,15 @@ private func runListingBench(count: Int) throws {
     measure("sort: precomputed natural keys") { NaturalSort.sort(names, by: { $0 }).count }
     measure("sort: localizedStandardCompare") { names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.count }
     try measure("FolderScanner.scan (list + filter + sort)") { try FolderScanner.scan(directory).count }
+    // `[general] sort` (#118): the other orders arrange the Finder-ordered listing (dates and sizes it returned).
+    for order in FileOrder.allCases where order != .name {
+        try measure("FolderScanner.scan, sort = \(order.rawValue)") { try FolderScanner.scan(directory, order: order).count }
+    }
+    // The arrangement alone, what an order adds to the listing at launch.
+    let listed = try FolderScanner.scan(directory)
+    for order in FileOrder.allCases where order != .name {
+        measure("FileOrder.arrange, sort = \(order.rawValue)") { order.arrange(listed).count }
+    }
     let same = NaturalSort.sort(names, by: { $0 }) == names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     print("natural keys agree with localizedStandardCompare: \(same)")
 }

@@ -31,10 +31,10 @@ public enum FolderScanner {
         return supportedExtensions.contains(name[name.index(after: dot)...].lowercased())
     }
 
-    /// Image files directly inside `directory`, sorted like Finder. Hidden files are skipped; symbolic links
-    /// to regular files are included. A RAW+JPEG pair is one entry, and `.xmp` sidecars go with their photo (`images`).
-    public static func scan(_ directory: URL) throws -> [ImageFile] {
-        images(try listBulk(directory) ?? listWithFileManager(directory))
+    /// Image files directly inside `directory`, sorted like Finder, then arranged in `order` (#118). Hidden files are
+    /// skipped; symbolic links to regular files are included. A RAW+JPEG pair is one entry, and `.xmp` sidecars go with their photo (`images`).
+    public static func scan(_ directory: URL, order: FileOrder = order) throws -> [ImageFile] {
+        images(try listBulk(directory) ?? listWithFileManager(directory), order: order)
     }
 
     /// `[general] pair_raw_jpeg` (#107): a RAW and a JPEG of the same name stem are one photo. Set when the config is
@@ -45,6 +45,14 @@ public enum FolderScanner {
     }
     private static let pairing = OSAllocatedUnfairLock(initialState: true)
 
+    /// `[general] sort` (#118): the order every listing arranges a folder's images in (`FileOrder`). Set when the config
+    /// is applied, as `pairsRawJPEG`, and read once by every listing, on its thread.
+    public static var order: FileOrder {
+        get { ordering.withLock { $0 } }
+        set { ordering.withLock { $0 = newValue } }
+    }
+    private static let ordering = OSAllocatedUnfairLock(initialState: FileOrder.name)
+
     /// The images among a folder's `entries` (its visible regular files), in Finder order (#107). A RAW and a JPEG of the
     /// same name stem (`IMG_0042.CR3`, `IMG_0042.JPG`) are one entry when `pairs`: the JPEG's, which shows sooner (the
     /// camera's JPEG decodes at the screen's size straight away; the RAW's embedded preview is the same JPEG or a smaller
@@ -53,8 +61,14 @@ public enum FolderScanner {
     /// image of that stem. Only names are compared, with the listing, off the main thread (except the first folder at
     /// launch, as for the listing). Finder order puts the files of one stem next to each other, so a pair is found by
     /// comparing each name's stem with the one before it, after the sort and without a table: a folder without RAWs or
-    /// without JPEGs, and without sidecars, pays one extension test per file more than before.
-    static func images(_ entries: [ImageFile], pairs: Bool = pairsRawJPEG) -> [ImageFile] {
+    /// without JPEGs, and without sidecars, pays one extension test per file more than before. The images are then
+    /// arranged in `order` (`[general] sort`, #118): nothing more for the default, Finder order.
+    static func images(_ entries: [ImageFile], pairs: Bool = pairsRawJPEG, order: FileOrder = order) -> [ImageFile] {
+        order.arrange(finderOrdered(entries, pairs: pairs))
+    }
+
+    /// `images` in Finder order.
+    private static func finderOrdered(_ entries: [ImageFile], pairs: Bool) -> [ImageFile] {
         var images: [ImageFile] = []
         images.reserveCapacity(entries.count)
         var sidecars: [String] = []
@@ -161,7 +175,8 @@ public enum FolderScanner {
             if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
                 return (try scan(url), 0, false)
             }
-            return opened(url, in: try scan(url.deletingLastPathComponent()))
+            let order = order
+            return opened(url, in: try scan(url.deletingLastPathComponent(), order: order), order: order)
         }
         let listing = BrowseSet.list(urls)
         if listing.files.isEmpty, let failure = listing.failures.first { throw failure.error }
@@ -170,8 +185,9 @@ public enum FolderScanner {
 
     /// The opened file's place in its folder's listing. The path as typed may differ from the name on disk in letter
     /// case or Unicode normalisation (macOS file systems ignore both): it is matched by file identity then. A file the
-    /// listing leaves out (hidden) is browsed at its Finder position instead of silently showing the first image.
-    static func opened(_ url: URL, in files: [ImageFile]) -> (files: [ImageFile], index: Int, unlisted: Bool) {
+    /// listing leaves out (hidden) is browsed at its place in `order` instead of silently showing the first image.
+    static func opened(_ url: URL, in files: [ImageFile], order: FileOrder = order)
+        -> (files: [ImageFile], index: Int, unlisted: Bool) {
         let target = url.standardizedFileURL
         if let index = files.firstIndex(where: { $0.url.standardizedFileURL == target }) { return (files, index, false) }
         // The RAW of a pair, or a sidecar: the photo it goes with (#107).
@@ -191,7 +207,7 @@ public enum FolderScanner {
         guard isSupported(target) else { return (files, 0, false) }
         let file = ImageFile(url: target, name: name, byteSize: Int64(info.st_size), modified: seconds(info.st_mtimespec),
                              fileID: id)
-        let index = files.firstIndex { NaturalSort.precedes(name, $0.name) } ?? files.count
+        let index = files.firstIndex { order.precedes(file, $0) } ?? files.count
         var all = files
         all.insert(file, at: index)
         return (all, index, true)

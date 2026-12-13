@@ -91,15 +91,50 @@ public struct NavModel: Sendable, Equatable {
     public private(set) var lastWasRepeat = false
     /// Increments on every navigation (generation counter of the visible image).
     public private(set) var epoch: UInt64 = 0
+    /// `[general] wrap` (#118): the number of files of a browsing set whose ends join (the last file's next is the
+    /// first), so distances and directions are taken around the ring; 0 when the set has two ends.
+    public private(set) var ring = 0
+    /// How far behind the cursor a file of the ring still counts as behind (`PrefetchTuning`'s behind windows, less in
+    /// a small ring); every other file counts as ahead, so the window in the direction of travel keeps its reach.
+    public private(set) var ringBehind = 0
 
     public init() {}
+
+    /// The set wraps at its ends (`count` files), or with 0 not. `behind`: the farthest file behind that the prefetch
+    /// windows plan (`max(screenBehind, previewBehind)`).
+    public mutating func wrap(around count: Int, behind: Int = 4) {
+        ring = count
+        ringBehind = count > 1 ? min(max(behind, 1), (count - 1) / 2) : 0
+    }
+
+    /// How far `j` is from the cursor, signed (+ ahead in index order). Around the ring: up to `ringBehind` files
+    /// against the direction of travel count as behind, every other file as ahead (each file one way only).
+    public func offset(_ j: Int) -> Int {
+        let d = j - cursor
+        guard ring > 1, d != 0 else { return d }
+        var ahead = (d * direction) % ring
+        if ahead < 0 { ahead += ring }
+        return (ahead <= ring - 1 - ringBehind ? ahead : ahead - ring) * direction
+    }
+
+    /// The index `cursor + offset` stands for: around the ring when the set wraps; nil past an end of one that does
+    /// not, or for a ring smaller than that offset reaches (no file is its own neighbour).
+    public func index(at offset: Int, count: Int) -> Int? {
+        let j = cursor + offset
+        if j >= 0 && j < count { return j }
+        guard ring == count, abs(offset) < count else { return nil }
+        return j < 0 ? j + count : j - count
+    }
 
     /// The user moved to `j`. `heading`: the way Home, End or a jump moves (+1 / −1); it sets the direction, also for
     /// a move of one image the other way (Home from the second image), and the velocity starts over. Without one, a
     /// move of ±1 is a step, which sets the direction and the rhythm, and any other move is a jump (first open, an
-    /// image opened or clicked): forwards, backwards on the last image.
-    public mutating func navigate(to j: Int, now: UInt64, count: Int, isRepeat: Bool, heading: Int? = nil) {
-        let step = j - cursor
+    /// image opened or clicked): forwards, backwards on the last image. `acrossEnd`: next or previous went round the
+    /// end of a set that wraps (`[general] wrap`, #118), a step of one image the way it went (last → first: +1); a
+    /// click or a jump to the file across the end stays a jump.
+    public mutating func navigate(to j: Int, now: UInt64, count: Int, isRepeat: Bool, heading: Int? = nil,
+                                  acrossEnd: Bool = false) {
+        let step = acrossEnd && j != cursor ? (j < cursor ? 1 : -1) : j - cursor
         if lastNav != 0 && abs(step) == 1 && (heading ?? step) == step {
             direction = step
             let interval = min(Double(now &- lastNav) / 1e6, 2000)
@@ -153,16 +188,19 @@ public struct NavModel: Sendable, Equatable {
     /// The other image of an A/B toggle.
     public var abPartner: Int? {
         guard isAB, let last = history.last else { return nil }
-        return cursor - Int(last)
+        let partner = cursor - Int(last)
+        guard ring > 0 else { return partner }
+        return partner < 0 ? partner + ring : partner >= ring ? partner - ring : partner
     }
 
     /// Predicted milliseconds until the user arrives at image `j`.
     public func eta(_ j: Int, now: UInt64, tuning: PrefetchTuning) -> Double {
-        let distance = abs(j - cursor)
+        let offset = offset(j)
+        let distance = abs(offset)
         if distance == 0 { return 0 }
         let ie = iEff(now: now)
         if let partner = abPartner, j == partner { return ie }
-        if (j - cursor).signum() == direction { return Double(distance) * ie }
+        if offset.signum() == direction { return Double(distance) * ie }
         return Double(distance) * max(ie, tuning.behindMinIntervalMs) + tuning.reversalMs
     }
 }
@@ -245,6 +283,18 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
     let ie = max(nav.iEff(now: now), 1)
     let skim = nav.isSkimming(now: now, tuning: t)
     let inRange = { (j: Int) in j >= 0 && j < c.count }
+    // A set that wraps (`nav.ring`, #118): the windows and the sweep reach across its ends, each file once; the windows
+    // the way `nav.offset` counts it: up to `ringBehind` behind, every other file ahead (the window ahead keeps its
+    // reach in a small set).
+    let ring = nav.ring == c.count ? c.count : 0
+    let behindReach = ring > 0 ? nav.ringBehind : Int.max
+    let aheadReach = ring > 0 ? ring - 1 - nav.ringBehind : Int.max
+    let place = { (offset: Int) -> Int? in
+        let j = i + offset
+        if inRange(j) { return j }
+        guard ring > 0, abs(offset) < ring else { return nil }
+        return j < 0 ? j + ring : j - ring
+    }
     let sharp = { (j: Int) in c.cached(j, .screen) || c.cached(j, .full) }
 
     // Visible image.
@@ -313,10 +363,11 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
     let k0 = min(max(4 + Int((t.previewLookMs / ie).rounded(.up)), 4), t.previewMaxAhead)
     var candidates: [(eta: Double, j: Int, tier: Tier, behind: Bool)] = []
     candidates.reserveCapacity(2 * (k0 + k1))
-    let reach = max(k0, k1, t.previewBehind, t.screenBehind)
+    let reach = min(max(k0, k1, t.previewBehind, t.screenBehind), max(aheadReach, behindReach))
     if reach >= 1 {
         for k in 1...reach {
-            for (j, behind) in [(i + nav.direction * k, false), (i - nav.direction * k, true)] where inRange(j) {
+            for (offset, behind) in [(nav.direction * k, false), (-nav.direction * k, true)] {
+                guard k <= (behind ? behindReach : aheadReach), let j = place(offset) else { continue }
                 let e = nav.eta(j, now: now, tuning: t)
                 let inScreen = k <= (behind ? t.screenBehind : k1) && e <= t.screenHorizonMs
                 let inPreview = k <= (behind ? t.previewBehind : k0) && e <= t.previewHorizonMs
@@ -367,9 +418,12 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
             var added = 0, r = 1
             let planned = Set(plan.jobs.lazy.filter { $0.tier == .preview }.map(\.index))
             // Bounded ring scan keeps the pass O(1) on huge folders (the preview budget is far smaller anyway).
-            let radius = min(t.sweepRadius, 1024)
+            // Around a ring that wraps it reaches half way each side (each file once): the folder-wide previews go
+            // the nearer way, whatever the windows count as ahead.
+            let radius = min(t.sweepRadius, 1024, ring > 0 ? ring / 2 : .max)
             while added < limit && r < c.count && r <= radius {
-                for j in [i + nav.direction * r, i - nav.direction * r] where inRange(j) && added < limit {
+                for (offset, behind) in [(nav.direction * r, false), (-nav.direction * r, true)] where added < limit {
+                    guard let j = place(offset), !(behind && 2 * r == ring) else { continue }
                     if planned.contains(j) || sharp(j) || c.cached(j, .preview) || c.busy(j, .preview) { continue }
                     if c.cheapPreview(j) {
                         plan.jobs.append(PlannedJob(index: j, tier: .preview, prio: 1e6 + Double(r), kind: .sweep))

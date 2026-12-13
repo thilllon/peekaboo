@@ -246,9 +246,10 @@ public struct BrowseSet: Sendable {
         return files[range(of: k, in: files)].firstIndex { $0.name == name }
     }
 
-    /// Where `file` (not in `files`) goes back: among its folder's files in Finder order, or at its own item's place;
-    /// nil when it is not part of the set.
-    public func insertionIndex(for file: ImageFile, in files: [ImageFile]) -> Int? {
+    /// Where `file` (not in `files`) goes back: among its folder's files in `order` (`[general] sort`, #118), or at its
+    /// own item's place; nil when it is not part of the set.
+    public func insertionIndex(for file: ImageFile, in files: [ImageFile],
+                               order: FileOrder = FolderScanner.order) -> Int? {
         guard let k = item(of: file.url) else { return nil }
         let range = range(of: k, in: files)
         guard case .folder = items[k] else { return range.lowerBound }
@@ -256,7 +257,7 @@ public struct BrowseSet: Sendable {
         var high = range.upperBound
         while low < high {
             let mid = (low + high) / 2
-            if NaturalSort.precedes(files[mid].name, file.name) { low = mid + 1 } else { high = mid }
+            if order.precedes(files[mid], file) { low = mid + 1 } else { high = mid }
         }
         return low
     }

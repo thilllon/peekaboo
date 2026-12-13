@@ -126,6 +126,12 @@ final class ViewerPane: SettingsForm, SettingsPane {
         note("Its own photos first, then each subfolder's; ⌥↓ and ⌥↑ go to the next and previous folder.")
         row("", checkbox("Show a RAW and a JPEG of the same name as one photo", "general", "pair_raw_jpeg", default: true))
         note("The JPEG shows; moving, copying or trashing it takes the RAW along. Sidecars (.xmp) always go with their photo.")
+        row("Sort by:", popup([("Name", "name"), ("Name, Z to A", "name-desc"),
+                               ("Date modified, oldest first", "modified"), ("Date modified, newest first", "modified-desc"),
+                               ("Size, smallest first", "size"), ("Size, largest first", "size-desc")],
+                              "general", "sort", default: "name"))
+        row("", checkbox("Go from the last photo to the first", "general", "wrap", default: false))
+        note("Next on the last photo shows the first, previous on the first the last.")
         row("", checkbox("Open a folder at the photo last shown in it", "view", "resume", default: true))
         note("A file opens as itself; ⌘↑ goes to the first image. File › Open Recent lists what you opened lately.")
         section("Full screen")

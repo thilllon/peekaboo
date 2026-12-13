@@ -45,6 +45,16 @@ public enum ConfigFile {
                 generation: 13) {
             .bool($0.pairRawJPEG)
         },
+        // Generation 18 (#118): full files written before get them appended once, at the end of [general].
+        Setting("general", "sort",
+                "name | modified | size (oldest, smallest first), each with -desc for the reverse: \"modified-desc\" is newest first",
+                generation: 18) {
+            .string($0.sort.rawValue)
+        },
+        Setting("general", "wrap", "next on the last photo goes to the first, previous on the first to the last",
+                generation: 18) {
+            .bool($0.wrap)
+        },
         Setting("view", "background", "black | gray | checker   (cycle with b)") { .string($0.background) },
         Setting("view", "keep_zoom", "keep zoom and pan when moving to another image (toggle: shift+z)") { .bool($0.keepZoom) },
         Setting("view", "zoom_step", "factor of one zoom.in / zoom.out step") { .float($0.zoomStep) },
@@ -152,8 +162,8 @@ public enum ConfigFile {
     /// 15: compare's `shift+s` and `shift+d` (`view.compare:2`, `view.compare:4`, #104).
     /// 16: the bursts' `cull.burst_gap`, `opt+right` / `opt+left` (`nav.next_burst`, `nav.prev_burst`) and `shift+b`
     /// (`view.bursts`, #106).
-    /// 17: `rating.xmp` (#108).
-    public static let generation = 17
+    /// 17: `rating.xmp` (#108). 18: `general.sort` and `general.wrap` (#118).
+    public static let generation = 18
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
@@ -218,8 +228,8 @@ public enum ConfigFile {
         "# A setting you delete keeps its built-in default; a key you delete from [keys] is unbound.",
         "# Settings and default keys that later versions add are appended once, with their defaults.",
         "#",
-        "# Planned, not read yet (skipped with a warning if set): general.sort, general.wrap,",
-        "# general.include_hidden, general.open_multiple, general.keep_running, general.escape,",
+        "# Planned, not read yet (skipped with a warning if set): general.include_hidden,",
+        "# general.open_multiple, general.keep_running, general.escape,",
         "# the [loading] table, view.actual, fullscreen.hide_cursor_ms, hud.position, hud.autohide_ms,",
         "# hud.font_size, hud.toast_ms, cache.prefetch_ahead, cache.prefetch_behind and",
         "# cache.preview_count.",

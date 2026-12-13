@@ -59,6 +59,12 @@ public struct AppConfig: Sendable, Equatable {
     /// `general.pair_raw_jpeg`: a RAW and a JPEG of the same name stem are one photo, shown as the JPEG; a move, a copy
     /// or the Trash takes the RAW along (#107). The `.xmp` sidecars go with their photo either way.
     public var pairRawJPEG = true
+    /// `general.sort` (#118): the order a folder's images are browsed in (`FileOrder`): by name, modification date or
+    /// size, ascending or descending.
+    public var sort: FileOrder = .name
+    /// `general.wrap` (#118): `nav.next` on the last photo goes to the first, `nav.prev` on the first to the last, and
+    /// the photos across the ends are prefetched like any neighbour.
+    public var wrap = false
     /// `rating.storage`.
     public var ratingStorage: RatingStorage = .finderTags
     /// `rating.xmp` (#108): ratings the files carry count too (a camera RAW's XMP sidecar, else the camera's or an
