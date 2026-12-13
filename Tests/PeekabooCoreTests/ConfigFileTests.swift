@@ -93,6 +93,9 @@ final class ConfigFileTests: XCTestCase {
         changed.cullTarget = 40
         changed.cullMinRating = 4
         changed.burstGap = 0.5
+        changed.slideshowInterval = 5.5
+        changed.slideshowLoop = false
+        changed.slideshowShuffle = true
         changed.decodeHDR = true
         changed.fastPath = false
         changed.embeddedJPEG = false
@@ -870,9 +873,10 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.generation, raw - 1)
         XCTAssertTrue(reading.config.embeddedJPEG)
         XCTAssertTrue(reading.config.pixelGrid)
-        // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`).
+        // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
-                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["shift+b"]],
+                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
+                        ["shift+b"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
@@ -880,7 +884,7 @@ final class ConfigFileTests: XCTestCase {
                        ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
                         "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
-                        "\"view.bursts\" = \"shift+b\""], upgraded)
+                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.bursts\" = \"shift+b\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -953,7 +957,7 @@ final class ConfigFileTests: XCTestCase {
             let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
             XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
             XCTAssertTrue(upgraded.contains(after), upgraded)
-            XCTAssertEqual(Array(appendedKeys(upgraded).suffix(3)), keys, upgraded)
+            XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"view.slideshow\"") }, keys, upgraded)
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
@@ -1108,6 +1112,67 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertFalse(kept.contains("\"view.compare:2\""))
         XCTAssertTrue(kept.contains("\"view.compare:4\" = \"shift+d\""))
         XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
+    }
+
+    /// The slideshow's generation (#123: `[slideshow] interval`, `loop`, `shuffle` and `cmd+shift+f`), read from the
+    /// settings: a full file of the generation before, as the version before wrote it, plays at the defaults and has
+    /// the key at once, and gets them once: `[slideshow]` as a new table at the end of the file, the key at the end of
+    /// `[keys]`, with the vim layer on or off; nothing changes in effect. A value the file sets already is kept, and so
+    /// is a line of its own on the key.
+    func testAFileOfTheGenerationBeforeGetsTheSlideshow() throws {
+        let settings = ConfigFile.settings.filter { $0.table == "slideshow" }
+        XCTAssertEqual(settings.map(\.key), ["interval", "loop", "shuffle"])
+        let generation = settings[0].generation
+        XCTAssertEqual(settings.map(\.generation), [generation, generation, generation])
+        XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.slideshow] }.map(\.generation), [generation])
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let lines = settings.map { ConfigFile.commented("\($0.key) = \($0.value(.default).tomlText)", $0.comment) }
+        XCTAssertEqual(lines.map { $0.prefix { $0 != " " } }, ["interval", "loop", "shuffle"])
+        let table = "\n[slideshow]\n" + lines.joined(separator: "\n") + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(table), "after [cull]")
+        let key = "\"view.slideshow\" = \"cmd+shift+f\""
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.compare:4\" = \"shift+d\"\n" + key + "\n"), "in the View group")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        for name in ["slideshow", "cmd+shift+f"] { XCTAssertFalse(before.contains(name), name) }
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.generation, generation - 1)
+            XCTAssertEqual(reading.config.slideshowInterval, 3, "the default, before the file has it")
+            XCTAssertTrue(reading.config.slideshowLoop)
+            XCTAssertFalse(reading.config.slideshowShuffle)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+shift+f"), context: .normal), .actions([.slideshow]))
+            XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+shift+f"), context: .zoomed), .actions([.slideshow]))
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["cmd+shift+f"]], "vim \(vim)")
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(upgraded.contains(table), upgraded)
+            XCTAssertGreaterThan(upgraded.range(of: table)!.lowerBound, upgraded.range(of: "\n[keys.zoomed]")!.lowerBound,
+                                 "a table the file lacks goes at its end")
+            XCTAssertEqual(appendedKeys(upgraded), [key], upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        // An interval the file sets already (by hand, a warning then) and its own line on cmd+shift+f: kept.
+        for defaults in [false, true] {
+            var editor = ConfigEditor(text: before)
+            try editor.set("defaults", in: "keymap", to: .bool(defaults))
+            try editor.set("interval", in: "slideshow", to: .float(10))
+            let text = editor.text.replacingOccurrences(of: "\n[keys.zoomed]",
+                                                        with: "\"cmd+shift+f\" = \"file.reveal\"\n\n[keys.zoomed]")
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.slideshowInterval, 10)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+shift+f"), context: .normal), .actions([.reveal]))
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [])
+            let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertFalse(kept.contains("view.slideshow"), kept)
+            XCTAssertEqual(kept.components(separatedBy: "\ninterval = ").count, 2, kept)
+            XCTAssertTrue(kept.contains("\nloop = true"), kept)
+            XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
+        }
+        // Out of range: refused with its line, the rest applies.
+        XCTAssertThrowsError(try AppConfig(toml: "[slideshow]\ninterval = 0.1\n"))
     }
 
     // MARK: Upgrading the files of earlier versions

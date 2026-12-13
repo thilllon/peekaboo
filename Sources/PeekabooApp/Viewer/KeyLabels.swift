@@ -134,6 +134,7 @@ enum KeyLabels {
         case .framePrevious: return "Previous Frame"
         case .picksOnly: return "Show Picks Only"
         case .bursts: return "Browse Within Bursts"
+        case .slideshow: return "Slideshow"
         case .filter("none"): return "Clear Filter"
         case .filter(let criterion): return "Filter: " + filterTitle(criterion)
         case .imageList: return "Show Image List"
@@ -214,7 +215,7 @@ enum KeyLabels {
         case .pan, .panEdge, .panCenter: return 2
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
-             .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare: return 3
+             .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare, .slideshow: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec: return 4
         case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .filter, .copyFiltered, .trashRejects,
              .moveRejects:

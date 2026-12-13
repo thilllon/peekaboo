@@ -17,8 +17,9 @@ protocol ViewerViewDelegate: AnyObject {
     func viewerEndHoldZoom(_: ViewerView)
     func viewerSmartMagnify(_: ViewerView, at point: CGPoint)
     /// The mouse button went down at `point` (a first click; before what it goes on to do: a drag, a hold, a move of
-    /// the window).
-    func viewer(_: ViewerView, mouseDownAt point: CGPoint)
+    /// the window). True: the click did what it was for (it stopped the slideshow), and the rest of the press does
+    /// nothing: its drag, its button coming up, a double click it begins.
+    func viewer(_: ViewerView, mouseDownAt point: CGPoint) -> Bool
     /// Files or folders were dropped on the window. Return false to reject the drop.
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool
     /// The pointer moved inside the window (cursor / traffic-light auto-hide).
@@ -240,9 +241,18 @@ final class ViewerView: NSView {
     /// The held ⌘-click has moved: it pans, as a drag (a still one never begins the drag's display-synced interaction).
     private var holdPanning = false
 
+    /// The press went to the delegate's first click alone (`mouseDownAt` returned true): its drag, its button coming up
+    /// and the further clicks of it (a double click) do nothing, until the next first click.
+    private var swallowingPress = false
+
     override func mouseDown(with event: NSEvent) {
+        if event.clickCount > 1, swallowingPress { return }
+        swallowingPress = false
         if event.clickCount == 2 { delegate?.viewer(self, doubleClickAt: point(event)); return }
-        if event.clickCount == 1 { delegate?.viewer(self, mouseDownAt: point(event)) }
+        if event.clickCount == 1, delegate?.viewer(self, mouseDownAt: point(event)) == true {
+            swallowingPress = true
+            return
+        }
         if event.modifierFlags.contains(.command), delegate?.viewer(self, beginHoldZoomAt: point(event)) == true {
             holdingZoom = true
             holdPanning = false
@@ -258,6 +268,7 @@ final class ViewerView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if swallowingPress { return }
         if holdingZoom, !holdPanning {
             holdPanning = true
             delegate?.viewer(self, dragBy: .zero, phase: .began)
@@ -266,6 +277,7 @@ final class ViewerView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if swallowingPress { return }
         if holdingZoom {
             holdingZoom = false
             delegate?.viewerEndHoldZoom(self)

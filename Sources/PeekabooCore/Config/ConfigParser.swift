@@ -95,8 +95,8 @@ private struct ConfigReader {
     init(schema: ConfigSchema?) { self.schema = schema }
 
     private static let tables: Set<[String]> = [
-        ["general"], ["view"], ["fullscreen"], ["hud"], ["cache"], ["rating"], ["cull"], ["keymap"], ["decode"], ["debug"],
-        ["slots"], ["apps"], ["updates"], ["keys"], ["keys", "normal"], ["keys", "zoomed"],
+        ["general"], ["view"], ["fullscreen"], ["hud"], ["cache"], ["rating"], ["cull"], ["slideshow"], ["keymap"], ["decode"],
+        ["debug"], ["slots"], ["apps"], ["updates"], ["keys"], ["keys", "normal"], ["keys", "zoomed"],
     ]
 
     mutating func fail(_ entry: TOMLEntry, _ message: String) {
@@ -181,6 +181,9 @@ private struct ConfigReader {
             case "cull.target": if let v = integer(entry, 0...100_000) { config.cullTarget = v }
             case "cull.min_rating": if let v = integer(entry, 0...5) { config.cullMinRating = v }
             case "cull.burst_gap": if let v = number(entry, 0...3600) { config.burstGap = v }
+            case "slideshow.interval": if let v = number(entry, 0.5...3600) { config.slideshowInterval = v }
+            case "slideshow.loop": if let v = bool(entry) { config.slideshowLoop = v }
+            case "slideshow.shuffle": if let v = bool(entry) { config.slideshowShuffle = v }
             case "keymap.defaults": if let v = bool(entry) { config.keymapDefaults = v }
             case "keymap.vim": if let v = bool(entry) { config.vimKeys = v }
             case "keymap.generation": if let v = integer(entry, 1...1_000_000) { generation = v }

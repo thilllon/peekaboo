@@ -72,6 +72,7 @@ value it lists is the one in effect.
 | 16 | `[cull] burst_gap = 2.0`, `"nav.next_burst" = "opt+right"`, `"nav.prev_burst" = "opt+left"` and `"view.bursts" = "shift+b"`: the [bursts](#bursts)' gap and keys |
 | 17 | `[rating] xmp = false` ([XMP ratings](#xmp-ratings)) |
 | 18 | `[general] sort = "name"` and `wrap = false` ([order and wrap](#order-and-wrap)). A file of an earlier generation keeps its header, whose list of planned settings still names `general.sort` and `general.wrap`: they are read now, as the lines appended to `[general]` say |
+| 19 | `[slideshow]` `interval = 3.0`, `loop = true` and `shuffle = false`, and `"view.slideshow" = "cmd+shift+f"`: the [slideshow](#slideshow)'s settings and key |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -125,10 +126,10 @@ errors. A key made of anything other than letters, digits, `_` and `-` must be q
 ## The Settings window
 
 ⌘, opens it; it is built the first time you open it, so it costs nothing at launch. Its panes cover every
-key of this page: General (default viewer per image type, the config file, the version), Viewer, Keyboard,
-Files (move/copy slots, open-with apps, ratings, the cull counter's target and rating), Performance (memory, HDR
-decoding, the fast decode path, the camera JPEG of RAWs at 100 %, trace logging) and Updates (`[updates]`, **Check Now**
-and the updater's status line, the version).
+key of this page: General (default viewer per image type, the config file, the version), Viewer (the slideshow
+too), Keyboard, Files (move/copy slots, open-with apps, ratings, the cull counter's target and rating), Performance
+(memory, HDR decoding, the fast decode path, the camera JPEG of RAWs at 100 %, trace logging) and Updates
+(`[updates]`, **Check Now** and the updater's status line, the version).
 
 The file stays the single source of truth. A change in the window is written at once as a minimal edit:
 only the changed line moves, your comments, order and spacing stay, and the value is replaced in place,
@@ -192,9 +193,12 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[cull]` `target` | `0` | the number of picks to cull down to, 0–100000: the HUD counts the picks against it (`Picks 37/40`) and the action that reaches it says so (see [picks](#picks)); `0`: no target |
 | `[cull]` `min_rating` | `3` | the HUD counts the photos rated this many stars or more, 1–5 (`★3+ 112`); `0`: no such count |
 | `[cull]` `burst_gap` | `2.0` | seconds, 0–3600: photos next to each other in the browsing set that one camera took at most this far apart are one [burst](#bursts) |
+| `[slideshow]` `interval` | `3.0` | seconds each photo stays on screen in the [slideshow](#slideshow), 0.5–3600 |
+| `[slideshow]` `loop` | `true` | after the last photo the slideshow starts again at the first; `false`: it stops there |
+| `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`18` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`19` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -507,6 +511,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.bursts` | turn the [burst view](#bursts) on or off for the session: next, previous, first, last and the jumps stay within the burst on screen |
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
 | `view.compare:2`, `view.compare:4` | [compare](#compare) 2 or 4 photos side by side, zoom and pan locked; again (or Esc): one photo; the other count: that many |
+| `view.slideshow` | start the [slideshow](#slideshow) of the photos browsed, from the photo on screen; any key or click stops it |
 | `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again; a RAW+JPEG pair from its RAW's decode, or its JPEG again (see [RAW at 100 %](#raw-at-100-)) |
 | `view.help` | the key cheat sheet |
 
@@ -540,6 +545,31 @@ is for picking the best frame of a burst: the eyes, the expression, the focus.
   first ([RAW at 100 %](#raw-at-100-)). Rotation and flips are each pane's own; the photo on screen keeps its own
   into its pane and back to one photo.
 - Again, Esc, or the other key: one photo (the selected one, at the zoom and pan the panes share) or the other count.
+
+#### Slideshow
+
+**The slideshow** (`view.slideshow`, `cmd+shift+f`, View › Slideshow) plays whatever is browsed, from the photo on
+screen: every photo, or the photos a [filter](#filters) keeps (the picks-only view's 40 picks, for the client), or, in
+the [burst view](#bursts), the burst on screen. Every `[slideshow] interval` seconds (3 by default) it goes to the next
+photo as → does, without transitions; after the last it starts again at the first (`loop = false`: it stops there,
+`Slideshow ended`). Each step is an ordinary step to the next photo, which was decoded ahead while the one before it
+showed, so it is sharp at once; with `loop` the first photo is decoded ahead while the last one shows.
+
+- **Shuffle** (`[slideshow] shuffle = true`): the photos browsed in a random order, starting with the photo on screen,
+  each once a round; the image list and the HUD's `3/40` follow that order. The browsing set is put in that order in
+  place, which keeps every photo decoded; when the show stops, the set is in its own order again, on the photo shown
+  last. Folder changes made meanwhile (another app adds or removes a photo) wait until then. Not in the burst view.
+  The folder still opens again at the photo shown last (`[view] resume`), never at the photo the shuffle began with.
+- **The burst view** plays the burst on screen and starts again at its first photo; a photo that is a burst of its own
+  has nothing to play (`Slideshow: only one photo in this burst`).
+- **Stopping**: any key, click, scroll or pinch stops it, and does nothing else: a stray key never rates, moves or
+  trashes a photo while others watch, a click neither zooms nor pans nor moves the window, and the rest of that
+  gesture (a double click's second click, a scroll's momentum) does nothing either; the next key works as usual. The
+  menu item again, another menu item (which then runs), closing, minimizing or hiding the window, or opening another
+  folder or file stop it too.
+- While it plays, the display does not dim or sleep (nobody touches the Mac); it may again once the show stops.
+
+Nothing of it runs while it is off: no timer, no check per step.
 
 ### Files
 
@@ -612,6 +642,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.image_list` | `t` |
 | `view.pixel_grid` | `'` |
 | `view.compare:2` / `view.compare:4` | `shift+s` / `shift+d` |
+| `view.slideshow` | `cmd+shift+f` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

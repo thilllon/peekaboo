@@ -237,6 +237,24 @@ final class SchedulerTests: XCTestCase {
         XCTAssertLessThan(nav.emaIntervalMs, 400, "the rhythm goes on")
     }
 
+    /// No move with a heading (the slideshow starts on the photo on screen, #123) sets the direction alone: the rhythm
+    /// and the history stay, and the clock starts again, so the next photo that way is planned at once.
+    func testAHeadingWithoutAMoveSetsTheDirectionAlone() {
+        var (nav, now) = steady(500, intervalMs: 300, direction: -1)
+        let ema = nav.emaIntervalMs, history = nav.history
+        now += 5000 * ms
+        nav.navigate(to: 500, now: now, count: 2000, isRepeat: false, heading: 1)
+        XCTAssertEqual(nav.direction, 1)
+        XCTAssertEqual(nav.cursor, 500)
+        XCTAssertEqual(nav.emaIntervalMs, ema)
+        XCTAssertEqual(nav.history, history)
+        XCTAssertEqual(nav.msSinceNav(now: now), 0)
+        XCTAssertLessThan(nav.eta(501, now: now, tuning: PrefetchTuning()), nav.eta(499, now: now, tuning: PrefetchTuning()))
+        // Without a heading, no move changes nothing of the direction.
+        nav.navigate(to: 500, now: now + ms, count: 2000, isRepeat: false)
+        XCTAssertEqual(nav.direction, 1)
+    }
+
     /// The browsing set changing around the cursor (a removal, an undo) is no step: the direction, the rhythm and the
     /// A/B history stay, while the navigation clock and the epoch move on.
     func testARepositionKeepsTheDirectionAndTheRhythm() {

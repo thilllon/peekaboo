@@ -57,6 +57,10 @@ public enum Action: Hashable, Sendable {
     /// last pane the panes move on by one), a click selects a pane, and ratings, labels and flags apply to it. Run again
     /// (or Esc), it goes back to one photo; with the other count, to that many panes.
     case compare(Int)
+    /// Start or stop the slideshow (#123): a timer steps through whatever is browsed (a filter, the picks-only view, the
+    /// burst view) as `next` does, every `[slideshow] interval` seconds, looping and shuffled as `[slideshow]` says. Any
+    /// key or click stops it.
+    case slideshow
     // file
     case trash, delete, reveal, copyPath, copyName, copyImage, openWithChooser
     /// Move / copy the current file: a slot name, a path (`~` and `./relative` allowed), `ask` or `last`.
@@ -105,7 +109,7 @@ public enum Action: Hashable, Sendable {
         "view.flip_h": .flipHorizontal, "view.flip_v": .flipVertical,
         "view.play_pause": .playPause, "view.frame_next": .frameNext, "view.frame_prev": .framePrevious,
         "view.picks_only": .picksOnly, "view.bursts": .bursts, "view.image_list": .imageList, "view.raw": .raw,
-        "view.pixel_grid": .pixelGrid,
+        "view.pixel_grid": .pixelGrid, "view.slideshow": .slideshow,
         "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,

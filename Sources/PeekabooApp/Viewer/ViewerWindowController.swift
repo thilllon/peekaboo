@@ -246,7 +246,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var burstsWanted = false {
         didSet {
             guard burstsWanted, !oldValue else { return }
-            pipeline.prefetchHints = { [weak self] i in self?.burstHints(at: i) ?? [] }
+            installPrefetchHints()
         }
     }
     private var makingBursts = false
@@ -259,6 +259,46 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var lastAppliedBurstGap: Double?
     /// Where bursts are made: a walk of the set, one lookup per photo (~1 ms for 5,000), never on the main thread.
     private static let burstQueue = DispatchQueue(label: "peekaboo.bursts", qos: .utility)
+
+    // Slideshow (#123)
+    /// The slideshow while it plays (`view.slideshow`); nil, as it is unless started, costs nothing: no timer runs.
+    private var slideshow: Slideshow?
+    private struct Slideshow {
+        /// The next step, `[slideshow] interval` after the last.
+        var step: DispatchWorkItem?
+        /// Played shuffled: the browsing set in its own order, put back when the show stops. Folder changes wait until
+        /// then (`rescanQueued`, `setRescans`), since they are compared with the set in its order.
+        var shuffled: ShuffledSet?
+        /// Keeps the display awake while nobody touches the Mac (`ProcessInfo.beginActivity`), until the show stops.
+        var activity = DisplayActivity()
+        /// Stops the show when the app is hidden (a minimized window stops it in `windowDidMiniaturize`).
+        var hidden: NSObjectProtocol?
+    }
+    /// The slideshow's `ProcessInfo` activity, which keeps the display awake: begun and ended on a serial utility queue,
+    /// in that order, since each call may wait for the power daemon (on the main thread, a start in order cost 3 ms more
+    /// on an efficiency core with them).
+    private final class DisplayActivity {
+        private static let queue = DispatchQueue(label: "peekaboo.slideshow.activity", qos: .utility)
+        private var token: NSObjectProtocol?
+
+        func begin() {
+            Self.queue.async { [self] in
+                token = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .userInitiated],
+                                                              reason: "Slideshow")
+            }
+        }
+
+        func end() {
+            Self.queue.async { [self] in
+                if let token { ProcessInfo.processInfo.endActivity(token) }
+                token = nil
+            }
+        }
+    }
+
+    /// A trackpad gesture or wheel turn that stopped the slideshow, as `Trace.now()`: its later events (its momentum
+    /// too) do nothing, until one comes after a pause (`swallowsGesture`); 0: none.
+    private var stoppingGestureAt: UInt64 = 0
 
     private var loadingWork: DispatchWorkItem?
     private var navigationStart: UInt64 = 0
@@ -631,6 +671,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// folder and file among them (`openSet`).
     func open(_ urls: [URL]) {
         guard let first = urls.first else { return }
+        // Before anything is looked up in the set, which a shuffled slideshow holds in another order (#123).
+        stopSlideshow(toast: nil)
         rememberPosition()  // the photo browsed to, before this open takes its place (of the folder being left)
         wakeFromClosed()
         if urls.count == 1, let index = indexInBrowsingSet(first) {
@@ -1188,6 +1230,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// list makes its rows anew once the image on screen is sharp. `heading`: the way browsing goes on from `index`
     /// (`ImagePipeline.setFiles`).
     private func replaceFiles(_ files: [ImageFile], index: Int, heading: Int? = nil) {
+        if slideshow != nil { endSlideshow(restoring: false) }  // another folder: nothing of the show's set stays
         let dropped = DeferredRelease(cachedImages())
         pipeline.setFiles(files, index: index, heading: heading, settingAside: false)
         if imageListOpen { imageList?.setReplaced(revision: pipeline.filesRevision) }
@@ -2436,6 +2479,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Back to every photo, on the photo at `showing` in `allFiles` (default: the photo on screen).
     private func clearFilter(showing: Int? = nil, toast: String?) {
         guard filter != nil else { return }
+        if slideshow?.shuffled != nil { stopSlideshow(toast: nil) }  // `[rating] storage` turned off during the show
         let started = Trace.now()
         let current = pipeline.currentFile
         // One walk of the folder puts the filtered set's newer stamps back and says where the photo on screen is in it.
@@ -2465,6 +2509,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// photo on screen.
     private func refreshFilteredSet() {
         guard let filter, let current = pipeline.currentFile else { return }
+        if slideshow?.shuffled != nil { stopSlideshow() }  // the filtered set is made in the folder's order
         mergeViewIntoAllFiles()
         let set = picks.subset(of: allFiles, by: filter, keeping: current)
         guard set.files != pipeline.files else { return }
@@ -2812,6 +2857,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// A key-down from the local monitor (internal for tests); true when it was handled.
     func handleKey(_ event: NSEvent) -> Bool {
+        // Any key stops the slideshow, and does nothing else: a stray key never marks, moves or trashes a photo while
+        // others watch (#123).
+        if slideshow != nil {
+            if !event.isARepeat { stopSlideshow() }
+            return true
+        }
         // A held pan key moves at display rate from key state; its auto-repeats are noise.
         if event.isARepeat, motion.isHolding(keyCode: event.keyCode) { return true }
         if event.isARepeat, let hold = zoomHold, hold.source == .key(event.keyCode) { return true }
@@ -2911,6 +2962,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .pixelGrid: return renderer.settings.pixelGrid ? .on : .off
         case .autoAdvance: return autoAdvance ? .on : .off
         case .bursts: return burstView ? .on : .off
+        case .slideshow: return slideshow != nil ? .on : .off
         case .raw:
             // On while the photo is set to its RAW decode, or holds nothing else (no full-size JPEG); a RAW+JPEG pair's
             // while it is set to its RAW's decode (#107).
@@ -2926,6 +2978,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private static let appMenuActions: Set<Action> = [.open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .close]
 
     func perform(_ action: Action, isRepeat: Bool = false) {
+        // A menu item, a script's action: the slideshow stops, then the action runs (on the set in its own order).
+        if slideshow != nil, action != .slideshow { stopSlideshow(toast: nil) }
         if action != .zoomFace { pendingFaceZoom = nil }  // another key: the face zoom waiting for its faces is dropped
         if fileActions.handles(action) {
             if let file = pipeline.currentFile {
@@ -2996,6 +3050,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .trashRejects: removeRejects(to: nil)
         case .moveRejects(let target): removeRejects(to: target)
         case .bursts: toggleBurstView()
+        case .slideshow: if slideshow != nil { stopSlideshow() } else { startSlideshow() }
         case .autoAdvance:
             // A flag of the session, checked as keys are handled: nothing is written, reloaded or rebuilt.
             autoAdvance.toggle()
@@ -3102,6 +3157,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Update the browsing set after a file action.
     private func handle(_ result: FileActionResult) {
+        // A result that lands during a shuffled slideshow (an action started just before it) changes the set in its
+        // own order.
+        if slideshow?.shuffled != nil, result.outcome != .unchanged { stopSlideshow() }
         // The folders a move or a copy put its files into (#120): left out of a tree when they are destinations.
         for destination in result.destinations { noteDestination(destination.folder, made: destination.made) }
         var toast = result.toast
@@ -3156,7 +3214,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The rescans a photo moving with its companions held (#107: `FileActions.isChangingFolders`), once it is done: the
     /// folder, or the folders of the set its changes named. A batch's end lists them all instead (`.batchEnded`).
     private func resumeHeldRescans() {
-        guard !fileActions.isChangingFolders, treeListing == nil else { return }
+        guard !fileActions.isChangingFolders, treeListing == nil, slideshow?.shuffled == nil else { return }
         if rescanQueued {
             rescanQueued = false
             rescanFolder()
@@ -4051,7 +4109,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // The rows are `pipeline.files`, read when the table needs them: a row is a position in the browsing set.
         panel.source = { [weak self] in self?.pipeline.files ?? [] }
         panel.position = { [weak self] url in self?.pipeline.index(of: url) }
-        panel.onSelect = { [weak self] row in self?.navigate(to: row, isRepeat: false) }
+        panel.onSelect = { [weak self] row in self?.select(row: row) }
         panel.isPick = { [weak self] file in self?.picks.contains(file) ?? false }
         panel.displayName = { [weak self] file in self?.displayName(of: file) ?? file.name }
         imageList = panel
@@ -4117,7 +4175,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .none: return
         }
         rememberedFile = file
-        resumeStore.remember(browsingSet.first == file ? nil : file, key: resumeKey, under: root)
+        // A shuffled slideshow plays the set in another order: the folder's first photo is the first of its own (#123).
+        let first = filter == nil ? slideshow?.shuffled?.firstInOrder ?? browsingSet.first : browsingSet.first
+        resumeStore.remember(first?.url == file.url ? nil : file, key: resumeKey, under: root)
     }
 
     /// `a` is `b` as it was: the same file with the same size, modification time and file ID.
@@ -4249,6 +4309,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     // MARK: NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
+        stopSlideshow(toast: nil)
         rememberPosition()
         leaveCompare(present: false, closing: true)
         stopAnimation()
@@ -4268,6 +4329,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let trimmed = DeferredRelease(cachedImages())
         applyPipelineConfig(config)
         trimmed.release(after: 0.05, drainingPool: pipeline.pool)
+    }
+
+    /// Minimized: the slideshow stops (nobody sees it; it would decode and present every interval meanwhile).
+    func windowDidMiniaturize(_ notification: Notification) {
+        stopSlideshow(toast: nil)
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -4369,7 +4435,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A tree's subfolders are still listing: its set is not whole yet, and is listed again once it is. A batch takes
         // files out of the folder or puts them back: its end lists the folder again (`.batchEnded`), not each of its
         // folder events halfway.
-        guard treeListing == nil, !fileActions.isChangingFolders else {
+        guard treeListing == nil, !fileActions.isChangingFolders, slideshow?.shuffled == nil else {
             rescanQueued = true
             return
         }
@@ -4803,7 +4869,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // A batch's end lists every folder of the set again (`rescanFolder`). A photo moving with its companions (#107)
         // holds the folders named (a tree keeps its changes by path) until it is done (`resumeHeldRescans`).
-        guard !fileActions.isChangingFolders else {
+        guard !fileActions.isChangingFolders, slideshow?.shuffled == nil else {
             if let folders { setRescans.formUnion(folders) } else { rescanQueued = true }
             return
         }
@@ -5171,6 +5237,159 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         navigate(to: first ? 0 : count - 1, isRepeat: isRepeat, acrossEnd: true)
     }
 
+    // MARK: Slideshow (#123)
+
+    /// The slideshow plays (internal for tests).
+    var isSlideshowPlaying: Bool { slideshow != nil }
+
+    /// `view.slideshow`: play whatever is browsed (every photo, a filter, the picks-only view, within the burst in the
+    /// burst view) from the photo on screen, a step every `[slideshow] interval` seconds, as `nav.next` steps, so each
+    /// next photo is the one the prefetch decoded. Shuffled: the browsing set in a random order from the photo on
+    /// screen, put in that order in place (`ImagePipeline.permute`: every decoded photo kept, nothing hashed), so
+    /// `nav.next` and its prefetch work unchanged; not in the burst view, whose bursts follow the set's order.
+    private func startSlideshow() {
+        guard pipeline.files.count > 1, pipeline.currentFile != nil else {
+            hud.showToast(listingPending ? "Still listing the folder" : "Slideshow: only one photo")
+            return
+        }
+        // The burst view plays the burst on screen: a photo that is a burst of its own has nothing to play.
+        if burstView, let bursts = currentBursts, bursts.state(of: pipeline.index) == .timed,
+           bursts.range(containing: pipeline.index).count == 1 {
+            hud.showToast("Slideshow: only one photo in this burst")
+            return
+        }
+        var show = Slideshow()
+        let shuffle = config.slideshowShuffle && !burstView
+        if shuffle {
+            // As for a filter: the set is whole first.
+            guard !listingPending, treeListing == nil else {
+                hud.showToast(spansFolders || treeListing != nil ? "Still listing the folders" : "Still listing the folder")
+                return
+            }
+            let started = Trace.now()
+            let shuffled = ShuffledSet(pipeline.files, first: pipeline.index)
+            // A rescan in flight compared the set in its own order: stale, it lists again once the show stops.
+            listingEpoch &+= 1
+            pipeline.permute(shuffled.order, replans: false)  // planned by the navigation below
+            show.shuffled = shuffled
+            Trace.log(String(format: "slideshow shuffled %d files, %.2f ms", shuffled.order.count, Trace.ms(since: started)))
+        }
+        // Nobody touches the Mac while it plays: the display stays awake. Hidden or minimized, it stops.
+        show.activity.begin()
+        show.hidden = NotificationCenter.default.addObserver(forName: NSApplication.didHideNotification, object: nil,
+                                                             queue: .main) { [weak self] _ in self?.stopSlideshow(toast: nil) }
+        slideshow = show
+        installPrefetchHints()
+        // The next photo is decoded now, forwards, however long the photo on screen was looked at or whichever way the
+        // user browsed (a step of 0 with a heading).
+        pipeline.navigate(to: pipeline.index, isRepeat: false, heading: 1)
+        DispatchQueue.main.async { [weak self] in self?.prepareNeighbours() }
+        updateHUD()
+        let interval = config.slideshowInterval.formatted(.number.precision(.fractionLength(0...1)))
+        hud.showToast("Slideshow: \(interval) s" + (shuffle ? " · shuffled" : "") + " · any key stops it")
+        scheduleSlideshowStep()
+    }
+
+    /// The slideshow stops (a key, a click, the end, another action); `toast`: what the HUD says.
+    private func stopSlideshow(toast: String? = "Slideshow stopped") {
+        guard slideshow != nil else { return }
+        endSlideshow(restoring: true)
+        if let toast { hud.showToast(toast) }
+    }
+
+    /// The slideshow's next step is cancelled; a shuffled set goes back to its own order around the photo on screen
+    /// (`restoring`; in place, `ImagePipeline.permute`, which keeps every decoded photo), and the folder changes held
+    /// meanwhile go on.
+    private func endSlideshow(restoring: Bool) {
+        guard let show = slideshow else { return }
+        slideshow = nil
+        show.step?.cancel()
+        show.activity.end()
+        if let hidden = show.hidden { NotificationCenter.default.removeObserver(hidden) }
+        // The hints were the show's alone unless the bursts want them: none again, as before it started.
+        if burstsWanted { pipeline.prefetchHintsChanged() } else { pipeline.prefetchHints = nil }
+        guard let shuffled = show.shuffled else { return }
+        listingEpoch &+= 1  // as when it began
+        guard restoring else { return }
+        let started = Trace.now()
+        if let back = shuffled.unshuffling(pipeline.files) {
+            pipeline.permute(back, replans: false)  // planned by `restartPrefetch`
+        } else {
+            let back = shuffled.restored(pipeline.files, index: pipeline.index)
+            pipeline.setFiles(back.files, index: back.index)
+        }
+        restartPrefetch()
+        presentCurrent()
+        updateHUD()
+        Trace.log(String(format: "slideshow order restored: %d files, %.2f ms", pipeline.files.count, Trace.ms(since: started)))
+        resumeHeldRescans()
+    }
+
+    private func scheduleSlideshowStep() {
+        let step = DispatchWorkItem { [weak self] in self?.slideshowStep() }
+        slideshow?.step?.cancel()  // a step run by hand (tests) leaves the one it replaces waiting
+        slideshow?.step = step
+        DispatchQueue.main.asyncAfter(deadline: .now() + config.slideshowInterval, execute: step)
+    }
+
+    /// One step of the slideshow (internal for tests): the next photo as `nav.next` goes; after the last, the first
+    /// again (`[slideshow] loop`) or the end. A tree still listing its subfolders waits for more photos.
+    func slideshowStep() {
+        guard slideshow != nil else { return }
+        let i = pipeline.index
+        if let next = slideshowNext(after: i) {
+            navigate(to: next, isRepeat: false)
+        } else if treeListing == nil {
+            guard config.slideshowLoop, let first = slideshowFirst(from: i), first != i else {
+                return stopSlideshow(toast: "Slideshow ended")
+            }
+            navigate(to: first, isRepeat: false, heading: 1)
+        }
+        scheduleSlideshowStep()
+    }
+
+    /// Where the slideshow goes from photo `i`: the next, within the burst in the burst view (`Bursts.step`); nil at
+    /// the end.
+    private func slideshowNext(after i: Int) -> Int? {
+        if burstView, let bursts = currentBursts {
+            if case .go(let target) = bursts.step(from: i, to: i + 1, toEnd: false) { return target }
+            return nil
+        }
+        return i + 1 < pipeline.files.count ? i + 1 : nil
+    }
+
+    /// Where a loop starts again: the first photo, of the burst in the burst view.
+    private func slideshowFirst(from i: Int) -> Int? {
+        if burstView, let bursts = currentBursts {
+            if case .go(let target) = bursts.step(from: i, to: 0, toEnd: true) { return target }
+            return nil
+        }
+        return pipeline.files.isEmpty ? nil : 0
+    }
+
+    /// A row of the image list was clicked: that photo. During the slideshow, which it stops, the photo of that row in
+    /// the set as it was shown, wherever it is once the set is in its own order again.
+    private func select(row: Int) {
+        guard slideshow != nil, pipeline.files.indices.contains(row) else { return navigate(to: row, isRepeat: false) }
+        let file = pipeline.files[row]
+        stopSlideshow(toast: nil)
+        if let i = pipeline.index(of: file.url, name: file.name) { navigate(to: i, isRepeat: false) }
+    }
+
+    /// The pipeline's prefetch hints (`ImagePipeline.prefetchHints`), set once the bursts are wanted or a slideshow
+    /// starts: the first photos of the next and previous burst, and the first photo while a looping slideshow shows the
+    /// last one (outside the burst view, whose burst's first is near).
+    private func installPrefetchHints() {
+        guard pipeline.prefetchHints == nil else { return pipeline.prefetchHintsChanged() }
+        pipeline.prefetchHints = { [weak self] i in
+            guard let self else { return [] }
+            let bursts = self.burstHints(at: i)
+            guard self.slideshow != nil, !self.burstView, self.config.slideshowLoop, i == self.pipeline.files.count - 1
+            else { return bursts }
+            return bursts + [0]
+        }
+    }
+
     // MARK: Bursts (#106)
 
     /// A step to photo `index` (`nav.next`, `nav.prev`, Home and End with `edge`, a jump with `edge`): in the burst view,
@@ -5383,6 +5602,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     func viewer(_: ViewerView, magnifyBy factor: Double, at point: CGPoint, phase: NSEvent.Phase) {
+        if swallowsGesture() { return }
         pendingFaceZoom = nil  // the user zooms: a face zoom still waiting for its faces would jump over it
         if phase.contains(.began) || !magnifying {
             if !magnifying { magnifying = true; gate.acquire() }
@@ -5400,6 +5620,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func viewer(_: ViewerView, scrollBy delta: CGVector, at point: CGPoint, precise: Bool,
                 modifiers: NSEvent.ModifierFlags, phase: NSEvent.Phase) {
+        if swallowsGesture() { return }
         gate.touch()
         pendingFaceZoom = nil
         if modifiers.contains(.command) || !precise {
@@ -5476,18 +5697,42 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     func viewerSmartMagnify(_: ViewerView, at point: CGPoint) {
+        if swallowsGesture() { return }
         zoom(renderer.toggledZoom, anchor: anchor(point))
     }
 
     /// In compare mode, a click selects its pane: that photo is on screen (a navigation to it); a drag from there pans
-    /// every pane. One check otherwise.
-    func viewer(_: ViewerView, mouseDownAt point: CGPoint) {
-        guard let compare else { return }
+    /// every pane. One check otherwise. True: the click stopped the slideshow, and does nothing else (#123): no drag, no
+    /// hold, no move of the window, no double click (`ViewerView` swallows the rest of the press).
+    @discardableResult
+    func viewer(_: ViewerView, mouseDownAt point: CGPoint) -> Bool {
+        if slideshow != nil { stopSlideshow(); return true }
+        guard let compare else { return false }
         // A press in the title-bar strip moves the window, as on any Mac window: it selects nothing.
-        if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return }
+        if !isFullscreen, let window, point.y < window.frame.height - window.contentLayoutRect.height { return false }
         guard let hit = compare.pane(at: point), hit.index != compare.selected,
-              let file = compare.panes[hit.index].file, let i = pipeline.index(of: file.url, name: file.name) else { return }
+              let file = compare.panes[hit.index].file, let i = pipeline.index(of: file.url, name: file.name) else { return false }
         navigate(to: i, isRepeat: false)
+        return false
+    }
+
+    /// A scroll, a pinch or a smart zoom during the slideshow stops it and does nothing else (#123), nor do the events of
+    /// that gesture that follow, its momentum included: those that come within 0.25 s of the one before. One check
+    /// otherwise.
+    private func swallowsGesture() -> Bool {
+        if slideshow != nil {
+            stopSlideshow()
+            stoppingGestureAt = Trace.now()
+            return true
+        }
+        guard stoppingGestureAt != 0 else { return false }
+        let now = Trace.now()
+        if now &- stoppingGestureAt < 250_000_000 {
+            stoppingGestureAt = now
+            return true
+        }
+        stoppingGestureAt = 0
+        return false
     }
 
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool {

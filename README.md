@@ -75,7 +75,9 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   on screen), bursts by gaps in capture time (⌥→ / ⌥← between them, ⇧B to browse within one), one key to copy every
   pick to a folder (`shift+c`, never overwriting) and one to move every reject to the Trash (⇧⌘⌫, after a confirmation;
   or to a slot such as `./_rejects`, File › Move All Rejects to…), each undone in one step, take a 5,000-photo shoot down to its keepers, over as many sittings as it takes: a folder opens again at the
-  photo you left it on, and File › Open Recent (and the Dock menu) lists the folders and files you opened.
+  photo you left it on, and File › Open Recent (and the Dock menu) lists the folders and files you opened. Then show the
+  picks to the client: a slideshow (⇧⌘F) plays what is browsed, every few seconds, looping or shuffled, each next photo
+  decoded ahead.
 - An image list at the right edge (`t`): the thumbnail and name of every image, picks flagged, the image on screen
   selected; a click shows another. With it open, a change of image only moves the highlight, and a step past the rows
   in view moves them by one row, which was drawn ahead (after a jump past the rows in view, the list follows once the
@@ -155,6 +157,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⇧⌘⌫ | every reject to the Trash (asks first; ⌘Z puts them all back) |
 | `t` | image list at the right edge (a click shows that image) |
 | ⇧S · ⇧D | compare 2 · 4 photos side by side, zoom and pan locked; marks apply to the selected pane (Esc: one photo) |
+| ⇧⌘F | slideshow of the photos browsed (picks, a filter, a burst), looping, shuffled if set; any key stops it |
 | ⌘⌫ · ⌘Z | move to Trash · undo |
 | `m` · `c` · ⌥1–9 | move / copy to a slot |
 | ⌘C · ⌥⌘C · ⇧⌘R · `e` | copy image · copy path · reveal in Finder · open in editor |
