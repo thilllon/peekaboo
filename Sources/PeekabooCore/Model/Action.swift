@@ -70,6 +70,9 @@ public enum Action: Hashable, Sendable {
     /// moment, it sets that camera's clock offset so that both times agree. Run twice on one photo, it clears the offset
     /// of its camera. Offsets live in memory only, for the session.
     case syncClock
+    /// Open or close the metadata window (#121): every EXIF, IPTC and XMP field of the photo on screen, and a map where
+    /// it has GPS. It follows the photo on screen once browsing pauses.
+    case metadata
     // file
     case trash, delete, reveal, copyPath, copyName, copyImage, openWithChooser
     /// Move / copy the current file: a slot name, a path (`~` and `./relative` allowed), `ask` or `last`.
@@ -123,6 +126,7 @@ public enum Action: Hashable, Sendable {
         "view.pixel_grid": .pixelGrid, "view.slideshow": .slideshow, "view.sync_clock": .syncClock,
         "view.histogram": .histogram, "view.clipping": .clipping, "view.focus_peaking": .focusPeaking,
         "view.exposure_boost": .exposureBoost,
+        "view.metadata": .metadata,
         "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
