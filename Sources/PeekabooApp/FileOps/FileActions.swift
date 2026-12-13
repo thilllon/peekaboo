@@ -397,8 +397,9 @@ final class FileActions {
             let tags = undo ? before : after
             var marks = marks(of: tags)
             // The sidecar follows the tags back (or forward again).
-            let edit = XMPSidecar.Edit(from: undo ? after : before, to: tags, star: config().starCharacter)
-            if writeSidecar(edit, of: url) { marks = marks.sidecarSays(edit) }
+            if let edit = writeSidecar(of: url, { XMPSidecar.Edit(from: undo ? after : before, to: tags, star: $0) }) {
+                marks = marks.sidecarSays(edit)
+            }
             return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks),
                                     toast: "\(verb): Tags")
         case .batch(let changes):
@@ -1034,22 +1035,24 @@ final class FileActions {
             let tags = change(before)
             try operations.setTags(tags, of: url)
             var marks = marks(of: tags)
-            let edit = XMPSidecar.Edit(from: before, to: tags, star: config().starCharacter, setting: property)
-            if writeSidecar(edit, of: url) { marks = marks.sidecarSays(edit) }
+            if let edit = writeSidecar(of: url, { XMPSidecar.Edit(from: before, to: tags, star: $0, setting: property) }) {
+                marks = marks.sidecarSays(edit)
+            }
             return FileActionResult(outcome: .changed(context.file, marks: marks), toast: done)
         } catch {
             return FileActionResult(toast: "\(error)")
         }
     }
 
-    /// With `[rating] xmp` (#108): write `edit` to the XMP sidecar of the camera RAW at `url`, in the background, and
-    /// report it to the folder's watcher (`onSidecarWritten`); a failure is a late toast. False when no sidecar is
-    /// written (the setting is off, the file takes none, nothing changed).
-    private func writeSidecar(_ edit: XMPSidecar.Edit, of url: URL) -> Bool {
+    /// With `[rating] xmp` (#108): write the edit `make` gives (with the star character) to the XMP sidecar of the camera
+    /// RAW at `url`, in the background, and report it to the folder's watcher (`onSidecarWritten`); a failure is a late
+    /// toast. Returns the edit, nil when no sidecar is written (the setting is off, the file takes none, nothing changed):
+    /// without the setting, one flag read.
+    private func writeSidecar(of url: URL, _ make: (String) -> XMPSidecar.Edit) -> XMPSidecar.Edit? {
         let config = config()
-        guard config.ratingXMP, config.ratingStorage == .finderTags, !edit.isEmpty, XMPSidecar.takesSidecar(url) else {
-            return false
-        }
+        guard config.ratingXMP, config.ratingStorage == .finderTags, XMPSidecar.takesSidecar(url) else { return nil }
+        let edit = make(config.starCharacter)
+        guard !edit.isEmpty else { return nil }
         began()
         sidecarQueue.async { [weak self] in
             let started = Trace.now()
@@ -1071,7 +1074,7 @@ final class FileActions {
                 self.ended()
             }
         }
-        return true
+        return edit
     }
 
     /// What the picks, the cull counter and the filter know of a file with `tags`.
