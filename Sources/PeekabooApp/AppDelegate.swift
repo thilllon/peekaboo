@@ -233,6 +233,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         viewer?.rememberPosition()
         resumeStore?.flush()
         noteRecentItems()
+        // A rating set just before the quit reaches its RAW's XMP sidecar (#108).
+        FileActions.finishSidecarWrites()
         if let diskImageUpdate { diskImageUpdate.willTerminate() } else { updates?.updater.installOnQuit() }
     }
 

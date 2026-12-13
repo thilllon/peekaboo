@@ -258,6 +258,33 @@ time-to-sharp equal to no-prefetch.
   (~2,100 files in 17 s, 28 batches), interleaved with runs without it, take 0.21 ms of main thread per step (median of
   runs; 0.22 ms without), 2.0 ms of main-thread CPU from one step to the next (2.1 ms without), no step is stale and the
   hit rate is 96 % (95 % without); a batch costs the main thread 20–80 µs, in a turn of its own.
+- **XMP ratings** (#108, `[rating] xmp`, off by default): a file's own rating joins its marks (`CullMarks.fileRating`,
+  in the 16 bytes the marks already took), and counts, filters and shows (`★★★★ XMP`, `★★★★ in file`) wherever a
+  Finder tag's rating would when the file has none; a Finder tag's rating wins. A proprietary RAW's sidecar
+  (`<stem>.xmp`, not DNG's, which keeps XMP inside) is read with the folder's tag read, off the main thread: one `open`
+  per RAW, ~2 µs when it has none, and a byte scan for `xmp:Rating` (µs; ImageIO's XMP parse is 0.13–0.3 ms a file).
+  The camera's rating comes from the metadata sweep: each batch carries the ratings it found or found changed
+  (`CapturedRating`; in the first batch of a set, every rated file of it), and the main thread sets only those files'
+  marks, unless a sidecar's rating is there, which Lightroom reads instead; with a filter on, the filtered set is rebuilt
+  once per batch at most, when a photo joins or leaves it. A batch of more than 256 ratings (a pass's first, after a
+  rescan: every rated file, which the marks mostly hold already) is compared with a copy of the marks off the main
+  thread, which then takes only what changed. Writing: a mark on a proprietary RAW, or on a RAW+JPEG pair
+  (its RAW's sidecar), also goes to its sidecar on one serial utility queue for every window, through ImageIO's XMP
+  parser and serializer, so the develop settings and everything else in it stay (`xmp:Rating`, `xmp:Label` with the
+  colour's English name, `xmpDM:pick` 1 / −1, removed when unflagged); a uniquely named hidden file (`O_EXCL`) renamed
+  over it, never the RAW, never an original; a quit waits for the queue (3 s at most). A sidecar it makes holds a
+  rating (the RAW's own, `CaptureMetadata.read`, 1.5–2.7 ms once per sidecar made). Each write returns what it
+  replaced, which the undo writes back (`FileActions` keeps a step per tagged file, matched to the Finder tag change
+  undone), and its rating after it, which joins the file's marks. A sidecar it makes joins the photo's companions in
+  place (`ImagePipeline.updateCompanions`, O(1), no new revision: the HUD would draw the neighbours' lines again), as a
+  listing would fold it in. A sidecar ImageIO cannot parse is
+  left as it is (a toast says so). The rename changes the folder, whose vnode watcher would list it again: the write is
+  announced as it is queued (`FolderWatcher.ownChangeBegins`) and reported with the folder's modification times right
+  before and after it (`ownChange(from:left:)`); a burst that holds such writes calls nothing when each found the folder
+  at the time the watcher last accounted for and the folder is still as the last one left it. Another app's change
+  before a write in the same burst, between two, or after them is listed; only one made during the write's
+  millisecond is not. A tree's FSEvents stream drops the paths of the sidecars the app has just written
+  (`TreeWatcher.expectOwnWrite`, 10 s); another app's `.xmp` lists its folder, which folds it into the companions.
 
 ## 4. Renderer — PPR (Peekaboo Progressive Resampler)
 

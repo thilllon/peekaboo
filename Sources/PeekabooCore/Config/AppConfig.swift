@@ -61,6 +61,10 @@ public struct AppConfig: Sendable, Equatable {
     public var pairRawJPEG = true
     /// `rating.storage`.
     public var ratingStorage: RatingStorage = .finderTags
+    /// `rating.xmp` (#108): ratings the files carry count too (a camera RAW's XMP sidecar, else the camera's or an
+    /// editor's rating in the file), and a camera RAW's rating, colour label and flag are written to its sidecar
+    /// (`XMPSidecar`) as well, in the background. Originals are never rewritten.
+    public var ratingXMP = false
     /// `rating.star`: a rating of 3 is the Finder tag of three of these.
     public var starCharacter = "★"
     /// `keymap.defaults`, `keymap.vim` and `rating.auto_advance` as the file sets them (`keymap` is built from them).

@@ -96,6 +96,11 @@ public enum ConfigFile {
         Setting("rating", "auto_advance", "true: plain 0-9 / p / x / u also go to the next image (shift+key always does)") {
             .bool($0.autoAdvance)
         },
+        // Generation 17 (#108): full files written before get it appended once, at the end of [rating].
+        Setting("rating", "xmp", "count camera and XMP sidecar ratings; write rating, label, flag to RAW sidecars (.xmp)",
+                generation: 17) {
+            .bool($0.ratingXMP)
+        },
         // The cull counter (#99): generation 4, so a full file of 1 to 3 gets them once.
         Setting("cull", "target", "the picks to cull down to: the HUD shows Picks 37/40 (0: no target)", generation: 4) {
             .integer($0.cullTarget)
@@ -147,7 +152,8 @@ public enum ConfigFile {
     /// 15: compare's `shift+s` and `shift+d` (`view.compare:2`, `view.compare:4`, #104).
     /// 16: the bursts' `cull.burst_gap`, `opt+right` / `opt+left` (`nav.next_burst`, `nav.prev_burst`) and `shift+b`
     /// (`view.bursts`, #106).
-    public static let generation = 16
+    /// 17: `rating.xmp` (#108).
+    public static let generation = 17
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

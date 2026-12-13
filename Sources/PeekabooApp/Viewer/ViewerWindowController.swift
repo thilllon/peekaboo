@@ -79,6 +79,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Work that finishes later (exec:, open-with, make-default) still updates the list and shows its toast.
         actions.onLateResult = { [weak self] result in self?.handle(result) }
         actions.onIdle = { [weak self] in self?.onFileOperationsEnded?() }
+        actions.onSidecarWriteBegins = { [weak self] folder in self?.watcher(of: folder)?.ownChangeBegins() }
+        actions.onSidecarWritten = { [weak self] write in self?.sidecarWritten(write) }
         // Tests answer it themselves: a headless viewer never shows the destination picker.
         if presentation == .headless {
             actions.pickDestination = { _ in nil }
@@ -224,6 +226,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// stops the progress toasts, so they never hide what the user did meanwhile.
     private var progressToast: Int?
     private var lastAppliedRatingStorage: AppConfig.RatingStorage?
+    private var lastAppliedRatingXMP: Bool?
     /// `[rating] auto_advance` for this session (`meta.auto_advance` flips it): the keymap is built with the config's
     /// value, and a key press adds or drops the step of a plain rating, label or flag key when the two differ.
     private var autoAdvance = false
@@ -456,10 +459,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         hud.onNeedsFrame = { [weak self] in self?.overlayChanged() }
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
-        // A batch of capture times (at most every 0.5 s while the sweep reads, #168): the bursts follow, if asked for.
+        // A batch of capture times and ratings (at most every 0.5 s while the sweep reads, #168): the ratings it found
+        // (#108), and the bursts, if asked for (#106).
         pipeline.onCaptureMetadata = { [weak self] in
-            guard let self, self.burstsWanted else { return }
-            self.makeBursts()
+            guard let self else { return }
+            self.takeCapturedRatings()
+            if self.burstsWanted { self.makeBursts() }
         }
         // In compare mode a pan key moves each pane by its own share (the panes follow the selected one).
         motion.viewport = { [weak self] in
@@ -546,6 +551,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let changed = lastAppliedRatingStorage != nil
             lastAppliedRatingStorage = config.ratingStorage
             if changed, config.ratingStorage == .finderTags { readPicks() } else if changed { forgetPicks() }
+        }
+        if lastAppliedRatingXMP != config.ratingXMP {
+            // The files' own ratings join the marks or leave them: every file's marks are read again (#108).
+            let changed = lastAppliedRatingXMP != nil
+            lastAppliedRatingXMP = config.ratingXMP
+            if changed, config.ratingStorage == .finderTags {
+                forgetPicks()
+                readPicks()
+            }
         }
         applyPipelineConfig(config)
         if lastAppliedPairRawJPEG != config.pairRawJPEG {
@@ -1748,6 +1762,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             parts.append(source == .jpeg ? "JPEG" : "RAW")
         }
         if let summary = tagSummaries[file.url], !summary.isEmpty { parts.append(summary) }
+        if configStore.config.ratingXMP, let stars = fileRatingText(of: file) { parts.append(stars) }
         if failureReason(for: file) != nil { parts.append("cannot open") }
         var content = HUDContent(line: parts.joined(separator: "  ·  "))
         if hud.mode == .full { content.details = detailRows(file, info, onScreen, tier: tier, frame: frame) }
@@ -1881,8 +1896,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// A neighbour's pixels, tags or decode outcome changed after its line was drawn ahead: draw it again now (with the
     /// other neighbours' lines, which the HUD keeps).
-    private func neighbourInfoChanged(_ file: ImageFile) {
-        guard neighbourInfo.removeValue(forKey: file.url) != nil, hud.drawsInfo else { return }
+    private func neighbourInfoChanged(_ file: ImageFile) { neighbourInfoChanged(file.url) }
+
+    private func neighbourInfoChanged(_ url: URL) {
+        guard neighbourInfo.removeValue(forKey: url) != nil, hud.drawsInfo else { return }
         prepareNeighbourInfo()
     }
 
@@ -2140,6 +2157,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let forgotten = picksForgotten
         let forgottenBatches = picksForgottenBatches
         let star = config.starCharacter
+        let sidecars = config.ratingXMP
         picks.beginRead()
         pipeline.holdsMetadataSweep = true
         DispatchQueue.main.async { [weak self] in
@@ -2152,7 +2170,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 var unknown = forgotten
                 for batch in forgottenBatches { for file in batch { unknown.insert(file.url) } }
                 let read = FileOperations.readPicks(of: listing, previous: previous, known: known, unknown: unknown,
-                                                    star: star)
+                                                    star: star, sidecars: sidecars)
                 let ms = Trace.ms(since: started)
                 DispatchQueue.main.async {
                     guard let self, generation == self.picksReadGeneration else {
@@ -2163,6 +2181,112 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 }
             }
         }
+    }
+
+    /// The rating `file` carries itself (`[rating] xmp`, #108) when it has no Finder tag rating: `★★★ XMP` from a RAW's
+    /// sidecar, `★★★ in file` from the camera or an editor. One lookup.
+    private func fileRatingText(of file: ImageFile) -> String? {
+        let marks = picks.marks(of: file)
+        guard marks.rating == 0, marks.fileRating > 0 else { return nil }
+        return String(repeating: configStore.config.starCharacter, count: Int(marks.fileRating))
+            + (marks.fromSidecar ? " XMP" : " in file")
+    }
+
+    /// A batch of the metadata sweep landed (#108): with `[rating] xmp`, the ratings it found in the files (or found
+    /// changed) join their marks, unless a RAW's sidecar has one, which Lightroom reads instead. Nothing without the
+    /// setting. A large batch (the first of a pass lists every rated file of the set, most of which the marks hold
+    /// already after a rescan) is compared with a copy of the marks off the main thread first, so that the main thread
+    /// takes only what changed.
+    private func takeCapturedRatings() {
+        let ratings = pipeline.capturedRatings
+        guard configStore.config.ratingXMP, configStore.config.ratingStorage == .finderTags, !ratings.isEmpty,
+              picksKnown else { return }
+        guard ratings.count > Self.capturedRatingsOnMainThread else { return applyCapturedRatings(ratings) }
+        let known = picks
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let changed = ratings.filter { rating in
+                let marks = known.marks(of: rating.url)
+                return !marks.fromSidecar && marks.fileRating != rating.stars
+            }
+            guard !changed.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard let self, self.configStore.config.ratingXMP, self.picksKnown else { return }
+                self.applyCapturedRatings(changed)
+            }
+        }
+    }
+
+    /// Up to this many ratings of a batch are compared with the marks on the main thread (~0.5 µs each).
+    private static let capturedRatingsOnMainThread = 256
+
+    /// `takeCapturedRatings`' main-thread part: as many lookups as `ratings`, and with a filter on one rebuild of the
+    /// filtered set at most, when a photo joins or leaves it.
+    private func applyCapturedRatings(_ ratings: [CapturedRating]) {
+        let started = Trace.now()
+        let current = pipeline.currentFile?.url
+        var changed = 0
+        var refilter = false
+        for rating in ratings {
+            let name = rating.url.lastPathComponent
+            // A file the browsing set no longer has (moved away since the sweep listed it) gets no marks.
+            if filter == nil, pipeline.index(of: rating.url, name: name) == nil { continue }
+            var marks = picks.marks(of: rating.url)
+            guard !marks.fromSidecar, marks.fileRating != rating.stars else { continue }
+            marks.fileRating = rating.stars
+            guard let flips = setMarks(rating.url, marks, refiltering: false) else { continue }
+            changed += 1
+            if flips { refilter = true }
+            if rating.url != current, marks.rating == 0 { neighbourInfoChanged(rating.url) }
+        }
+        guard changed > 0 else { return }
+        if refilter { refreshFilteredSet() }
+        // The cull counter may count them, and the photo on screen show one.
+        updateHUD()
+        Trace.log(String(format: "xmp: %d of %d file ratings from the metadata sweep taken in %.3f ms", changed,
+                         ratings.count, Trace.ms(since: started)))
+    }
+
+    /// The watcher of `folder` when it is one the viewer watches alone (the folder browsed, a folder of a set of
+    /// several); a tree's stream needs none (`TreeWatcher.expectOwnWrite`).
+    private func watcher(of folder: URL) -> FolderWatcher? {
+        let path = folder.path
+        if let watcher = folderWatcher, watcher.directory.path == path { return watcher }
+        return folderWatchers.values.first { $0.directory.path == path }
+    }
+
+    /// An XMP sidecar write ended (#108): its folder's watcher takes its events for the app's own, so no rescan follows;
+    /// the photo's companions name a sidecar it made, as a listing would, so that a move, a copy or the Trash take it
+    /// along; and its rating is the file's own.
+    private func sidecarWritten(_ write: FileActions.SidecarWrite) {
+        watcher(of: write.folder)?.ownChange(from: write.before, left: write.after)
+        guard write.wrote else { return }
+        let name = write.file.lastPathComponent
+        if let sidecar = write.created {
+            // A listing in flight may predate it: it is stale (`listingEpoch`), and lists again.
+            listingEpoch &+= 1
+            if let i = pipeline.index(of: write.file, name: name), !pipeline.files[i].companions.contains(sidecar) {
+                let file = pipeline.files[i]
+                pipeline.updateCompanions(of: file.with(companions: file.companions + [sidecar]))
+            }
+            // With a filter on, every photo of the set too (the filter's end returns to it): a walk of the names, once
+            // per sidecar made.
+            if filter != nil, let j = allFiles.firstIndex(where: { $0.name == name && $0.url == write.file }),
+               !allFiles[j].companions.contains(sidecar) {
+                allFiles[j] = allFiles[j].with(companions: allFiles[j].companions + [sidecar])
+            }
+        }
+        // An undo can reach a photo of the folder browsed before, whose marks are not this set's.
+        let file = ImageFile(url: write.file, name: name, byteSize: 0, modified: 0, fileID: 0)
+        guard configStore.config.ratingXMP, picksKnown, isBrowsed(file) else { return }
+        var marks = picks.marks(of: write.file)
+        if let rating = write.rating {
+            marks = marks.sidecarRating(rating)
+        } else {
+            marks.fileRating = 0
+            marks.fromSidecar = false
+        }
+        guard setMarks(write.file, marks, refiltering: true) != nil else { return }
+        if write.file == pipeline.currentFile?.url { updateHUD() } else { neighbourInfoChanged(write.file) }
     }
 
     /// The metadata sweep over the browsing set without a tag read before it (`[rating] storage = "none"`, an empty set),
@@ -2211,12 +2335,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// moves on. Returns whether anything changed.
     @discardableResult
     private func setMarks(_ file: ImageFile, _ marks: CullMarks) -> Bool {
-        let before = picks.set(file, marks: marks)
-        guard before != marks else { return false }
+        // The tags say nothing of the rating the file carries (#108), unless a sidecar was just written.
+        let marks = configStore.config.ratingXMP ? marks.keepingFileRating(of: picks.marks(of: file)) : marks
+        return setMarks(file.url, marks, refiltering: true) != nil
+    }
+
+    /// `setMarks(_:_:)` of the file at `url`, with these very marks. Nil when nothing changed, else whether the photo
+    /// joins or leaves the filtered set (not the photo on screen), which `refiltering` rebuilds at once.
+    @discardableResult
+    private func setMarks(_ url: URL, _ marks: CullMarks, refiltering: Bool) -> Bool? {
+        let before = picks.set(url, marks: marks)
+        guard before != marks else { return nil }
         if before.pick != marks.pick { picksRevision &+= 1 }
-        if let filter, filter.matches(before) != filter.matches(marks), file != pipeline.currentFile {
-            refreshFilteredSet()
+        guard let filter, filter.matches(before) != filter.matches(marks), url != pipeline.currentFile?.url else {
+            return false
         }
+        if refiltering { refreshFilteredSet() }
         return true
     }
 
@@ -2504,7 +2638,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let generation = picksReadGeneration
         picks.beginRead()
         let started = Trace.now()
-        handle(fileActions.copy(photos, of: browsingSet, count: count, to: folder) { [weak self] read in
+        handle(fileActions.copy(photos, of: browsingSet, count: count, to: folder, known: picks) { [weak self] read in
             guard let self, generation == self.picksReadGeneration else {
                 Retired.release(read)
                 return

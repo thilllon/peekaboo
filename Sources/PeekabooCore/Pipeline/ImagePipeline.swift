@@ -148,6 +148,9 @@ public final class ImagePipeline {
     /// The answers of `prefetchHints` changed (the bursts were made again): plan with them.
     public func prefetchHintsChanged() { scheduleReplan() }
 
+    /// The ratings the batch `onCaptureMetadata` announces found or changed (`MetadataSweep.Batch.ratings`): in the first
+    /// batch of a set every rated file of it the sweep knew, then those it read since (#108).
+    public private(set) var capturedRatings: [CapturedRating] = []
     /// While true the metadata sweep reads nothing (one file being read finishes): the viewer holds it while it reads the
     /// tags, which must not wait for it.
     public var holdsMetadataSweep = false {
@@ -831,6 +834,16 @@ public final class ImagePipeline {
     /// `index(of:)` of a file whose name (`ImageFile.name`) is known: no name to take from the URL, a fifth of the cost.
     public func index(of url: URL, name: String) -> Int? { position(of: url, name: name) }
 
+    /// The file of the set with `file`'s identity takes its companions (an XMP sidecar the app wrote, #108): O(1); the
+    /// decodes, tiers and lookup stay, and so does `filesRevision`, since nothing shown depends on the companions (the
+    /// HUD draws the neighbours' lines again for a new revision). False when the set does not have it.
+    @discardableResult
+    public func updateCompanions(of file: ImageFile) -> Bool {
+        guard let i = position(of: file.url, name: file.name), files[i].companions != file.companions else { return false }
+        files[i] = files[i].with(companions: file.companions)
+        return true
+    }
+
     /// The user is skimming (fast navigation or key repeat): only previews are decoded for the visible image.
     public var isSkimming: Bool { navigation.isSkimming(now: Trace.now(), tuning: config.tuning) }
 
@@ -925,6 +938,7 @@ public final class ImagePipeline {
         captureIndex = batch.index
         metadataTaken = batch.generation
         metadataPass = (batch.files, batch.known, batch.read)
+        capturedRatings = batch.ratings
         flushReleases()
         onCaptureMetadata?()
         guard Trace.enabled, batch.isComplete else { return }

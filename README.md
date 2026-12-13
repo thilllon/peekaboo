@@ -67,7 +67,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   pressing it again moves it — or edit the TOML file, which reloads as you save it. Shortcuts keep working with
   non-Latin input methods (Korean, Japanese, …).
 - Culling keys borrowed from Lightroom: 0–5 stars, 6–9 colour labels, P / X / U flags, Shift to act and advance (`a`
-  turns auto-advance on for plain keys) — stored as Finder tags. Marking or removing a photo goes on in the direction you
+  turns auto-advance on for plain keys) — stored as Finder tags; optionally (`[rating] xmp`) the camera's and XMP
+  sidecar ratings count too, and a RAW's rating, label and flag also go to its `.xmp` sidecar for Lightroom. Marking or removing a photo goes on in the direction you
   browse. A cull counter in the HUD (`★3+ 112 · ✗ 4210 · Picks 37/40`, against a target you set), a picks-only view
   (`v`), a filter by flag, rating and colour label (View › Filter; `shift+v` shows the photos with the label of the one
   on screen), bursts by gaps in capture time (⌥→ / ⌥← between them, ⇧B to browse within one), one key to copy every
