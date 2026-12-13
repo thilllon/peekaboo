@@ -529,6 +529,74 @@ final class PipelineTests: PipelineTestCase {
         assertCache(expected)
     }
 
+    /// `permute`, the slideshow's shuffle and its way back (#123): the same files in another order, every tier moved with
+    /// its file (nothing decoded again, nothing set aside), the lookup and the cache's indices at the new places (names
+    /// shared by several folders too, and after a removal in place), the file on screen on screen at its new place with
+    /// the direction of travel; an order that is not a permutation changes nothing.
+    func testPermutingTheSetMovesEveryFileWithItsTiers() {
+        let decoder = FakeDecoder()
+        let files = (0..<2).flatMap { folder in
+            (0..<8).map { i in
+                let name = String(format: "IMG_%04d.jpg", i)
+                return ImageFile(url: URL(fileURLWithPath: "/peekaboo-test/\(folder)/\(name)"), name: name, byteSize: 1000,
+                                 modified: 1, fileID: UInt64(folder * 100 + i + 1))
+            }
+        }
+        let pipeline = makePipeline(decoder)
+        pipeline.setFiles(files, index: 4)
+        XCTAssertTrue(spin { [3, 4, 5].allSatisfy { self.has(pipeline, files[$0], .screen) } })
+        spin(for: 0.2)
+        let screenDecodes = decoder.calls(.screen).count
+        let bytes = pipeline.stats.cachedBytes
+        let direction = pipeline.navigation.direction
+        let revision = pipeline.filesRevision
+        XCTAssertFalse(pipeline.permute([0, 1]), "not every position")
+        XCTAssertFalse(pipeline.permute(Array(repeating: 0, count: files.count)), "a position twice")
+        XCTAssertEqual(pipeline.files, files)
+        XCTAssertEqual(pipeline.filesRevision, revision)
+
+        let order = [4] + Array((0..<files.count).filter { $0 != 4 }.reversed())
+        XCTAssertTrue(pipeline.permute(order))
+        let shuffled = order.map { files[$0] }
+        XCTAssertEqual(pipeline.files, shuffled)
+        XCTAssertNotEqual(pipeline.filesRevision, revision)
+        XCTAssertEqual(pipeline.index, 0)
+        XCTAssertEqual(pipeline.currentFile, files[4])
+        XCTAssertEqual(pipeline.navigation.cursor, 0)
+        XCTAssertEqual(pipeline.navigation.direction, direction)
+        for (i, file) in shuffled.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), i, file.url.path) }
+        for k in [3, 4, 5] { XCTAssertTrue(has(pipeline, files[k], .screen), files[k].name) }
+        XCTAssertEqual(pipeline.stats.cachedBytes, bytes)
+        XCTAssertTrue(pipeline.setAsideFiles.isEmpty)
+        // A step lands on a file decoded before at its new place.
+        let hits = pipeline.stats.hits
+        pipeline.navigate(to: shuffled.firstIndex(of: files[5])!, isRepeat: false)
+        XCTAssertEqual(pipeline.stats.hits, hits + 1)
+
+        // Back, after a file left in place: the lookup counts places again.
+        let gone = pipeline.files.firstIndex(of: files[10])!
+        pipeline.removeFile(at: gone)
+        var current = pipeline.files
+        let shown = pipeline.currentFile
+        let back = current.indices.sorted { files.firstIndex(of: current[$0])! < files.firstIndex(of: current[$1])! }
+        XCTAssertTrue(pipeline.permute(back))
+        current = back.map { current[$0] }
+        XCTAssertEqual(pipeline.files, files.filter { $0 != files[10] })
+        XCTAssertEqual(pipeline.files, current)
+        XCTAssertEqual(pipeline.currentFile, shown)
+        for (i, file) in current.enumerated() { XCTAssertEqual(pipeline.index(of: file.url), i, file.url.path) }
+        for k in [3, 4, 5] { XCTAssertTrue(has(pipeline, files[k], .screen), files[k].name) }
+        spin(for: 0.2)
+        let again = decoder.calls(.screen).dropFirst(screenDecodes).filter { call in
+            [3, 4, 5].contains { files[$0].url == call.url }
+        }
+        XCTAssertTrue(again.isEmpty, "decoded again: \(again.map(\.url.path))")
+        // Eviction sees the moved indices.
+        pipeline.handleMemoryPressure(critical: true)
+        for file in current where file != shown { XCTAssertFalse(has(pipeline, file, .screen), file.url.path) }
+        XCTAssertTrue(has(pipeline, shown!, .screen))
+    }
+
     /// The lookup after removals from a set of folders that share their names: the first file of a name and a later
     /// one (each found among the files of its name by its URL) leave, and every other file is found at its new place.
     func testRemovingFilesOfSharedNamesKeepsTheLookup() {

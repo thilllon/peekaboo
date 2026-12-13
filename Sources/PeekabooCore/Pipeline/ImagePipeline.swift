@@ -485,6 +485,66 @@ public final class ImagePipeline {
         }
     }
 
+    /// The same browsing set in another order: `files[k]` becomes the file at `order[k]` before, and the file on screen
+    /// stays on screen at its new place (no navigation). `order` must name every position once; anything else changes
+    /// nothing and returns false. Every slot moves with its file (tiers, metadata, running decodes; nothing is checked
+    /// against a listing, since no file changed), the lookup keeps its names and only their positions change: nothing is
+    /// hashed again. The slideshow's shuffle and its way back (#123), where `setFiles` of the same files would hash every
+    /// name and look every slot up (5,000 files: 3–4 ms on a performance core). The plan follows at once, unless
+    /// `replans` is false: the caller navigates next, which plans.
+    @discardableResult
+    public func permute(_ order: [Int], replans: Bool = true) -> Bool {
+        let n = files.count
+        guard order.count == n else { return false }
+        guard n > 0 else { return true }
+        // Where each file goes: one walk, which also checks that `order` names each position once.
+        var inverse = [Int](repeating: -1, count: n)
+        for (k, i) in order.enumerated() {
+            guard i >= 0, i < n, inverse[i] < 0 else { return false }
+            inverse[i] = k
+        }
+        let oldFiles = files
+        files = order.map { oldFiles[$0] }
+        filesRevision &+= 1
+        // Slots are swapped in place along the permutation's cycles: never copied (a copy retains and releases every
+        // reference in it), nothing allocated. Position `k` takes the slot at `order[k]`.
+        var placed = [Bool](repeating: false, count: n)
+        slots.withUnsafeMutableBufferPointer { slots in
+            for start in 0..<n where !placed[start] {
+                var k = start
+                while true {
+                    placed[k] = true
+                    let j = order[k]
+                    if j == start { break }
+                    slots.swapAt(k, j)
+                    k = j
+                }
+            }
+        }
+        if !cachedIndices.isEmpty {
+            var cached = Set<Int>(minimumCapacity: cachedIndices.count)
+            for j in cachedIndices { cached.insert(inverse[j]) }
+            cachedIndices = cached
+        }
+        // The lookup's names stay where they are in its table (`mapValues` hashes nothing): only their positions change.
+        if removedPositions.isEmpty {
+            positionByName = positionByName.mapValues { inverse[$0] }
+            if !earlierOfName.isEmpty {
+                var earlier = [Int32](repeating: -1, count: n)
+                for (p, e) in earlierOfName.enumerated() where e >= 0 { earlier[inverse[p]] = Int32(inverse[Int(e)]) }
+                earlierOfName = earlier
+            }
+        } else {
+            rebuildPosition()  // files taken out in place meanwhile: the lookup counts positions, not places
+        }
+        releaser.retire(oldFiles)
+        defer { flushReleases() }
+        index = inverse[min(max(index, 0), n - 1)]
+        navigation.reindex(to: index)
+        if replans { replan() }
+        return true
+    }
+
     /// Add the bytes of `slot`'s tiers to `bytes`, per tier, times `sign` (−1 takes them off), field by field: a copy of
     /// the whole slot would retain and release every reference in it.
     private static func count(_ slot: Slot, in bytes: inout [Int], _ sign: Int = 1) {

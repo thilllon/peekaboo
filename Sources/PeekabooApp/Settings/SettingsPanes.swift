@@ -144,7 +144,7 @@ final class ViewerPane: SettingsForm, SettingsPane {
                                 unit: "s per photo"))
         row("", checkbox("Start again after the last photo", "slideshow", "loop", default: true))
         row("", checkbox("Shuffle", "slideshow", "shuffle", default: false))
-        note("View › Slideshow (⇧⌘F) plays the photos browsed: a filter, the picks or a burst too. Any key or click stops it.")
+        note("View › Slideshow plays the photos browsed: a filter, the picks or a burst too. Any key or click stops it.")
         section("Zoom")
         row("Fit:", popup([("Every photo to the window", "always"), ("Shrink larger photos only", "shrink")],
                           "view", "fit", default: "always"))

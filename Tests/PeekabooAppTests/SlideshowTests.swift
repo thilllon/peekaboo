@@ -30,23 +30,31 @@ final class SlideshowTests: ViewerTestCase {
     }
 
     func testTheSlideshowStepsAsNextDoesLoopsAndAnyKeyStopsIt() throws {
-        let viewer = try makeViewer(toml: "[slideshow]\ninterval = 0.5\n")
+        // Stepped by hand first: the timer's step is a minute away, however long a prefetch takes on a loaded machine.
+        let viewer = try makeViewer(toml: "[slideshow]\ninterval = 60\n")
         let urls = writeSequence(4)
         openAndWait(viewer, [urls[1]])
         // Browsing backwards before: the show goes forwards all the same.
         viewer.perform(.previous)
-        viewer.perform(.next)
         viewer.perform(.slideshow)
         XCTAssertTrue(viewer.isSlideshowPlaying)
         XCTAssertEqual(viewer.menuState(for: .slideshow), .on)
-        XCTAssertEqual(toastText(viewer), "Slideshow: 0.5 s · any key stops it")
+        XCTAssertEqual(toastText(viewer), "Slideshow: 60 s · any key stops it")
         XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent), "the set as it is")
+        step(viewer, to: "img01.jpg")
         step(viewer, to: "img02.jpg")
         step(viewer, to: "img03.jpg")
         // After the last, the first again; looping, the first photo is decoded ahead while the last one shows.
         step(viewer, to: "img00.jpg")
+        viewer.perform(.slideshow)
+        let noHints: ((Int) -> [Int])? = viewer.pipeline.prefetchHints
+        XCTAssertNil(noHints, "the show's prefetch hint stays after it")
 
         // The timer: a step every half second.
+        try Data("[slideshow]\ninterval = 0.5\n".utf8).write(to: root.appendingPathComponent("config.toml"))
+        viewer.perform(.reloadConfig)
+        viewer.perform(.slideshow)
+        XCTAssertEqual(toastText(viewer), "Slideshow: 0.5 s · any key stops it")
         XCTAssertTrue(spin(5) { viewer.displayedFile?.name == "img01.jpg" }, "the timer did not step")
         XCTAssertTrue(spin(5) { viewer.displayedFile?.name == "img02.jpg" }, "the timer did not step again")
 
@@ -184,6 +192,121 @@ final class SlideshowTests: ViewerTestCase {
         step(viewer, to: urls[i + 1].lastPathComponent)
         viewer.perform(.slideshow)
         viewer.perform(.bursts)
+    }
+
+    /// A click stops it and does nothing else: a ⌘-click holds no 100 %, its drag pans nothing, the double click it
+    /// begins zooms nothing. A scroll, a pinch or a smart zoom stop it too, and the rest of that gesture does nothing;
+    /// the next gesture works.
+    func testAClickOrAGestureStopsItAndDoesNothingElse() throws {
+        let viewer = try makeViewer(toml: "[slideshow]\ninterval = 60\n")
+        let urls = writeSequence(3)
+        openAndWait(viewer, [urls[0]])
+        let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
+        let zoom = renderer(viewer).zoomMode
+        func mouse(_ type: NSEvent.EventType, clicks: Int, command: Bool = false) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: NSPoint(x: 200, y: 150), modifierFlags: command ? .command : [],
+                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: viewer.window?.windowNumber ?? 0,
+                               context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)!
+        }
+        viewer.perform(.slideshow)
+        view.mouseDown(with: mouse(.leftMouseDown, clicks: 1, command: true))
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(renderer(viewer).zoomMode, zoom, "the ⌘-click held 100 %")
+        view.mouseDragged(with: mouse(.leftMouseDragged, clicks: 1, command: true))
+        view.mouseUp(with: mouse(.leftMouseUp, clicks: 1, command: true))
+        view.mouseDown(with: mouse(.leftMouseDown, clicks: 2))
+        view.mouseUp(with: mouse(.leftMouseUp, clicks: 2))
+        XCTAssertEqual(renderer(viewer).zoomMode, zoom, "the double click it began zoomed")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img00.jpg")
+        // The next double click zooms.
+        view.mouseDown(with: mouse(.leftMouseDown, clicks: 1))
+        view.mouseUp(with: mouse(.leftMouseUp, clicks: 1))
+        view.mouseDown(with: mouse(.leftMouseDown, clicks: 2))
+        view.mouseUp(with: mouse(.leftMouseUp, clicks: 2))
+        XCTAssertNotEqual(renderer(viewer).zoomMode, zoom, "a double click after it did not zoom")
+        viewer.perform(.zoomFit)
+        XCTAssertEqual(renderer(viewer).zoomMode, zoom)
+
+        // A wheel turn (zooms when it acts): it stops the show, and its next events within the gesture do nothing.
+        viewer.perform(.slideshow)
+        let point = CGPoint(x: 200, y: 150)
+        for _ in 0..<3 {
+            viewer.viewer(view, scrollBy: CGVector(dx: 0, dy: 3), at: point, precise: false, modifiers: [], phase: [])
+        }
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(renderer(viewer).zoomMode, zoom, "the scroll that stopped the show zoomed")
+        viewer.perform(.slideshow)
+        viewer.viewer(view, magnifyBy: 1.5, at: point, phase: .began)
+        viewer.viewer(view, magnifyBy: 1.5, at: point, phase: .changed)
+        viewer.viewer(view, magnifyBy: 1, at: point, phase: .ended)
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(renderer(viewer).zoomMode, zoom, "the pinch that stopped the show zoomed")
+        viewer.perform(.slideshow)
+        viewer.viewerSmartMagnify(view, at: point)
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(renderer(viewer).zoomMode, zoom, "the smart zoom that stopped the show zoomed")
+        // After a pause, the next gesture acts.
+        spin(0.4)
+        viewer.viewer(view, scrollBy: CGVector(dx: 0, dy: 3), at: point, precise: false, modifiers: [], phase: [])
+        XCTAssertNotEqual(renderer(viewer).zoomMode, zoom, "the next scroll did not zoom")
+    }
+
+    /// Minimized, hidden, or a file of the set opened from Finder: the show stops (the order back first, so the file
+    /// is looked up in the set in its own order).
+    func testMinimizingHidingOrOpeningAFileStopsIt() throws {
+        let viewer = try makeViewer(toml: "[slideshow]\ninterval = 60\nshuffle = true\n")
+        let urls = writeSequence(8)
+        openAndWait(viewer, [urls[2]])
+        viewer.perform(.slideshow)
+        viewer.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: viewer.window))
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent))
+        viewer.perform(.slideshow)
+        NotificationCenter.default.post(name: NSApplication.didHideNotification, object: NSApp)
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent))
+
+        viewer.perform(.slideshow)
+        XCTAssertNotEqual(names(viewer), urls.map(\.lastPathComponent))
+        viewer.open([urls[6]])
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent))
+        XCTAssertTrue(spin(5) { viewer.pipeline.currentFile?.name == "img06.jpg" }, "\(viewer.pipeline.currentFile?.name ?? "-")")
+        XCTAssertEqual(viewer.pipeline.index, 6)
+    }
+
+    /// A shuffled show that comes back to the photo it began with: the folder's position stays that photo, not its
+    /// first image (the shuffled set's first is the photo the show began with).
+    func testAShuffledShowRemembersThePhotoShownNotTheShufflesFirst() throws {
+        let memory = ResumeMemory()
+        let store = memory.store()
+        let viewer = try makeViewer(toml: "[slideshow]\ninterval = 60\nshuffle = true\n", resumeStore: store)
+        let urls = writeSequence(6)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.last)
+        viewer.perform(.first)
+        viewer.perform(.jump(4))
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img04.jpg")
+        viewer.rememberPosition()
+        store.flush()
+        XCTAssertEqual(memory.position(of: folder)?.name, "img04.jpg")
+        viewer.perform(.slideshow)
+        let order = names(viewer)
+        XCTAssertEqual(order[0], "img04.jpg")
+        for name in order.dropFirst() {
+            viewer.slideshowStep()
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, name)
+            viewer.rememberPosition()  // each pause
+        }
+        viewer.slideshowStep()
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img04.jpg")
+        viewer.rememberPosition()
+        store.flush()
+        XCTAssertEqual(memory.position(of: folder)?.name, "img04.jpg", "the shuffle's first taken for the folder's first")
+        viewer.perform(.slideshow)
+        viewer.rememberPosition()
+        store.flush()
+        XCTAssertEqual(memory.position(of: folder)?.name, "img04.jpg")
     }
 
     /// Off, the slideshow costs nothing: no step is ever scheduled, and a step asked for does nothing.

@@ -556,12 +556,18 @@ photo as → does, without transitions; after the last it starts again at the fi
 showed, so it is sharp at once; with `loop` the first photo is decoded ahead while the last one shows.
 
 - **Shuffle** (`[slideshow] shuffle = true`): the photos browsed in a random order, starting with the photo on screen,
-  each once a round; the image list and the HUD's `3/40` follow that order. It is one new browsing set, which keeps
-  every photo decoded; when the show stops, the set is in its own order again, on the photo shown last. Folder changes
-  made meanwhile (another app adds or removes a photo) wait until then. Not in the burst view.
-- **Stopping**: any key or click stops it, and does nothing else: a stray key never rates, moves or trashes a photo
-  while others watch (the next key works as usual). The menu item again, another menu item (which then runs), closing
-  the window or opening another folder stop it too.
+  each once a round; the image list and the HUD's `3/40` follow that order. The browsing set is put in that order in
+  place, which keeps every photo decoded; when the show stops, the set is in its own order again, on the photo shown
+  last. Folder changes made meanwhile (another app adds or removes a photo) wait until then. Not in the burst view.
+  The folder still opens again at the photo shown last (`[view] resume`), never at the photo the shuffle began with.
+- **The burst view** plays the burst on screen and starts again at its first photo; a photo that is a burst of its own
+  has nothing to play (`Slideshow: only one photo in this burst`).
+- **Stopping**: any key, click, scroll or pinch stops it, and does nothing else: a stray key never rates, moves or
+  trashes a photo while others watch, a click neither zooms nor pans nor moves the window, and the rest of that
+  gesture (a double click's second click, a scroll's momentum) does nothing either; the next key works as usual. The
+  menu item again, another menu item (which then runs), closing, minimizing or hiding the window, or opening another
+  folder or file stop it too.
+- While it plays, the display does not dim or sleep (nobody touches the Mac); it may again once the show stops.
 
 Nothing of it runs while it is off: no timer, no check per step.
 

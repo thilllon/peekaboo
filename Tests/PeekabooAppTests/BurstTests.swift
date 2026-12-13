@@ -127,6 +127,41 @@ final class BurstTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.filesRevision, revision)
     }
 
+    /// The slideshow in the burst view (#123) plays the burst on screen and starts again at its first photo (never
+    /// shuffled); a photo that is a burst of its own has nothing to play, and says so.
+    func testTheSlideshowPlaysTheBurstOnScreen() throws {
+        let viewer = try makeViewer(toml: "[slideshow]\ninterval = 60\nshuffle = true\n")
+        let urls = writePhotos()
+        open(viewer, at: 6, urls: urls)
+        viewer.perform(.bursts)
+        XCTAssertTrue(spin(5) { self.hudParts(viewer).contains("Burst 1/3") }, "\(hudParts(viewer))")
+        viewer.perform(.slideshow)
+        XCTAssertTrue(viewer.isSlideshowPlaying)
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), urls.map(\.lastPathComponent), "shuffled in the burst view")
+        for expected in [7, 8, 6, 7] {
+            viewer.slideshowStep()
+            XCTAssertEqual(viewer.pipeline.index, expected)
+        }
+        XCTAssertTrue(viewer.isSlideshowPlaying)
+        viewer.perform(.slideshow)
+        // A burst of two: back and forth within it.
+        perform(viewer, .previousBurst, expect: 5)
+        perform(viewer, .previousBurst, expect: 3)
+        viewer.perform(.slideshow)
+        for expected in [4, 3, 4] {
+            viewer.slideshowStep()
+            XCTAssertEqual(viewer.pipeline.index, expected)
+        }
+        viewer.perform(.slideshow)
+        // A photo alone in its burst: nothing to play.
+        perform(viewer, .nextBurst, expect: 5)
+        viewer.perform(.slideshow)
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(toastText(viewer), "Slideshow: only one photo in this burst")
+        XCTAssertEqual(viewer.pipeline.index, 5)
+        viewer.perform(.bursts)
+    }
+
     /// `[cull] burst_gap` sets how far apart the photos of a burst may be; a change applies at once.
     func testTheGapIsASetting() throws {
         let viewer = try makeViewer(toml: "[cull]\nburst_gap = 0.25\n")

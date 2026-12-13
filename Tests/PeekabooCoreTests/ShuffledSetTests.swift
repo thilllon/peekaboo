@@ -47,6 +47,24 @@ final class ShuffledSetTests: XCTestCase {
         XCTAssertEqual(back.files.first { $0.url == restamped.url }?.byteSize, 999, "the newer stamp")
     }
 
+    /// The way back in place (`ImagePipeline.permute`): the order that puts the shuffled set, with the stamps read since,
+    /// back in its own; none once a photo left it.
+    func testTheOrderBackIsTheInversePermutation() throws {
+        let files = (0..<40).map { file($0) }
+        var generator = Seeded(state: 9)
+        let shuffled = ShuffledSet(files, first: 12, using: &generator)
+        XCTAssertEqual(shuffled.order.map { files[$0] }, shuffled.files)
+        XCTAssertEqual(shuffled.firstInOrder, files[0])
+        var current = shuffled.files
+        current[3] = file(Int(current[3].fileID), size: 999)
+        let back = try XCTUnwrap(shuffled.unshuffling(current))
+        XCTAssertEqual(back.map { current[$0] }.map(\.name), files.map(\.name))
+        XCTAssertEqual(back.map { current[$0] }.first { $0.byteSize == 999 }?.name, current[3].name)
+        current.remove(at: 5)
+        XCTAssertNil(shuffled.unshuffling(current))
+        XCTAssertNil(shuffled.unshuffling(Array(files.reversed())))
+    }
+
     /// A photo that left the shuffled set meanwhile (a filter that no longer keeps it): the others in their own order.
     func testAPhotoThatLeftStaysOut() {
         let files = (0..<30).map { file($0) }
