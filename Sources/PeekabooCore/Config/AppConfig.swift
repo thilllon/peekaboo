@@ -45,6 +45,12 @@ public struct AppConfig: Sendable, Equatable {
     /// `view.pixel_grid`: a grid between the image's pixels at a zoom of 800 % and beyond, never at fit or fill (#112);
     /// the action of the same id turns it on and off for the session.
     public var pixelGrid = true
+    /// `view.resample_filter`: the kernel of the high-quality pass that draws a settled view zoomed out or in (#114).
+    public var resampleFilter: ResampleFilter = .lanczos3
+    /// `view.sharpness`: −2…+2; positive narrows that kernel (sharper), negative widens it (softer).
+    public var sharpness = 0.0
+    /// `view.anti_ringing`: clamp that kernel's halos at hard edges to the neighbouring pixels.
+    public var antiRinging = true
     /// `general.recursive`: a folder opened alone browses the images of its subfolders too, depth first (#120).
     public var recursive = true
     /// `rating.storage`.

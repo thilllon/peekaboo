@@ -38,27 +38,18 @@ public enum Background: String, Sendable, CaseIterable {
     case black, gray, checker
 }
 
-/// Kernel of the high-quality residual pass (the pyramid is always Lanczos-3).
-public enum ResampleFilter: String, Sendable, CaseIterable {
-    /// Lanczos-3: matches a direct offline Lanczos-3 resample (48–74 dB).
-    case reference
-    /// Magic Kernel Sharp 2013 (sharpens slightly).
-    case crisp
-    /// Mitchell–Netravali (B = C = 1/3).
-    case soft
-    /// Magic Kernel Sharp 2021 (spectrally flat).
-    case flat
-
-    var id: Int32 { switch self { case .reference: return 0; case .soft: return 1; case .crisp: return 2; case .flat: return 3 } }
-    var radius: Double { switch self { case .reference: return 3; case .soft: return 2; case .crisp: return 2.5; case .flat: return 4.5 } }
+/// The GPU parameters of a `ResampleFilter` (the shader's `kern`).
+extension ResampleFilter {
+    var id: Int32 { switch self { case .lanczos3: return 0; case .soft: return 1; case .crisp: return 2 } }
+    var radius: Double { switch self { case .lanczos3: return 3; case .soft: return 2; case .crisp: return 2.5 } }
     var bc: (Float, Float) { self == .soft ? (1.0 / 3, 1.0 / 3) : (0, 0) }
 }
 
 public struct RenderSettings: Sendable, Equatable {
     public var background: Background = .black
-    /// Kernel of the high-quality pass.
-    public var filter: ResampleFilter = .reference
-    /// −2…+2; positive values sharpen (kernel blur = 1 − 0.05·sharpness).
+    /// Kernel of the high-quality pass (`[view] resample_filter`).
+    public var filter: ResampleFilter = .lanczos3
+    /// −2…+2 (`[view] sharpness`); positive values sharpen (kernel blur = 1 − 0.05·sharpness).
     public var sharpness: Double = 0
     /// Delay of the high-quality re-rasterisation after a gesture settles (0: every frame is high quality).
     public var refineDelayMs: Double = 90
@@ -66,7 +57,7 @@ public struct RenderSettings: Sendable, Equatable {
     /// the sharp path); never at `.fit` or `.fill`, which enlarge a small image that far without being asked. On by
     /// default, as the app's `[view] pixel_grid`, so that applying the default configuration changes nothing.
     public var pixelGrid: Bool = true
-    /// Libplacebo-style anti-ringing: 0.5 when shrinking, 0.6 when enlarging.
+    /// Libplacebo-style anti-ringing (`[view] anti_ringing`): 0.5 when shrinking, 0.6 when enlarging.
     public var antiRinging: Bool = true
     public init() {}
 }

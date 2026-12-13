@@ -84,6 +84,7 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 - Instant (non-animated) full screen that respects the notch; HDR/EDR photos on XDR displays.
 - Pinch/scroll zoom around the pointer, pixel-exact 100 %, and a pixel grid when you zoom in to 800 % or more (`'`
   turns it off and on); never at fit or fill, so an icon enlarged that far to fit the window opens without it.
+- A choice of resampling kernel for the sharp re-render (Lanczos-3, crisp or soft), with sharpness and anti-ringing.
 
 ## Install
 

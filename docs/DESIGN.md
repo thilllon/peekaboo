@@ -272,6 +272,11 @@ viewers score 21–26 dB and alias 10–25× more.
   `generateMipmaps` (box filter, misaligned on odd sizes).
 - **Per frame** (reduction f): level `L = ⌊log2 f⌋`, residual `r = f/2^L ∈ [1,2)` resampled by Lanczos-3 stretched by *r*
   (≤ 13 taps/axis, separable, per-row/column weight tables) → **constant cost ≤ 2.7–3.1 ms at 3456×2234**.
+  `[view] resample_filter` picks the residual kernel (#114): Lanczos-3, crisp (Magic Kernel Sharp 2013, radius 2.5) or
+  soft (Mitchell–Netravali, radius 2), each with `sharpness` (kernel width × 1 − 0.05·s, s ∈ [−2, 2]) and
+  `anti_ringing`. A 24 MP photo at fit, GPU per settle frame: 3.13 ms (Lanczos-3), 2.82 (crisp), 2.66 (soft); 3.28,
+  2.97 and 2.66 at sharpness −2 (`peekaboo-bench render`). Magic Kernel Sharp 2021 (radius 4.5, ≤ 19 taps) took 3.86 ms
+  (4.15 at −2), over the 3.5 ms budget, and was removed.
   Shrinking in linear light with anti-ringing 0.5; enlarging in sigmoidal light (centre 0.75, slope 6.5) with
   anti-ringing 0.6; exactly 100 % with integer offset = exact copy (a zoom of 100 % or a fit at 100 % of the
   full-resolution tier snaps a half-pixel offset, edges included, so an odd-sized photo centred is one too); ≥ 400 % sharp-bilinear (+ pixel grid at a zoom

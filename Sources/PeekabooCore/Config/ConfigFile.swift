@@ -59,6 +59,17 @@ public enum ConfigFile {
                 generation: 10) {
             .string($0.fit.rawValue)
         },
+        // Generation 12 (#114): full files written before get them appended once, at the end of [view].
+        Setting("view", "resample_filter", "lanczos3 | crisp | soft   (kernel of the sharp re-render, zoomed out or in)",
+                generation: 12) {
+            .string($0.resampleFilter.rawValue)
+        },
+        Setting("view", "sharpness", "-2 ... 2: that kernel narrower (sharper) or wider (softer)", generation: 12) {
+            .float($0.sharpness)
+        },
+        Setting("view", "anti_ringing", "keep that kernel's halos at hard edges within the neighbouring pixels", generation: 12) {
+            .bool($0.antiRinging)
+        },
         Setting("fullscreen", "mode", "instant (borderless, no Space animation) | native (macOS Space)") {
             .string($0.fullscreen.rawValue)
         },
@@ -113,7 +124,8 @@ public enum ConfigFile {
     /// 8: `decode.embedded_jpeg` and the RAW decode's `j` (`view.raw`, #97).
     /// 9: the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112). 10: `view.fit` (#113). 11: 100 % while
     /// held's `` ` `` (`zoom.hold`, #110).
-    public static let generation = 11
+    /// 12: the high-quality pass's `[view] resample_filter`, `sharpness` and `anti_ringing` (#114).
+    public static let generation = 12
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
@@ -180,9 +192,9 @@ public enum ConfigFile {
         "#",
         "# Planned, not read yet (skipped with a warning if set): general.sort, general.wrap,",
         "# general.include_hidden, general.open_multiple, general.keep_running, general.escape,",
-        "# the [loading] table, view.actual, view.upscale_filter, fullscreen.hide_cursor_ms,",
-        "# hud.position, hud.autohide_ms, hud.font_size, hud.toast_ms, cache.prefetch_ahead,",
-        "# cache.prefetch_behind and cache.preview_count.",
+        "# the [loading] table, view.actual, fullscreen.hide_cursor_ms, hud.position, hud.autohide_ms,",
+        "# hud.font_size, hud.toast_ms, cache.prefetch_ahead, cache.prefetch_behind and",
+        "# cache.preview_count.",
     ]
 
     private static let slotExamples = [

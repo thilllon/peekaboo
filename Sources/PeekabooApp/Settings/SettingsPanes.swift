@@ -143,6 +143,12 @@ final class ViewerPane: SettingsForm, SettingsPane {
                                  unit: "× per zoom in / out"))
         row("Refine after:", number("view", "refine_delay_ms", default: 90, range: 0...2000, step: 10, integer: true,
                                     unit: "ms (high-quality re-render after a zoom gesture)"))
+        row("Resampling:", popup([("Lanczos-3", "lanczos3"), ("Crisp (Magic Kernel Sharp)", "crisp"), ("Soft (Mitchell)", "soft")],
+                                 "view", "resample_filter", default: "lanczos3"))
+        row("Sharpness:", number("view", "sharpness", default: 0, range: -2...2, step: 0.5, integer: false,
+                                 unit: "(−2 softer … +2 sharper)"))
+        row("", checkbox("Reduce ringing at hard edges", "view", "anti_ringing", default: true))
+        note("The final resample of the high-quality re-render, zoomed out or in (not at 100 % or from 400 %; below 50 % the half-size steps before it stay Lanczos-3).")
         return makeView()
     }
 }

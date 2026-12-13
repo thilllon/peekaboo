@@ -109,6 +109,36 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(errors("[hud]\npixel_grid = true\n"), ["config.toml:2: unknown key \"hud.pixel_grid\" (it belongs under [view])"])
     }
 
+    /// The high-quality pass's `[view] resample_filter`, `sharpness` and `anti_ringing` (#114): Lanczos-3, 0 and on by
+    /// default; only the kernels that fit the GPU budget (no `flat`), a sharpness of −2…+2, keys of `[view]` only.
+    func testTheResamplingSettings() throws {
+        XCTAssertEqual(AppConfig.default.resampleFilter, .lanczos3)
+        XCTAssertEqual(AppConfig.default.sharpness, 0)
+        XCTAssertTrue(AppConfig.default.antiRinging)
+        XCTAssertEqual(ResampleFilter.allCases.map(\.rawValue), ["lanczos3", "crisp", "soft"])
+        for filter in ResampleFilter.allCases {
+            XCTAssertEqual(try AppConfig(toml: "[view]\nresample_filter = \"\(filter.rawValue)\"\n").resampleFilter, filter)
+        }
+        let config = try AppConfig(toml: "[view]\nresample_filter = \"soft\"\nsharpness = -1.5\nanti_ringing = false\n")
+        XCTAssertEqual(config.resampleFilter, .soft)
+        XCTAssertEqual(config.sharpness, -1.5)
+        XCTAssertFalse(config.antiRinging)
+        XCTAssertEqual(try AppConfig(toml: "[view]\nsharpness = 2\n").sharpness, 2, "an integer")
+        XCTAssertEqual(errors("[view]\nresample_filter = \"flat\"\n"),
+                       ["config.toml:2: view.resample_filter must be one of \"lanczos3\", \"crisp\", \"soft\""])
+        XCTAssertEqual(errors("[view]\nsharpness = 2.5\n"), ["config.toml:2: view.sharpness must be a number in -2.0…2.0"])
+        XCTAssertEqual(errors("[view]\nanti_ringing = 1\n"), ["config.toml:2: view.anti_ringing must be true or false, got integer"])
+        XCTAssertEqual(errors("[hud]\nsharpness = 1\n"), ["config.toml:2: unknown key \"hud.sharpness\" (it belongs under [view])"])
+        // `view.upscale_filter`, which files before #114 listed as planned, stays an unknown key: a value guessed for it
+        // is skipped with a warning and the rest of the file applies, whatever the value.
+        for guess in ["lanczos", "reference", "flat", "soft"] {
+            let (read, warnings) = try AppConfig.parse(toml: "[view]\nupscale_filter = \"\(guess)\"\nsharpness = 1\n")
+            XCTAssertEqual(warnings, ["config.toml:2: ignored unknown key \"view.upscale_filter\""], guess)
+            XCTAssertEqual(read.resampleFilter, .lanczos3, guess)
+            XCTAssertEqual(read.sharpness, 1, guess)
+        }
+    }
+
     func testErrorsNameTheLine() {
         let messages = errors("""
         [view]

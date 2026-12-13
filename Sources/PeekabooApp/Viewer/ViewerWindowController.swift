@@ -458,6 +458,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let refine = Double(max(config.refineDelayMs, 0))
         if renderer.settings.refineDelayMs != refine { renderer.settings.refineDelayMs = refine }
+        // The high-quality pass's kernel (#114): a change re-renders the canvas once, at the next frame.
+        if renderer.settings.filter != config.resampleFilter { renderer.settings.filter = config.resampleFilter }
+        if renderer.settings.sharpness != config.sharpness { renderer.settings.sharpness = config.sharpness }
+        if renderer.settings.antiRinging != config.antiRinging { renderer.settings.antiRinging = config.antiRinging }
         if lastAppliedHUDMode != config.hud {
             hud.mode = config.hud
             lastAppliedHUDMode = config.hud
