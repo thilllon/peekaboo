@@ -332,6 +332,26 @@ viewers score 21–26 dB and alias 10–25× more.
   such folders says it in its message), is listed again when the window becomes key and joins once allowed; the HUD and
   the title name the folder of the image on screen (`Trip › IMG_0042.jpg`) when the set spans folders. One file or one
   folder never takes this path: their open is the same code as before.
+- RAW+JPEG pairs and sidecars (#107, `FolderScanner.images`, `[general] pair_raw_jpeg`): every listing (a folder, a
+  tree's folders, a rescan) folds a RAW into the JPEG of the same name stem and each `.xmp` sidecar into its photo, as
+  `ImageFile.companions` (names), by comparing names after the bulk listing, off the main thread (the first folder at
+  launch in the launch's turn, as its listing is). Finder order puts the files of one stem next to each other, so the
+  pairs come from comparing each sorted name's stem with the one before it, without a table (one is built for the
+  sidecars only when the folder has some). A folder without both RAWs and JPEGs and without sidecars pays one extension
+  test per file (a string comparison for a JPEG, a set lookup only for other extensions). The JPEG is the entry: it decodes at the screen's size at once,
+  where the RAW's embedded preview is the same JPEG behind a container or a smaller one. Navigation, the scheduler,
+  the picks, the filters and the metadata sweep see one entry per pair, at no cost; a rescan compares the companions
+  too, so a RAW or a sidecar that comes or goes replaces the set (with the slots kept, as for any rescan). The Trash, a
+  move or a copy of a photo with companions runs in the background as one change (`FileOperations.trash(_:companions:)`
+  / `transfer(_:companions:…)`: the companions follow the photo's new name, only ever to the Trash, and one undo puts
+  them all back, off the main thread); the batches (every reject, copying the picks) take each photo's along. While it
+  runs, the folder's rescans are held (`FileActions.isChangingFolders`), so that no listing shows the RAW alone; the
+  folders they named are listed when it ends. A move or a copy picks one name stem free for the photo and every
+  companion in the destination (`FileOperations.freeName`, a few `lstat`s off the main thread), so a moved JPEG never
+  pairs with another shot's RAW there. `view.raw` on a pair switches its slot (`pairRAW`): its full-tier job decodes the
+  RAW (`DecodeJob.source`) under the JPEG entry's key and stamp, kept out of the cost model and the sweep; the entry,
+  its tags and its moves stay the JPEG's. File items of a set (files opened on their own) are not paired: pairing them
+  would mean listing each one's folder.
 - A folder with its subfolders (#120, `FolderTree`, `[general] recursive`, on by default): its own images, then each
   subfolder's, depth first, Finder order at every level. It is a `BrowseSet` whose items are its folders (`tree`: each
   item's path under the root and its depth), so picks, the picks-only view, copying the picks, file operations with

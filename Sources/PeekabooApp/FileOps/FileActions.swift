@@ -86,8 +86,14 @@ final class FileActions {
     /// none lists it halfway.
     var isChangingFolders: Bool {
         if let job, job.changesFolders { return true }
-        return slowInFlight?.change.isBatch == true
+        if groupsInFlight > 0 { return true }
+        guard let slowInFlight else { return false }
+        return slowInFlight.change.isBatch || slowInFlight.hasCompanions
     }
+
+    /// Trashes, moves and copies of a photo with its companions running in the background (#107, `inBackground`): the
+    /// folder's rescans wait for them, so that none lists a pair's RAW alone halfway, and undo and redo wait too.
+    private var groupsInFlight = 0
 
     private func began() { running += 1 }
 
@@ -147,6 +153,7 @@ final class FileActions {
             return FileActionResult(toast: "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish")
         }
         if let job { return FileActionResult(toast: "Still \(job.busy): wait for it to finish") }
+        if groupsInFlight > 0 { return FileActionResult(toast: "Still moving the last photo: wait for it to finish") }
         return nil
     }
 
@@ -190,6 +197,16 @@ final class FileActions {
                     // A redone move that ended as a copy (the file changed meanwhile) left the file where it was.
                     if let leaving, case .copied = change, FileManager.default.fileExists(atPath: leaving.url.path) {
                         finished.outcome = .restored(FileOperations.imageFile(at: leaving.url))
+                    }
+                    // A photo put back with its companions (#107) comes back with those that followed it, as the next
+                    // listing has it; one that could not follow says why.
+                    if slow.isUndo, case .restored(let file) = finished.outcome, !result.companionsBack.isEmpty {
+                        finished.outcome = .restored(file.with(companions: result.companionsBack))
+                    }
+                    if let first = result.failures.first {
+                        let failed = result.failures.count == 1 ? first : "\(first) (+\(result.failures.count - 1) more)"
+                        finished.toast = finished.toast.map { $0 + " · " + failed } ?? failed
+                        finished.toastSeconds = 6
                     }
                     actions.onLateResult?(finished)
                 } catch {
@@ -311,6 +328,8 @@ final class FileActions {
         case .undo: return undo()
         case .redo: return redo()
         case .trash:
+            // A pair's RAW and the sidecars go too, in the background (#107).
+            guard context.file.companions.isEmpty else { return trashWithCompanions(context.file) }
             do {
                 try operations.trash(url)
                 return FileActionResult(outcome: .removed(context.file), toast: "Moved to Trash · ⌘Z")
@@ -381,17 +400,35 @@ final class FileActions {
 
     // MARK: Trash, delete, move, copy
 
-    private func deletePermanently(_ context: FileActionContext) -> FileActionResult {
+    /// Asks before `file.delete`: its message and informative text, true to delete. An alert; tests answer it.
+    var confirmDelete: (_ message: String, _ informative: String) -> Bool = { message, informative in
         let alert = NSAlert()
-        alert.messageText = "Delete “\(context.file.name)” permanently?"
-        alert.informativeText = "This cannot be undone. Use Move to Trash (⌘⌫) to keep the option."
+        alert.messageText = message
+        alert.informativeText = informative
         alert.alertStyle = .critical
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return FileActionResult() }
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func deletePermanently(_ context: FileActionContext) -> FileActionResult {
+        let companions = context.file.companionURLs
+        // A photo's companions (#107) never go for good: the Trash, as a change ⌘Z puts back. The alert says so.
+        let informative = companions.isEmpty ? "This cannot be undone. Use Move to Trash (⌘⌫) to keep the option."
+            : "This cannot be undone. \(Self.names(context.file.companions)) "
+                + "\(companions.count == 1 ? "goes" : "go") to the Trash (⌘Z puts \(companions.count == 1 ? "it" : "them") "
+                + "back). Use Move to Trash (⌘⌫) to keep the option."
+        guard confirmDelete("Delete “\(context.file.name)” permanently?", informative) else { return FileActionResult() }
         do {
             try FileManager.default.removeItem(at: context.file.url)
-            return FileActionResult(outcome: .removed(context.file), toast: "Deleted \(context.file.name)")
+            guard !companions.isEmpty else {
+                return FileActionResult(outcome: .removed(context.file), toast: "Deleted \(context.file.name)")
+            }
+            inBackground(removes: nil, work: {
+                try FileOperations.trash(companions[0], companions: Array(companions.dropFirst()))
+            })
+            return FileActionResult(outcome: .removed(context.file), toast: "Deleted \(context.file.name), "
+                                    + "\(Self.names(context.file.companions)) moved to the Trash")
         } catch {
             return FileActionResult(toast: "Cannot delete \(context.file.name): \(error.localizedDescription)")
         }
@@ -462,6 +499,11 @@ final class FileActions {
                 : (stays ? .unchanged : .removed(file))
             return FileActionResult(outcome: outcome, toast: toast(for: change))
         }
+        // A photo with companions (#107): all of them in the background, as one change.
+        if !file.companions.isEmpty {
+            lastDestination = folder
+            return transferWithCompanions(file, to: folder, copy: copy, placed: placed, toast: toast(for:))
+        }
         // A copy, or a move to another volume, moves bytes: do it off the main thread. The viewer advances
         // at once; the change joins the undo stack when it completes, and a failure puts the file back.
         if copy || FileOperations.crossesVolumes(file.url, folder) {
@@ -495,6 +537,88 @@ final class FileActions {
         } catch {
             return FileActionResult(toast: "\(error)")
         }
+    }
+
+    // MARK: A photo and its companions
+
+    /// `file.trash` of a photo with companions (#107): the photo and then each companion to the Trash (never deleted), in
+    /// the background, as one change: one undo puts them all back. The viewer takes the photo out at once; a failure of
+    /// the photo itself puts it back.
+    private func trashWithCompanions(_ file: ImageFile) -> FileActionResult {
+        let companions = file.companionURLs
+        inBackground(removes: file, work: { try FileOperations.trash(file.url, companions: companions) })
+        return FileActionResult(outcome: .removed(file), toast: "Moved to Trash with \(Self.names(file.companions)) · ⌘Z")
+    }
+
+    /// `file.move` / `file.copy` of a photo with companions (#107): each file in the background, the companions under the
+    /// name the photo got, as one change. A move takes the photo out at once; a failure of the photo itself puts it
+    /// back, and a move that ended as a copy (the photo changed meanwhile) leaves it where it was.
+    private func transferWithCompanions(_ file: ImageFile, to folder: URL, copy: Bool, placed: FileActionResult.Destination,
+                                        toast: @escaping (FileOperations.Change) -> String) -> FileActionResult {
+        let companions = file.companionURLs
+        // Across volumes the bytes take a while: say so now, and that it is done when it is.
+        let slow = !copy && FileOperations.crossesVolumes(file.url, folder)
+        inBackground(removes: copy ? nil : file, work: {
+            try FileOperations.transfer(file.url, companions: companions, toFolder: folder, copy: copy)
+        }, finished: { change in
+            switch change {
+            case .copied where !copy && FileManager.default.fileExists(atPath: file.url.path):
+                // A move that ended as a copy: the photo stayed.
+                return FileActionResult(outcome: .restored(FileOperations.imageFile(at: file.url)), toast: toast(change))
+            case .moved(_, let to), .copied(_, let to):
+                // Renamed, or a move across volumes, which said only that it began.
+                return to.lastPathComponent == file.name && !slow ? nil : FileActionResult(toast: toast(change))
+            default:
+                return nil
+            }
+        })
+        return FileActionResult(outcome: copy ? .unchanged : .removed(file),
+                                toast: slow ? "Moving to \(folder.lastPathComponent) with \(Self.names(file.companions))…"
+                                    : "\(copy ? "Copied" : "Moved") to \(folder.lastPathComponent) with "
+                                    + "\(Self.names(file.companions)) · ⌘Z",
+                                destinations: [placed])
+    }
+
+    /// Run `work` (a photo's files: renames, copies) on a utility queue, as a file operation of the folders
+    /// (`isChangingFolders`), then on the main thread record its change and report what
+    /// `finished` makes of it, with the companions that failed. When `work` throws (the photo itself could not go),
+    /// `removes`, the photo the viewer took out as it began, comes back, with the reason.
+    private func inBackground(removes: ImageFile?,
+                              work: @escaping @Sendable () throws -> FileOperations.Grouped,
+                              finished: @escaping (FileOperations.Change) -> FileActionResult? = { _ in nil }) {
+        groupsInFlight += 1
+        began()
+        let owner = WeakFileActions(self)
+        let started = Trace.now()
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result { try work() }
+            DispatchQueue.main.async {
+                guard let actions = owner.value else { return }
+                actions.groupsInFlight -= 1
+                defer { actions.ended() }
+                Trace.log(String(format: "photo with companions: done in %.1f ms", Trace.ms(since: started)))
+                switch result {
+                case .success(let grouped):
+                    actions.operations.record(grouped)
+                    var late = finished(grouped.change) ?? FileActionResult()
+                    if let first = grouped.failures.first {
+                        let failed = grouped.failures.count == 1 ? first : "\(first) (+\(grouped.failures.count - 1) more)"
+                        late.toast = late.toast.map { $0 + " · " + failed } ?? failed
+                        late.toastSeconds = 6
+                    }
+                    actions.onLateResult?(late)
+                case .failure(let error):
+                    let outcome: FileActionOutcome = removes.map { .restored($0) } ?? .unchanged
+                    actions.onLateResult?(FileActionResult(outcome: outcome, toast: "\(error)"))
+                }
+            }
+        }
+    }
+
+    /// `IMG_0042.CR3`, `IMG_0042.CR3 and IMG_0042.xmp`: a photo's companions, as a toast names them.
+    static func names(_ companions: [String]) -> String {
+        guard companions.count > 1 else { return companions.first ?? "" }
+        return companions.dropLast().joined(separator: ", ") + " and " + companions[companions.count - 1]
     }
 
     // MARK: Copy all picks, or the photos the filter keeps
@@ -629,7 +753,8 @@ final class FileActions {
             let chosen = read.marks.filter(listing, by: filter)
             job.setTotal(chosen.count)
             DispatchQueue.main.async { onRead.call(read) }
-            let result = FileOperations.copyAll(chosen.map(\.url), toFolder: folder) { job.setDone($0) }
+            let result = FileOperations.copyAll(chosen.map(\.url), companions: chosen.map(\.companionURLs),
+                                                toFolder: folder) { job.setDone($0) }
             DispatchQueue.main.async {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
@@ -718,6 +843,8 @@ final class FileActions {
     func removeRejects(_ rejects: [ImageFile], to destination: RejectsDestination) -> FileActionResult {
         let total = rejects.count
         let urls = rejects.map(\.url)
+        // Each reject's companions go with it (#107): a pair's RAW, the sidecars.
+        let companions = rejects.contains { !$0.companions.isEmpty } ? rejects.map(\.companionURLs) : []
         let slots = config().slots
         let place: String
         switch destination {
@@ -746,15 +873,16 @@ final class FileActions {
             let batch: FileOperations.Batch
             switch destination {
             case .trash:
-                batch = FileOperations.trashAll(urls, skipping: skipping) { job.setDone($0) }
+                batch = FileOperations.trashAll(urls, companions: companions, skipping: skipping) { job.setDone($0) }
             case .folder(let folder, let made):
                 folders = [FileActionResult.Destination(folder: folder,
                                                         made: made || !FileManager.default.fileExists(atPath: folder.path))]
-                batch = FileOperations.moveAll(urls, toFolder: { _ in folder }, skipping: skipping) { job.setDone($0) }
+                batch = FileOperations.moveAll(urls, companions: companions, toFolder: { _ in folder },
+                                               skipping: skipping) { job.setDone($0) }
             case .target(let target):
                 // Resolved once per folder of the photos: a relative target is a folder next to each of them.
                 var byFolder: [String: URL] = [:]
-                batch = FileOperations.moveAll(urls, toFolder: { url in
+                batch = FileOperations.moveAll(urls, companions: companions, toFolder: { url in
                     let parent = url.deletingLastPathComponent()
                     if let folder = byFolder[parent.path] { return folder }
                     let folder = FileOperations.destination(for: target, slots: slots, imageURL: url) ?? parent

@@ -15,13 +15,40 @@ public struct ImageFile: Hashable, Sendable {
     public let modified: Double
     /// File identity (inode); stays stable across renames.
     public let fileID: UInt64
+    /// The files of the same folder that go with this one (#107), by name: the RAW of a RAW+JPEG pair this JPEG
+    /// stands for, and the `.xmp` sidecars of either. The listing finds them (`FolderScanner.scan`); a move, a copy or
+    /// the Trash takes them along. Empty for nearly every file (no allocation).
+    public let companions: [String]
 
-    public init(url: URL, name: String, byteSize: Int64, modified: Double, fileID: UInt64) {
+    public init(url: URL, name: String, byteSize: Int64, modified: Double, fileID: UInt64, companions: [String] = []) {
         self.url = url
         self.name = name
         self.byteSize = byteSize
         self.modified = modified
         self.fileID = fileID
+        self.companions = companions
+    }
+
+    /// The same file with other companions.
+    public func with(companions: [String]) -> ImageFile {
+        ImageFile(url: url, name: name, byteSize: byteSize, modified: modified, fileID: fileID, companions: companions)
+    }
+
+    /// The RAW of the RAW+JPEG pair this file stands for (#107): its companion that is a camera RAW; nil for nearly every
+    /// file (no companions: one test).
+    public var pairedRAW: URL? {
+        guard !companions.isEmpty else { return nil }
+        guard let raw = companions.first(where: {
+            CostModel.rawExtensions.contains(($0 as NSString).pathExtension.lowercased())
+        }) else { return nil }
+        return url.deletingLastPathComponent().appendingPathComponent(raw, isDirectory: false)
+    }
+
+    /// The companions' URLs, next to this file.
+    public var companionURLs: [URL] {
+        guard !companions.isEmpty else { return [] }
+        let folder = url.deletingLastPathComponent()
+        return companions.map { folder.appendingPathComponent($0, isDirectory: false) }
     }
 
     /// Changes whenever the file's contents may have changed (size or modification time).

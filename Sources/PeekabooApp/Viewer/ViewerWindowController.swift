@@ -72,7 +72,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         actions.onLateResult = { [weak self] result in self?.handle(result) }
         actions.onIdle = { [weak self] in self?.onFileOperationsEnded?() }
         // Tests answer it themselves: a headless viewer never shows the destination picker.
-        if presentation == .headless { actions.pickDestination = { _ in nil } }
+        if presentation == .headless {
+            actions.pickDestination = { _ in nil }
+            // Nor its delete alert: it asks `confirm`, which a test answers (no, unless it does).
+            actions.confirmDelete = { [weak self] message, informative in
+                self?.confirm(message, informative, "Delete") ?? false
+            }
+        }
         return actions
     }()
     /// Main thread: the last file operation running in the background has ended, and its result is shown.
@@ -223,6 +229,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var lastAppliedBackground: String?
     private var lastAppliedKeepZoom: Bool?
     private var lastAppliedEmbeddedJPEG: Bool?
+    private var lastAppliedPairRawJPEG: Bool?
+    /// `[general] pair_raw_jpeg` changed while a folder was listing, which may have read it before: listed again then.
+    private var pairingChangedWhileListing = false
     private var lastAppliedPixelGrid: Bool?
     /// Re-lists the browsed folder when Finder (or anything else) adds, removes or renames files.
     private var folderWatcher: FolderWatcher?
@@ -477,6 +486,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if changed, config.ratingStorage == .finderTags { readPicks() } else if changed { forgetPicks() }
         }
         applyPipelineConfig(config)
+        if lastAppliedPairRawJPEG != config.pairRawJPEG {
+            // Every listing reads it (#107): the set is listed again, pairs joined or split, the photo on screen kept.
+            let changed = lastAppliedPairRawJPEG != nil
+            lastAppliedPairRawJPEG = config.pairRawJPEG
+            FolderScanner.pairsRawJPEG = config.pairRawJPEG
+            if changed, listingPending { pairingChangedWhileListing = true } else if changed { rescanFolder() }
+        }
         if lastAppliedEmbeddedJPEG != config.embeddedJPEG {
             // A RAW zoomed in on screen gets the other full tier; the one shown stays until it lands.
             lastAppliedEmbeddedJPEG = config.embeddedJPEG
@@ -902,6 +918,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func applyListing(_ listing: Listing, urls: [URL], singleFile: Bool, opened: UInt64) {
         listingPending = false
+        defer {
+            // It may have read `[general] pair_raw_jpeg` before it changed (#107): listed again.
+            if pairingChangedWhileListing {
+                pairingChangedWhileListing = false
+                rescanFolder()
+            }
+        }
         refusedListing = listing.refusal
         resumeKey = listing.resumeKey
         guard case .success(let browsed) = listing.result, !browsed.files.isEmpty else {
@@ -930,7 +953,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // it out too, and keep it while it is on screen.
             unlistedFile = files[index]
         } else if singleFile, let url = urls.first,
-           !(files.indices.contains(index) && files[index].url.standardizedFileURL == url.standardizedFileURL) {
+           !(files.indices.contains(index) && (files[index].url.standardizedFileURL == url.standardizedFileURL
+                                                 || files[index].companions.contains(url.lastPathComponent))) {
+            // (The RAW of a pair opens the pair, #107: its JPEG takes its place.)
             // The opened file is not in its folder's listing (a type the scan skips, a path typed in another letter
             // case): it stays on screen, among the folder's images.
             let file = Self.placeholder(for: url)
@@ -942,6 +967,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A tree whose subfolders are still listing goes on forwards from the last of its first images, which is no end
         // of the set (#120).
         replaceFiles(files, index: index, heading: listing.tree?.continues == true ? 1 : nil)
+        // The RAW of a pair, opened on its own (#107): the pair, set to its RAW's decode (`view.raw`), which its full
+        // tier shows once zoomed in; at fit, the camera's JPEG, which the RAW's preview is too. Nothing more decodes now.
+        if singleFile, let url = urls.first, let file = pipeline.currentFile,
+           file.pairedRAW?.lastPathComponent == url.lastPathComponent {
+            pipeline.setDecodesRAW(true, for: file, now: false)
+        }
         if let start = listing.tree {
             // A folder with subfolders (#120): the first images reach past the root (it has none, or the folder was left
             // in a subfolder), and their set is a tree's already; more folders follow in batches.
@@ -2617,8 +2648,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .pixelGrid: return renderer.settings.pixelGrid ? .on : .off
         case .autoAdvance: return autoAdvance ? .on : .off
         case .raw:
-            // On while the photo is set to its RAW decode, or holds nothing else (no full-size JPEG).
-            guard let file = pipeline.currentFile, pipeline.info(for: file)?.isCameraRAW == true else { return .off }
+            // On while the photo is set to its RAW decode, or holds nothing else (no full-size JPEG); a RAW+JPEG pair's
+            // while it is set to its RAW's decode (#107).
+            guard let file = pipeline.currentFile else { return .off }
+            if file.pairedRAW != nil { return pipeline.decodesRAW(file) ? .on : .off }
+            guard pipeline.info(for: file)?.isCameraRAW == true else { return .off }
             return pipeline.decodesRAW(file) || pipeline.holdsNoFullSizeJPEG(file) ? .on : .off
         default: return nil
         }
@@ -2826,6 +2860,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .unchanged:
             break
         }
+        resumeHeldRescans()
         // The cull can stop here: say so when this action brought the picks to the target, from either side.
         let target = config.cullTarget
         if target > 0, picksKnown, picksBefore != target, picks.count == target, let text = toast {
@@ -2842,6 +2877,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             progressToast = hud.showToast(toast)
         case nil:
             hud.showToast(toast, seconds: result.toastSeconds ?? 1.2)
+        }
+    }
+
+    /// The rescans a photo moving with its companions held (#107: `FileActions.isChangingFolders`), once it is done: the
+    /// folder, or the folders of the set its changes named. A batch's end lists them all instead (`.batchEnded`).
+    private func resumeHeldRescans() {
+        guard !fileActions.isChangingFolders, treeListing == nil else { return }
+        if rescanQueued {
+            rescanQueued = false
+            rescanFolder()
+        } else if case .set = browseSource, !setRescans.isEmpty || treeChanges.map({ !$0.isEmpty }) ?? true {
+            rescanSet([])
         }
     }
 
@@ -3344,9 +3391,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func requestFullResolutionIfNeeded() {
         guard let image = renderer.image else { return }
         let full = Self.isFullResolution(image)
+        // (A photo with companions, #107, likewise: a pair's switch may ask for its RAW's decode where the JPEG is on
+        // screen. Tested last, and only for being non-empty: most photos have none.)
         if renderer.wantsFullResolution && !full
-            || image.rawSource != nil && (full || image.tier == .full)
-                && (renderer.isZoomedBeyondFit || Self.isActualSizeOrBeyond(renderer.effectiveScale)) {
+            || (full || image.tier == .full)
+                && (renderer.isZoomedBeyondFit || Self.isActualSizeOrBeyond(renderer.effectiveScale))
+                && (image.rawSource != nil || pipeline.currentFile?.companions.isEmpty == false) {
             pipeline.requestFullResolution()
         }
     }
@@ -3359,9 +3409,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// camera embedded in it again, whatever `[decode] embedded_jpeg` says and at any zoom. The full tier shown stays
     /// until the other one lands, and the HUD names the one on screen. A RAW without a full-size JPEG (Sony ARW, Fujifilm
     /// RAF) shows its RAW decode either way: once its tiers tell (an ARW's screen tier already is a RAW decode, a RAF's
-    /// full tier), the key says so and decodes nothing.
+    /// full tier), the key says so and decodes nothing. A RAW+JPEG pair (#107) switches between its RAW's decode and
+    /// its JPEG the same way: the photo stays the pair's JPEG entry, only its full tier comes from the RAW.
     private func switchRAW() {
-        guard let file = pipeline.currentFile, let info = pipeline.info(for: file) else { return }
+        guard let file = pipeline.currentFile else { return }
+        if file.pairedRAW != nil {
+            let raw = !pipeline.decodesRAW(file)
+            pipeline.setDecodesRAW(raw, for: file)
+            hud.showToast(raw ? "RAW decode" : "Camera JPEG")
+            return
+        }
+        guard let info = pipeline.info(for: file) else { return }
         guard info.isCameraRAW else { hud.showToast("Not a RAW file"); return }
         guard !pipeline.holdsNoFullSizeJPEG(file) else { hud.showToast("RAW decode: no full-size JPEG in this file"); return }
         let raw = !pipeline.decodesRAW(file)
@@ -4248,9 +4306,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             return
         }
-        // A batch's end lists every folder of the set again (`rescanFolder`).
+        // A batch's end lists every folder of the set again (`rescanFolder`). A photo moving with its companions (#107)
+        // holds the folders named (a tree keeps its changes by path) until it is done (`resumeHeldRescans`).
         guard !fileActions.isChangingFolders else {
-            rescanQueued = true
+            if let folders { setRescans.formUnion(folders) } else { rescanQueued = true }
             return
         }
         guard case .set(let set) = browseSource, !listingPending else { return }

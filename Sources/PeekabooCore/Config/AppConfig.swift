@@ -53,6 +53,9 @@ public struct AppConfig: Sendable, Equatable {
     public var antiRinging = true
     /// `general.recursive`: a folder opened alone browses the images of its subfolders too, depth first (#120).
     public var recursive = true
+    /// `general.pair_raw_jpeg`: a RAW and a JPEG of the same name stem are one photo, shown as the JPEG; a move, a copy
+    /// or the Trash takes the RAW along (#107). The `.xmp` sidecars go with their photo either way.
+    public var pairRawJPEG = true
     /// `rating.storage`.
     public var ratingStorage: RatingStorage = .finderTags
     /// `rating.star`: a rating of 3 is the Finder tag of three of these.

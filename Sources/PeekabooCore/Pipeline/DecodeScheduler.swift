@@ -25,6 +25,9 @@ struct DecodeJob: Sendable {
     var info: ImageInfo?
     /// A camera RAW's full tier from its RAW data, not from a full-size JPEG in the file (`ImageDecoder.decode`).
     var fromRAW = false
+    /// The file decoded instead of `key.url`'s: the RAW of the RAW+JPEG pair the entry stands for, whose full tier the
+    /// pair's `view.raw` switch asks for (#107). The entry's file is still the one `stat`ed: its listing is the pair's.
+    var source: URL?
 }
 
 struct DecodeOutcome: Sendable {
@@ -396,9 +399,10 @@ final class DecodeScheduler: @unchecked Sendable {
     private func run(_ job: inout DecodeJob, concurrency: Int) -> DecodeOutcome {
         if job.kind == .visible { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) }
         defer { if job.kind == .visible { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) } }
-        let url = job.key.url
-        // `stat` before and after (~2 µs each): a file written meanwhile, or since it was listed, is caught here.
-        let before = FileStamp.read(url)
+        let url = job.source ?? job.key.url
+        // `stat` before and after (~2 µs each): a file written meanwhile, or since it was listed, is caught here. (The
+        // entry's file: a pair's RAW decoded in its place is not what its listing stamps.)
+        let before = FileStamp.read(job.key.url)
         // First decode of the file: read its metadata before decoding (0.03–0.09 ms; the decode reuses the parse), so
         // the outcome carries it to the planner, and charge the job to the lane its decode path really takes. The
         // planner only knew the extension: a progressive JPEG decodes with libjpeg-turbo on a CPU lane, not on the
@@ -425,7 +429,7 @@ final class DecodeScheduler: @unchecked Sendable {
             result = preview.map { .success($0) } ?? .failure(QuickLookPreview.Miss())
         } else {
             // Screen and full tiers may hand over an early rendition (progressive JPEG) while the image is on screen.
-            let key = job.key, snapshot = job
+            let key = job.key, snapshot = job, fromPair = job.source != nil
             // Its stamp is the file as `stat` saw it before the decode (the job's may be a placeholder without one).
             let partial = tier == .preview ? nil : PartialSink(
                 wanted: { [weak self] in self?.wantsPartial(key) ?? false },
@@ -439,11 +443,17 @@ final class DecodeScheduler: @unchecked Sendable {
                     try decoder.decode(url, tier: job.key.tier, targetLongSide: job.targetLongSide, pool: pool,
                                        partial: partial, fromRAW: job.fromRAW)
                 }
+            }.map { image in
+                // A pair's RAW (#107) is the RAW's pixels to the pair's switch, whatever rendition it gave.
+                guard fromPair, image.rawSource == nil else { return image }
+                return DecodedImage(pixels: image.pixels, tier: image.tier, fullWidth: image.fullWidth,
+                                    fullHeight: image.fullHeight, orientation: image.orientation, isHDR: image.isHDR,
+                                    decodeNanos: image.decodeNanos, isApproximate: image.isApproximate, rawSource: .raw)
             }
         }
         Trace.signposter.endInterval("decode", interval)
         let wallMs = Trace.ms(since: start)
-        let after = FileStamp.read(url)
+        let after = FileStamp.read(job.key.url)
         return DecodeOutcome(job: job, result: result, info: job.info, stamp: before == after ? after : nil,
                              changedDuringDecode: before != after, stampedAt: Trace.now(), started: start, wallMs: wallMs,
                              concurrency: concurrency, probed: probed)

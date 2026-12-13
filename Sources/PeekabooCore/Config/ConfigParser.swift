@@ -139,6 +139,7 @@ private struct ConfigReader {
             }
             switch name {
             case "general.recursive": if let v = bool(entry) { config.recursive = v }
+            case "general.pair_raw_jpeg": if let v = bool(entry) { config.pairRawJPEG = v }
             case "view.background":
                 if let v = choice(entry, ["black", "gray", "checker"]) { config.background = v }
             case "view.keep_zoom": if let v = bool(entry) { config.keepZoom = v }
