@@ -256,4 +256,34 @@ final class XMPRatingTests: ViewerTestCase {
         XCTAssertEqual(picks(viewer).marks(of: raw), CullMarks(fileRating: 5, fromSidecar: true))
         XCTAssertEqual(viewer.pipeline.files.map(\.name), ["a.jpg", "c.nef"])
     }
+
+    /// A batch larger than the main thread compares itself (a pass's first, after a rescan) is compared off it: the
+    /// ratings arrive all the same, and a pass over the same set again changes nothing.
+    func testALargeBatchOfRatingsIsTakenAsWell() throws {
+        let viewer = try makeViewer(toml: Self.on)
+        let template = writePhoto("t.jpg", rating: 4)
+        var urls: [URL] = []
+        for i in 0..<400 {
+            let url = folder.appendingPathComponent(String(format: "p%03d.jpg", i))
+            try FileManager.default.copyItem(at: template, to: url)
+            urls.append(url)
+        }
+        try FileManager.default.removeItem(at: template)
+        try requireTags(urls[0])
+        openAndWait(viewer, [urls[0]])
+        waitForSweep(viewer, files: 400)
+        XCTAssertTrue(spin(10) { self.picks(viewer).ratedCount(atLeast: 4) == 400 }, "\(picks(viewer).ratedCount(atLeast: 4))")
+        // The setting off and on again: the marks are read anew, without them, and the next pass's first batch (400,
+        // compared off the main thread) brings them back.
+        let store: ConfigStore = try XCTUnwrap(property(viewer, "configStore"))
+        let config = root.appendingPathComponent("config.toml")
+        try Data("[rating]\nxmp = false\n".utf8).write(to: config)
+        store.load()
+        viewer.apply(store.config)
+        XCTAssertTrue(spin(10) { self.picks(viewer).ratedCount(atLeast: 1) == 0 && !self.picks(viewer).isReading })
+        try Data(Self.on.utf8).write(to: config)
+        store.load()
+        viewer.apply(store.config)
+        XCTAssertTrue(spin(10) { self.picks(viewer).ratedCount(atLeast: 4) == 400 }, "\(picks(viewer).ratedCount(atLeast: 4))")
+    }
 }

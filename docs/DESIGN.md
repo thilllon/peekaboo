@@ -266,7 +266,9 @@ time-to-sharp equal to no-prefetch.
   The camera's rating comes from the metadata sweep: each batch carries the ratings it found or found changed
   (`CapturedRating`; in the first batch of a set, every rated file of it), and the main thread sets only those files'
   marks, unless a sidecar's rating is there, which Lightroom reads instead; with a filter on, the filtered set is rebuilt
-  once per batch at most, when a photo joins or leaves it. Writing: a mark on a proprietary RAW, or on a RAW+JPEG pair
+  once per batch at most, when a photo joins or leaves it. A batch of more than 256 ratings (a pass's first, after a
+  rescan: every rated file, which the marks mostly hold already) is compared with a copy of the marks off the main
+  thread, which then takes only what changed. Writing: a mark on a proprietary RAW, or on a RAW+JPEG pair
   (its RAW's sidecar), also goes to its sidecar on one serial utility queue for every window, through ImageIO's XMP
   parser and serializer, so the develop settings and everything else in it stay (`xmp:Rating`, `xmp:Label` with the
   colour's English name, `xmpDM:pick` 1 / −1, removed when unflagged); a uniquely named hidden file (`O_EXCL`) renamed
@@ -274,7 +276,8 @@ time-to-sharp equal to no-prefetch.
   rating (the RAW's own, `CaptureMetadata.read`, 1.5–2.7 ms once per sidecar made). Each write returns what it
   replaced, which the undo writes back (`FileActions` keeps a step per tagged file, matched to the Finder tag change
   undone), and its rating after it, which joins the file's marks. A sidecar it makes joins the photo's companions in
-  place (`ImagePipeline.updateCompanions`, O(1)), as a listing would fold it in. A sidecar ImageIO cannot parse is
+  place (`ImagePipeline.updateCompanions`, O(1), no new revision: the HUD would draw the neighbours' lines again), as a
+  listing would fold it in. A sidecar ImageIO cannot parse is
   left as it is (a toast says so). The rename changes the folder, whose vnode watcher would list it again: the write is
   announced as it is queued (`FolderWatcher.ownChangeBegins`) and reported with the folder's modification times right
   before and after it (`ownChange(from:left:)`); a burst that holds such writes calls nothing when each found the folder

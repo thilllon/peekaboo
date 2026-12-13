@@ -2193,13 +2193,35 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// A batch of the metadata sweep landed (#108): with `[rating] xmp`, the ratings it found in the files (or found
-    /// changed) join their marks, unless a RAW's sidecar has one, which Lightroom reads instead. As many lookups as there
-    /// are such files in the batch (every rated file of the set in the first batch after a listing), and with a filter
-    /// on one rebuild of the filtered set at most, when a photo joins or leaves it; nothing without the setting.
+    /// changed) join their marks, unless a RAW's sidecar has one, which Lightroom reads instead. Nothing without the
+    /// setting. A large batch (the first of a pass lists every rated file of the set, most of which the marks hold
+    /// already after a rescan) is compared with a copy of the marks off the main thread first, so that the main thread
+    /// takes only what changed.
     private func takeCapturedRatings() {
         let ratings = pipeline.capturedRatings
         guard configStore.config.ratingXMP, configStore.config.ratingStorage == .finderTags, !ratings.isEmpty,
               picksKnown else { return }
+        guard ratings.count > Self.capturedRatingsOnMainThread else { return applyCapturedRatings(ratings) }
+        let known = picks
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let changed = ratings.filter { rating in
+                let marks = known.marks(of: rating.url)
+                return !marks.fromSidecar && marks.fileRating != rating.stars
+            }
+            guard !changed.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard let self, self.configStore.config.ratingXMP, self.picksKnown else { return }
+                self.applyCapturedRatings(changed)
+            }
+        }
+    }
+
+    /// Up to this many ratings of a batch are compared with the marks on the main thread (~0.5 µs each).
+    private static let capturedRatingsOnMainThread = 256
+
+    /// `takeCapturedRatings`' main-thread part: as many lookups as `ratings`, and with a filter on one rebuild of the
+    /// filtered set at most, when a photo joins or leaves it.
+    private func applyCapturedRatings(_ ratings: [CapturedRating]) {
         let started = Trace.now()
         let current = pipeline.currentFile?.url
         var changed = 0
@@ -2240,6 +2262,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard write.wrote else { return }
         let name = write.file.lastPathComponent
         if let sidecar = write.created {
+            // A listing in flight may predate it: it is stale (`listingEpoch`), and lists again.
+            listingEpoch &+= 1
             if let i = pipeline.index(of: write.file, name: name), !pipeline.files[i].companions.contains(sidecar) {
                 let file = pipeline.files[i]
                 pipeline.updateCompanions(of: file.with(companions: file.companions + [sidecar]))
