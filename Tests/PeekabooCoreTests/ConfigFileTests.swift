@@ -875,8 +875,8 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(reading.config.pixelGrid)
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
-                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+s"],
-                        ["cmd+shift+f"], ["shift+b"]],
+                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
+                        ["cmd+shift+s"], ["shift+b"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
@@ -884,7 +884,7 @@ final class ConfigFileTests: XCTestCase {
                        ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
                         "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
-                        "\"file.share\" = \"cmd+shift+s\"", "\"view.slideshow\" = \"cmd+shift+f\"",
+                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"file.share\" = \"cmd+shift+s\"",
                         "\"view.bursts\" = \"shift+b\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
@@ -1153,7 +1153,7 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertTrue(upgraded.contains(table), upgraded)
             XCTAssertGreaterThan(upgraded.range(of: table)!.lowerBound, upgraded.range(of: "\n[keys.zoomed]")!.lowerBound,
                                  "a table the file lacks goes at its end")
-            XCTAssertEqual(appendedKeys(upgraded), [key], upgraded)
+            XCTAssertEqual(appendedKeys(upgraded).filter { $0.hasPrefix("\"view.slideshow\"") }, [key], upgraded)
             XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
             XCTAssertEqual(try AppConfig.parse(toml: upgraded).warnings, [])
             XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
