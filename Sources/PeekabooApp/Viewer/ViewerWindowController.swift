@@ -5574,8 +5574,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         clockReference = nil
         let offset = (clockOffsets[camera] ?? 0) + reference.time - times.time(of: metadata)!
         clockOffsets[camera] = offset
-        hud.showToast("Clock of \(name): \(Self.clockOffsetText(offset)) to match \(reference.camera.isEmpty ? "the reference" : reference.camera)",
-                      seconds: 3)
+        let match = reference.camera.isEmpty ? "the reference" : reference.camera
+        // Another order shows nothing of it: the toast says where it shows.
+        let unused = sortsByCapture ? "" : " (for Sort by: Capture time)"
+        hud.showToast("Clock of \(name): \(Self.clockOffsetText(offset)) to match \(match)\(unused)", seconds: 3)
         clockOffsetsChanged()
     }
 

@@ -147,6 +147,28 @@ final class CaptureOrderTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { self.names(viewer) == self.byClocks }, "\(names(viewer))")
     }
 
+    /// In another order the offset is kept for the session (the toast says where it shows) and nothing moves; a capture
+    /// order chosen then takes it.
+    func testAClockSyncedInAnotherOrderWaitsForTheCaptureOrder() throws {
+        let viewer = try makeViewer()
+        let urls = writePhotos()
+        openAndWait(viewer, [urls[1]])
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        viewer.perform(.syncClock)
+        viewer.perform(.jump(4))
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "b2.jpg")
+        viewer.perform(.syncClock)
+        XCTAssertEqual(toastText(viewer),
+                       "Clock of Maker Body B #00B: +01 min 00 s to match Maker Body A #00A (for Sort by: Capture time)")
+        spin(0.3)
+        XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent), "name order stays")
+        XCTAssertNil(FolderScanner.captures)
+        var config = AppConfig.default
+        config.sort = .captured
+        viewer.apply(config)
+        XCTAssertTrue(spin(10) { self.names(viewer) == self.synced }, "\(names(viewer))")
+    }
+
     func testClockOffsetText() {
         XCTAssertEqual(ViewerWindowController.clockOffsetText(60), "+01 min 00 s")
         XCTAssertEqual(ViewerWindowController.clockOffsetText(-4.5), "−4.50 s")
