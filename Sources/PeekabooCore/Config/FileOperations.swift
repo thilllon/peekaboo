@@ -662,8 +662,11 @@ public final class FileOperations {
         /// Why each file that was not skipped and not done failed, e.g. `Cannot move IMG_0042.jpg to the Trash:
         /// Operation not permitted (it is locked)`.
         public internal(set) var failures: [String] = []
-        /// `trashAll` and `moveAll`: the files it left where they were, skipped or failed (a few may be gone), in order.
+        /// `trashAll` and `moveAll`: the files it left where they were, skipped, failed or not reached (a few may be gone),
+        /// in order.
         public internal(set) var inPlace: [URL] = []
+        /// Files not reached because `stop` said so (Esc, #124): left as they are.
+        public internal(set) var stopped = 0
 
         public init() {}
 
@@ -681,18 +684,22 @@ public final class FileOperations {
     /// recorded: `record(_:)` it on the owning thread). `companions` (by file, or empty): each file's companions go with
     /// it (#107), as `trash(_:companions:)` takes them. `skipping` is asked right before each file that is still there:
     /// true leaves it as it is (it no longer is what the batch is for); one that is gone fails as such. Thread-safe: run it
-    /// off the main thread; `progress` gets the number of files done after each one, on the calling thread.
+    /// off the main thread; `progress` gets the number of files done after each one, on the calling thread. `stop` is
+    /// asked before each file: true ends the batch there, leaving the rest as they are (`Batch.stopped`).
     public static func trashAll(_ urls: [URL], companions: [[URL]] = [], skipping: (URL) -> Bool = { _ in false },
-                                progress: (Int) -> Void = { _ in }) -> Batch {
-        batch(urls, companions: companions, skipping: skipping, progress: progress) { url, _ in try performTrash(url) }
+                                stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in }) -> Batch {
+        batch(urls, companions: companions, skipping: skipping, stop: stop, progress: progress) { url, _ in
+            try performTrash(url)
+        }
     }
 
     /// Move each of `urls` into its folder (`folder(url)`, created if missing), one after another, as `move(_:toFolder:)`
     /// does (a taken name becomes "name 2.ext"; across volumes, the original goes once its copy is complete), with its
     /// `companions`, and return what it did as one batch, as `trashAll` does.
     public static func moveAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: (URL) -> URL,
-                               skipping: (URL) -> Bool = { _ in false }, progress: (Int) -> Void = { _ in }) -> Batch {
-        batch(urls, companions: companions, skipping: skipping, progress: progress, photoName: { url, together in
+                               skipping: (URL) -> Bool = { _ in false }, stop: () -> Bool = { false },
+                               progress: (Int) -> Void = { _ in }) -> Batch {
+        batch(urls, companions: companions, skipping: skipping, stop: stop, progress: progress, photoName: { url, together in
             freeName(for: url, companions: together, in: folder(url), copy: false)
         }) { url, name in
             try transfer(url, toFolder: folder(url), mode: .move, as: name)
@@ -701,12 +708,18 @@ public final class FileOperations {
 
     /// `work(url, name)` done to each of `urls`, then to its companions (`name`: the one to give it, nil for the file's
     /// own; `photoName` gives each file's, from its companions).
-    private static func batch(_ urls: [URL], companions: [[URL]], skipping: (URL) -> Bool, progress: (Int) -> Void,
+    private static func batch(_ urls: [URL], companions: [[URL]], skipping: (URL) -> Bool, stop: () -> Bool,
+                              progress: (Int) -> Void,
                               photoName: (_ url: URL, _ companions: [URL]) -> String? = { _, _ in nil },
                               _ work: (_ url: URL, _ name: String?) throws -> Change) -> Batch {
         var batch = Batch()
         batch.parts.reserveCapacity(urls.count)
         for (i, url) in urls.enumerated() {
+            if stop() {
+                batch.stopped = urls.count - i
+                batch.inPlace += urls[i...]
+                break
+            }
             defer { progress(i + 1) }
             if itemExists(url), skipping(url) {
                 batch.skipped += 1
@@ -741,6 +754,8 @@ public final class FileOperations {
         public var alreadyThere = 0
         /// Why each of the others could not be copied, e.g. `Cannot copy IMG_0042.jpg: Permission denied`.
         public var failures: [String] = []
+        /// Files not reached because `stop` said so (Esc, #124).
+        public var stopped = 0
         /// The copies made, to record as one change (`record(_:)`): its undo puts them away as `copy(_:toFolder:)`'s does.
         public var batch = Batch()
 
@@ -752,11 +767,15 @@ public final class FileOperations {
     /// `holdsCopy`) is skipped, so copying the same set again adds only what is new. `companions` (by file, or empty):
     /// each file's companions are copied with it (#107), under the name it got. Not recorded: `record(_:)` its
     /// `batch` on the owning thread. Thread-safe: run it off the main thread; `progress` gets the number of files done
-    /// after each one, on the calling thread.
+    /// after each one, on the calling thread. `stop` is asked before each file: true ends the copy there.
     public static func copyAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: URL,
-                               progress: (Int) -> Void = { _ in }) -> BatchCopy {
+                               stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in }) -> BatchCopy {
         var result = BatchCopy()
         for (i, url) in urls.enumerated() {
+            if stop() {
+                result.stopped = urls.count - i
+                break
+            }
             defer { progress(i + 1) }
             if isSameDirectory(folder, url.deletingLastPathComponent()) || holdsCopy(of: url, in: folder) {
                 result.alreadyThere += 1
@@ -1658,25 +1677,67 @@ public final class FileOperations {
     public static func run(_ command: String, environment: [String: String] = [:],
                            completion: (@Sendable (Int32, String) -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", command]
-            process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            let errors = Pipe()
-            process.standardError = errors
-            do {
-                try process.run()
-            } catch {
-                completion?(-1, "\(error)")
-                return
-            }
-            let stderr = errors.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            let tail = String(decoding: stderr.suffix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            completion?(process.terminationStatus, tail)
+            let (status, stderr) = runAndWait(command, environment: environment)
+            completion?(status, stderr)
         }
+    }
+
+    /// Run `command` with `/bin/sh -c` on the calling thread, as `run` does, and return its exit status (-1: it could not
+    /// start) and the tail of its stderr.
+    static func runAndWait(_ command: String, environment: [String: String]) -> (status: Int32, stderr: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", command]
+        process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        let errors = Pipe()
+        process.standardError = errors
+        do {
+            try process.run()
+        } catch {
+            return (-1, "\(error)")
+        }
+        let stderr = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus,
+                String(decoding: stderr.suffix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// What `execAll` did.
+    public struct ExecBatch: Equatable, Sendable {
+        /// Files the command ran on and exited 0.
+        public var succeeded = 0
+        /// Why each other run failed, e.g. `IMG_0042.jpg: exit status 1` or `IMG_0042.jpg: sips: Error 13`.
+        public var failures: [String] = []
+        /// Files not reached because `stop` said so (Esc).
+        public var stopped = 0
+
+        public init() {}
+    }
+
+    /// Run an `exec:` template on each of `files`, one after another on the calling thread (a utility queue: run it off
+    /// the main thread), each waited for: `{index}` is its place among them (1-based) and `{count}` their number, so that
+    /// `exec:sips -Z 2048 {path} --out ~/Desktop/{index}-{name}` numbers the outputs (#124). `stop` is asked before each
+    /// file; `progress` gets the number of files done after each one.
+    public static func execAll(_ template: String, files: [URL], stop: () -> Bool = { false },
+                               progress: (Int) -> Void = { _ in }) -> ExecBatch {
+        let command = execCommand(template)
+        var result = ExecBatch()
+        for (i, file) in files.enumerated() {
+            if stop() {
+                result.stopped = files.count - i
+                break
+            }
+            let (status, stderr) = runAndWait(command, environment: execEnvironment(file: file, index: i, count: files.count))
+            if status == 0 {
+                result.succeeded += 1
+            } else {
+                result.failures.append("\(file.lastPathComponent): \(stderr.isEmpty ? "exit status \(status)" : stderr)")
+            }
+            progress(i + 1)
+        }
+        return result
     }
 
     /// Run an `exec:` template for the image `file` (the `index`-th, 0-based, of `count`): the command

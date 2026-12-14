@@ -102,6 +102,28 @@ final class ActionTests: XCTestCase {
         for actions in others { XCTAssertEqual(Action.inDirectionOfTravel(actions, direction: -1), actions, "\(actions)") }
     }
 
+    /// A batch (#124): a file action or an `exec:` on every pick (`batch.picks:`) or every photo the filter keeps
+    /// (`batch.filtered:`). Only the actions that make sense on many photos; the inner id parses as on its own.
+    func testBatchIDs() {
+        XCTAssertEqual(Action(id: "batch.picks:file.trash"), .batch(.picks, .trash))
+        XCTAssertEqual(Action(id: "batch.filtered:file.move:./_out"), .batch(.filtered, .move("./_out")))
+        XCTAssertEqual(Action(id: "batch.picks:exec:sips -Z 2048 {path} --out ~/Desktop/{name}"),
+                       .batch(.picks, .exec("sips -Z 2048 {path} --out ~/Desktop/{name}")))
+        XCTAssertEqual(Action(id: "batch.picks:file.open_with:preview"), .batch(.picks, .openWith("preview")))
+        for action in [Action.batch(.picks, .copy("ask")), .batch(.filtered, .exec("a {index}:{count}")),
+                       .batch(.filtered, .trash), .batch(.picks, .move("last"))] {
+            XCTAssertEqual(Action(id: action.id), action, action.id)
+            XCTAssertEqual(action.namespace, "batch")
+        }
+        XCTAssertEqual(Action.batch(.picks, .move("keep")).target, "keep")
+        XCTAssertEqual(Action.batch(.picks, .exec("x")).target, nil)
+        for bad in ["batch.picks", "batch.picks:", "batch.all:file.trash", "batch.picks:file.reveal", "batch.picks:nav.next",
+                    "batch.picks:file.delete", "batch.filtered:batch.picks:file.trash", "batch.picks:exec:",
+                    "batch.picks:file.move:"] {
+            XCTAssertNil(Action(id: bad), bad)
+        }
+    }
+
     func testRejectsInvalidIDs() {
         for bad in ["bogus", "nav.jump:0", "nav.jump:x", "zoom.set:-1", "zoom.set:0", "file.move:", "file.copy_picks:",
                     "view.picks_only:all", "view.image_list:open", "meta.rate:6", "view.filter", "view.filter:",

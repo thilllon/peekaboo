@@ -90,6 +90,10 @@ public enum Action: Hashable, Sendable {
     case moveRejects(String)
     /// Open with an app slot, bundle id, app name or path.
     case openWith(String)
+    /// Run a file action or an `exec:` template on every photo of the browsing set flagged Pick (`batch.picks:<id>`) or
+    /// of the filter's result (`batch.filtered:<id>`), in its order, in the background (#124): `file.trash`,
+    /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>` or `exec:<command>` (`Action.isBatchable`).
+    indirect case batch(BatchScope, Action)
     // meta (stored as Finder tags)
     case rate(Int)
     case label(String)
@@ -106,6 +110,8 @@ public enum Action: Hashable, Sendable {
     case none
 
     public enum Direction: String, Sendable, CaseIterable { case left, right, up, down }
+    /// The photos a batch runs on: the picks, or the photos the filter keeps.
+    public enum BatchScope: String, Sendable, CaseIterable { case picks, filtered }
     public enum Edge: String, Sendable, CaseIterable { case left, right, top, bottom }
 
     private static let simple: [String: Action] = [
@@ -185,6 +191,9 @@ public enum Action: Hashable, Sendable {
         case "meta.flag":
             guard ["pick", "reject", "none"].contains(arg) else { return nil }
             self = .flag(arg)
+        case "batch.picks", "batch.filtered":
+            guard let action = Action(id: arg), action.isBatchable else { return nil }
+            self = .batch(name == "batch.picks" ? .picks : .filtered, action)
         default: return nil
         }
     }
@@ -226,6 +235,7 @@ public enum Action: Hashable, Sendable {
         case .label(let color): return "meta.label:\(color)"
         case .flag(let flag): return "meta.flag:\(flag)"
         case .exec(let command): return "exec:\(command)"
+        case .batch(let scope, let action): return "batch.\(scope.rawValue):\(action.id)"
         default: return Action.simple.first { $0.value == self }!.key
         }
     }
@@ -237,6 +247,25 @@ public enum Action: Hashable, Sendable {
     public var namespace: String {
         let id = self.id
         return String(id.prefix { $0 != "." && $0 != ":" })
+    }
+
+    /// What `batch.picks:` and `batch.filtered:` can run on many photos: a trash, a move, a copy, an open with or an `exec:`.
+    public var isBatchable: Bool {
+        switch self {
+        case .trash, .move, .copy, .openWith, .exec: return true
+        default: return false
+        }
+    }
+
+    /// The destination a move or a copy names (a slot, a path, `ask` or `last`), a batch's too: what the config checks.
+    public var target: String? {
+        switch self {
+        case .move(let target), .copy(let target), .copyPicks(let target), .copyFiltered(let target),
+             .moveRejects(let target):
+            return target
+        case .batch(_, let action): return action.target
+        default: return nil
+        }
     }
 
     /// A rating, a label or a flag: what marking a photo while culling writes.

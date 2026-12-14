@@ -357,13 +357,9 @@ private struct ConfigReader {
     /// Move/copy targets must be a path, `ask`, `last`, a slot defined under `[slots]` or one of the slots 1…9 that the
     /// default keys name (`FileOperations.isKnownTarget`).
     private mutating func validate(_ action: Action, _ entry: TOMLEntry) -> Bool {
-        switch action {
-        case .move(let target), .copy(let target), .copyPicks(let target), .copyFiltered(let target), .moveRejects(let target):
-            if !FileOperations.isKnownTarget(target, slots: config.slots) {
-                fail(entry, "unknown slot \"\(target)\" (add it under [slots])")
-                return false
-            }
-        default: break
+        if let target = action.target, !FileOperations.isKnownTarget(target, slots: config.slots) {
+            fail(entry, "unknown slot \"\(target)\" (add it under [slots])")
+            return false
         }
         return true
     }

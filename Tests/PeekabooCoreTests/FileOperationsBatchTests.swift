@@ -267,4 +267,49 @@ final class FileOperationsBatchTests: XCTestCase {
         XCTAssertEqual(ops.undoStack, [.tagged(other, before: FileOperations.Tags(), after: FileOperations.Tags(names: ["Reject"]))])
         XCTAssertEqual(ops.redoStack, [])
     }
+
+    /// Esc (#124): `stop` ends a batch before its next file. What it did stays one change, whose undo puts back only that;
+    /// the rest are left in place, counted as stopped.
+    func testAStoppedBatchKeepsWhatItDidAndLeavesTheRest() throws {
+        let photos = try (1...5).map { try make("shoot/p\($0).jpg", "p\($0)") }
+        var done = 0
+        let batch = FileOperations.trashAll(photos, stop: { done == 2 }, progress: { done = $0 })
+        XCTAssertEqual(batch.count, 2)
+        XCTAssertEqual(batch.stopped, 3)
+        XCTAssertEqual(batch.inPlace, Array(photos[2...]))
+        XCTAssertEqual(listing("shoot"), ["p3.jpg", "p4.jpg", "p5.jpg"])
+        let operations = FileOperations()
+        operations.record(batch)
+        let slow = try XCTUnwrap(operations.takeSlowUndo())
+        _ = try operations.finish(slow, with: performOffTheMainThread(slow))
+        XCTAssertEqual(listing("shoot"), ["p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg", "p5.jpg"])
+
+        var copiedCount = 0
+        let copied = FileOperations.copyAll(photos, toFolder: root.appendingPathComponent("out"), stop: { copiedCount == 1 },
+                                            progress: { copiedCount = $0 })
+        XCTAssertEqual(copied.copied, 1)
+        XCTAssertEqual(copied.stopped, 4)
+        XCTAssertEqual(listing("out"), ["p1.jpg"])
+    }
+
+    /// An `exec:` batch (#124): the template runs once per file, in order, each waited for, `{index}` and `{count}`
+    /// counting among the batch's files; a failure is named by file and the others go on; `stop` ends it there.
+    func testExecAllRunsTheTemplateOnEachFileInOrder() throws {
+        let photos = try ["a b.jpg", "c'd.jpg", "e.jpg"].map { try make("shoot/\($0)") }
+        let log = root.appendingPathComponent("log.txt")
+        let template = "printf '%s %s/%s\\n' {name} {index} {count} >> " + FileOperations.shellQuote(log.path)
+            + "; test {stem} != e || { echo no e >&2; exit 2; }"
+        var progress: [Int] = []
+        let result = FileOperations.execAll(template, files: photos) { progress.append($0) }
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8), "a b.jpg 1/3\nc'd.jpg 2/3\ne.jpg 3/3\n")
+        XCTAssertEqual(progress, [1, 2, 3])
+        XCTAssertEqual(result.succeeded, 2)
+        XCTAssertEqual(result.failures, ["e.jpg: no e"])
+        XCTAssertEqual(result.stopped, 0)
+
+        var ran = 0
+        let stopped = FileOperations.execAll("true", files: photos, stop: { ran == 1 }) { ran = $0 }
+        XCTAssertEqual(stopped.succeeded, 1)
+        XCTAssertEqual(stopped.stopped, 2)
+    }
 }

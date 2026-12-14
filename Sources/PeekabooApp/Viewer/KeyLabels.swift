@@ -178,6 +178,7 @@ enum KeyLabels {
             default: return "Move All Rejects to \(t)"
             }
         case .openWith(let a): return "Open With \(a)"
+        case .batch(let scope, let action): return (scope == .picks ? "All Picks: " : "Filtered Photos: ") + title(action)
         case .rate(let n): return n == 0 ? "Clear Rating" : "Rate " + String(repeating: "★", count: n)
         case .label(let c): return c == "none" ? "Clear Label" : "Label \(c.capitalized)"
         case .flag(let f): return f == "none" ? "Clear Flag" : f.capitalized
@@ -228,7 +229,7 @@ enum KeyLabels {
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share:
             return 4
         case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .sharePicks, .filter, .copyFiltered, .trashRejects,
-             .moveRejects:
+             .moveRejects, .batch:
             return 5
         default: return 6
         }

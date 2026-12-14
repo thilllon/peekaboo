@@ -367,13 +367,9 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
             showStatus("“\(id)” is not an action (see Actions in docs/CONFIG.md).")
             return
         }
-        switch action {
-        case .move(let target), .copy(let target), .copyPicks(let target), .copyFiltered(let target), .moveRejects(let target):
-            guard FileOperations.isKnownTarget(target, slots: model.config.slots) else {
-                showStatus("There is no destination “\(target)”: add it in Files › Move and copy destinations.")
-                return
-            }
-        default: break
+        if let target = action.target, !FileOperations.isKnownTarget(target, slots: model.config.slots) {
+            showStatus("There is no destination “\(target)”: add it in Files › Move and copy destinations.")
+            return
         }
         if !added.contains([action]) { added.append([action]) }
         actionField.stringValue = ""

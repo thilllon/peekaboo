@@ -196,6 +196,9 @@ final class ConfigTests: XCTestCase {
             "config.toml:14: unknown table [keys.other]",
             "config.toml:15: unknown key \"keys.other.a\" (bindings go in [keys] or [keys.zoomed])",
         ])
+        // A batch's move or copy names a destination too (#124).
+        XCTAssertEqual(errors("[keys]\n\"j\" = \"batch.picks:file.copy:nowhere\"\n"),
+                       ["config.toml:2: unknown slot \"nowhere\" (add it under [slots])"])
         XCTAssertEqual(errors("a = \n"), ["config.toml:1: expected a value"])
         XCTAssertEqual(errors("background = \"gray\"\n"), ["config.toml:1: unknown key \"background\" (it belongs under [view])"])
         XCTAssertEqual(errors("[hud]\nvim = true\n"), ["config.toml:2: unknown key \"hud.vim\" (it belongs under [keymap])"])
