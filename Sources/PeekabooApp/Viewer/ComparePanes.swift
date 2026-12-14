@@ -37,6 +37,7 @@ final class ComparePanes {
         init() {
             renderer = Renderer(layer: layer, monitorsMemoryPressure: false)
             renderer.preparedLimit = 2
+            renderer.onPresent = { [layer] in layer.track($0) }
         }
 
         /// Show `image` (nil: nothing) of `file` under `key` (the viewer's: another key is another image to the renderer).

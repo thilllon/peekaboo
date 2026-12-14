@@ -346,6 +346,11 @@ viewers score 21–26 dB and alias 10–25× more.
   `displaySyncEnabled = true`, 12.5 ms with 2 drawables, **5.9 ms with `displaySyncEnabled = false`**, 23.3 ms with
   `presentsWithTransaction`. Discrete updates (navigation, single zoom steps, refinements) present with display sync
   off; continuous motion (pinch, momentum, held pan keys) turns it back on so frames never tear.
+- **Drawable taken ahead** (#188): each renderer takes the drawable of its next frame on a queue of its own as soon as
+  a frame is presented. `nextDrawable` on the main thread within a refresh of the frame before (a zoom pressed as a
+  photo lands) waited there for the compositor, 8–9 ms; the one taken ahead is there by then. A frame asked for while
+  it is still being taken waits for it, never longer than it would have waited for its own; the first frame, and the
+  first after a resize or a switch of dynamic range, take theirs on the main thread as before.
 
 ## 5. App & UX
 

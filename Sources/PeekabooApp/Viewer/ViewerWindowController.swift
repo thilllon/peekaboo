@@ -507,6 +507,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         rootView.delegate = self
         viewerView.delegate = self
         mainRenderer.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
+        mainRenderer.onPresent = { [layer = viewerView.metalLayer] in layer.track($0) }
         // The info overlay is drawn in the frame (in compare mode, in the selected pane's). A box drawn later (a line not
         // prepared ahead) asks for a frame, unless another one comes first (`overlayChanged`).
         hud.onOverlay = { [weak self] boxes in
