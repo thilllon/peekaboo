@@ -207,7 +207,11 @@ final class ConfigTests: XCTestCase {
         // A batch of what no batch runs says what one can run; a near miss of its name is suggested (#124).
         XCTAssertEqual(errors("[keys]\n\"1\" = \"batch.picks:file.reveal\"\n"),
                        ["config.toml:2: unknown action \"batch.picks:file.reveal\" (a batch runs file.trash, "
-                        + "file.move:<target>, file.copy:<target>, file.open_with:<app> or exec:<command>)"])
+                        + "file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename or exec:<command>)"])
+        // A rename's template with an unknown placeholder says which (#125).
+        XCTAssertEqual(errors("[keys]\n\"1\" = \"file.rename:{foo}\"\n"),
+                       ["config.toml:2: unknown action \"file.rename:{foo}\" (unknown placeholder {foo} ("
+                        + RenameTemplate.placeholderList + "))"])
         XCTAssertEqual(errors("[keys]\n\"1\" = \"batch.pick:file.trash\"\n"),
                        ["config.toml:2: unknown action \"batch.pick:file.trash\" (did you mean \"batch.picks\"?)"])
         XCTAssertEqual(errors("[keys]\n\"1\" = [\"none\", \"nav.next\"]\n"), ["config.toml:2: \"none\" cannot be part of an action list"])

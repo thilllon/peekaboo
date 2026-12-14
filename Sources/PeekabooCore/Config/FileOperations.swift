@@ -22,6 +22,8 @@ public final class FileOperations {
         case moved(from: URL, to: URL)
         case copied(from: URL, to: URL)
         case tagged(URL, before: Tags, after: Tags)
+        /// Renamed in its folder (#125): never over another item, so undo and redo refuse a name taken meanwhile.
+        case renamed(from: URL, to: URL)
         /// Many files trashed, moved or copied by one action (every reject, every pick), in order: one undo puts them all
         /// back and one redo does it again, each file with the checks of its own change.
         case batch([Change])
@@ -211,6 +213,9 @@ public final class FileOperations {
             try requireItem(url)
             try write(before, to: url)
             redo = .tagged(url, before: before, after: after)
+        case .renamed(let from, let to):
+            try check(entry.stamp, at: to, missing: "is no longer there", since: "renamed")
+            redo = .renamed(from: try renameItem(to, as: from.lastPathComponent), to: to)
         case .batch:
             throw Failure("Cannot undo this change here")
         }
@@ -235,6 +240,9 @@ public final class FileOperations {
             try requireItem(url)
             try write(after, to: url)
             redone = .tagged(url, before: before, after: after)
+        case .renamed(let from, let to):
+            try check(entry.stamp, at: from, missing: "is no longer there", since: "renamed back")
+            redone = .renamed(from: from, to: try renameItem(from, as: to.lastPathComponent))
         case .batch:
             throw Failure("Cannot redo this change here")
         }
@@ -297,7 +305,7 @@ public final class FileOperations {
             return try transfer(from, toFolder: to.deletingLastPathComponent(), copy: false)
         case .copied(let from, let to):
             return try transfer(from, toFolder: to.deletingLastPathComponent(), copy: true)
-        case .trashed, .tagged, .batch:
+        case .trashed, .tagged, .renamed, .batch:
             throw Failure("Cannot redo this change here")
         }
     }
@@ -357,7 +365,7 @@ public final class FileOperations {
         case .moved(let from, let to):
             guard Self.movesByCopying || Self.crossesVolumes(to, from.deletingLastPathComponent()) else { return nil }
         case .batch: break
-        case .trashed, .copied, .tagged: return nil
+        case .trashed, .copied, .tagged, .renamed: return nil
         }
         undoEntries.removeLast()
         return SlowChange(entry: entry, isUndo: true, recordedBefore: recordedCount, removal: copyRemoval)
@@ -372,7 +380,7 @@ public final class FileOperations {
         case .moved(let from, let to):
             guard Self.movesByCopying || Self.crossesVolumes(from, to.deletingLastPathComponent()) else { return nil }
         case .copied, .batch: break
-        case .trashed, .tagged: return nil
+        case .trashed, .tagged, .renamed: return nil
         }
         redoEntries.removeLast()
         return SlowChange(entry: entry, isUndo: false, recordedBefore: recordedCount, removal: copyRemoval)
@@ -452,7 +460,7 @@ public final class FileOperations {
     private static func ownPlace(_ change: Change) -> URL? {
         switch change {
         case .trashed(let original, _): return original
-        case .moved(let from, _): return from
+        case .moved(let from, _), .renamed(let from, _): return from
         case .copied, .tagged, .batch: return nil
         }
     }
@@ -593,7 +601,7 @@ public final class FileOperations {
         let stem = Self.stem(url.lastPathComponent)
         var newStem = stem
         switch change {
-        case .moved(_, let to), .copied(_, let to): newStem = Self.stem(to.lastPathComponent)
+        case .moved(_, let to), .copied(_, let to), .renamed(_, let to): newStem = Self.stem(to.lastPathComponent)
         default: break
         }
         for companion in companions where itemExists(companion) {
@@ -650,6 +658,139 @@ public final class FileOperations {
     private static func stem(_ name: String) -> String {
         guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return name }
         return String(name[..<dot])
+    }
+
+    // MARK: Renaming (#125)
+
+    /// A photo to rename: its new `name` (the extension it keeps included) and its `companions` (#107: a pair's RAW, the
+    /// `.xmp` sidecars), which take the new stem along (`IMG_0042.CR3` → `Wedding-001.CR3`).
+    public struct Rename: Equatable, Sendable {
+        public let url: URL
+        public let name: String
+        public let companions: [URL]
+
+        public init(url: URL, name: String, companions: [URL] = []) {
+            self.url = url
+            self.name = name
+            self.companions = companions
+        }
+
+        /// Each file it renames and its new name, the photo first: a companion whose name does not start with the photo's
+        /// stem keeps its own, and so does a file whose name does not change.
+        var targets: [(url: URL, name: String)] {
+            let stem = FileOperations.stem(url.lastPathComponent), newStem = FileOperations.stem(name)
+            var targets = [(url, name)]
+            for companion in companions where companion.lastPathComponent.hasPrefix(stem) {
+                targets.append((companion, newStem + companion.lastPathComponent.dropFirst(stem.count)))
+            }
+            return targets.filter { $0.0.lastPathComponent != $0.1 }
+        }
+    }
+
+    /// Why `renames` cannot be made as planned, nil when they can: a name another item has (nothing is ever renamed over
+    /// one, not even a photo of the same batch that would move on), or two files that would get one name (compared
+    /// without letter case, as the default APFS volume does). `count`: how many names collide; `message` names the first,
+    /// e.g. `IMG_0042.jpg: 2024-08-20.jpg is taken`. Two `lstat`s per file: off the main thread.
+    public static func renameConflict(_ renames: [Rename]) -> (message: String, count: Int)? {
+        var first: String?
+        var count = 0
+        var named: [String: String] = [:]
+        named.reserveCapacity(renames.count)
+        for rename in renames {
+            for (url, name) in rename.targets {
+                let target = url.deletingLastPathComponent().appendingPathComponent(name)
+                var reason: String?
+                if let other = named.updateValue(url.lastPathComponent, forKey: target.path.lowercased()) {
+                    reason = "\(other) and \(url.lastPathComponent) would both be \(name)"
+                } else if itemExists(target), !isOwnName(url, target) {
+                    reason = "\(url.lastPathComponent): \(name) is taken"
+                }
+                guard let reason else { continue }
+                count += 1
+                if first == nil { first = reason }
+            }
+        }
+        return first.map { ($0, count) }
+    }
+
+    /// Rename `rename`'s photo, then its companions (thread-safe, not recorded: `record(_:)` it on the owning thread, as
+    /// one change that one undo puts back whole). Nothing is renamed when a name is taken (`renameConflict`); a name
+    /// taken meanwhile still fails, never replaced. Throws when the photo itself cannot be renamed.
+    public static func rename(_ rename: Rename) throws -> Grouped {
+        if let conflict = renameConflict([rename]) { throw Failure(conflict.message) }
+        var failures: [String] = []
+        let entry = try renamed(rename, failures: &failures)
+        return Grouped(entry: entry, failures: failures)
+    }
+
+    /// Rename each of `renames` with its companions, one after another, as `rename(_:)` does, and return what it did as
+    /// one batch (not recorded: `record(_:)` it on the owning thread). Check `renameConflict` first: this renames what it
+    /// can, never over another item. A photo whose name does not change is skipped. Thread-safe: run it off the main
+    /// thread; `stop` and `progress` as `trashAll`'s.
+    public static func renameAll(_ renames: [Rename], stop: () -> Bool = { false },
+                                 progress: (Int) -> Void = { _ in }) -> Batch {
+        var batch = Batch()
+        batch.parts.reserveCapacity(renames.count)
+        for (i, rename) in renames.enumerated() {
+            if stop() {
+                batch.stopped = renames.count - i
+                batch.inPlace += renames[i...].map(\.url)
+                break
+            }
+            defer { progress(i + 1) }
+            guard rename.name != rename.url.lastPathComponent else {
+                batch.skipped += 1
+                batch.inPlace.append(rename.url)
+                continue
+            }
+            do {
+                batch.append(try renamed(rename, failures: &batch.failures))
+            } catch {
+                batch.failures.append("\(error)")
+                batch.inPlace.append(rename.url)
+            }
+        }
+        batch.finish()
+        return batch
+    }
+
+    /// The entry of `rename` done: the photo renamed, then each companion under the new stem.
+    private static func renamed(_ rename: Rename, failures: inout [String]) throws -> Entry {
+        let change = Change.renamed(from: rename.url, to: try renameItem(rename.url, as: rename.name))
+        return grouped(change, of: rename.url, companions: rename.companions, failures: &failures) { companion, name in
+            name == companion.lastPathComponent ? nil : .renamed(from: companion, to: try renameItem(companion, as: name))
+        }
+    }
+
+    /// Rename `url` to `name` in its folder and return where it is now (thread-safe). Exclusive: an item of that name
+    /// (a dangling symbolic link included) is never replaced, not even one that appears while this runs. A name that
+    /// differs only in letter case from the file's own, on a volume that ignores case, is the file's: it is renamed.
+    static func renameItem(_ url: URL, as name: String) throws -> URL {
+        let target = url.deletingLastPathComponent().appendingPathComponent(name)
+        try requireItem(url)
+        if renamex_np(url.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+        var code = errno
+        // Its own name in another letter case, or a file system without exclusive renames (some network volumes): check,
+        // then rename.
+        if code == EEXIST ? isOwnName(url, target) : (code == ENOTSUP || code == EINVAL) {
+            if isOwnName(url, target) || !itemExists(target) {
+                if Darwin.rename(url.path, target.path) == 0 { return target }
+                code = errno
+            } else {
+                code = EEXIST
+            }
+        }
+        if code == EEXIST { throw Failure("Cannot rename \(url.lastPathComponent): \(name) is taken") }
+        throw Failure("Cannot rename \(url.lastPathComponent): \(renameFailure(code, url).reason)")
+    }
+
+    /// `target` is `url`'s own name in another letter case, on a volume that ignores case: the same item (volume and
+    /// inode, not following symbolic links) under a name that differs only in case (not another hard link to it).
+    private static func isOwnName(_ url: URL, _ target: URL) -> Bool {
+        guard url.lastPathComponent.lowercased() == target.lastPathComponent.lowercased() else { return false }
+        var sa = stat(), sb = stat()
+        guard lstat(url.path, &sa) == 0, lstat(target.path, &sb) == 0 else { return false }
+        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
     }
 
     // MARK: Many files at once
@@ -985,7 +1126,7 @@ public final class FileOperations {
                 case ENOTSUP, EINVAL:
                     // A file system without exclusive renames (some network volumes): check, then rename.
                     if itemExists(target) { continue }
-                    if rename(source.path, target.path) == 0 { return .moved(target) }
+                    if Darwin.rename(source.path, target.path) == 0 { return .moved(target) }
                     throw renameFailure(errno, source)
                 default: throw renameFailure(code, source)
                 }
@@ -1022,7 +1163,7 @@ public final class FileOperations {
             if renamex_np(temporary.path, target.path, UInt32(RENAME_EXCL)) == 0 { break }
             let code = errno
             if code == EEXIST { continue }
-            if code == ENOTSUP || code == EINVAL, !itemExists(target), rename(temporary.path, target.path) == 0 { break }
+            if code == ENOTSUP || code == EINVAL, !itemExists(target), Darwin.rename(temporary.path, target.path) == 0 { break }
             discard(temporary)
             throw PlaceFailure(code)
         }
@@ -1150,7 +1291,7 @@ public final class FileOperations {
     private static func stamp(undoing change: Change) -> Stamp? {
         switch change {
         case .trashed(_, let trashed): return Stamp(trashed)
-        case .moved(_, let to), .copied(_, let to): return Stamp(to)
+        case .moved(_, let to), .copied(_, let to), .renamed(_, let to): return Stamp(to)
         case .tagged, .batch: return nil
         }
     }
@@ -1159,7 +1300,7 @@ public final class FileOperations {
     private static func stamp(redoing change: Change) -> Stamp? {
         switch change {
         case .trashed(let original, _): return Stamp(original)
-        case .moved(let from, _): return Stamp(from)
+        case .moved(let from, _), .renamed(let from, _): return Stamp(from)
         case .copied, .tagged, .batch: return nil
         }
     }

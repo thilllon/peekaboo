@@ -385,7 +385,15 @@ private struct ConfigReader {
     private static func suggestion(for id: String) -> String {
         let name = id.split(separator: ":").first.map(String.init) ?? id
         if name == "batch.picks" || name == "batch.filtered" {
-            return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app> or exec:<command>)"
+            return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename or "
+                + "exec:<command>)"
+        }
+        if name == "file.rename", let colon = id.firstIndex(of: ":") {
+            do {
+                _ = try RenameTemplate(String(id[id.index(after: colon)...]))
+            } catch {
+                return " (\(error))"
+            }
         }
         let known = Action.simpleIDs + ["nav.jump", "zoom.set", "pan.edge", "file.move", "file.copy", "file.copy_picks",
                                         "file.copy_filtered", "file.move_rejects", "file.open_with", "view.filter",

@@ -20,6 +20,9 @@ enum FileActionOutcome: Equatable {
     /// left in place or put back, and the rescans it held go on. Those files, as named now: a set of several looks at
     /// the ones it opened on their own (#91), which no folder listing shows.
     case batchEnded([URL])
+    /// Files were renamed (#125; their undo and redo included), old URL to new: the photos keep their marks and what is
+    /// decoded of them under the new names, and the folder is listed again (the photo on screen stays on screen).
+    case renamed([URL: URL])
 }
 
 struct FileActionResult: Equatable {
@@ -232,7 +235,7 @@ final class FileActions {
         case .copied(_, let to):
             leaving = nil
             started = FileActionResult(toast: "\(verb): copying to \(to.deletingLastPathComponent().lastPathComponent)…")
-        case .trashed, .tagged, .batch:
+        case .trashed, .tagged, .renamed, .batch:
             leaving = nil
             started = FileActionResult()
         }
@@ -299,7 +302,9 @@ final class FileActions {
                     default: return nil
                     }
                 }
-                DispatchQueue.main.async { owner.value?.onLateResult?(FileActionResult(outcome: .removedAll(leaving))) }
+                if !leaving.isEmpty {
+                    DispatchQueue.main.async { owner.value?.onLateResult?(FileActionResult(outcome: .removedAll(leaving))) }
+                }
             }
             let result = FileOperations.perform(slow) { progress.setDone($0) }
             DispatchQueue.main.async {
@@ -317,8 +322,10 @@ final class FileActions {
                     text += done.isEmpty ? ": \(first)" : " · \(result.failures.count) failed: \(first)"
                     if result.failures.count > 1 { text += " (+\(result.failures.count - 1) more)" }
                 }
-                actions.onLateResult?(FileActionResult(outcome: .batchEnded(result.inPlace), toast: text,
-                                                       toastSeconds: result.failures.isEmpty ? 2.5 : 6))
+                // A rename's (#125): the photos follow their names.
+                let renames = Self.renames(done, undo: isUndo)
+                actions.onLateResult?(FileActionResult(outcome: renames.isEmpty ? .batchEnded(result.inPlace) : .renamed(renames),
+                                                       toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6))
             }
         }
         return FileActionResult(toast: "\(verb): " + Self.batchText(running: changes, undo: isUndo), progress: .start)
@@ -328,6 +335,7 @@ final class FileActions {
     /// 37 photos to Selects`; `done` of them (`Move 3998 of 4000 photos to the Trash`).
     static func batchText(_ changes: [FileOperations.Change], done: Int? = nil) -> String {
         let count = done.map { $0 == changes.count ? "\($0)" : "\($0) of \(changes.count)" } ?? "\(changes.count)"
+        if isRenames(changes) { return "Rename \(count) \(count == "1" ? "photo" : "photos")" }
         return "\(isCopies(changes) ? "Copy" : "Move") \(count) \(count == "1" ? "photo" : "photos") to \(place(of: changes))"
     }
 
@@ -336,6 +344,7 @@ final class FileActions {
     /// or its copies away (`moving 37 copies to the Trash…`).
     static func batchText(running changes: [FileOperations.Change], undo: Bool) -> String {
         let count = changes.count
+        if isRenames(changes) { return "renaming \(count) \(count == 1 ? "photo" : "photos")\(undo ? " back" : "")…" }
         let copies = isCopies(changes)
         guard undo else {
             return "\(copies ? "copying" : "moving") \(count) \(count == 1 ? "photo" : "photos") to \(place(of: changes))…"
@@ -362,6 +371,23 @@ final class FileActions {
     /// the batch a move.
     private static func isCopies(_ changes: [FileOperations.Change]) -> Bool {
         !changes.isEmpty && changes.allSatisfy { if case .copied = $0 { return true } else { return false } }
+    }
+
+    /// The batch renamed its files (#125): its first change says so (a batch is of one action).
+    private static func isRenames(_ changes: [FileOperations.Change]) -> Bool {
+        if case .renamed? = changes.first { return true }
+        return false
+    }
+
+    /// The renames among `changes` as they now stand on disk, old URL to new (#125): an undone rename (`undo`) took its
+    /// file from the new name back to the old one, a done or redone one the other way.
+    static func renames(_ changes: [FileOperations.Change], undo: Bool) -> [URL: URL] {
+        var renames: [URL: URL] = [:]
+        for change in changes {
+            guard case .renamed(let from, let to) = change else { continue }
+            if undo { renames[to] = from } else { renames[from] = to }
+        }
+        return renames
     }
 
     /// `url` as the browsing set lists it, for a removal (the set finds its entry by name, then URL). The name is a string
@@ -446,6 +472,9 @@ final class FileActions {
             if !sidecarUndo.isEmpty || !sidecarRedo.isEmpty { sidecarFollows(url, before: before, after: after, undo: undo) }
             return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks(of: undo ? before : after)),
                                     toast: "\(verb): Tags")
+        case .renamed(_, let to):
+            return FileActionResult(outcome: .renamed(Self.renames([change], undo: undo)),
+                                    toast: "\(verb): Rename to \(to.lastPathComponent)")
         case .batch(let changes):
             // Batches run in the background (`takeSlowUndo`, `takeSlowRedo`): not expected here.
             return FileActionResult(outcome: .batchEnded([]), toast: "\(verb): " + Self.batchText(changes))
@@ -1426,6 +1455,148 @@ final class FileActions {
         }
         return FileActionResult(outcome: .batchEnded([]), toast: text,
                                 toastSeconds: result.failures.isEmpty && result.stopped == 0 ? 2.5 : 6)
+    }
+
+    // MARK: Rename (#125)
+
+    /// What the rename sheet asks: its title, the text under it, the field's text and the button that renames.
+    struct RenameQuestion: Equatable {
+        let title: String
+        let informative: String
+        let text: String
+        let button: String
+    }
+
+    /// Asks for a name or a template (`RenameQuestion`) in a sheet on `window`, built when used; `answer` gets the text,
+    /// nil when cancelled. Tests answer it themselves: a headless viewer never shows the sheet.
+    var askRename: (_ question: RenameQuestion, _ window: NSWindow?, _ answer: @escaping (String?) -> Void) -> Void = {
+        question, window, answer in
+        let alert = NSAlert()
+        alert.messageText = question.title
+        alert.informativeText = question.informative
+        alert.addButton(withTitle: question.button)  // Return
+        alert.addButton(withTitle: "Cancel")  // Escape
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.stringValue = question.text
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        let done: (NSApplication.ModalResponse) -> Void = { answer($0 == .alertFirstButtonReturn ? field.stringValue : nil) }
+        if let window { alert.beginSheetModal(for: window, completionHandler: done) } else { done(alert.runModal()) }
+    }
+
+    /// The template a batch rename used last this session: the next one's sheet starts from it.
+    private(set) var lastRenameTemplate = "{date}_{index:3}"
+
+    /// Rename `file` to what `text` makes of it (a plain name, or a template: `RenameTemplate`), its extension kept, in the
+    /// background with its companions (#107: a pair's RAW and the sidecars take the new name along), as one change that
+    /// one ⌘Z puts back. Never over another item: a name that is taken (the photo's or a companion's) renames nothing and
+    /// says so. `capture`: what the viewer knows of the photo's capture metadata (#168), else read from the file when the
+    /// template asks for it. The folder's rescans wait for it; its end lists the folder once (`.renamed`).
+    func rename(_ file: ImageFile, as text: String, capture: CaptureMetadata?) -> FileActionResult {
+        let template: RenameTemplate
+        do {
+            template = try RenameTemplate(text)
+        } catch {
+            return FileActionResult(toast: "Cannot rename \(file.name): \(error)")
+        }
+        let companions = file.companionURLs
+        inBackground(removes: nil, work: {
+            let capture = template.readsCapture ? capture ?? CaptureMetadata.read(file.url) : nil
+            let name: String
+            do {
+                name = try template.name(for: file.url, index: 0, count: 1, capture: capture, modified: file.modified)
+            } catch {
+                throw FileOperations.Failure("Cannot rename \(file.name): \(error)")
+            }
+            guard name != file.name else { throw FileOperations.Failure("\(file.name) has that name already") }
+            return try FileOperations.rename(FileOperations.Rename(url: file.url, name: name, companions: companions))
+        }, finished: { change in
+            guard case .renamed(let from, let to) = change else { return nil }
+            let with = file.companions.isEmpty ? "" : " with \(Self.names(file.companions))"
+            return FileActionResult(outcome: .renamed([from: to]), toast: "Renamed to \(to.lastPathComponent)\(with) · ⌘Z")
+        })
+        return FileActionResult()
+    }
+
+    /// Rename every one of `files` (the picks, or the photos a filter keeps, in the browsing set's order: `{index}` counts
+    /// among them) with `text`, a template (`RenameTemplate`), each with its companions (#107), one after another on a
+    /// utility queue. First the names are made (the capture metadata from `captures`, the metadata sweep's, else read
+    /// from the file) and checked: when one is taken by another item, or two photos would get the same name, nothing is
+    /// renamed and the toast says why. Then progress toasts, and a summary; Esc stops it before its next photo. One change
+    /// on the undo stack: ⌘Z puts back every name. The folder's rescans wait for its end, which lists it once.
+    func renameAll(_ files: [ImageFile], as text: String, captures: CaptureIndex, photos: Noun) -> FileActionResult {
+        let template: RenameTemplate
+        do {
+            template = try RenameTemplate(text)
+        } catch {
+            return FileActionResult(toast: "Cannot rename the \(photos.many): \(error)")
+        }
+        lastRenameTemplate = text
+        let total = files.count
+        let job = ProgressJob(busy: "renaming the \(photos.many)", changesFolders: true) { done, total in
+            "Renaming \(photos.many): \(done) of \(total)…"
+        }
+        job.setTotal(total)
+        self.job = job
+        began()
+        startToasts(job)
+        let owner = WeakFileActions(self)
+        let started = Trace.now()
+        // The changes recorded while it runs (a photo flagged meanwhile) stay above its own: they came after it.
+        let since = operations.recordedChanges
+        DispatchQueue.global(qos: .utility).async {
+            var refusal: String?
+            var batch = FileOperations.Batch()
+            do {
+                let renames = try template.renames(of: files, captures: captures)
+                if let conflict = FileOperations.renameConflict(renames) {
+                    refusal = conflict.message + (conflict.count > 1 ? " (+\(conflict.count - 1) more)" : "")
+                        + (template.numbers ? "" : " · {index} numbers them")
+                } else {
+                    batch = FileOperations.renameAll(renames, stop: { job.isCancelled }) { job.setDone($0) }
+                }
+            } catch {
+                refusal = "\(error)"
+            }
+            let result = batch
+            DispatchQueue.main.async {
+                job.timer?.invalidate()
+                guard let actions = owner.value else { return }
+                actions.job = nil
+                defer { actions.ended() }
+                if let refusal {
+                    Trace.log("rename \(photos.many): refused, \(refusal)")
+                    actions.onLateResult?(FileActionResult(toast: "Nothing renamed: \(refusal)", toastSeconds: 6))
+                    return
+                }
+                actions.operations.record(result, since: since)
+                Trace.log(String(format: "rename %@: %d of %d in %.1f ms, %d unchanged, %d stopped, %d failed", photos.many,
+                                 result.count, total, Trace.ms(since: started), result.skipped, result.stopped,
+                                 result.failures.count))
+                for failure in result.failures { Trace.log("rename \(photos.many): \(failure)") }
+                actions.onLateResult?(Self.summary(ofRenames: result, total: total, photos: photos))
+            }
+        }
+        return FileActionResult(toast: "Renaming \(photos.counted(total))…", progress: .start)
+    }
+
+    /// The toast after renaming a batch, e.g. `Renamed 40 picks · ⌘Z`, `Renamed 38 of 40 picks · 2 had that name already ·
+    /// ⌘Z`.
+    static func summary(ofRenames batch: FileOperations.Batch, total: Int, photos: Noun) -> FileActionResult {
+        let renamed = batch.count
+        var text = renamed == total ? "Renamed \(photos.counted(total))"
+            : renamed == 0 ? "No \(photos.one) renamed" : "Renamed \(renamed) of \(total) \(photos.many)"
+        if batch.skipped > 0 { text += " · \(batch.skipped) had \(batch.skipped == 1 ? "that name" : "those names") already" }
+        if batch.stopped > 0 { text += " · stopped: \(batch.stopped) left as \(batch.stopped == 1 ? "it is" : "they are")" }
+        if let first = batch.failures.first {
+            text += " · \(batch.failures.count) failed: \(first)"
+                + (batch.failures.count > 1 ? " (+\(batch.failures.count - 1) more)" : "")
+        }
+        if renamed > 0 { text += " · ⌘Z" }
+        return FileActionResult(outcome: .renamed(renames(batch.changes, undo: false)), toast: text,
+                                toastSeconds: batch.failures.isEmpty && batch.stopped == 0 ? 2.5 : 6)
     }
 
     // MARK: App

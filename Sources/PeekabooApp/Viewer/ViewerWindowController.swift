@@ -93,9 +93,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 self?.openedInApp?(urls, app)
                 completion(nil)
             }
+            // Nor the rename sheet: a test answers it (`answerRename`), else it is cancelled.
+            actions.askRename = { [weak self] question, _, answer in answer(self?.answerRename?(question)) }
         }
         return actions
     }()
+    /// A headless viewer's rename sheet (#125): what a test types in it, nil to cancel. Tests only.
+    var answerRename: ((FileActions.RenameQuestion) -> String?)?
     /// A headless viewer's `file.open_with` (and its batch): the files and the app it would open them in. Tests only.
     var openedInApp: ((_ urls: [URL], _ app: URL) -> Void)?
     /// Main thread: the last file operation running in the background has ended, and its result is shown.
@@ -209,6 +213,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
     private var tags: [URL: FileTags] = [:]
     private var tagSummaries: [URL: String] = [:]
+    /// Files the app renamed (#125), old URL to new, until the next listing takes them: the pipeline keeps what it decoded
+    /// of each under its new name (`ImagePipeline.setFiles(renamed:)`).
+    private var pendingRenames: [URL: URL] = [:]
     /// The latest tag read asked for each file: an older one that lands later is stale.
     private var tagReadSerials: [URL: Int] = [:]
     private var tagReadSerial = 0
@@ -2818,8 +2825,71 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             handle(fileActions.openWith(app, files.map(\.url), photos: photos))
         case .exec(let template):
             handle(fileActions.execAll(template, on: files, photos: photos))
+        case .rename(let template?):
+            handle(fileActions.renameAll(files, as: template, captures: pipeline.captureIndex, photos: photos))
+        case .rename(nil):
+            let noun = photos.counted(files.count).capitalized
+            let question = FileActions.RenameQuestion(
+                title: "Rename \(noun)", informative: "One template names them all, in the order browsed; each keeps its "
+                    + "extension, and its RAW and sidecars take the new name along. Placeholders: "
+                    + RenameTemplate.placeholderList + ". Nothing is renamed over another file. Undo (⌘Z) puts back every name.",
+                text: fileActions.lastRenameTemplate, button: "Rename")
+            fileActions.askRename(question, window) { [weak self] text in
+                guard let self, let text else { return }
+                // Asked again: what the browsing set holds now (a sheet stays up while the folder changes).
+                if let busy = self.fileActions.busyBatch {
+                    self.hud.showToast(busy)
+                    return
+                }
+                let files = self.browsing(kept)
+                guard !files.isEmpty else { return }
+                self.handle(self.fileActions.renameAll(files, as: text, captures: self.pipeline.captureIndex, photos: photos))
+            }
         default:
             hud.showToast("\(KeyLabels.title(action)): not available on many photos")
+        }
+    }
+
+    /// `file.rename` (#125): rename the photo on screen in a sheet prefilled with its name without the extension, which it
+    /// keeps (`template` nil), or to what `template` makes of it without asking. It runs in the background with its RAW and
+    /// sidecars (#107); the photo stays on screen under its new name, with what is decoded of it, and ⌘Z puts it back.
+    private func rename(as template: String?) {
+        guard let file = pipeline.currentFile else { return }
+        let capture = pipeline.captureIndex.metadata(of: file) ?? pipeline.info(for: file)?.capture
+        guard let template else {
+            let stem = (file.name as NSString).deletingPathExtension
+            let ext = (file.name as NSString).pathExtension
+            let with = file.companions.isEmpty ? "" : " Its \(FileActions.names(file.companions)) "
+                + "\(file.companions.count == 1 ? "takes" : "take") the new name along."
+            let question = FileActions.RenameQuestion(
+                title: "Rename “\(file.name)”",
+                informative: (ext.isEmpty ? "" : "It keeps its extension (.\(ext)).") + with
+                    + " Placeholders: \(RenameTemplate.placeholderList).",
+                text: stem, button: "Rename")
+            fileActions.askRename(question, window) { [weak self] text in
+                // The photo it was asked for, if it is still the one on screen.
+                guard let self, let text, self.pipeline.currentFile == file else { return }
+                self.handle(self.fileActions.rename(file, as: text, capture: capture))
+            }
+            return
+        }
+        handle(fileActions.rename(file, as: template, capture: capture))
+    }
+
+    /// Files the app renamed (#125), old URL to new: their marks follow them at once (the picks-only view and the filters
+    /// keep them through the listing that follows), and so do their tags read for the HUD and, at that listing, what the
+    /// pipeline decoded of them (`pendingRenames`). O(renames).
+    private func followRenames(_ renames: [URL: URL]) {
+        guard !renames.isEmpty else { return }
+        for (from, to) in renames {
+            pendingRenames[from] = to
+            let marks = picks.marks(of: from)
+            if !marks.isEmpty {
+                picks.set(from, marks: CullMarks())
+                picks.set(to, marks: marks)
+            }
+            if let t = tags.removeValue(forKey: from) { tags[to] = t }
+            if let summary = tagSummaries.removeValue(forKey: from) { tagSummaries[to] = summary }
         }
     }
 
@@ -3427,6 +3497,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .trashRejects: removeRejects(to: nil)
         case .moveRejects(let target): removeRejects(to: target)
         case .batch(let scope, let action): runBatch(scope, action)
+        case .rename(let template): rename(as: template)
         case .share: share(at: nil)
         case .sharePicks: sharePicks()
         case .bursts: toggleBurstView()
@@ -3563,6 +3634,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // looks at the files among them it opened on their own (#91), which no folder listing shows.
             if !inPlace.isEmpty, case .set(let set) = browseSource, set.hasFileItems { setFilesBack.append(inPlace) }
             listingEndsBatch = true
+            rescanQueued = false
+            rescanFolder()
+        case .renamed(let renames):
+            // The folder is listed again: the photos show under their new names, the photo on screen stays.
+            followRenames(renames)
+            listingEndsBatch = renames.count > 1
             rescanQueued = false
             rescanFolder()
         case .restored(let file):
@@ -5020,6 +5097,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Found off the main thread for the photo on screen as the listing began (renamed in Finder, by another app:
         // the same file under its new name stays on screen); the user may have moved on since.
         let index = current == shown ? place : Rescan.place(of: current, in: files)
+        // The app's own renames (#125): each photo keeps what is decoded of it under its new name.
+        let renamed = pendingRenames
+        pendingRenames = [:]
         var ended: String?
         if let filter {
             // The filtered set follows the new listing: the photos the filter keeps, and the photo on screen if it is
@@ -5037,15 +5117,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 filterName = ""
                 allFiles = []
                 let place = current.flatMap { before.firstIndex(of: $0) } ?? 0
-                pipeline.setFiles(files, index: index ?? min(place, files.count - 1), keepingDirection: true)
+                pipeline.setFiles(files, index: index ?? min(place, files.count - 1), keepingDirection: true,
+                                  renamed: renamed)
             } else {
                 let inSet = set.kept ?? min(pipeline.index, set.files.count - 1)
-                pipeline.setFiles(set.files, index: inSet, keepingDirection: true)
+                pipeline.setFiles(set.files, index: inSet, keepingDirection: true, renamed: renamed)
             }
         } else {
             // The photo on screen may have gone (another app moved it): the one in its place shows, and the direction
             // of travel stays.
-            pipeline.setFiles(files, index: index ?? min(pipeline.index, files.count - 1), keepingDirection: true)
+            pipeline.setFiles(files, index: index ?? min(pipeline.index, files.count - 1), keepingDirection: true,
+                              renamed: renamed)
         }
         if pipeline.currentFile != current {
             beginNavigation()

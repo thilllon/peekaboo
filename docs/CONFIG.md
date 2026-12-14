@@ -78,6 +78,7 @@ value it lists is the one in effect.
 | 22 | `[view] exposure_boost = 1.0` and `"view.histogram" = "opt+h"`, `"view.clipping" = "opt+c"`, `"view.focus_peaking" = "opt+f"`, `"view.exposure_boost" = "opt+e"`: the [inspection overlays](#inspection-overlays)' setting and keys |
 | 23 | `"view.metadata" = "cmd+i"`, the key of the [metadata window](#metadata-window) |
 | 24 | `"zoom.af_point" = "shift+a"`, the key of the [AF point zoom](#af-point-zoom) |
+| 25 | `"file.rename" = "f2"` and `"batch.picks:file.rename" = "shift+f2"`, the keys of [renaming](#rename) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -733,7 +734,8 @@ pin.
 | `file.copy_filtered:<target>` | copy every photo the [filter](#filters) keeps, in the same way |
 | `file.trash_rejects` | move every photo of the folder flagged Reject to the Trash, after a confirmation that says how many (see [picks](#picks)); one undo puts them all back |
 | `file.move_rejects:<target>` | move every photo of the folder flagged Reject to a slot, a path, `ask` or `last`; a relative one (`./_rejects`) is a folder next to each photo |
-| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
+| `file.rename`, `file.rename:<template>` | rename the photo on screen in a sheet, or to what a template makes of it without asking (see [rename](#rename)); undoable |
+| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -813,6 +815,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `file.copy_image` / `file.copy_path` | `cmd+c` / `opt+cmd+c` |
 | `file.open_with:editor` / `file.open_with_chooser` | `e` / `shift+e` |
 | `file.share` | `cmd+shift+s` |
+| `file.rename` | `f2` |
 | `meta.rate:0`…`5` | `0`…`5` |
 | `meta.label:red` `yellow` `green` `blue` | `6` `7` `8` `9` |
 | `meta.flag:pick` `reject` `none` | `p` `x` `u` |
@@ -821,6 +824,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.picks_only` / `file.copy_picks:ask` | `v` / `shift+c` |
 | `view.filter:same` | `shift+v` |
 | `view.bursts` | `shift+b` |
+| `batch.picks:file.rename` | `shift+f2` |
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
 | `app.close` | `cmd+w` `q` |
@@ -1156,6 +1160,7 @@ action is one of these, written as on its own:
 | `file.move:<target>` | to a slot, a path, `ask` or `last`; a relative one (`./_out`) is a folder next to each photo |
 | `file.copy:<target>` | the same as `file.copy_picks` / `file.copy_filtered`: never replacing a file, skipping copies made before |
 | `file.open_with:<app>` | in one app, all at once |
+| `file.rename`, `file.rename:<template>` | one [rename](#rename) template for every photo, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
 | `exec:<command>` | the command, once per photo, one after another: `{index}` and `{count}` count among the photos of the batch |
 
 ```toml
@@ -1168,7 +1173,7 @@ action is one of these, written as on its own:
 - **In the background**: the files go on a utility queue, and a command runs at utility QoS (it and what it starts), so
   on a slow disk their reads yield to the viewer's decodes; you can go on browsing meanwhile. A trash or a move takes
   the photos out of the browsing set at once and is one step of undo (⌘Z puts them all back), as for
-  [every reject](#picks); a copy is one step too. A command's work cannot be undone.
+  [every reject](#picks); a copy and a rename are one step too. A command's work cannot be undone.
 - **Esc stops it** before its next photo (`Stopping…`); a command that runs is terminated (SIGTERM to it and what it
   started), so a hung or hour-long one stops too. What it did stays done (and undoable), and the summary says how many it
   left (`Ran sips … on 12 of 40 picks · stopped: 28 not run`). Until the batch has ended, Esc only stops it, however
@@ -1178,6 +1183,48 @@ action is one of these, written as on its own:
 - A command that fails names the photo in the summary (`1 failed: IMG_0042.jpg: <the end of its error output>`); the
   others still run. The photos are those Peekaboo knows (the folder's tag read and every mark since), as for the
   rejects. Only one batch runs at a time.
+
+### Rename
+
+`file.rename` (`f2`, File › Rename…) asks for the photo on screen's new name in a sheet, prefilled with its name without
+the extension, which it keeps. Its RAW (a [RAW+JPEG pair](#raw-jpeg-pairs)'s) and its `.xmp` sidecars take the new name
+along: `IMG_0042.JPG` → `Wedding-001.JPG` renames `IMG_0042.CR3` to `Wedding-001.CR3` and `IMG_0042.xmp` to
+`Wedding-001.xmp`. The photo stays on screen under its new name, decoded as it was. `batch.picks:file.rename` (`shift+f2`,
+File › All Picks: Rename…) and `batch.filtered:file.rename` rename every pick, or every photo the
+[filter](#filters) keeps, with one template, in the folder's order, in the background (see [batches](#batches)); the
+sheet starts from the template used last. `file.rename:<template>` renames without asking.
+
+The name is a template of text and placeholders:
+
+| Placeholder | Is |
+|---|---|
+| `{stem}`, `{name}`, `{ext}` | the name as it is now without its extension, with it, and the extension |
+| `{index}`, `{index:3}` | the photo's place among those renamed together (1 for one photo), padded to 3 digits |
+| `{count}` | how many are renamed together |
+| `{date}`, `{time}` | when it was taken, `2024-08-20` and `121558` |
+| `{year}` `{month}` `{day}` `{hour}` `{minute}` `{second}` | the same, each alone, padded (`08`) |
+| `{camera}` | the camera's make and model (`Canon EOS R5`), without its serial number; empty when the file does not say |
+
+```toml
+[keys]
+"ctrl+x f2" = "batch.picks:file.rename:{date}_{camera}_{index:3}"
+"ctrl+x shift+f2" = "batch.filtered:file.rename:Wedding-{index:3}"
+```
+
+The capture time is the camera's clock, as the photo's EXIF says (`DateTimeOriginal`), read by the
+[metadata sweep](#capture-time-order) (a photo it has not reached yet is read when renamed); a photo without one takes
+its modification time, in this Mac's time zone. A `/` or `:` in the result becomes `-` and white space around it goes; a
+name that would be empty, hidden (starting with `.`) or longer than 255 bytes is refused, and so is an unknown
+placeholder.
+
+- **Never over another file**: when a name is taken (by any file, a photo of the same batch too), or two photos would
+  get the same name (`{date}` alone for a burst), nothing is renamed, and the toast says why (`Nothing renamed:
+  IMG_0042.jpg and IMG_0043.jpg would both be 2024-08-20.jpg · {index} numbers them`). A name that differs only in
+  letter case from the photo's own is its own.
+- **One step of undo**: ⌘Z puts back every name of the photo or the batch (the RAW and sidecars too); a name another
+  file took meanwhile is left as it is, and says so.
+- The picks stay picks, the [filter](#filters) keeps what it kept, and the folder is listed once at the end. A photo
+  opened on its own together with other files or folders (rather than through its folder) leaves the set when renamed.
 
 ### Open with
 

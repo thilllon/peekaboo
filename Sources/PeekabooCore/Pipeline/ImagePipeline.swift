@@ -379,9 +379,10 @@ public final class ImagePipeline {
     /// back), which is no step of theirs, so the direction of travel and the rhythm stay (`NavModel.reposition`).
     /// `heading`: the way browsing goes on from such a jump (`NavModel.navigate`), where the set alone would not tell:
     /// the first images of a tree whose subfolders are still listing go on forwards from their last one, which is no end
-    /// of the set.
+    /// of the set. `renamed`: files the app renamed (#125), old URL to new: each keeps what it holds under its new name,
+    /// as long as it is the same version of the file.
     public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil,
-                         settingAside: Bool = true) {
+                         settingAside: Bool = true, renamed: [URL: URL] = [:]) {
         let previous = currentFile
         let previousIndex = self.index
         var oldFiles = self.files
@@ -399,6 +400,9 @@ public final class ImagePipeline {
         var leaving: [(distance: Int, i: Int)] = []
         for i in oldSlots.indices where oldSlots[i].hasState {
             if let j = position(of: oldFiles[i].url, name: oldFiles[i].name) {
+                take(&oldSlots[i], at: j)
+            } else if !renamed.isEmpty, let to = renamed[oldFiles[i].url],
+                      let j = position(of: to, name: to.lastPathComponent), !slots[j].hasState {
                 take(&oldSlots[i], at: j)
             } else if settingAside, oldSlots[i].hasPixels {
                 leaving.append((distance(i, previousIndex, count: oldFiles.count), i))
