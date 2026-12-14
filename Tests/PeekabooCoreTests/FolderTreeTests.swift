@@ -139,6 +139,28 @@ final class FolderTreeTests: XCTestCase {
         }
     }
 
+    /// A batch's destination is left out as its action's is (#124): `batch.picks:file.move:./_keep`, a
+    /// `batch.filtered:file.copy:` to a path, and `file.copy_filtered:`; a batch of an `exec:` names no folder.
+    func testTheFoldersOfBatchMovesAndCopiesAreLeftOut() throws {
+        try folder("", ["a.jpg"])
+        try folder("_keep", ["k.jpg"])
+        try folder("Card A", ["c.jpg"])
+        try folder("Card A/_Keep", ["k2.jpg"])
+        try folder("Selects", ["s.jpg"])
+        try folder("Filtered", ["f.jpg"])
+        try folder("Out", ["o.jpg"])
+        let config = try AppConfig(toml: """
+        [keys]
+        "k" = "batch.picks:file.move:./_keep"
+        "shift+k" = "batch.filtered:file.copy:../Selects"
+        "shift+f" = "file.copy_filtered:./Filtered"
+        "shift+e" = "batch.picks:exec:cp {path} ./Out"
+        """)
+        let (folders, images, _) = try list(config)
+        XCTAssertEqual(folders, ["", "Card A", "Out"])
+        XCTAssertEqual(images, ["a.jpg", "Card A/c.jpg", "Out/o.jpg"])
+    }
+
     /// A huge tree stops at its bounds: before the folder that would take it past `maximumImages` (the root's own
     /// images always list), or at `maximumFolders`; `capped` says so.
     func testAHugeTreeStopsAtItsBounds() throws {

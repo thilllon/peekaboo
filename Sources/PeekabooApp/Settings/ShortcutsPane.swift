@@ -133,9 +133,10 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
         reloadRows()
     }
 
-    private static let groupOrder = ["nav", "zoom", "pan", "view", "file", "meta", "app", "exec"]
+    private static let groupOrder = ["nav", "zoom", "pan", "view", "file", "batch", "meta", "app", "exec"]
     private static let groupTitles = ["nav": "Navigate", "zoom": "Zoom", "pan": "Pan (zoomed in)", "view": "View",
-                                      "file": "Files", "meta": "Ratings, labels and flags", "app": "App", "exec": "Commands"]
+                                      "file": "Files", "batch": "Batches", "meta": "Ratings, labels and flags", "app": "App",
+                                      "exec": "Commands"]
 
     /// `rows()` for the keymap, context and added actions it was computed for (searching filters it per keystroke).
     private var cachedRows: (keymap: Keymap, context: KeyContext, added: [[Action]], rows: [Row])?
@@ -367,13 +368,9 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
             showStatus("“\(id)” is not an action (see Actions in docs/CONFIG.md).")
             return
         }
-        switch action {
-        case .move(let target), .copy(let target), .copyPicks(let target), .copyFiltered(let target), .moveRejects(let target):
-            guard FileOperations.isKnownTarget(target, slots: model.config.slots) else {
-                showStatus("There is no destination “\(target)”: add it in Files › Move and copy destinations.")
-                return
-            }
-        default: break
+        if let target = action.target, !FileOperations.isKnownTarget(target, slots: model.config.slots) {
+            showStatus("There is no destination “\(target)”: add it in Files › Move and copy destinations.")
+            return
         }
         if !added.contains([action]) { added.append([action]) }
         actionField.stringValue = ""

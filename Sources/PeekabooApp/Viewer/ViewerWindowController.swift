@@ -88,9 +88,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             actions.confirmDelete = { [weak self] message, informative in
                 self?.confirm(message, informative, "Delete") ?? false
             }
+            // Nor opens another app: a test sees what would open (`openedInApp`).
+            actions.openFiles = { [weak self] urls, app, completion in
+                self?.openedInApp?(urls, app)
+                completion(nil)
+            }
         }
         return actions
     }()
+    /// A headless viewer's `file.open_with` (and its batch): the files and the app it would open them in. Tests only.
+    var openedInApp: ((_ urls: [URL], _ app: URL) -> Void)?
     /// Main thread: the last file operation running in the background has ended, and its result is shown.
     var onFileOperationsEnded: (() -> Void)?
 
@@ -2704,10 +2711,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.showToast("No rejects: X rejects the photo on screen")
             return
         }
-        let destination: FileActions.RejectsDestination
+        let destination: FileActions.BatchDestination
         if let target {
             let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
-            let (chosen, refusal) = fileActions.rejectsDestination(target, count: rejects.count, context: context)
+            let (chosen, refusal) = fileActions.batchDestination(target, count: rejects.count, context: context)
             guard let chosen else {
                 if let refusal { hud.showToast(refusal) }
                 return
@@ -2721,7 +2728,74 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                           "Move to Trash") else { return }
             destination = .trash
         }
-        handle(fileActions.removeRejects(rejects, to: destination))
+        handle(fileActions.removeAll(rejects, to: destination))
+    }
+
+    /// `batch.picks:<action>` / `batch.filtered:<action>` (#124): `action` (`Action.isBatchable`) on every photo of the
+    /// browsing set flagged Pick, or that the filter keeps, in its order, in the background with progress toasts and a
+    /// summary; Esc stops it before its next photo. A copy is the picks' copy (`file.copy_picks`); a trash (after a
+    /// confirmation that says how many) or a move takes the photos out of the browsing set at once and is one undo, as
+    /// the rejects' are; an open with hands every photo to the app at once; an `exec:` runs once per photo, each waited
+    /// for, `{index}` and `{count}` counting among them. The folder's rescans wait for a trash, a move or an `exec:` to
+    /// end, which lists the folder once. The photos are those the viewer knows (the folder's tag read and every mark since).
+    private func runBatch(_ scope: Action.BatchScope, _ action: Action) {
+        guard config.ratingStorage == .finderTags else {
+            hud.showToast("Picks and filters are off ([rating] storage = \"none\")")
+            return
+        }
+        guard let file = pipeline.currentFile else { return }
+        let kept: BrowseFilter
+        let photos: FileActions.Noun
+        switch scope {
+        case .picks:
+            kept = .picks
+            photos = .picks
+        case .filtered:
+            guard let filter else {
+                hud.showToast("No filter on: View › Filter chooses one")
+                return
+            }
+            kept = filter
+            photos = filter == .picks ? .picks : .photos
+        }
+        guard !listingPending, picksKnown else {
+            hud.showToast("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+            return
+        }
+        if let busy = fileActions.busyBatch {
+            hud.showToast(busy)
+            return
+        }
+        let files = browsing(kept)
+        guard !files.isEmpty else {
+            hud.showToast(scope == .picks ? "No picks: P picks the photo on screen" : "No photo matches \(filterName)")
+            return
+        }
+        let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
+        switch action {
+        case .copy(let target):
+            copy(kept == .picks ? .picks : .filtered(kept), count: files.count, to: target)
+        case .move(let target):
+            let (chosen, refusal) = fileActions.batchDestination(target, count: files.count, of: photos, context: context)
+            guard let chosen else {
+                if let refusal { hud.showToast(refusal) }
+                return
+            }
+            handle(fileActions.removeAll(files, to: chosen, photos: photos))
+        case .trash:
+            let place = spansFolders ? "these folders" : "this folder"
+            let which = kept == .picks ? "flagged Pick" : "that \(filterName) keeps"
+            guard confirm("Move \(photos.counted(files.count)) to the Trash?",
+                          "Every photo of \(place) \(which) goes to the Trash. Undo (⌘Z) puts them all back.",
+                          "Move to Trash") else { return }
+            handle(fileActions.removeAll(files, to: .trash, photos: photos))
+        case .openWith(let app):
+            handle(fileActions.openWith(app, files.map(\.url), photos: photos))
+        case .exec(let template):
+            handle(fileActions.execAll(template, on: files, photos: photos))
+        default:
+            hud.showToast("\(KeyLabels.title(action)): not available on many photos")
+        }
     }
 
     /// The browsing set's photos flagged Reject, in its order.
@@ -2729,8 +2803,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// The browsing set's photos with `flag`, in its order: through the pipeline's lookup when no filter is on (the cost
     /// of the marked files, while they are fewer than half the folder), else a walk that hashes each photo's name.
-    private func browsing(flagged flag: BrowseFilter.Flag) -> [ImageFile] {
-        let flagged = BrowseFilter(flag: flag)
+    private func browsing(flagged flag: BrowseFilter.Flag) -> [ImageFile] { browsing(BrowseFilter(flag: flag)) }
+
+    /// The browsing set's photos `flagged` keeps, in its order (`browsing(flagged:)`).
+    private func browsing(_ flagged: BrowseFilter) -> [ImageFile] {
         guard filter != nil else {
             return picks.subset(of: pipeline.files, by: flagged, keeping: nil) { self.pipeline.index(of: $0, name: $1) }.files
         }
@@ -3164,7 +3240,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return true
         case .fullscreen, .fullscreenNative, .close, .escape, .imageList, .metadata:
             return window?.isVisible == true
-        case .filter("none"), .copyFiltered:
+        case .filter("none"), .copyFiltered, .batch(.filtered, _):
             return filter != nil && pipeline.currentFile != nil
         default:
             return pipeline.currentFile != nil
@@ -3275,6 +3351,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .copyFiltered(let target): copyFiltered(target)
         case .trashRejects: removeRejects(to: nil)
         case .moveRejects(let target): removeRejects(to: target)
+        case .batch(let scope, let action): runBatch(scope, action)
         case .share: share(at: nil)
         case .sharePicks: sharePicks()
         case .bursts: toggleBurstView()
@@ -3325,7 +3402,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if config.fullscreen == .native { toggleNativeFullscreen() } else { toggleInstantFullscreen() }
         case .fullscreenNative: toggleNativeFullscreen()
         case .escape:
-            if hud.isHelpVisible {
+            if fileActions.stopBatch() {
+                // A batch runs (#124): Esc stops it before its next photo, and does nothing else.
+                hud.showToast("Stopping…")
+            } else if hud.isHelpVisible {
                 hud.setHelp(nil)
             } else if compare != nil {
                 leaveCompare()

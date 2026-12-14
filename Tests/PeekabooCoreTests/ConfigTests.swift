@@ -196,11 +196,20 @@ final class ConfigTests: XCTestCase {
             "config.toml:14: unknown table [keys.other]",
             "config.toml:15: unknown key \"keys.other.a\" (bindings go in [keys] or [keys.zoomed])",
         ])
+        // A batch's move or copy names a destination too (#124).
+        XCTAssertEqual(errors("[keys]\n\"j\" = \"batch.picks:file.copy:nowhere\"\n"),
+                       ["config.toml:2: unknown slot \"nowhere\" (add it under [slots])"])
         XCTAssertEqual(errors("a = \n"), ["config.toml:1: expected a value"])
         XCTAssertEqual(errors("background = \"gray\"\n"), ["config.toml:1: unknown key \"background\" (it belongs under [view])"])
         XCTAssertEqual(errors("[hud]\nvim = true\n"), ["config.toml:2: unknown key \"hud.vim\" (it belongs under [keymap])"])
         XCTAssertEqual(errors("\"k\" = \"nav.next\"\n"), ["config.toml:1: unknown key \"k\" (key bindings go under [keys])"])
         XCTAssertEqual(errors("[keys]\n\"1\" = \"meta.rate:9\"\n"), ["config.toml:2: unknown action \"meta.rate:9\" (check its argument)"])
+        // A batch of what no batch runs says what one can run; a near miss of its name is suggested (#124).
+        XCTAssertEqual(errors("[keys]\n\"1\" = \"batch.picks:file.reveal\"\n"),
+                       ["config.toml:2: unknown action \"batch.picks:file.reveal\" (a batch runs file.trash, "
+                        + "file.move:<target>, file.copy:<target>, file.open_with:<app> or exec:<command>)"])
+        XCTAssertEqual(errors("[keys]\n\"1\" = \"batch.pick:file.trash\"\n"),
+                       ["config.toml:2: unknown action \"batch.pick:file.trash\" (did you mean \"batch.picks\"?)"])
         XCTAssertEqual(errors("[keys]\n\"1\" = [\"none\", \"nav.next\"]\n"), ["config.toml:2: \"none\" cannot be part of an action list"])
     }
 

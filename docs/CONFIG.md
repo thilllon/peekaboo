@@ -230,11 +230,12 @@ keep their plain names, as in a folder opened alone.
 Left out are hidden folders, packages (an app, a Photos library, …), symbolic links to folders (never followed, so no
 folder comes back through one; a folder reached twice by a hard link is listed once), and the folders the file
 operations move and copy photos to: a slot's or a binding's relative path (`./_keep`, `../Selects`: that folder next to
-any photo of the tree), one inside the tree by its full path, a folder a move or copy made this session (also with the
-folder panel's New Folder), and a folder of the tree that held none of its photos when a move or copy put photos there
-(an empty `Selects`). A photo moved to `./_keep` leaves the set, as it leaves one folder, and stays out when the folder
-is opened again; copying the picks into a folder of the tree never brings the copies into the set. A move into a folder
-that has photos of the set keeps the photo in the set, at its new place.
+any photo of the tree; a [batch](#batches)'s too, `batch.picks:file.move:./_keep`), one inside the tree by its full
+path, a folder a move or copy made this session (also with the folder panel's New Folder), and a folder of the tree that
+held none of its photos when a move or copy put photos there (an empty `Selects`). A photo moved to `./_keep` leaves the
+set, as it leaves one folder, and stays out when the folder is opened again; copying the picks into a folder of the tree
+never brings the copies into the set. A move into a folder that has photos of the set keeps the photo in the set, at its
+new place.
 
 The first photo shows as soon as its folder is listed: the folder's own, or when it has none, the first one of the first
 subfolder that has any (at launch, a search of more than a few dozen folders without photos goes on in the background,
@@ -669,6 +670,7 @@ pin.
 | `file.copy_filtered:<target>` | copy every photo the [filter](#filters) keeps, in the same way |
 | `file.trash_rejects` | move every photo of the folder flagged Reject to the Trash, after a confirmation that says how many (see [picks](#picks)); one undo puts them all back |
 | `file.move_rejects:<target>` | move every photo of the folder flagged Reject to a slot, a path, `ask` or `last`; a relative one (`./_rejects`) is a folder next to each photo |
+| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -694,7 +696,7 @@ pin.
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
-| `app.escape` | close an overlay, else leave full screen, else close the window |
+| `app.escape` | stop the [batch](#batches) that runs, else close an overlay, else leave full screen, else close the window |
 | `app.close` | close the window (Peekaboo stays running, so the next open is instant) |
 | `app.quit`, `app.open` | quit / open files |
 | `app.make_default` | make Peekaboo the default app for its image types (only when you run it) |
@@ -816,7 +818,7 @@ trashed by apps, so use ⌘Z. A volume without a Trash reports an error; nothing
 If the Trash was emptied meanwhile, undo says so (`IMG_0042.jpg is no longer in the Trash`), and
 the next ⌘Z goes on to the change before it; so it does after undoing a copy on a volume without a Trash, which
 leaves the copy as it is (`Cannot move the copy IMG_0042.jpg to the Trash (its volume has none): left as it is`). An
-action on many files ([every reject](#picks), copying the picks) is one step of undo: ⌘Z puts all of its files back in
+action on many files ([every reject](#picks), copying the picks, a [batch](#batches)'s trash, move or copy) is one step of undo: ⌘Z puts all of its files back in
 the background, each with these checks, and names the ones it could not put back; those that may still come back (a
 read-only folder, say) stay for the next ⌘Z.
 
@@ -1077,6 +1079,41 @@ the variables directly (`"$PEEKABOO_PATH"`); quote them yourself then. `{name}`,
 may start with `-`, so put `--` before them for commands that would read them as options; `{path}` and
 `{dir}` always start with `/`. Do not pass placeholders to `eval` or `sh -c`, which would parse the
 value as code again.
+
+### Batches
+
+`batch.picks:<action>` runs one action on every photo of the folder flagged Pick, `batch.filtered:<action>` on every photo
+the [filter](#filters) keeps, in the folder's order, in the background, with a progress toast and a summary. The
+action is one of these, written as on its own:
+
+| Action | On every photo |
+|---|---|
+| `file.trash` | to the Trash, after a confirmation that says how many (`Move 37 picks to the Trash?`) |
+| `file.move:<target>` | to a slot, a path, `ask` or `last`; a relative one (`./_out`) is a folder next to each photo |
+| `file.copy:<target>` | the same as `file.copy_picks` / `file.copy_filtered`: never replacing a file, skipping copies made before |
+| `file.open_with:<app>` | in one app, all at once |
+| `exec:<command>` | the command, once per photo, one after another: `{index}` and `{count}` count among the photos of the batch |
+
+```toml
+[keys]
+"ctrl+x shift+m" = "batch.picks:exec:sips -Z 2048 {path} --out ~/Desktop/{name}"
+"ctrl+x shift+o" = "batch.filtered:file.open_with:preview"
+"ctrl+x shift+k" = "batch.picks:file.move:./_keep"
+```
+
+- **In the background**: the files go on a utility queue, and a command runs at utility QoS (it and what it starts), so
+  on a slow disk their reads yield to the viewer's decodes; you can go on browsing meanwhile. A trash or a move takes
+  the photos out of the browsing set at once and is one step of undo (⌘Z puts them all back), as for
+  [every reject](#picks); a copy is one step too. A command's work cannot be undone.
+- **Esc stops it** before its next photo (`Stopping…`); a command that runs is terminated (SIGTERM to it and what it
+  started), so a hung or hour-long one stops too. What it did stays done (and undoable), and the summary says how many it
+  left (`Ran sips … on 12 of 40 picks · stopped: 28 not run`). Until the batch has ended, Esc only stops it, however
+  often it is pressed; once nothing runs, Esc is Esc again.
+- **Output into the folder you browse** (`exec:sips … --out {dir}/small-{name}`) is listed once, when the batch ends:
+  the folder's rescans wait for it, as they do for every reject moved.
+- A command that fails names the photo in the summary (`1 failed: IMG_0042.jpg: <the end of its error output>`); the
+  others still run. The photos are those Peekaboo knows (the folder's tag read and every mark since), as for the
+  rejects. Only one batch runs at a time.
 
 ### Open with
 

@@ -449,11 +449,12 @@ viewers score 21–26 dB and alias 10–25× more.
   `fstat` for its identity, so a folder reached twice by a hard link or a firmlink is listed once); symbolic links to
   folders are never followed, hidden folders and packages (one UTType lookup per extension, cached) are left out, and so
   are the folders the file operations move and copy to (`FolderTree.Skips`: the endings of the slots' and bindings'
-  relative destinations, `./_keep` and `../Selects` next to any photo, absolute ones by their path under the root, the
-  folders a move or copy made this session, the folder panel's New Folder included, and a folder of the tree that held
-  none of its photos when a move or copy put photos there, found with a lookup and two binary searches), so a move to
-  `./_keep` leaves the set as in one folder and copying the picks into an empty `Selects` of the tree never doubles
-  them; a listed folder the tree leaves out now goes with its next rescan (`FolderTree.regrown`). A folder without
+  relative destinations, a batch's too (`Action.target`), `./_keep` and `../Selects` next to any photo, absolute ones by
+  their path under the root, the folders a move or copy made this session, the folder panel's New Folder included, and a
+  folder of the tree that held none of its photos when a move or copy put photos there, found with a lookup and two
+  binary searches), so a move to `./_keep` leaves the set as in one folder and copying the picks into an empty `Selects`
+  of the tree never doubles them; a listed folder the tree leaves out now goes with its next rescan
+  (`FolderTree.regrown`). A folder without
   subfolders the tree lists is one folder, the same code as before: its root is listed by the tree lister in the same
   `getattrlistbulk` pass (7.81–7.88 ms for 5,000 files against 7.82–7.88 ms for `FolderScanner.browse`, medians of 30
   alternating calls, release build), and a folder without subfolders never lists more; its rescans list it with its
@@ -591,6 +592,15 @@ viewers score 21–26 dB and alias 10–25× more.
   turn and the listing that ends it restart the prefetch, as a filter change does: `setFiles` keeps the navigation
   clock, so after a look past the 2.5 s horizon the new neighbours waited for the next key (24 MP, → sharp 35–59 ms
   after a batch and 32–45 ms after its undo; now 0.3–0.7 ms, the turn's 3.1 ms unchanged).
+  The batch runner (#124, `batch.picks:` / `batch.filtered:`) is the same machinery for any photos: a trash or a move
+  goes through the rejects' batch (`FileActions.removeAll`, none skipped), a copy through the picks' copy, an open with
+  is one request with every file, and an `exec:` runs its command once per photo at utility QoS
+  (`Process.qualityOfService`: a child does not inherit the queue's, and at default QoS a `sips` competes with the
+  decodes), each waited for (`FileOperations.execAll`). Each is a job that holds the folder's rescans (`changesFolders`)
+  and ends with one listing (`.batchEnded`): 5 outputs written into the folder browsed, 50 ms apart, list it once where
+  they listed it 6 times without the hold. Esc sets the job's flag, which the loops read before each file, and
+  terminates the command that runs (`killpg`: a `Process` leads its own group); the key's turn pays one check of it, and
+  nothing else of the batch is on the navigation path.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
   rating, so the read builds every marked file's marks and the counts (rejects, one per star level) off the main
