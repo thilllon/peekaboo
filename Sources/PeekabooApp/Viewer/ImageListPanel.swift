@@ -794,9 +794,11 @@ final class ImageListCell: NSView {
             sublayer.actions = Self.noActions
             layer?.addSublayer(sublayer)
         }
-        // Text is rasterised off the main thread when the layer tree is committed.
-        name.drawsAsynchronously = true
-        flag.drawsAsynchronously = true
+        // The name and the flag are drawn on the main thread in the commit (the layer's default), as the HUD's text
+        // boxes are (#199). Drawn asynchronously, a large enough text layer (a row's name on a Retina display: 304 × 30
+        // pixels) goes to Core Animation's drawing queue, and the same commit waits for it there
+        // (`CABackingStoreGetFrontTexture`, a `dispatch_sync`): a scroll by a screenful was blocked 1–3 ms, for a
+        // drawing that costs the main thread less in the commit itself (#201).
         thumbnail.contentsGravity = .resize
         thumbnail.cornerRadius = 3
         thumbnail.masksToBounds = true
