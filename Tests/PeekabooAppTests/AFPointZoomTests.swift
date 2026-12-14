@@ -44,19 +44,24 @@ final class AFPointZoomTests: ViewerTestCase {
     private func u16(_ v: Int) -> [UInt8] { [UInt8(v >> 8 & 0xFF), UInt8(v & 0xFF)] }
     private func u32(_ v: Int) -> [UInt8] { u16(v >> 16) + u16(v) }
 
-    /// A JPEG of `width` × `height` whose EXIF (an APP1 put first) is a Canon's with one AF point in focus: `w` × `h`
-    /// at `x`, `y` from the centre (y up). Big-endian, as Canon's JPEGs.
-    private func writeCanonJPEG(_ name: String, width: Int, height: Int, point: (w: Int, h: Int, x: Int, y: Int)) throws -> URL {
-        let url = writeImage(folder.appendingPathComponent(name), width: width, height: height, gray: 0.4)
+    /// A TIFF whose IFD0 names Canon and whose EXIF's maker notes hold one AF point in focus on a `width` × `height`
+    /// AF image: `w` × `h` at `x`, `y` from the centre (y up). Big-endian, as Canon's JPEGs.
+    private func canonTIFF(width: Int, height: Int, point: (w: Int, h: Int, x: Int, y: Int)) -> [UInt8] {
         // AFInfo2: size, mode, 1 point, 1 valid, image and AF image sizes, its width, height, x, y, in focus, selected.
         let info = [40, 2, 1, 1, width, height, width, height, point.w, point.h, point.x & 0xFFFF, point.y & 0xFFFF, 1, 1, 0]
         let notesAt = 8 + 2 + 2 * 12 + 4 + 6 + 2 + 12 + 4
         let notes = u16(1) + u16(0x0026) + u16(3) + u32(info.count) + u32(notesAt + 18) + u32(0) + info.flatMap(u16)
-        let tiff = Array("MM".utf8) + u16(42) + u32(8)
+        return Array("MM".utf8) + u16(42) + u32(8)
             + u16(2) + u16(0x010F) + u16(2) + u32(6) + u32(8 + 2 + 24 + 4) + u16(0x8769) + u16(4) + u32(1) + u32(8 + 2 + 24 + 4 + 6)
             + u32(0) + Array("Canon\0".utf8)
             + u16(1) + u16(0x927C) + u16(7) + u32(notes.count) + u32(notesAt) + u32(0)
             + notes
+    }
+
+    /// A JPEG of `width` × `height` whose EXIF (an APP1 put first) is `canonTIFF`'s.
+    private func writeCanonJPEG(_ name: String, width: Int, height: Int, point: (w: Int, h: Int, x: Int, y: Int)) throws -> URL {
+        let url = writeImage(folder.appendingPathComponent(name), width: width, height: height, gray: 0.4)
+        let tiff = canonTIFF(width: width, height: height, point: point)
         var bytes = try Data(contentsOf: url)
         let app1 = [0xFF, 0xE1] + u16(tiff.count + 8) + Array("Exif\0\0".utf8) + tiff
         bytes.insert(contentsOf: app1, at: 2)
@@ -211,5 +216,56 @@ final class AFPointZoomTests: ViewerTestCase {
             XCTAssertEqual(renderer(viewer).viewState, state, "\(name): the AF point zoom jumped over it")
             viewer.window?.close()
         }
+    }
+
+    /// A RAW+JPEG pair shown as its JPEG: a JPEG without AF data reads its RAW's (a CR2 stand-in: the TIFF of a Canon's
+    /// EXIF, never decoded); one with its own AF point keeps it and the RAW is not read.
+    func testAPairReadsItsRAWWhenTheJPEGHasNone() throws {
+        let reads = Reads()
+        let viewer = try makeAFViewer(reads)
+        let jpeg = writeImage(folder.appendingPathComponent("IMG_01.JPG"), width: 6000, height: 4000, gray: 0.4)
+        XCTAssertNil(AFPoint.read(jpeg))
+        try Data(canonTIFF(width: 6000, height: 4000, point: (200, 100, -900, -600)))
+            .write(to: folder.appendingPathComponent("IMG_01.CR2"))
+        openAndWait(viewer, [jpeg])
+        XCTAssertEqual(viewer.pipeline.currentFile?.pairedRAW?.lastPathComponent, "IMG_01.CR2")
+        viewer.perform(.zoomAFPoint)
+        XCTAssertTrue(spin(10) { renderer(viewer).zoomMode == .scale(1) }, "the zoom did not follow the RAW's read")
+        assertCentred(viewer, on: CGPoint(x: 2100.0 / 6000, y: 2600.0 / 4000))
+        XCTAssertEqual(reads.reads, 2, "the JPEG, then its RAW")
+        viewer.window?.close()
+
+        let own = Reads()
+        let second = try makeAFViewer(own)
+        let pair = try writeCanonJPEG("IMG_02.JPG", width: 6000, height: 4000, point: (200, 100, 500, 300))
+        try Data(canonTIFF(width: 6000, height: 4000, point: (200, 100, -900, -600)))
+            .write(to: folder.appendingPathComponent("IMG_02.CR2"))
+        openAndWait(second, [pair])
+        XCTAssertEqual(second.pipeline.currentFile?.pairedRAW?.lastPathComponent, "IMG_02.CR2")
+        second.perform(.zoomAFPoint)
+        XCTAssertTrue(spin(10) { renderer(second).zoomMode == .scale(1) }, "the zoom did not follow the read")
+        assertCentred(second, on: CGPoint(x: 3500.0 / 6000, y: 1700.0 / 4000))
+        XCTAssertEqual(own.reads, 1, "the JPEG's own point: the RAW is not read")
+    }
+
+    /// Presses while the read runs (key repeat, a slow card) wait for that read: no second one. One that takes long
+    /// says so, and the zoom follows when it lands.
+    func testPressesWhileTheReadRunsWaitForIt() throws {
+        let gate = DispatchSemaphore(value: 0)
+        let reads = Reads(gate: gate)
+        let viewer = try makeAFViewer(reads)
+        let url = try writeCanonJPEG("a.jpg", width: 6000, height: 4000, point: (200, 100, 500, 300))
+        openAndWait(viewer, [url])
+        for _ in 0..<3 {
+            viewer.perform(.zoomAFPoint, isRepeat: true)
+            spin(0.05)
+        }
+        XCTAssertTrue(spin(5) { self.toastText(viewer) == "Reading the AF point…" })
+        gate.signal()
+        XCTAssertTrue(spin(10) { renderer(viewer).zoomMode == .scale(1) }, "the zoom did not follow the read")
+        assertCentred(viewer, on: CGPoint(x: 3500.0 / 6000, y: 1700.0 / 4000))
+        XCTAssertEqual(toastText(viewer), "AF point")
+        spin(0.2)
+        XCTAssertEqual(reads.reads, 1, "a press while the read ran read the file again")
     }
 }

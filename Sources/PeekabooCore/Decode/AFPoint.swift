@@ -3,10 +3,10 @@ import Darwin
 import Foundation
 import ImageIO
 
-/// The AF point the camera focused with (#117), from the maker notes ImageIO does not read: Canon's `AFInfo2` (CR3, CR2,
-/// JPEG), Nikon's `AFInfo2` of version 03xx (the Z bodies before the Z 8 and Z 9: NEF, JPEG) and Sony's `FocusLocation`
-/// with `FocusFrameSize` (ARW, JPEG). EXIF's `SubjectArea` (iPhones) comes from the probe's `CaptureMetadata` instead
-/// (`region(of:width:height:)`).
+/// The AF point the camera focused with (#117), from the maker notes ImageIO does not read: Canon's `AFInfo2` (CR3,
+/// CR2, JPEG), Nikon's `AFInfo2` of version 03xx (the Z 5, Z 6, Z 6II, Z 7, Z 7II, Z 50, Z fc and Z 30: NEF, JPEG) and
+/// Sony's `FocusLocation` with `FocusFrameSize` (ARW, JPEG). EXIF's `SubjectArea` (iPhones) comes from the probe's
+/// `CaptureMetadata` instead (`region(of:width:height:)`).
 ///
 /// Every number is the file's, so untrusted: each read is bounded by the file, each count and offset checked before it is
 /// used, and an area outside the image is no area. A read takes a handful of `pread`s of a few KB (a CR3: 9 KB), so a
@@ -263,9 +263,9 @@ public enum AFPoint {
         return area.flatMap { clipped($0, width: Double(width), height: Double(height)) }
     }
 
-    /// Nikon's `AFInfo2` (0x00B7) of version 03xx (the Z 5, Z 6, Z 7, their Mark IIs, Z 50, Z fc and Z 30): u16 AF image
+    /// Nikon's `AFInfo2` (0x00B7) of version 03xx (the Z 5, Z 6, Z 6II, Z 7, Z 7II, Z 50, Z fc and Z 30): u16 AF image
     /// width and height at 0x2A, the AF area's centre at 0x2E and its size at 0x32. Other versions (the DSLRs' AF point
-    /// grids, the Z 8's and Z 9's 04xx) are not read.
+    /// grids; the later 04xx of the Z 8, Z 9, Z f, Z 6III, Z 5II and Z 50II) are not read.
     static func nikon(_ tiff: TIFF, _ entries: [TIFF.Entry]) -> CGRect? {
         guard let entry = entries.first(where: { $0.tag == 0x00B7 && $0.type == 7 }), let info = tiff.value(entry),
               info.count >= 0x36, info[0] == 0x30, info[1] == 0x33 else { return nil }

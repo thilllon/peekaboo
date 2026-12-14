@@ -98,8 +98,9 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 - Face zoom for checking focus on the eyes: ⇧F shows the photo's first face at 100 %, ⇧F again the next one. Faces are
   found in the background (Vision, on the pixels already decoded for the photo on screen and the two on each side,
   never while you skim); `[view] face_zoom = false` turns it off.
-- AF point zoom: ⇧A shows the point the camera focused on at 100 %, from Canon, Nikon Z and Sony maker notes (CR3, CR2,
-  NEF, ARW and their JPEGs) or an iPhone's subject area. Read on the first ⇧A on a photo, never while you browse.
+- AF point zoom: ⇧A shows the point the camera focused on at 100 %, from Canon, Sony and Nikon (Z 5, Z 6, Z 6II, Z 7,
+  Z 7II, Z 50, Z fc, Z 30) maker notes (CR3, CR2, NEF, ARW and their JPEGs) or an iPhone's subject area. Read on the
+  first ⇧A on a photo, never while you browse.
 - Inspection overlays for checking exposure and focus, each on a key: a histogram, clipped highlights and shadows, focus
   peaking, and an exposure boost that brightens the view of a dark photo. All are computed on the GPU from the image on
   screen; the file never changes, and nothing of them runs while they are off.

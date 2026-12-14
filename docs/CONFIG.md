@@ -420,14 +420,15 @@ rotation, and the toast says `AF point`. Where it comes from:
 | Camera | Files | What is read |
 |---|---|---|
 | Canon | CR3, CR2, JPEG | the maker notes' AF points (`AFInfo2`): the points in focus, else those selected, as one area |
-| Nikon | NEF, JPEG of the Z 5, Z 6, Z 7 (and their Mark II), Z 50, Z fc and Z 30 | the maker notes' AF area (`AFInfo2` version 03xx) |
+| Nikon | NEF, JPEG of the Z 5, Z 6, Z 6II, Z 7, Z 7II, Z 50, Z fc and Z 30 | the maker notes' AF area (`AFInfo2` version 03xx) |
 | Sony | ARW, JPEG | the maker notes' `FocusLocation`, with `FocusFrameSize` when the camera wrote it |
 | iPhone and other phones | HEIC, JPEG, DNG | EXIF's `SubjectArea` (or `SubjectLocation`) |
 
-A RAW+JPEG pair shown as its JPEG reads the RAW when the JPEG has none. Nikon's DSLRs (which record a point of a
-grid that differs by body) and the Z 8, Z 9, Z f and Z 6III (a later layout) are not read yet. A photo whose camera
-recorded none (manual focus, another maker, an export without maker notes) says `No AF point recorded`. A photo shown
-whole at 100 % or more stays as it is.
+A RAW+JPEG pair shown as its JPEG reads the RAW when the JPEG has none. Nikon's DSLRs (which record a point of a grid
+that differs by body) and the Z 8, Z 9, Z f, Z 6III, Z 5II and Z 50II (a later layout) are not read yet. A photo whose
+camera recorded none (manual focus, another maker, an export without maker notes) says `No AF point recorded`. A photo
+shown whole at 100 % or more has nothing to zoom in on: it returns to its fit. A read that takes long (a slow card or
+share) says `Reading the AF point…`; pressing again meanwhile waits for the same read.
 
 Nothing is read at launch or while you browse: the first `shift+a` on a photo reads a few KB of the file on a thread of
 its own (a CR3: 9.7 KB in 16 reads, 0.02 ms from memory, 0.07 ms from the SSD), and the zoom follows when it lands,

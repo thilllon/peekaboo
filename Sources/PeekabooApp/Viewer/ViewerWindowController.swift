@@ -4069,12 +4069,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `zoom.af_point` (#117): 100 % on the AF point the camera focused with, in the middle of the window as far as the
     /// photo's edges allow (the face zoom's `Renderer.zoom(toRegion:)`). The first press on a photo reads it on a thread
     /// of its own: the maker notes of a Canon, Nikon or Sony file (a few KB; the RAW of a RAW+JPEG pair when the JPEG has
-    /// none), else the subject area the probe read (iPhones); the zoom follows when it lands.
+    /// none), else the subject area the probe read (iPhones); the zoom follows when it lands. A press while that read
+    /// runs (key repeat, a slow card or share) waits for the same read; one that takes long says `Reading the AF point…`.
     private func zoomToAFPoint() {
+        let reading = pendingZoom.map { $0.action == .zoomAFPoint && $0.url == pipeline.currentFile?.url } ?? false
         pendingZoom = nil
         guard let file = pipeline.currentFile, renderer.image != nil, let info = pipeline.info(for: file) else { return }
         guard let known = afPoints[file.url], known.version == file.version else {
             pendingZoom = (.zoomAFPoint, file.url)
+            if reading { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, self.awaitsZoom(.zoomAFPoint, of: file) else { return }
+                self.hud.showToast("Reading the AF point…")
+            }
             let read = readAFPoint, orientation = info.orientation
             let subject = info.capture.subjectArea.flatMap {
                 AFPoint.region(of: $0, width: info.pixelWidth, height: info.pixelHeight)
@@ -4107,6 +4114,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if afPoints.count >= 512 { afPoints.removeAll() }
         afPoints[file.url] = (file.version, area)
         guard awaitsZoom(.zoomAFPoint, of: file), pipeline.currentFile == file else { return }
+        pendingZoom = nil  // answered: a stale version's answer reads the file again
         zoomToAFPoint()
     }
 
