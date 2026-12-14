@@ -71,18 +71,20 @@ final class CaptureOrderTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: shown).contains(.screen) })
         spin(0.3)
         XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent), "nothing moves before the sweep has read the folder")
-        let compared = viewer.rescanStats.compared
+        let before = viewer.rescanStats
         held.resume()
         resumed = true
         XCTAssertTrue(spin(20) { self.names(viewer) == self.byClocks }, "\(names(viewer))")
-        XCTAssertGreaterThan(viewer.rescanStats.compared, compared, "the folder was not listed again")
+        XCTAssertGreaterThan(viewer.rescanStats.compared, before.compared, "the folder was not listed again")
         XCTAssertEqual(viewer.rescanStats.comparedOnMainThread, 0)
         XCTAssertEqual(viewer.pipeline.currentFile, shown, "the photo on screen stays")
         XCTAssertEqual(viewer.displayedFile, shown)
         XCTAssertTrue(viewer.pipeline.cachedTiers(for: shown).contains(.screen), "and keeps its tiers")
-        // Later batches (the set given again with every time known) list the folder once more and find it in order.
-        spin(0.5)
+        // The set given again with every time known: its batch lists the folder once more and finds it in order, which
+        // ends the cycle (a pass compares twice and changes once, whenever the second listing lands).
+        XCTAssertTrue(spin(20) { viewer.rescanStats.compared >= before.compared + 2 }, "the settling listing")
         let settled = viewer.rescanStats
+        XCTAssertEqual(settled.changed, before.changed + 1, "one re-sort")
         spin(0.5)
         XCTAssertEqual(viewer.rescanStats.compared, settled.compared, "a re-sort that lists the folder again and again")
         viewer.perform(.next)

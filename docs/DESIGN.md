@@ -405,7 +405,8 @@ viewers score 21–26 dB and alias 10–25× more.
   when the order is unchanged, which ends the cycle (the new set given to the sweep is all known, its batch lists once
   more and finds nothing new). The key of a photo is its UTC moment when every timed photo of the index gives
   `OffsetTimeOriginal`, else its clock time (one walk of the index when the snapshot is made), plus its camera's offset
-  (`view.sync_clock`, by `CaptureMetadata.camera`, held by the viewer for the session); photos without a time follow, in
+  (`view.sync_clock`, by `CaptureMetadata.camera`, held by the viewer for the session in both bases, clock and UTC,
+  since a photo read later can switch the index from one to the other); photos without a time follow, in
   Finder order. `FileOrder.precedes` agrees with it, so a file put back finds its place. Bursts are made from the
   browsing set as it is, so they follow the new order with the batch after it. A tree or several folders order each
   folder in place, as for the other orders.

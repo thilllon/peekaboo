@@ -262,10 +262,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     // Capture-time order (#119)
     /// Seconds added to each camera's capture times for the capture-time order (`view.sync_clock`), by
-    /// `CaptureMetadata.camera`: in memory only, for the session.
+    /// `CaptureMetadata.camera`: in memory only, for the session. Each in both bases, the cameras' clock times and their
+    /// UTC moments (they differ by the cameras' time zones), as the photos of the set decide which one the order uses
+    /// (`CaptureTimes.usesUTC`) and a photo read later can change it.
     private var clockOffsets: [String: Double] = [:]
-    /// The photo `view.sync_clock` took as the reference: its camera and its capture time as the order counts it.
-    private var clockReference: (file: ImageFile, camera: String, time: Double)?
+    private var clockOffsetsUTC: [String: Double] = [:]
+    /// The photo `view.sync_clock` took as the reference: its camera and its capture time with its camera's offset, on
+    /// its clock and in UTC (the clock time when it gives no offset from UTC).
+    private var clockReference: (file: ImageFile, camera: String, clock: Double, utc: Double)?
 
     // Slideshow (#123)
     /// The slideshow while it plays (`view.slideshow`); nil, as it is unless started, costs nothing: no timer runs.
@@ -708,7 +712,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         refusedListing = nil
         forgetPicks(replacingFiles: true)
         // Another set: in name order until the sweep has read its capture times (#119).
-        if FolderScanner.captures != nil { setCaptureTimes(false) }
+        setCaptureTimes(false)
         listingPending = true
         if urls.count > 1 { return openSet(urls, generation: generation, opened: opened) }
         // First pixel first: decode the opened file before listing its folder, and submit that decode before the
@@ -5536,10 +5540,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// The capture times the listings arrange by (`FolderScanner.captures`): the sweep's index with the clocks' offsets, or
-    /// none. The times replaced are freed off the main thread.
+    /// none. The times replaced are freed off the main thread. Clearing none costs one lock read (every launch's first
+    /// apply, every open).
     private func setCaptureTimes(_ on: Bool) {
+        guard on || FolderScanner.captures != nil else { return }
         let replaced = FolderScanner.captures
-        FolderScanner.captures = on ? CaptureTimes(index: pipeline.captureIndex, offsets: clockOffsets) : nil
+        FolderScanner.captures = on ? CaptureTimes(index: pipeline.captureIndex, offsets: clockOffsets, utcOffsets: clockOffsetsUTC)
+            : nil
         Retired.release(replaced)
     }
 
@@ -5554,11 +5561,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         let camera = metadata.camera ?? ""
-        let times = CaptureTimes(index: index, offsets: clockOffsets)
+        let time = metadata.time!
         let name = camera.isEmpty ? "this camera" : camera
         guard let reference = clockReference, reference.file != file, reference.camera != camera else {
             if clockReference?.file == file {
                 clockReference = nil
+                clockOffsetsUTC[camera] = nil
                 guard clockOffsets.removeValue(forKey: camera) != nil else {
                     hud.showToast("Clock reference cleared")
                     return
@@ -5566,14 +5574,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 hud.showToast("Clock of \(name): as the camera set it")
                 return clockOffsetsChanged()
             }
-            clockReference = (file, camera, times.time(of: metadata)!)
+            clockReference = (file, camera, time.local + (clockOffsets[camera] ?? 0),
+                              (time.utc ?? time.local) + (clockOffsetsUTC[camera] ?? 0))
             hud.showToast("Clock reference: \(name) · go to a photo of another camera taken at the same moment and sync again",
                           seconds: 3)
             return
         }
         clockReference = nil
-        let offset = (clockOffsets[camera] ?? 0) + reference.time - times.time(of: metadata)!
-        clockOffsets[camera] = offset
+        clockOffsets[camera] = reference.clock - time.local
+        clockOffsetsUTC[camera] = reference.utc - (time.utc ?? time.local)
+        // The offset in the basis the order uses now.
+        let offset = CaptureTimes(index: index, offsets: clockOffsets, utcOffsets: clockOffsetsUTC).offsets[camera]!
         let match = reference.camera.isEmpty ? "the reference" : reference.camera
         // Another order shows nothing of it: the toast says where it shows.
         let unused = sortsByCapture ? "" : " (for Sort by: Capture time)"

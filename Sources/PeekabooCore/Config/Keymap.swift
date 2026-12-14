@@ -158,9 +158,6 @@ public struct Keymap: Sendable, Equatable {
                 // of 1 to 15 gets them once.
                 n(.nextBurst, "opt+right").since(16),
                 n(.previousBurst, "opt+left").since(16),
-                // A camera's clock lined up with another's for the capture-time order (#119; O for its offset): generation 21,
-                // so a full file of 1 to 20 gets it once.
-                n(.syncClock, "shift+o").since(21),
             ]),
             DefaultGroup(title: "Zoom", bindings: [
                 n(.zoomToggle, "z"),
@@ -199,6 +196,9 @@ public struct Keymap: Sendable, Equatable {
                 n(.compare(4), "shift+d").since(15),
                 // The slideshow (#123), on Preview's key for it: generation 19, so a full file of 1 to 18 gets it once.
                 n(.slideshow, "cmd+shift+f").since(19),
+                // A camera's clock lined up with another's for the capture-time order (#119; O for its offset): generation 21,
+                // so a full file of 1 to 20 gets it once.
+                n(.syncClock, "shift+o").since(21),
                 n(.rotateClockwise, "r", "cmd+r", ">"),
                 n(.rotateCounterClockwise, "shift+r", "cmd+l", "<"),
                 n(.flipHorizontal, "|"),

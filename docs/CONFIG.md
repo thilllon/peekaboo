@@ -299,11 +299,13 @@ their folders in place and order the photos within each.
 
 `[general] sort = "captured"` (Settings › Viewer › Folders › Sort by: Capture time) browses the photos in the order they
 were taken, by `DateTimeOriginal` with its fraction of a second (`SubSecTimeOriginal`): a wedding shot by two
-photographers, both cards copied into one folder, plays as one shoot. When every photo with a capture time gives its
-offset from UTC (`OffsetTimeOriginal`) they are compared in UTC (cameras set to different time zones line up),
-otherwise by the cameras' clocks (a body that writes no offset beside one that does, both on the local time). Photos
-without a capture time (screenshots, exports without EXIF) come after the others, in name order; `"captured-desc"` is
-newest first, with them still last.
+photographers, both cards copied into one folder, plays as one shoot. The order applies within each folder: a folder
+opened with its subfolders (`recursive`) or several folders opened together keep their folders where they are, so two
+cards in two subfolders (`Wedding/CamA`, `Wedding/CamB`) are not merged. When every photo with a capture time gives its
+offset from UTC (`OffsetTimeOriginal`) they are compared in UTC (cameras set to different time zones line up), otherwise
+by the cameras' clocks (a body that writes no offset beside one that does, both on the local time). Photos without a
+capture time (screenshots, exports without EXIF) come after the others, in name order; `"captured-desc"` is newest
+first, with them still last.
 
 The capture times come from the background read of the folder's metadata (the one [bursts](#bursts) use), which starts
 after the first photo is on screen: the folder shows in name order at once, and takes the capture-time order once every
@@ -313,10 +315,13 @@ its neighbours change. Bursts are made for the new order.
 
 A camera whose clock was off: `shift+o` (`view.sync_clock`, View › Sync Camera Clock) on a photo takes it as the
 reference (`Clock reference: Canon EOS R5 #0123…`); `shift+o` again on a photo of another camera taken at the same
-moment (the first kiss, the same flash) sets that camera's offset so that the two agree (`Clock of NIKON Z 8 #3456:
-+1 h 02 min 03 s to match …`), and the order follows at once. A camera is its make, model and serial number, so two
-bodies of one model each have their own. `shift+o` twice on one photo puts its camera's clock back as it was. Offsets
-live in memory only: nothing is written to the files or the config, and they are gone when Peekaboo quits.
+moment (the first kiss, the same flash) sets that camera's offset so that the two agree (`Clock of NIKON Z 8 #3456: +1 h
+02 min 03 s to match …`), and the order follows at once. A camera is its make, model and serial number when the file
+gives one (`BodySerialNumber`), so two such bodies of one model each have their own; bodies of one model that write no
+serial number share an offset and cannot be lined up with each other. `shift+o` twice on one photo puts its camera's
+clock back as it was. An offset is kept both on the cameras' clocks and in UTC, so it stays right when a photo without
+an offset from UTC turns the folder to clock time. Offsets live in memory only: nothing is written to the files or the
+config, and they are gone when Peekaboo quits.
 
 With `[general] wrap = true`, → (`nav.next`) on the last photo goes on at the first one and ← (`nav.prev`) on the first
 at the last, and a toast says so (`Wrapped to the first image`); in the picks-only view and with a filter, at the ends of
@@ -654,7 +659,6 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `nav.jump:-10` / `nav.jump:+10` | `[` / `]` |
 | `nav.next_folder` / `nav.prev_folder` | `opt+down` / `opt+up` |
 | `nav.next_burst` / `nav.prev_burst` | `opt+right` / `opt+left` |
-| `view.sync_clock` | `shift+o` |
 | `zoom.toggle` | `z` (also double-click) |
 | `zoom.fit` | `cmd+0` `cmd+9` |
 | `zoom.actual` | `cmd+1` |
@@ -673,6 +677,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.pixel_grid` | `'` |
 | `view.compare:2` / `view.compare:4` | `shift+s` / `shift+d` |
 | `view.slideshow` | `cmd+shift+f` |
+| `view.sync_clock` | `shift+o` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

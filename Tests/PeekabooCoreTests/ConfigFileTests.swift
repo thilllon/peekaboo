@@ -876,16 +876,16 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(reading.config.pixelGrid)
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
-                       [["opt+right"], ["opt+left"], ["shift+o"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"],
-                        ["cmd+shift+f"], ["cmd+shift+s"], ["shift+b"]],
+                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"],
+                        ["cmd+shift+f"], ["shift+o"], ["cmd+shift+s"], ["shift+b"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
         XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"zoom.face\"") },
                        ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
-                        "\"view.sync_clock\" = \"shift+o\"", "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
+                        "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
-                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"file.share\" = \"cmd+shift+s\"",
+                        "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.sync_clock\" = \"shift+o\"", "\"file.share\" = \"cmd+shift+s\"",
                         "\"view.bursts\" = \"shift+b\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")

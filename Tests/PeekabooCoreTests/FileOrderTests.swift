@@ -96,13 +96,14 @@ final class FileOrderTests: XCTestCase {
     // MARK: Capture time (#119)
 
     /// Capture times of `files` as the metadata sweep would index them: `(file, local seconds, offset minutes, camera)`.
-    private func captures(_ entries: [(ImageFile, Double?, Int?, String?)], offsets: [String: Double] = [:]) -> CaptureTimes {
+    private func captures(_ entries: [(ImageFile, Double?, Int?, String?)], offsets: [String: Double] = [:],
+                          utcOffsets: [String: Double]? = nil) -> CaptureTimes {
         var index: [URL: CaptureIndex.Entry] = [:]
         for (file, local, offset, camera) in entries {
             let time = local.map { CaptureTime(local: $0, offsetMinutes: offset) }
             index[file.url] = CaptureIndex.Entry(stamp: FileStamp(file)!, metadata: CaptureMetadata(time: time, camera: camera))
         }
-        return CaptureTimes(index: CaptureIndex(entries: index, isComplete: true), offsets: offsets)
+        return CaptureTimes(index: CaptureIndex(entries: index, isComplete: true), offsets: offsets, utcOffsets: utcOffsets)
     }
 
     /// Two cameras' photos in one capture order: the photos with a capture time by it (ties in Finder order), those
@@ -158,6 +159,20 @@ final class FileOrderTests: XCTestCase {
         XCTAssertFalse(mixed.usesUTC)
         XCTAssertEqual(names(FileOrder.captured.arrange([local, paris, seoul], captures: mixed)),
                        ["paris.jpg", "local.jpg", "seoul.jpg"])
+        // B synced to A at one moment is -1 h in UTC but +7 h on the clocks: each index takes the offset of its basis, so
+        // a photo without an offset read later keeps B lined up.
+        let early = file("early.jpg", size: 1, modified: 1)
+        let syncedZones = captures([(seoul, 12 * 3600, 540, "A"), (paris, 5 * 3600, 60, "B"), (early, 11 * 3600 + 1800, 540, "A")],
+                                   offsets: ["B": 7 * 3600], utcOffsets: ["B": -3600])
+        XCTAssertEqual(syncedZones.offsets, ["B": -3600])
+        XCTAssertEqual(names(FileOrder.captured.arrange([early, paris, seoul], captures: syncedZones)),
+                       ["early.jpg", "paris.jpg", "seoul.jpg"], "Paris's 05:00 is Seoul's 12:00 in UTC with B's offset")
+        let syncedMixed = captures([(seoul, 12 * 3600, 540, "A"), (paris, 5 * 3600, 60, "B"), (early, 11 * 3600 + 1800, 540, "A"),
+                                    (local, 11 * 3600, nil, "C")], offsets: ["B": 7 * 3600], utcOffsets: ["B": -3600])
+        XCTAssertEqual(syncedMixed.offsets, ["B": 7 * 3600])
+        XCTAssertEqual(names(FileOrder.captured.arrange([local, early, paris, seoul], captures: syncedMixed)),
+                       ["local.jpg", "early.jpg", "paris.jpg", "seoul.jpg"], "and the same moment on the clocks")
+        XCTAssertEqual(captures([(paris, 5 * 3600, 60, "B")], offsets: ["B": 5]).offsets, ["B": 5], "one set for both")
     }
 
     /// `precedes` agrees with the capture-time order too (a file put back among a listing in it).

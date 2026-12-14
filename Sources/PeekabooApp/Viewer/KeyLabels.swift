@@ -212,14 +212,14 @@ enum KeyLabels {
     /// Help-overlay section of an action.
     static func section(_ action: Action) -> Int {
         switch action {
-        case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder, .nextBurst, .previousBurst, .syncClock:
-            return 0
+        case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder, .nextBurst, .previousBurst: return 0
         case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomHold, .zoomSet, .zoomFace, .raw:
             return 1
         case .pan, .panEdge, .panCenter: return 2
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
-             .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare, .slideshow: return 3
+             .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare, .slideshow,
+             .syncClock: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share:
             return 4
         case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .sharePicks, .filter, .copyFiltered, .trashRejects,

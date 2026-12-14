@@ -105,16 +105,21 @@ public enum FileOrder: String, Sendable, CaseIterable {
 /// on the main thread once the sweep has read the whole set and handed to the listings' threads.
 public struct CaptureTimes: Sendable {
     public let index: CaptureIndex
-    /// Seconds added to each camera's capture times, by `CaptureMetadata.camera` ("" for photos that name no camera).
+    /// Seconds added to each camera's capture times, by `CaptureMetadata.camera` ("" for photos that name no camera), in
+    /// the basis the times compare in (`usesUTC`).
     public let offsets: [String: Double]
     /// Every photo with a capture time gives its offset from UTC: they compare by the UTC moment.
     public let usesUTC: Bool
 
-    /// One walk of the index (5,000 photos: ~0.1 ms).
-    public init(index: CaptureIndex, offsets: [String: Double] = [:]) {
+    /// One walk of the index (5,000 photos: ~0.1 ms). `offsets` line the cameras' clock times up, `utcOffsets` their UTC
+    /// moments (the same `offsets` when not given): an offset between two cameras in different time zones differs by
+    /// their zones' difference in the two, and which one applies is known only here, as one photo without
+    /// `OffsetTimeOriginal` added to the folder turns the whole index to clock times.
+    public init(index: CaptureIndex, offsets: [String: Double] = [:], utcOffsets: [String: Double]? = nil) {
         self.index = index
-        self.offsets = offsets
-        usesUTC = index.entries.values.allSatisfy { $0.metadata.time.map { $0.offsetMinutes != nil } ?? true }
+        let usesUTC = index.entries.values.allSatisfy { $0.metadata.time.map { $0.offsetMinutes != nil } ?? true }
+        self.usesUTC = usesUTC
+        self.offsets = usesUTC ? utcOffsets ?? offsets : offsets
     }
 
     /// When `file` was taken, corrected by its camera's offset; nil when the index does not know it (not read, or written
