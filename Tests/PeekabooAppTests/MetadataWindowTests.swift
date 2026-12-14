@@ -265,10 +265,8 @@ final class MetadataWindowTests: ViewerTestCase {
         XCTAssertFalse(window.isOpen, "closed with the viewer")
     }
 
-    /// MapKit is loaded on first use only: nothing of the app (built into this test bundle) links it, so launch never
-    /// loads it.
     /// The interactive window keeps its autosave name after `NSWindowController.init(window:)` (which clears it on
-    /// macOS 26), so its frame is saved from the start (#189); a headless one has none (#182). Neither is shown.
+    /// macOS 26), so a resize is saved under it from the start (#189); a headless one has none (#182). Neither is shown.
     func testOnlyTheInteractiveWindowKeepsItsAutosaveName() throws {
         let key = "NSWindow Frame \(MetadataWindowController.frameAutosaveName)"
         let defaults = UserDefaults.standard
@@ -277,11 +275,19 @@ final class MetadataWindowTests: ViewerTestCase {
         let interactive = MetadataWindowController(uiState: .inMemory(), presentation: .interactive)
         let headless = MetadataWindowController(uiState: .inMemory(), presentation: .headless)
         defer { interactive.window?.close(); headless.window?.close() }
-        XCTAssertEqual(interactive.window?.frameAutosaveName, MetadataWindowController.frameAutosaveName)
+        let window = try XCTUnwrap(interactive.window)
+        XCTAssertEqual(window.frameAutosaveName, MetadataWindowController.frameAutosaveName)
         XCTAssertEqual(headless.window?.frameAutosaveName, "")
-        XCTAssertFalse(interactive.window?.isVisible ?? true)
+        window.setFrame(NSRect(x: 120, y: 140, width: 430, height: 370), display: false)
+        spin(0.1)
+        // "x y width height screen-x screen-y screen-width screen-height"
+        XCTAssertEqual(defaults.string(forKey: key)?.split(separator: " ").dropFirst(2).prefix(2), ["430", "370"],
+                       "the metadata window's resize was not saved under \(MetadataWindowController.frameAutosaveName)")
+        XCTAssertFalse(window.isVisible)
     }
 
+    /// MapKit is loaded on first use only: nothing of the app (built into this test bundle) links it, so launch never
+    /// loads it.
     func testNothingLinksMapKit() throws {
         var info = Dl_info()
         let metadata = unsafeBitCast(MetadataWindowController.self as AnyClass, to: UnsafeRawPointer.self)
