@@ -840,8 +840,8 @@ final class ConfigFileTests: XCTestCase {
             + ConfigFile.commented("exposure_boost = 1.0", setting.comment) + "\n"
         XCTAssertTrue(ConfigFile.defaultText.contains(after), "in [view], after face_zoom")
         let keys = zip(actions, chords).map { "\"\($0.id)\" = \"\($1)\"" }
-        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.slideshow\" = \"cmd+shift+f\"\n" + keys.joined(separator: "\n") + "\n"),
-                      "in the View group, after the slideshow")
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.sync_clock\" = \"shift+o\"\n" + keys.joined(separator: "\n") + "\n"),
+                      "in the View group, after the camera clock's key")
         let before = ConfigFile.text(.current, generation: generation - 1)
         for name in ["exposure_boost", "\"opt+h\"", "\"opt+c\"", "\"opt+f\"", "\"opt+e\""] { XCTAssertFalse(before.contains(name), name) }
         for vim in [false, true] {
