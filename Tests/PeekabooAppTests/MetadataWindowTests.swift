@@ -267,6 +267,21 @@ final class MetadataWindowTests: ViewerTestCase {
 
     /// MapKit is loaded on first use only: nothing of the app (built into this test bundle) links it, so launch never
     /// loads it.
+    /// The interactive window keeps its autosave name after `NSWindowController.init(window:)` (which clears it on
+    /// macOS 26), so its frame is saved from the start (#189); a headless one has none (#182). Neither is shown.
+    func testOnlyTheInteractiveWindowKeepsItsAutosaveName() throws {
+        let key = "NSWindow Frame \(MetadataWindowController.frameAutosaveName)"
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let interactive = MetadataWindowController(uiState: .inMemory(), presentation: .interactive)
+        let headless = MetadataWindowController(uiState: .inMemory(), presentation: .headless)
+        defer { interactive.window?.close(); headless.window?.close() }
+        XCTAssertEqual(interactive.window?.frameAutosaveName, MetadataWindowController.frameAutosaveName)
+        XCTAssertEqual(headless.window?.frameAutosaveName, "")
+        XCTAssertFalse(interactive.window?.isVisible ?? true)
+    }
+
     func testNothingLinksMapKit() throws {
         var info = Dl_info()
         let metadata = unsafeBitCast(MetadataWindowController.self as AnyClass, to: UnsafeRawPointer.self)

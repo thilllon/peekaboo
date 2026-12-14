@@ -493,6 +493,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         window.animationBehavior = .none
         window.acceptsMouseMovedEvents = true
         window.collectionBehavior.insert(.fullScreenPrimary)
+        // Restores the frame saved under the name; named again after `super.init`, which clears it on macOS 26 (#189).
         window.setFrameAutosaveName(Self.frameAutosaveName(for: presentation))
         if window.frame.origin == .zero { window.center() }
         window.staysOffScreen = presentation == .headless
@@ -510,6 +511,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             configStore.config, base: PipelineConfig(screenLongSide: Self.largestScreenLongSide()))
         pipeline = ImagePipeline(decoder: decoder, pool: pool, config: pipelineConfig)
         super.init(window: window)
+        window.setFrameAutosaveName(Self.frameAutosaveName(for: presentation))
         // Tests answer it themselves: a headless viewer never shows an alert, the share picker or a drag.
         if presentation == .headless {
             confirm = { _, _, _ in false }

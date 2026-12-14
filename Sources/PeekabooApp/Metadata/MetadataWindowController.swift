@@ -21,6 +21,9 @@ final class MetadataPanel: NSPanel {
 final class MetadataWindowController: NSWindowController, NSWindowDelegate {
     typealias Row = MetadataListView.Row
 
+    /// The name the interactive window's frame is saved and restored under; a headless one keeps none (#182).
+    static let frameAutosaveName = "PeekabooMetadata"
+
     let presentation: Presentation
     private let uiState: ViewerUIState
     /// Reads a file's metadata and its sidecars' (tests pass their own); called on `queue`.
@@ -62,8 +65,10 @@ final class MetadataWindowController: NSWindowController, NSWindowDelegate {
         panel.hidesOnDeactivate = presentation == .interactive
         panel.staysOffScreen = presentation == .headless
         panel.minSize = NSSize(width: 280, height: 240)
-        if presentation == .interactive { panel.setFrameAutosaveName("PeekabooMetadata") }
+        // Restores the frame saved under the name; named again after `super.init`, which clears it on macOS 26 (#189).
+        if presentation == .interactive { panel.setFrameAutosaveName(Self.frameAutosaveName) }
         super.init(window: panel)
+        if presentation == .interactive { panel.setFrameAutosaveName(Self.frameAutosaveName) }
         panel.delegate = self
         buildContent(in: panel)
         if presentation == .headless {

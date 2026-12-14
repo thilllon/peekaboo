@@ -162,6 +162,39 @@ final class HeadlessTests: ViewerTestCase {
         XCTAssertEqual(defaults.string(forKey: key), written, "a headless window's resize was saved under \(name)")
     }
 
+    /// The app's viewer saves its frame from the start (#189): `NSWindowController.init(window:)` clears the window's
+    /// autosave name on macOS 26, so the viewer names it again after taking it, not only on leaving instant full
+    /// screen. Built interactive but never shown: it opens at the frame saved under the name, and a resize of the
+    /// window, ordered out, is saved under it.
+    func testTheInteractiveViewerSavesItsFrameFromTheStart() throws {
+        let name = ViewerWindowController.frameAutosaveName(for: .interactive)
+        let key = "NSWindow Frame \(name)"
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let other = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 700, height: 500), styleMask: [.titled, .resizable],
+                             backing: .buffered, defer: true)
+        other.isReleasedWhenClosed = false
+        other.saveFrame(usingName: name)
+        let savedSize = other.frame.size
+        other.close()
+
+        let store = ConfigStore(url: root.appendingPathComponent("config.toml"))
+        store.load()
+        let viewer = ViewerWindowController(configStore: store, presentation: .interactive, uiState: .inMemory())
+        let window = try XCTUnwrap(viewer.window)
+        defer { window.close() }
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(window.frame.size, savedSize, "the frame saved under \(name) did not size the viewer")
+        XCTAssertEqual(window.frameAutosaveName, name, "the interactive viewer lost its autosave name in init")
+        window.setFrame(NSRect(x: 120, y: 140, width: 760, height: 520), display: false)
+        spin(0.1)
+        // "x y width height screen-x screen-y screen-width screen-height"
+        XCTAssertEqual(defaults.string(forKey: key)?.split(separator: " ").dropFirst(2).prefix(2), ["760", "520"],
+                       "the viewer's resize was not saved under \(name)")
+        XCTAssertFalse(window.isVisible)
+    }
+
     /// Out of sight, a window still renders: the viewer's frames are encoded (`Renderer.render()` skips a frame when
     /// the layer has no drawable), and its layer keeps vending drawables whose presents complete (a throttled layer
     /// would hold each `nextDrawable()` for a second, then return nil).
