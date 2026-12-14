@@ -196,8 +196,9 @@ final class KeymapTests: XCTestCase {
     }
 
     /// `a` (auto-advance on and off, #101) is bound once, in the default layer: no other layer or context uses it, alone
-    /// or to start a sequence, and the keymaps of the generations before it leave it free, so a full file of those gets
-    /// it (docs/CONFIG.md › Later versions). The full file lists it once.
+    /// or to start a sequence (`shift+a`, the AF point zoom's, #117, is another key), and the keymaps of the generations
+    /// before it leave it free, so a full file of those gets it (docs/CONFIG.md › Later versions). The full file lists it
+    /// once.
     func testTheAutoAdvanceKeyIsFreeInEveryLayer() throws {
         let a = seq("a")
         let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.autoAdvance] })
@@ -209,7 +210,7 @@ final class KeymapTests: XCTestCase {
             XCTAssertEqual(map.resolve(a, context: .normal), .actions([.autoAdvance]), layer)
             XCTAssertEqual(map.resolve(a, context: .zoomed), .actions([.autoAdvance]), layer)
             let others = map.bindings.values.flatMap { $0 }
-                .filter { $0.value != [.autoAdvance] && $0.key.contains { $0.key == "a" } }
+                .filter { $0.value != [.autoAdvance] && $0.key.contains(a[0]) }
             XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
             XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(a), layer)
             XCTAssertEqual(Keymap.written(vim: vim, autoAdvance: autoAdvance).resolve(a, context: .normal),
@@ -434,6 +435,29 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(Action.zoomHold.id, "zoom.hold")
         XCTAssertEqual(ConfigFile.defaultText.components(separatedBy: "\"`\"").count, 2, "the full file names ` once")
         XCTAssertTrue(ConfigFile.defaultText.contains("\n\"view.raw\" = \"j\"\n\"zoom.hold\" = \"`\"\n"))
+    }
+
+    /// The AF point zoom's `shift+a` (#117) is free in every layer (vim, auto-advance, the zoomed table, which falls back
+    /// to it) and in the keymaps of the generations before, so a full file of those gets it; `a` stays auto-advance.
+    func testTheAFPointZoomKeyIsFreeInEveryLayer() throws {
+        let key = seq("shift+a")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.zoomAFPoint] })
+        XCTAssertEqual(binding.keys, ["shift+a"])
+        XCTAssertEqual(binding.context, .normal)
+        XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+            let layer = "vim \(vim), auto-advance \(autoAdvance)"
+            XCTAssertEqual(map.resolve(key, context: .normal), .actions([.zoomAFPoint]), layer)
+            XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([.zoomAFPoint]), layer)
+            let others = map.bindings.values.flatMap { $0 }.filter { $0.value != [.zoomAFPoint] && $0.key.contains(key[0]) }
+            XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
+            XCTAssertTrue(map.conflicts().isEmpty, layer)
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key), layer)
+        }
+        XCTAssertEqual(resolve(Keymap.default, "a"), .actions([.autoAdvance]))
+        XCTAssertEqual(ConfigFile.defaultText.components(separatedBy: "\"shift+a\"").count, 2, "the full file names it once")
     }
 
     /// `shift+f` (the face zoom, #105) is bound once, in the default layer: no other layer or context uses it, alone or to

@@ -916,7 +916,8 @@ final class ConfigFileTests: XCTestCase {
 
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
-    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), `'`, compare's `shift+s` and `shift+d` (#104),
+    /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), the AF point zoom's `shift+a` (#117), `'`,
+    /// compare's `shift+s` and `shift+d` (#104),
     /// the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (#116), the metadata window's `cmd+i` (#121), the
     /// share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119) and the bursts' keys (#106) at the end of
     /// `[keys]`, and the current generation; nothing changes in effect, and a second
@@ -933,14 +934,15 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(reading.config.pixelGrid)
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
-                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
+                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["shift+a"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
                         ["shift+o"], ["opt+h"], ["opt+c"], ["opt+f"], ["opt+e"], ["cmd+i"], ["cmd+shift+s"], ["shift+b"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
         XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"zoom.face\"") },
                        ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
-                        "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"view.pixel_grid\" = \"'\"",
+                        "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"zoom.af_point\" = \"shift+a\"",
+                        "\"view.pixel_grid\" = \"'\"",
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
                         "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.sync_clock\" = \"shift+o\"",
                         "\"view.histogram\" = \"opt+h\"", "\"view.clipping\" = \"opt+c\"", "\"view.focus_peaking\" = \"opt+f\"",
@@ -1184,7 +1186,7 @@ final class ConfigFileTests: XCTestCase {
         let bindings = Keymap.defaultBindings.filter { $0.actions == [.metadata] }
         XCTAssertEqual(bindings.map(\.keys), [["cmd+i"]])
         let generation = bindings[0].generation
-        XCTAssertEqual(generation, ConfigFile.generation)
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
         let key = "\"view.metadata\" = \"cmd+i\""
         XCTAssertTrue(ConfigFile.defaultText.contains("\"view.exposure_boost\" = \"opt+e\"\n" + key + "\n"), "in the View group")
         let before = ConfigFile.text(.current, generation: generation - 1)
@@ -1205,6 +1207,36 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+i"), context: .normal), .actions([.reveal]))
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(own))
         XCTAssertFalse(kept.contains("view.metadata"), kept)
+    }
+
+    /// The AF point zoom's key (#117: `shift+a`, `zoom.af_point`): a full file of the generation before has it at once
+    /// and gets it once, at the end of `[keys]`, with the vim layer on or off; a line of its own on `shift+a` is kept.
+    func testAFileOfTheGenerationBeforeGetsTheAFPointKey() throws {
+        let bindings = Keymap.defaultBindings.filter { $0.actions == [.zoomAFPoint] }
+        XCTAssertEqual(bindings.map(\.keys), [["shift+a"]])
+        let generation = bindings[0].generation
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let key = "\"zoom.af_point\" = \"shift+a\""
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"zoom.face\" = \"shift+f\"\n" + key + "\n"), "in the Zoom group")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("zoom.af_point"))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("shift+a"), context: .normal), .actions([.zoomAFPoint]), "vim \(vim)")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("shift+a"), context: .zoomed), .actions([.zoomAFPoint]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["shift+a"]], "vim \(vim)")
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertEqual(appendedKeys(upgraded).filter { $0.hasPrefix("\"zoom.af_point\"") }, [key], upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        let own = before.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"shift+a\" = \"file.reveal\"\n\n[keys.zoomed]")
+        let reading = try AppConfig.read(toml: own)
+        XCTAssertEqual(reading.config.keymap.resolve(seq("shift+a"), context: .normal), .actions([.reveal]))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(own))
+        XCTAssertFalse(kept.contains("zoom.af_point"), kept)
     }
 
     /// The slideshow's generation (#123: `[slideshow] interval`, `loop`, `shuffle` and `cmd+shift+f`), read from the

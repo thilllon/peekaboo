@@ -115,6 +115,7 @@ enum KeyLabels {
         case .zoomKeep: return "Keep Zoom Across Images"
         case .zoomHold: return "100 % While Held"
         case .zoomFace: return "Zoom to Next Face"
+        case .zoomAFPoint: return "Zoom to AF Point"
         case .zoomSet(let f): return "Zoom \(percent(f))%"
         case .pan(let d): return "Pan \(d.rawValue.capitalized)"
         case .panEdge(let e): return "Pan to \(e.rawValue.capitalized) Edge"
@@ -219,7 +220,8 @@ enum KeyLabels {
     static func section(_ action: Action) -> Int {
         switch action {
         case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder, .nextBurst, .previousBurst: return 0
-        case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomHold, .zoomSet, .zoomFace, .raw:
+        case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomHold, .zoomSet, .zoomFace,
+             .zoomAFPoint, .raw:
             return 1
         case .pan, .panEdge, .panCenter: return 2
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,

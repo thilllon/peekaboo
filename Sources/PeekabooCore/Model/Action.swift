@@ -27,6 +27,9 @@ public enum Action: Hashable, Sendable {
     /// 100 % on the first face of the photo, left to right (or the zoom that fits a face too large for that); again, on
     /// the next face, round to the first (#105, `[view] face_zoom`).
     case zoomFace
+    /// 100 % on the AF point the camera focused with, from its maker notes (Canon, Nikon, Sony) or EXIF's subject area
+    /// (iPhones) (#117).
+    case zoomAFPoint
     // pan
     case pan(Direction), panEdge(Edge), panCenter
     // view
@@ -120,7 +123,7 @@ public enum Action: Hashable, Sendable {
         "nav.next_burst": .nextBurst, "nav.prev_burst": .previousBurst,
         "zoom.fit": .zoomFit, "zoom.fill": .zoomFill, "zoom.actual": .zoomActual, "zoom.in": .zoomIn,
         "zoom.out": .zoomOut, "zoom.toggle": .zoomToggle, "zoom.keep": .zoomKeep,
-        "zoom.hold": .zoomHold, "zoom.face": .zoomFace,
+        "zoom.hold": .zoomHold, "zoom.face": .zoomFace, "zoom.af_point": .zoomAFPoint,
         "pan.left": .pan(.left), "pan.right": .pan(.right), "pan.up": .pan(.up), "pan.down": .pan(.down),
         "pan.center": .panCenter,
         "view.fullscreen": .fullscreen, "view.fullscreen_native": .fullscreenNative, "view.hud": .hud,

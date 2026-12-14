@@ -178,6 +178,9 @@ public struct Keymap: Sendable, Equatable {
                 // 100 % on a face, then on the next one (#105): F for face, generation 14, so a full file of 1 to 13 gets it
                 // once.
                 n(.zoomFace, "shift+f").since(14),
+                // 100 % on the camera's AF point (#117): A for AF, beside shift+f, generation 25, so a full file of 1 to 24
+                // gets it once.
+                n(.zoomAFPoint, "shift+a").since(25),
             ]),
             DefaultGroup(title: "View", bindings: [
                 n(.fullscreen, "f", "return", "ctrl+cmd+f"),
