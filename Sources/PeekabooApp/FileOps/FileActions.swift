@@ -717,6 +717,8 @@ final class FileActions {
         private var doneCount = 0
         private var totalCount: Int?
         private var cancelled = false
+        /// The command an `exec:` batch runs now, which a stop terminates.
+        private var running: Process?
 
         /// Esc asked it to stop (#124): it ends before its next file, and what it did stays done (and undoable).
         var isCancelled: Bool {
@@ -725,10 +727,35 @@ final class FileActions {
             return cancelled
         }
 
+        /// Stop before the next file; an `exec:` batch's running command is terminated too.
         func cancel() {
             lock.lock()
             cancelled = true
+            let process = running
             lock.unlock()
+            if let process { terminate(process) }
+        }
+
+        /// The `exec:` command that runs now (nil: none); one that starts after a stop is terminated at once.
+        func setRunning(_ process: Process?) {
+            lock.lock()
+            running = process
+            let stop = cancelled
+            lock.unlock()
+            if stop, let process { terminate(process) }
+        }
+
+        /// Terminate `process`'s group, and again every half second while it is still waited for: a shell that forks its
+        /// next command as the signal arrives dies without it, and that command, holding the error pipe, would keep the
+        /// batch waiting until it ends.
+        private func terminate(_ process: Process) {
+            FileOperations.terminate(process)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                if self.running === process { self.terminate(process) }
+            }
         }
 
         init(busy: String, changesFolders: Bool = false, text: @escaping (_ done: Int, _ total: Int) -> String) {
@@ -776,11 +803,14 @@ final class FileActions {
     }
 
     /// Esc (#124): ask the batch that runs (copying the picks, trashing or moving the rejects, a `batch.*` action) to stop
-    /// before its next file. True when one runs and had not been asked yet; its summary says how many it left.
+    /// before its next file; an `exec:` batch's command is terminated. True while one runs, asked already or not, so that
+    /// another Esc while it is stopping does nothing else; its summary says how many it left.
     func stopBatch() -> Bool {
-        guard let job, !job.isCancelled else { return false }
-        job.cancel()
-        Trace.log("batch: stop asked (\(job.busy))")
+        guard let job else { return false }
+        if !job.isCancelled {
+            job.cancel()
+            Trace.log("batch: stop asked (\(job.busy))")
+        }
         return true
     }
 
@@ -1349,10 +1379,10 @@ final class FileActions {
     }
 
     /// `batch.*:exec:<template>` (#124): run the template on each of `files` (in their order; `{index}` and `{count}`
-    /// count among them), one after another, each waited for, on a utility queue, so that its reads yield to the
-    /// viewer's decodes. Progress toasts, then a summary. What the commands write into a browsed folder is listed once,
+    /// count among them), one after another, each waited for, at utility QoS (the commands too), so that their reads
+    /// yield to the viewer's decodes. Progress toasts, then a summary. What the commands write into a browsed folder is listed once,
     /// at the end (`.batchEnded`): the folder's rescans wait for it, so 400 outputs make one listing, not 400. Esc stops
-    /// it before its next file. Nothing to undo: the commands are the user's.
+    /// it, terminating the command that runs. Nothing to undo: the commands are the user's.
     func execAll(_ template: String, on files: [ImageFile], photos: Noun) -> FileActionResult {
         let total = files.count
         let urls = files.map(\.url)
@@ -1368,7 +1398,8 @@ final class FileActions {
         let started = Trace.now()
         Trace.log("exec batch: \(FileOperations.execCommand(template)) on \(total) files")
         DispatchQueue.global(qos: .utility).async {
-            let result = FileOperations.execAll(template, files: urls, stop: { job.isCancelled }) { job.setDone($0) }
+            let result = FileOperations.execAll(template, files: urls, stop: { job.isCancelled },
+                                                running: { job.setRunning($0) }) { job.setDone($0) }
             DispatchQueue.main.async {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }

@@ -312,4 +312,31 @@ final class FileOperationsBatchTests: XCTestCase {
         XCTAssertEqual(stopped.succeeded, 1)
         XCTAssertEqual(stopped.stopped, 2)
     }
+
+    /// Each command of an `exec:` batch runs at utility QoS (a `Process` does not take its queue's), and `running` hands
+    /// it over: terminated, it ends with what it started (`sleep 30` in the shell's group), and counts as stopped.
+    func testExecAllRunsAtUtilityQoSAndATerminatedCommandIsStopped() throws {
+        let photos = try (1...3).map { try make("shoot/p\($0).jpg") }
+        var qos: [QualityOfService] = []
+        var handed: [Bool] = []
+        let ran = FileOperations.execAll("true", files: photos, running: { process in
+            handed.append(process != nil)
+            if let process { qos.append(process.qualityOfService) }
+        })
+        XCTAssertEqual(ran.succeeded, 3)
+        XCTAssertEqual(qos, [.utility, .utility, .utility])
+        XCTAssertEqual(handed, [true, false, true, false, true, false], "each process, then nil once it ended")
+
+        var stop = false
+        let started = Date()
+        let stopped = FileOperations.execAll("sleep 30; true", files: photos, stop: { stop }, running: { process in
+            guard let process else { return }
+            stop = true
+            FileOperations.terminate(process)
+        })
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10, "the command was not terminated")
+        XCTAssertEqual(stopped.succeeded, 0)
+        XCTAssertEqual(stopped.failures, [])
+        XCTAssertEqual(stopped.stopped, 3)
+    }
 }

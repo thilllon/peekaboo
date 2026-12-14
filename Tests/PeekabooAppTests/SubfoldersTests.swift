@@ -481,6 +481,36 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertEqual(places(viewer), ["Ceremony/r00.jpg", "Ceremony/Card A/c00.jpg", "Ceremony/Card A/c01.jpg"])
     }
 
+    /// A batch move of the picks across the tree to a relative target (#124): each pick goes to `_keep` next to it, the
+    /// set loses them, and opened again the tree leaves every `_keep` out, as it does a `file.move:` binding's.
+    func testABatchMoveOfThePicksAcrossTheTreeStaysOut() throws {
+        let viewer = try makeViewer(toml: "[keys]\n\"k\" = \"batch.picks:file.move:./_keep\"\n")
+        let r = photos(2, in: folder, prefix: "r")
+        let c = photos(3, in: sub("Ceremony"), prefix: "c")
+        photos(2, in: sub("Reception"), prefix: "e")
+        try tag([r[1], c[0], c[2]]) { FileOperations.flag("pick", in: $0) }
+        openTree(viewer, at: "r00.jpg")
+        waitForPicks(viewer, 3)
+        let all = places(viewer)
+        let compared = viewer.rescanStats.compared
+        viewer.perform(.batch(.picks, .move("./_keep")))
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation }, "the batch did not end")
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > compared }, "no listing at the batch's end")
+        XCTAssertEqual(toastText(viewer), "Moved 3 picks to _keep · ⌘Z")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sub("_keep/r01.jpg").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sub("Ceremony/_keep/c00.jpg").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sub("Ceremony/_keep/c02.jpg").path))
+        let kept = all.filter { !["r01.jpg", "Ceremony/c00.jpg", "Ceremony/c02.jpg"].contains($0) }
+        spin(0.5)
+        XCTAssertEqual(places(viewer), kept)
+        // Opened again in a new window (as after a relaunch: no folder this session made), the `_keep` folders stay out.
+        viewer.window?.close()
+        spin(0.05)
+        let again = try makeViewer(toml: "[keys]\n\"k\" = \"batch.picks:file.move:./_keep\"\n")
+        openTree(again, at: "r00.jpg")
+        XCTAssertEqual(places(again), kept)
+    }
+
     /// An open stops watching the folders of the set opened before: one of them changing while the tree lists would
     /// name an item of that set, which is no folder of the tree (listing it once the tree was listed crashed the app).
     func testAnOpenStopsWatchingTheSetBeforeIt() throws {

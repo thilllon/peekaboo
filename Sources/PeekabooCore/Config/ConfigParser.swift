@@ -384,9 +384,13 @@ private struct ConfigReader {
     /// ` (did you mean "nav.next"?)` for near misses of parameterless ids.
     private static func suggestion(for id: String) -> String {
         let name = id.split(separator: ":").first.map(String.init) ?? id
+        if name == "batch.picks" || name == "batch.filtered" {
+            return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app> or exec:<command>)"
+        }
         let known = Action.simpleIDs + ["nav.jump", "zoom.set", "pan.edge", "file.move", "file.copy", "file.copy_picks",
                                         "file.copy_filtered", "file.move_rejects", "file.open_with", "view.filter",
-                                        "meta.rate", "meta.label", "meta.flag", "exec"]
+                                        "meta.rate", "meta.label", "meta.flag", "exec", "batch.picks",
+                                        "batch.filtered"]
         if known.contains(name) { return " (check its argument)" }
         let best = known.min { distance($0, name) < distance($1, name) }
         guard let best, distance(best, name) <= 3 else { return "" }

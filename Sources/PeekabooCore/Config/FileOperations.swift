@@ -80,6 +80,9 @@ public final class FileOperations {
     /// Tests: trashing moves the item into this folder instead of the Trash (under a free name, as the Trash keeps it),
     /// so that no test fills the user's Trash.
     nonisolated(unsafe) static var trashFolder: URL?
+    /// Tests: runs right after a file went into `trashFolder` (only then), on the trashing thread (stands in for a slow
+    /// Trash, so that a test can stop a batch between two files).
+    nonisolated(unsafe) static var afterTrashing: ((_ original: URL) -> Void)?
 
     /// How an undo puts a copy away (`trashesUndoneCopies`, `trashCopy`), taken along by an undo that runs elsewhere.
     fileprivate struct CopyRemoval: @unchecked Sendable {
@@ -478,6 +481,7 @@ public final class FileOperations {
                 guard case .moved(let trashed) = try place(url, as: url.lastPathComponent, in: folder, mode: .move) else {
                     throw Failure("The Trash did not return a location")
                 }
+                afterTrashing?(url)
                 return .trashed(original: url, trashed: trashed)
             } catch let failure as PlaceFailure {
                 throw Failure("Cannot move \(url.lastPathComponent) to the Trash: \(failure.reason)")
@@ -1683,9 +1687,12 @@ public final class FileOperations {
     }
 
     /// Run `command` with `/bin/sh -c` on the calling thread, as `run` does, and return its exit status (-1: it could not
-    /// start) and the tail of its stderr.
-    static func runAndWait(_ command: String, environment: [String: String]) -> (status: Int32, stderr: String) {
+    /// start) and the tail of its stderr. The shell and what it starts run at `qos` (a `Process` does not inherit the
+    /// calling queue's); `started` gets the process once it runs, e.g. to `terminate` it.
+    static func runAndWait(_ command: String, environment: [String: String], qos: QualityOfService = .default,
+                           started: (Process) -> Void = { _ in }) -> (status: Int32, stderr: String) {
         let process = Process()
+        process.qualityOfService = qos
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", command]
         process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
@@ -1698,10 +1705,20 @@ public final class FileOperations {
         } catch {
             return (-1, "\(error)")
         }
+        started(process)
         let stderr = errors.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return (process.terminationStatus,
                 String(decoding: stderr.suffix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Stop a command `runAndWait` started, and everything it started: SIGTERM to its process group (a `Process` leads
+    /// its own), so that `sh -c 'a; b'` ends with its children, not after them. Call it only while `runAndWait` still waits
+    /// for it (the group then still exists: its pid names no other process).
+    public static func terminate(_ process: Process) {
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        killpg(pid, SIGTERM)
     }
 
     /// What `execAll` did.
@@ -1716,11 +1733,14 @@ public final class FileOperations {
         public init() {}
     }
 
-    /// Run an `exec:` template on each of `files`, one after another on the calling thread (a utility queue: run it off
-    /// the main thread), each waited for: `{index}` is its place among them (1-based) and `{count}` their number, so that
-    /// `exec:sips -Z 2048 {path} --out ~/Desktop/{index}-{name}` numbers the outputs (#124). `stop` is asked before each
-    /// file; `progress` gets the number of files done after each one.
+    /// Run an `exec:` template on each of `files`, one after another on the calling thread (run it off the main thread),
+    /// each waited for and run at utility QoS, so that its reads and writes yield to the viewer's decodes: `{index}` is its
+    /// place among them (1-based) and `{count}` their number, so that `exec:sips -Z 2048 {path} --out
+    /// ~/Desktop/{index}-{name}` numbers the outputs (#124). `stop` is asked before each file; `running` gets each command's
+    /// process while it runs and nil after it, so that a stop can `terminate` it (a command that failed once `stop` said
+    /// so counts as stopped); `progress` gets the number of files done after each one.
     public static func execAll(_ template: String, files: [URL], stop: () -> Bool = { false },
+                               running: (Process?) -> Void = { _ in },
                                progress: (Int) -> Void = { _ in }) -> ExecBatch {
         let command = execCommand(template)
         var result = ExecBatch()
@@ -1729,7 +1749,13 @@ public final class FileOperations {
                 result.stopped = files.count - i
                 break
             }
-            let (status, stderr) = runAndWait(command, environment: execEnvironment(file: file, index: i, count: files.count))
+            let (status, stderr) = runAndWait(command, environment: execEnvironment(file: file, index: i, count: files.count),
+                                              qos: .utility, started: running)
+            running(nil)
+            if status != 0, stop() {
+                result.stopped = files.count - i
+                break
+            }
             if status == 0 {
                 result.succeeded += 1
             } else {

@@ -133,9 +133,10 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
         reloadRows()
     }
 
-    private static let groupOrder = ["nav", "zoom", "pan", "view", "file", "meta", "app", "exec"]
+    private static let groupOrder = ["nav", "zoom", "pan", "view", "file", "batch", "meta", "app", "exec"]
     private static let groupTitles = ["nav": "Navigate", "zoom": "Zoom", "pan": "Pan (zoomed in)", "view": "View",
-                                      "file": "Files", "meta": "Ratings, labels and flags", "app": "App", "exec": "Commands"]
+                                      "file": "Files", "batch": "Batches", "meta": "Ratings, labels and flags", "app": "App",
+                                      "exec": "Commands"]
 
     /// `rows()` for the keymap, context and added actions it was computed for (searching filters it per keystroke).
     private var cachedRows: (keymap: Keymap, context: KeyContext, added: [[Action]], rows: [Row])?

@@ -17,8 +17,14 @@ final class BatchTests: ViewerTestCase {
     }
 
     override func tearDown() {
+        FileOperations.afterTrashing = nil
         FileOperations.trashFolder = nil
         super.tearDown()
+    }
+
+    /// A template as the toasts show it: at most 48 characters.
+    private func shown(_ template: String) -> String {
+        template.count > 48 ? String(template.prefix(47)) + "…" : template
     }
 
     private func names(_ viewer: ViewerWindowController) -> [String] { viewer.pipeline.files.map(\.name) }
@@ -103,18 +109,89 @@ final class BatchTests: ViewerTestCase {
     func testEscStopsTheBatchBeforeItsNextPhoto() throws {
         let viewer = try makeViewer()
         _ = try openPicks(viewer)
-        let template = "touch {dir}/../ran-{index}; sleep 0.3"
+        let template = "touch {dir}/../ran-{index}; sleep 0.3; touch {dir}/../did-{index}"
         runBatch(viewer, .batch(.picks, .exec(template))) {
             XCTAssertTrue(spin(5) { FileManager.default.fileExists(atPath: self.root.appendingPathComponent("ran-1").path) })
             viewer.perform(.escape)
             XCTAssertEqual(toastText(viewer), "Stopping…")
         }
-        let ran = listing(root).filter { $0.hasPrefix("ran-") }.count
-        XCTAssertLessThan(ran, 5)
-        XCTAssertEqual(toastText(viewer), "Ran \(template) on \(ran) of 5 picks · stopped: \(5 - ran) not run")
+        XCTAssertLessThan(listing(root).filter { $0.hasPrefix("ran-") }.count, 5)
+        // The command Esc found running was terminated: it counts as stopped.
+        let did = listing(root).filter { $0.hasPrefix("did-") }.count
+        XCTAssertEqual(toastText(viewer), "Ran \(shown(template)) on \(did) of 5 picks · stopped: \(5 - did) not run")
         XCTAssertEqual(viewer.window?.isVisible, true, "Esc only stopped the batch")
         viewer.perform(.escape)
         XCTAssertNotEqual(toastText(viewer), "Stopping…", "nothing runs any more: Esc is Esc again")
+    }
+
+    /// Esc terminates the command that runs, and everything it started: a 30 s command ends at once, the commands after
+    /// it never run.
+    func testEscTerminatesTheCommandThatRuns() throws {
+        let viewer = try makeViewer()
+        _ = try openPicks(viewer)
+        let template = "touch {dir}/../ran-{index}; sleep 30; touch {dir}/../after-{index}"
+        let asked = Date()
+        runBatch(viewer, .batch(.picks, .exec(template))) {
+            XCTAssertTrue(spin(5) { FileManager.default.fileExists(atPath: self.root.appendingPathComponent("ran-1").path) })
+            viewer.perform(.escape)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 15, "the command was not terminated")
+        XCTAssertEqual(listing(root).filter { $0.hasPrefix("ran-") || $0.hasPrefix("after-") }, ["ran-1"])
+        XCTAssertEqual(toastText(viewer), "Ran \(shown(template)) on 0 of 5 picks · stopped: 5 not run")
+    }
+
+    /// While a batch is stopping (its command ignores SIGTERM and finishes first), another Esc only says so again: the
+    /// window stays open.
+    func testEscWhileTheBatchStopsDoesNothingElse() throws {
+        let viewer = try makeViewer()
+        _ = try openPicks(viewer)
+        let template = "trap '' TERM; touch {dir}/../ran-{index}; sleep 1"
+        runBatch(viewer, .batch(.picks, .exec(template))) {
+            XCTAssertTrue(spin(5) { FileManager.default.fileExists(atPath: self.root.appendingPathComponent("ran-1").path) })
+            viewer.perform(.escape)
+            XCTAssertEqual(toastText(viewer), "Stopping…")
+            viewer.perform(.escape)
+            XCTAssertEqual(toastText(viewer), "Stopping…")
+            XCTAssertTrue(viewer.isRunningFileOperation, "the command ignores SIGTERM: the batch still runs")
+            XCTAssertEqual(viewer.window?.isVisible, true, "the second Esc closed the window")
+        }
+        XCTAssertEqual(toastText(viewer), "Ran \(shown(template)) on 1 of 5 picks · stopped: 4 not run")
+        XCTAssertEqual(viewer.window?.isVisible, true)
+    }
+
+    /// A trash of the picks stopped after its first photo: that one is in the Trash, the others, taken out of the set as
+    /// it began, come back with the listing at its end, and one undo puts the trashed one back.
+    func testAStoppedTrashBringsBackThePhotosItDidNotReach() throws {
+        let viewer = try makeViewer()
+        let urls = try openPicks(viewer)
+        final class Gate: @unchecked Sendable {
+            let lock = NSLock()
+            var reached = 0
+            let open = DispatchSemaphore(value: 0)
+        }
+        let gate = Gate()
+        FileOperations.afterTrashing = { _ in
+            gate.lock.lock()
+            gate.reached += 1
+            let first = gate.reached == 1
+            gate.lock.unlock()
+            if first { _ = gate.open.wait(timeout: .now() + 20) }
+        }
+        viewer.confirm = { _, _, _ in true }
+        runBatch(viewer, .batch(.picks, .trash)) {
+            XCTAssertEqual(names(viewer), ["img00.jpg", "img03.jpg", "img05.jpg"])
+            XCTAssertTrue(spin(10) { gate.lock.withLock { gate.reached } == 1 }, "the first photo was not trashed")
+            viewer.perform(.escape)
+            XCTAssertEqual(toastText(viewer), "Stopping…")
+            gate.open.signal()
+        }
+        XCTAssertEqual(listing(trash), [urls[1].lastPathComponent])
+        XCTAssertEqual(names(viewer), ["img00.jpg", "img02.jpg", "img03.jpg", "img04.jpg", "img05.jpg", "img06.jpg",
+                                       "img07.jpg"], "the photos it did not reach came back")
+        XCTAssertEqual(toastText(viewer), "Moved 1 of 5 picks to the Trash · stopped: 4 left as they are · ⌘Z")
+        runBatch(viewer, .undo)
+        XCTAssertEqual(listing(trash), [])
+        XCTAssertEqual(viewer.pipeline.files.count, 8)
     }
 
     /// A trash of the picks asks first, naming how many, then takes them out of the browsing set at once; one undo puts
