@@ -20,9 +20,44 @@ enum FileActionOutcome: Equatable {
     /// left in place or put back, and the rescans it held go on. Those files, as named now: a set of several looks at
     /// the ones it opened on their own (#91), which no folder listing shows.
     case batchEnded([URL])
-    /// Files were renamed (#125; their undo and redo included), old URL to new: the photos keep their marks and what is
-    /// decoded of them under the new names, and the folder is listed again (the photo on screen stays on screen).
-    case renamed([URL: URL])
+    /// Files were renamed (#125; their undo and redo included): the photos keep their marks and what is decoded of them
+    /// under the new names, and the folder is listed again (the photo on screen stays on screen).
+    case renamed(Renames)
+}
+
+/// Files renamed (#125), as they now stand on disk, made where the renames ran (a batch's off the main thread): the main
+/// thread's turn that takes them hashes no name it could be handed.
+struct Renames: Equatable, Sendable {
+    struct File: Equatable, Sendable {
+        let from: URL, fromName: String
+        let to: URL, toName: String
+    }
+
+    let files: [File]
+    /// Old URL to new, for the listing that follows (`ImagePipeline.setFiles(renamed:)`).
+    let map: [URL: URL]
+
+    /// The renames among `changes`: an undone rename (`undo`) took its file from the new name back to the old one, a done
+    /// or redone one the other way.
+    init(_ changes: [FileOperations.Change], undo: Bool) {
+        var files: [File] = [], map: [URL: URL] = [:]
+        files.reserveCapacity(changes.count)
+        map.reserveCapacity(changes.count)
+        for change in changes {
+            guard case .renamed(let a, let b) = change else { continue }
+            let (from, to) = undo ? (b, a) : (a, b)
+            var fromName = from.lastPathComponent, toName = to.lastPathComponent
+            fromName.makeContiguousUTF8()
+            toName.makeContiguousUTF8()
+            files.append(File(from: from, fromName: fromName, to: to, toName: toName))
+            map[from] = to
+        }
+        self.files = files
+        self.map = map
+    }
+
+    var isEmpty: Bool { files.isEmpty }
+    var count: Int { files.count }
 }
 
 struct FileActionResult: Equatable {
@@ -307,6 +342,8 @@ final class FileActions {
                 }
             }
             let result = FileOperations.perform(slow) { progress.setDone($0) }
+            // A rename's (#125): the photos follow their names, made here (thousands of names).
+            let renames = Renames(result.done, undo: isUndo)
             DispatchQueue.main.async {
                 progress.timer?.invalidate()
                 guard let actions = owner.value else { return }
@@ -322,8 +359,6 @@ final class FileActions {
                     text += done.isEmpty ? ": \(first)" : " · \(result.failures.count) failed: \(first)"
                     if result.failures.count > 1 { text += " (+\(result.failures.count - 1) more)" }
                 }
-                // A rename's (#125): the photos follow their names.
-                let renames = Self.renames(done, undo: isUndo)
                 actions.onLateResult?(FileActionResult(outcome: renames.isEmpty ? .batchEnded(result.inPlace) : .renamed(renames),
                                                        toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6))
             }
@@ -379,16 +414,6 @@ final class FileActions {
         return false
     }
 
-    /// The renames among `changes` as they now stand on disk, old URL to new (#125): an undone rename (`undo`) took its
-    /// file from the new name back to the old one, a done or redone one the other way.
-    static func renames(_ changes: [FileOperations.Change], undo: Bool) -> [URL: URL] {
-        var renames: [URL: URL] = [:]
-        for change in changes {
-            guard case .renamed(let from, let to) = change else { continue }
-            if undo { renames[to] = from } else { renames[from] = to }
-        }
-        return renames
-    }
 
     /// `url` as the browsing set lists it, for a removal (the set finds its entry by name, then URL). The name is a string
     /// of its own, not the bridged `NSString` the URL gives, which the set's lookups would hash several times slower.
@@ -473,7 +498,7 @@ final class FileActions {
             return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks(of: undo ? before : after)),
                                     toast: "\(verb): Tags")
         case .renamed(_, let to):
-            return FileActionResult(outcome: .renamed(Self.renames([change], undo: undo)),
+            return FileActionResult(outcome: .renamed(Renames([change], undo: undo)),
                                     toast: "\(verb): Rename to \(to.lastPathComponent)")
         case .batch(let changes):
             // Batches run in the background (`takeSlowUndo`, `takeSlowRedo`): not expected here.
@@ -1515,7 +1540,8 @@ final class FileActions {
         }, finished: { change in
             guard case .renamed(let from, let to) = change else { return nil }
             let with = file.companions.isEmpty ? "" : " with \(Self.names(file.companions))"
-            return FileActionResult(outcome: .renamed([from: to]), toast: "Renamed to \(to.lastPathComponent)\(with) · ⌘Z")
+            return FileActionResult(outcome: .renamed(Renames([.renamed(from: from, to: to)], undo: false)),
+                                    toast: "Renamed to \(to.lastPathComponent)\(with) · ⌘Z")
         })
         return FileActionResult()
     }
@@ -1561,6 +1587,7 @@ final class FileActions {
                 refusal = "\(error)"
             }
             let result = batch
+            let renames = Renames(batch.changes, undo: false)  // thousands of names: made here
             DispatchQueue.main.async {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
@@ -1576,7 +1603,7 @@ final class FileActions {
                                  result.count, total, Trace.ms(since: started), result.skipped, result.stopped,
                                  result.failures.count))
                 for failure in result.failures { Trace.log("rename \(photos.many): \(failure)") }
-                actions.onLateResult?(Self.summary(ofRenames: result, total: total, photos: photos))
+                actions.onLateResult?(Self.summary(ofRenames: result, total: total, photos: photos, renames: renames))
             }
         }
         return FileActionResult(toast: "Renaming \(photos.counted(total))…", progress: .start)
@@ -1584,7 +1611,7 @@ final class FileActions {
 
     /// The toast after renaming a batch, e.g. `Renamed 40 picks · ⌘Z`, `Renamed 38 of 40 picks · 2 had that name already ·
     /// ⌘Z`.
-    static func summary(ofRenames batch: FileOperations.Batch, total: Int, photos: Noun) -> FileActionResult {
+    static func summary(ofRenames batch: FileOperations.Batch, total: Int, photos: Noun, renames: Renames) -> FileActionResult {
         let renamed = batch.count
         var text = renamed == total ? "Renamed \(photos.counted(total))"
             : renamed == 0 ? "No \(photos.one) renamed" : "Renamed \(renamed) of \(total) \(photos.many)"
@@ -1595,7 +1622,7 @@ final class FileActions {
                 + (batch.failures.count > 1 ? " (+\(batch.failures.count - 1) more)" : "")
         }
         if renamed > 0 { text += " · ⌘Z" }
-        return FileActionResult(outcome: .renamed(renames(batch.changes, undo: false)), toast: text,
+        return FileActionResult(outcome: .renamed(renames), toast: text,
                                 toastSeconds: batch.failures.isEmpty && batch.stopped == 0 ? 2.5 : 6)
     }
 

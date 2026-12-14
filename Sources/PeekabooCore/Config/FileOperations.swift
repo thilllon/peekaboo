@@ -402,6 +402,13 @@ public final class FileOperations {
         /// back, and those its redo left where they were (a few may be gone). The rest of each batch is elsewhere.
         public private(set) var inPlace: [URL] = []
 
+        /// What it did, as it stands on the other stack: a batch's changes of the files it did, else the one change; none
+        /// when it failed. Read where it ran (a rename's names follow it, #125).
+        public var done: [Change] {
+            guard case .success(let entry) = result else { return [] }
+            return entry.isBatch ? entry.parts.map(\.change) : [entry.change]
+        }
+
         /// An undo's of one change (not a batch's): the companions (#107) it put back next to the photo, by name, for the
         /// photo's entry until the folder is listed again.
         public var companionsBack: [String] {

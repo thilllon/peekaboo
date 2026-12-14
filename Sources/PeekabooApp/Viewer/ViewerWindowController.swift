@@ -2876,18 +2876,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         handle(fileActions.rename(file, as: template, capture: capture))
     }
 
-    /// Files the app renamed (#125), old URL to new: their marks follow them at once (the picks-only view and the filters
-    /// keep them through the listing that follows), and so do their tags read for the HUD and, at that listing, what the
-    /// pipeline decoded of them (`pendingRenames`). O(renames).
-    private func followRenames(_ renames: [URL: URL]) {
+    /// Files the app renamed (#125): their marks follow them at once (the picks-only view and the filters keep them
+    /// through the listing that follows), and so do their tags read for the HUD and, at that listing, what the pipeline
+    /// decoded of them (`pendingRenames`). The names come made: two lookups by name per file (1,000 picks: see the PR).
+    private func followRenames(_ renames: Renames) {
         guard !renames.isEmpty else { return }
-        for (from, to) in renames {
-            pendingRenames[from] = to
-            let marks = picks.marks(of: from)
-            if !marks.isEmpty {
-                picks.set(from, marks: CullMarks())
-                picks.set(to, marks: marks)
-            }
+        if pendingRenames.isEmpty { pendingRenames = renames.map } else { pendingRenames.merge(renames.map) { $1 } }
+        for file in renames.files { picks.rename(from: file.from, fromName: file.fromName, to: file.to, toName: file.toName) }
+        // The tags read for the HUD (the photo on screen's, its neighbours', a few thousand at most): the smaller side.
+        guard !tags.isEmpty || !tagSummaries.isEmpty else { return }
+        let moving = tags.count + tagSummaries.count < renames.count
+            ? Set(tags.keys).union(tagSummaries.keys).compactMap { from in renames.map[from].map { (from, $0) } }
+            : renames.files.map { ($0.from, $0.to) }
+        for (from, to) in moving {
             if let t = tags.removeValue(forKey: from) { tags[to] = t }
             if let summary = tagSummaries.removeValue(forKey: from) { tagSummaries[to] = summary }
         }
