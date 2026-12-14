@@ -349,8 +349,10 @@ viewers score 21–26 dB and alias 10–25× more.
 - **Drawable taken ahead** (#188): each renderer takes the drawable of its next frame on a queue of its own as soon as
   a frame is presented. `nextDrawable` on the main thread within a refresh of the frame before (a zoom pressed as a
   photo lands) waited there for the compositor, 8–9 ms; the one taken ahead is there by then. A frame asked for while
-  it is still being taken waits for it, never longer than it would have waited for its own; the first frame, and the
-  first after a resize or a switch of dynamic range, take theirs on the main thread as before.
+  it is still being taken waits for the rest of that wait, never for a second one: when none came (a throttled layer
+  gives none within a second), the frame is skipped and drawn as soon as a retried take brings one. A take for the old
+  size or format is not waited for: the first frame, and the first after a resize, a switch of dynamic range or a trim
+  (which lets go of the drawable held), take theirs on the main thread as before.
 
 ## 5. App & UX
 

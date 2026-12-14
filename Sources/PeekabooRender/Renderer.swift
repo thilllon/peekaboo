@@ -724,6 +724,7 @@ public final class Renderer {
         tmpTexture = nil
         tables = nil
         offscreenTarget = nil
+        drawableAhead.invalidate()   // the next frame takes its drawable on the main thread, as the first one does
         if critical, let gpu { gpu.dropLevels(above: gpu.bestLevel(atMost: gpu.wantedLevel(f: 1 / effectiveScale))) }
         Trace.log("renderer trim\(critical ? " (critical)" : ""): \(released.count) images released")
     }
@@ -927,7 +928,7 @@ public final class Renderer {
         guard hdr != hdrActive else { return }
         hdrActive = hdr
         canvas = nil
-        drawableGeneration &+= 1
+        drawableAhead.invalidate()
         if hdr {
             layer.pixelFormat = .rgba16Float
             layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
@@ -968,7 +969,7 @@ public final class Renderer {
         layer.drawableSize = CGSize(width: viewSize.width * backingScale, height: viewSize.height * backingScale)
         clampCenter()
         if drawableSize != before {
-            drawableGeneration &+= 1
+            drawableAhead.invalidate()
             invalidateFitCanvases()
         }
     }
@@ -1182,14 +1183,19 @@ public final class Renderer {
 
     /// Encode and present a frame now.
     public func render() {
-        guard let drawable = takeDrawable(),
-              let commands = context.queue.makeCommandBuffer() else { return }
+        let drawable: CAMetalDrawable?
+        switch drawableAhead.take() {
+        case .taken(let taken): drawable = taken
+        case .none: drawable = layer.nextDrawable()
+        case .skip: return   // asked again once a drawable comes (`DrawableAhead.onArrival`)
+        }
+        guard let drawable, let commands = context.queue.makeCommandBuffer() else { return }
         commands.label = "frame"
         encodeFrame(commands, target: drawable.texture)
         onPresent?(drawable)
         commands.present(drawable)
         commands.commit()
-        drawableAhead.prefetch(from: layer, generation: drawableGeneration)
+        drawableAhead.prefetch()
     }
 
     /// Called on the main thread with each drawable right before it is presented (the app's frame tracking).
@@ -1198,16 +1204,14 @@ public final class Renderer {
     /// The drawable of the next frame, taken off the main thread as soon as a frame is presented (#188): taken on the
     /// main thread within a refresh of the frame before (a zoom pressed as a photo lands), `nextDrawable` waited there
     /// until the compositor gave one back, 8–9 ms headless, while the one taken ahead is there by then. A frame asked
-    /// for while it is still being taken waits for it, as long as it would have waited for its own.
-    private let drawableAhead = DrawableAhead()
-    /// Bumped when the drawables' size or format changes: a drawable taken before is let go of.
-    private var drawableGeneration = 0
-
-    /// The drawable taken ahead (waiting for it if it is still being taken), or one taken now: for the first frame, and
-    /// after a resize or a switch of dynamic range.
-    private func takeDrawable() -> CAMetalDrawable? {
-        drawableAhead.take(generation: drawableGeneration) ?? layer.nextDrawable()
-    }
+    /// for while it is still being taken waits for it (at most the rest of that take's wait, never a second one); when
+    /// no drawable came (a throttled layer: none within a second), the frame is skipped and drawn once one comes. The
+    /// first frame, and the first after a resize, a switch of dynamic range or a trim, take theirs on the main thread.
+    private lazy var drawableAhead: DrawableAhead = {
+        let ahead = DrawableAhead(layer: layer)
+        ahead.onArrival = { [weak self] in self?.requestDisplay() }
+        return ahead
+    }()
 
     /// Render the current view into a new texture (tests and `peekaboo-bench`). `rgba16Float` returns linear
     /// Display P3 without dither; `bgra8Unorm` matches the SDR drawable. Waits for the GPU.
@@ -1932,39 +1936,96 @@ public final class Renderer {
 }
 
 /// The drawable taken ahead for a renderer's next frame (`Renderer.drawableAhead`): taken on a queue of the renderer's
-/// own (compare mode's panes never wait for each other's), handed to the main thread.
+/// own (compare mode's panes never wait for each other's), handed to the main thread. Every call but the queue's is on
+/// the main thread.
 private final class DrawableAhead: @unchecked Sendable {
+    enum Taken {
+        /// The drawable taken ahead.
+        case taken(CAMetalDrawable)
+        /// None held or being taken for the current size and format: take one now.
+        case none
+        /// None came (a throttled layer): skip the frame; `onArrival` asks for it once one comes.
+        case skip
+    }
+
+    /// Called on the main thread when a drawable comes for a frame that was skipped.
+    var onArrival: (() -> Void)?
+
+    private let layer: CAMetalLayer
     private let queue = DispatchQueue(label: "com.thilllon.peekaboo.drawable", qos: .userInteractive)
     private let condition = NSCondition()
     private var drawable: CAMetalDrawable?
+    /// Bumped when the drawables' size or format changes or the held one is let go of: a take started before lets go
+    /// of what it gets.
     private var generation = 0
-    private var taking = false
+    /// The generation of the take on the queue (nil: none).
+    private var taking: Int?
+    /// The last take of this generation got none.
+    private var noneCame = false
+    /// A frame was skipped: takes are retried until one comes, which asks for the frame.
+    private var skipped = false
 
-    /// Takes the next drawable of `layer` for a frame of `generation`, unless one is held or being taken.
-    func prefetch(from layer: CAMetalLayer, generation: Int) {
+    init(layer: CAMetalLayer) { self.layer = layer }
+
+    /// Takes the next drawable on the queue, unless one is held or being taken.
+    func prefetch() {
         condition.lock()
         defer { condition.unlock() }
-        guard !taking, drawable == nil else { return }
-        taking = true
-        self.generation = generation
+        startTake()
+    }
+
+    /// The drawable taken ahead, waiting for the take on its way (at most the rest of its wait); `.none` when there is
+    /// none for this size and format (a take for another is not waited for), `.skip` when none came.
+    func take() -> Taken {
+        condition.lock()
+        defer { condition.unlock() }
+        if skipped { return .skip }   // still retrying: no frame waits for it
+        while taking == generation { condition.wait() }
+        if let taken = drawable {
+            drawable = nil
+            return .taken(taken)
+        }
+        guard noneCame else { return .none }
+        skipped = true
+        startTake()
+        return .skip
+    }
+
+    /// Lets go of the drawable held and of the one being taken (when it comes).
+    func invalidate() {
+        condition.lock()
+        defer { condition.unlock() }
+        generation &+= 1
+        drawable = nil
+        noneCame = false
+        skipped = false
+    }
+
+    /// Under the lock.
+    private func startTake() {
+        guard taking != generation, drawable == nil else { return }
+        let wanted = generation
+        taking = wanted
         queue.async { [self] in
             let taken = layer.nextDrawable()   // nil: none came within a second
             condition.lock()
-            drawable = taken
-            taking = false
+            if taking == wanted { taking = nil }
+            var arrived = false
+            if wanted == generation {
+                if let taken {
+                    drawable = taken
+                    noneCame = false
+                    arrived = skipped
+                    skipped = false
+                } else {
+                    noneCame = true
+                    if skipped { startTake() }
+                }
+            }
             condition.broadcast()
             condition.unlock()
+            if arrived { DispatchQueue.main.async { [self] in onArrival?() } }
         }
-    }
-
-    /// The drawable taken for `generation`, once it came (one taken for another is let go of); nil when none was.
-    func take(generation current: Int) -> CAMetalDrawable? {
-        condition.lock()
-        defer { condition.unlock() }
-        while taking { condition.wait() }
-        guard let taken = drawable else { return nil }
-        drawable = nil
-        return generation == current ? taken : nil
     }
 }
 
