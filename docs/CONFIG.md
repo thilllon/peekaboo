@@ -77,6 +77,7 @@ value it lists is the one in effect.
 | 21 | `"view.sync_clock" = "shift+o"`, the key that lines up a camera's clock for the [capture-time order](#capture-time-order) |
 | 22 | `[view] exposure_boost = 1.0` and `"view.histogram" = "opt+h"`, `"view.clipping" = "opt+c"`, `"view.focus_peaking" = "opt+f"`, `"view.exposure_boost" = "opt+e"`: the [inspection overlays](#inspection-overlays)' setting and keys |
 | 23 | `"view.metadata" = "cmd+i"`, the key of the [metadata window](#metadata-window) |
+| 24 | `"zoom.af_point" = "shift+a"`, the key of the [AF point zoom](#af-point-zoom) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -203,7 +204,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`23` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`24` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -409,6 +410,30 @@ unless you zoom or pan meanwhile. Nothing of it runs at
 launch: Vision is loaded at the first search. `[view] face_zoom = false` (Settings › Viewer) looks for no face, and
 `shift+f` says so.
 
+### AF point zoom
+
+Checking focus is looking where the camera focused. `shift+a` (`zoom.af_point`, View › Zoom to AF Point) shows the AF
+point the camera recorded at 100 % in the middle of the window (as far as the photo's edges allow; an AF area too
+large for 100 % at the zoom that shows it twice over), the same place whatever the photo's orientation and your
+rotation, and the toast says `AF point`. Where it comes from:
+
+| Camera | Files | What is read |
+|---|---|---|
+| Canon | CR3, CR2, JPEG | the maker notes' AF points (`AFInfo2`): the points in focus, else those selected, as one area |
+| Nikon | NEF, JPEG of the Z 5, Z 6, Z 6II, Z 7, Z 7II, Z 50, Z fc and Z 30 | the maker notes' AF area (`AFInfo2` version 03xx) |
+| Sony | ARW, JPEG | the maker notes' `FocusLocation`, with `FocusFrameSize` when the camera wrote it |
+| iPhone and other phones | HEIC, JPEG, DNG | EXIF's `SubjectArea` (or `SubjectLocation`) |
+
+A RAW+JPEG pair shown as its JPEG reads the RAW when the JPEG has none. Nikon's DSLRs (which record a point of a grid
+that differs by body) and the Z 8, Z 9, Z f, Z 6III, Z 5II and Z 50II (a later layout) are not read yet. A photo whose
+camera recorded none (manual focus, another maker, an export without maker notes) says `No AF point recorded`. A photo
+shown whole at 100 % or more has nothing to zoom in on: it returns to its fit. A read that takes long (a slow card or
+share) says `Reading the AF point…`; pressing again meanwhile waits for the same read.
+
+Nothing is read at launch or while you browse: the first `shift+a` on a photo reads a few KB of the file on a thread of
+its own (a CR3: 9.7 KB in 16 reads, 0.02 ms from memory, 0.07 ms from the SSD), and the zoom follows when it lands,
+unless you zoom, pan, press another key or move on meanwhile. The answer is kept for the session, per file version.
+
 ### Inspection overlays
 
 For checking exposure and focus while culling, four overlays, each turned on and off by its key for the session (View ›
@@ -561,6 +586,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `zoom.keep` | toggle keeping zoom and pan across images |
 | `zoom.hold` | 100 % around the pointer while the key is held; letting go shows the zoom and pan from before (a ⌘-click does the same while the button is down, except in the title-bar strip and in a window without an image, where a ⌘-drag moves the window). Run from a list of actions, where no key is held, it shows 100 % and, run again, goes back; another photo ends it |
 | `zoom.face` | 100 % on the photo's first face, left to right; again, on the next ([face zoom](#face-zoom)) |
+| `zoom.af_point` | 100 % on the AF point the camera recorded ([AF point zoom](#af-point-zoom)) |
 | `pan.left`, `pan.right`, `pan.up`, `pan.down` | pan by 10 % of the window |
 | `pan.edge:left`, `pan.edge:right`, `pan.edge:top`, `pan.edge:bottom` | pan to an edge |
 | `pan.center` | centre the image |
@@ -726,6 +752,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.raw` | `j` |
 | `zoom.hold` | `` ` `` (also ⌘-click, held) |
 | `zoom.face` | `shift+f` |
+| `zoom.af_point` | `shift+a` |
 | `view.fullscreen` | `f` `return` `ctrl+cmd+f` |
 | `app.escape` | `esc` |
 | `view.hud` / `view.hud_hide` | `i` / `tab` |

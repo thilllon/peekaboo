@@ -25,6 +25,8 @@ final class ActionTests: XCTestCase {
         XCTAssertEqual(Action(id: "zoom.face"), .zoomFace)
         XCTAssertEqual(Action.zoomFace.id, "zoom.face")
         XCTAssertEqual(Action.zoomFace.namespace, "zoom")
+        XCTAssertEqual(Action(id: "zoom.af_point"), .zoomAFPoint)
+        XCTAssertEqual(Action.zoomAFPoint.id, "zoom.af_point")
         XCTAssertEqual(Action(id: "view.pixel_grid"), .pixelGrid)
         XCTAssertEqual(Action.pixelGrid.id, "view.pixel_grid")
         XCTAssertEqual(Action.pixelGrid.namespace, "view")

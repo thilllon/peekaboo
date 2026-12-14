@@ -339,8 +339,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     nonisolated(unsafe) var detectFaces: FaceIndex.Detect = { FaceDetector.faces(in: $0) }
     /// The face `zoom.face` zoomed in on last, by its place in the photo's faces (left to right).
     private var faceCursor: (url: URL, index: Int)?
-    /// `zoom.face` waits for the faces of this photo (not found yet when the key was pressed).
-    private var pendingFaceZoom: URL?
+    /// The zoom that waits for what it zooms to on this photo, not known yet when its key was pressed: `zoom.face` for
+    /// the faces, `zoom.af_point` for the AF point (#117). Another key, a zoom, a pan or another photo drops it.
+    private var pendingZoom: (action: Action, url: URL)?
+    /// The AF points `zoom.af_point` read (#117), by file and version: in fractions of the picture as shown, nil when the
+    /// photo has none. Read when the key is first pressed on a photo: nothing at launch or while browsing.
+    private var afPoints: [URL: (version: String, area: CGRect?)] = [:]
+    /// How `zoom.af_point` reads a file's AF point from its maker notes (tests give their own).
+    nonisolated(unsafe) var readAFPoint: @Sendable (URL) -> CGRect? = { AFPoint.read($0) }
     /// Re-lists the browsed folder when Finder (or anything else) adds, removes or renames files.
     private var folderWatcher: FolderWatcher?
 
@@ -1644,7 +1650,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         guard target != pipeline.index || shownFile == nil else { return }
         beginNavigation()
-        pendingFaceZoom = nil
+        pendingZoom = nil
         if target != pipeline.index { holdsPosition = false }  // browsing: the folder is left on the photo gone to
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
         let leaving = filter != nil ? pipeline.currentFile : nil
@@ -3281,7 +3287,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     func perform(_ action: Action, isRepeat: Bool = false) {
         // A menu item, a script's action: the slideshow stops, then the action runs (on the set in its own order).
         if slideshow != nil, action != .slideshow { stopSlideshow(toast: nil) }
-        if action != .zoomFace { pendingFaceZoom = nil }  // another key: the face zoom waiting for its faces is dropped
+        if action != pendingZoom?.action { pendingZoom = nil }  // another key: the zoom waiting for its photo's data is dropped
         if fileActions.handles(action) {
             if let file = pipeline.currentFile {
                 handle(fileActions.perform(action, context: FileActionContext(
@@ -3327,6 +3333,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // No key is held (a menu, a list of actions): 100 %, and back when run again.
             if zoomHold == nil { beginZoomHold(.toggle, anchor: mouseInView()) } else { endZoomHold() }
         case .zoomFace: zoomToFace()
+        case .zoomAFPoint: zoomToAFPoint()
         case .zoomKeep:
             renderer.keepZoom.toggle()
             hud.showToast(renderer.keepZoom ? "Keep zoom: on" : "Keep zoom: off")
@@ -3973,7 +3980,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     @discardableResult
     private func beginZoomHold(_ source: ZoomHold.Source, anchor: CGPoint?) -> Bool {
         guard renderer.image != nil else { return false }
-        pendingFaceZoom = nil
+        pendingZoom = nil
         if let hold = zoomHold {
             guard hold.source == .toggle, case .key = source else { return false }
             zoomHold?.source = source
@@ -4004,7 +4011,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `zoom.face` (#105): 100 % on the first face of the photo, left to right; again (still zoomed in on this photo), on
     /// the next, round to the first. Faces not found yet are looked for now, and the zoom follows when they are.
     private func zoomToFace() {
-        pendingFaceZoom = nil
+        pendingZoom = nil
         guard let file = pipeline.currentFile else { return }
         guard config.faceZoom else {
             hud.showToast("Face zoom is off ([view] face_zoom)")
@@ -4017,7 +4024,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 hud.showToast("No faces found")
                 return
             }
-            pendingFaceZoom = file.url
+            pendingZoom = (.zoomFace, file.url)
             hud.showToast("Looking for faces…")
             // At once, unless the photo has no sharp tier yet: `findFaces` looks as soon as it has.
             if let tier { faceIndex.find(file, in: tier, pipeline: pipeline, now: true) }
@@ -4047,11 +4054,68 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let faceIndexMade { return faceIndexMade }
         let made = FaceIndex(detect: detectFaces)
         made.onFound = { [weak self] file in
-            guard let self, self.pendingFaceZoom == file.url, self.pipeline.currentFile == file else { return }
+            guard let self, self.awaitsZoom(.zoomFace, of: file), self.pipeline.currentFile == file else { return }
             self.zoomToFace()
         }
         faceIndexMade = made
         return made
+    }
+
+    /// `pendingZoom` is `action`'s, on `file`.
+    private func awaitsZoom(_ action: Action, of file: ImageFile) -> Bool {
+        pendingZoom?.action == action && pendingZoom?.url == file.url
+    }
+
+    /// `zoom.af_point` (#117): 100 % on the AF point the camera focused with, in the middle of the window as far as the
+    /// photo's edges allow (the face zoom's `Renderer.zoom(toRegion:)`). The first press on a photo reads it on a thread
+    /// of its own: the maker notes of a Canon, Nikon or Sony file (a few KB; the RAW of a RAW+JPEG pair when the JPEG has
+    /// none), else the subject area the probe read (iPhones); the zoom follows when it lands. A press while that read
+    /// runs (key repeat, a slow card or share) waits for the same read; one that takes long says `Reading the AF point…`.
+    private func zoomToAFPoint() {
+        let reading = pendingZoom.map { $0.action == .zoomAFPoint && $0.url == pipeline.currentFile?.url } ?? false
+        pendingZoom = nil
+        guard let file = pipeline.currentFile, renderer.image != nil, let info = pipeline.info(for: file) else { return }
+        guard let known = afPoints[file.url], known.version == file.version else {
+            pendingZoom = (.zoomAFPoint, file.url)
+            if reading { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, self.awaitsZoom(.zoomAFPoint, of: file) else { return }
+                self.hud.showToast("Reading the AF point…")
+            }
+            let read = readAFPoint, orientation = info.orientation
+            let subject = info.capture.subjectArea.flatMap {
+                AFPoint.region(of: $0, width: info.pixelWidth, height: info.pixelHeight)
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let start = Trace.now()
+                let area = (read(file.url) ?? file.pairedRAW.flatMap(read) ?? subject).map { AFPoint.oriented($0, orientation) }
+                let ms = Trace.ms(since: start)
+                DispatchQueue.main.async { self?.found(afPoint: area, of: file, ms: ms) }
+            }
+            return
+        }
+        guard let area = known.area else {
+            hud.showToast("No AF point recorded")
+            return
+        }
+        renderer.zoom(toRegion: area)
+        guard renderer.isZoomedBeyondFit else {
+            // The photo is shown whole at 100 % or more (smaller than the view): nothing to zoom in on.
+            zoom(renderer.fit)
+            hud.showToast("AF point, the whole photo in view")
+            return
+        }
+        afterGeometryChange()
+        hud.showToast("AF point")
+    }
+
+    private func found(afPoint area: CGRect?, of file: ImageFile, ms: Double) {
+        Trace.log("af point \(file.name): \(area.map { "\($0)" } ?? "none") in \(String(format: "%.2f", ms)) ms")
+        if afPoints.count >= 512 { afPoints.removeAll() }
+        afPoints[file.url] = (file.version, area)
+        guard awaitsZoom(.zoomAFPoint, of: file), pipeline.currentFile == file else { return }
+        pendingZoom = nil  // answered: a stale version's answer reads the file again
+        zoomToAFPoint()
     }
 
     /// Look for the faces of the photo on screen and the two on each side (#105) in their screen tiers once they are
@@ -4070,7 +4134,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let file = files[j]
             kept.insert(file.url)
             guard let tier = pipeline.faceTier(for: file) else { continue }
-            faceIndex.find(file, in: tier, pipeline: pipeline, now: pendingFaceZoom == file.url)
+            faceIndex.find(file, in: tier, pipeline: pipeline, now: awaitsZoom(.zoomFace, of: file))
         }
         faceIndex.cancel(except: kept, pipeline: pipeline)
     }
@@ -6007,7 +6071,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func viewer(_: ViewerView, magnifyBy factor: Double, at point: CGPoint, phase: NSEvent.Phase) {
         if swallowsGesture() { return }
-        pendingFaceZoom = nil  // the user zooms: a face zoom still waiting for its faces would jump over it
+        pendingZoom = nil  // the user zooms: a face or AF point zoom still waiting would jump over it
         if phase.contains(.began) || !magnifying {
             if !magnifying { magnifying = true; gate.acquire() }
             motion.stopMomentum()
@@ -6026,7 +6090,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 modifiers: NSEvent.ModifierFlags, phase: NSEvent.Phase) {
         if swallowsGesture() { return }
         gate.touch()
-        pendingFaceZoom = nil
+        pendingZoom = nil
         if modifiers.contains(.command) || !precise {
             // Mouse wheel or ⌘-scroll: zoom around the pointer.
             renderer.zoom(by: pow(1.0025, Double(delta.dy) * (precise ? 1 : 20)), anchor: anchor(point))
@@ -6042,7 +6106,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func viewer(_: ViewerView, dragBy delta: CGVector, phase: NSEvent.Phase) {
         let now = Trace.now()
-        pendingFaceZoom = nil
+        pendingZoom = nil
         switch phase {
         case .began:
             motion.stopMomentum()

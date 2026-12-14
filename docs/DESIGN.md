@@ -782,6 +782,19 @@ viewers score 21–26 dB and alias 10–25× more.
   as much main-thread CPU from one step to the next (3 Hz: 1.91 ms from a performance core, 3.71 from an efficiency
   core; main 1.91 and 3.84), with no stale step and the same hits. A key pressed before the faces of the photo on screen
   are found searches at once (user-initiated) and zooms when they land.
+- AF point zoom (#117, `zoom.af_point`, `AFPoint`): the maker notes ImageIO does not read, parsed by Peekaboo: Canon's
+  `AFInfo2` (CR3 through the `moov` › Canon `uuid` › `CMT3` boxes; CR2 and JPEG through EXIF), Nikon's `AFInfo2` of
+  version 03xx (Z 5, Z 6, Z 6II, Z 7, Z 7II, Z 50, Z fc, Z 30; not the later 04xx of the Z 8, Z 9, Z f, Z 6III, Z 5II
+  and Z 50II) and Sony's `FocusLocation` with `FocusFrameSize`; EXIF's `SubjectArea` (iPhones) is the probe's
+  `CaptureMetadata`. Read only on the key's first press on a photo, on a user-initiated thread (a press while it runs
+  waits for it; one that takes over 0.15 s says so), with `pread`s bounded by the file (every count and offset checked,
+  at most 256 KB a read, 64 boxes or JPEG segments, 1,024 entries an IFD); the answer is kept per file version (512
+  files). On the corpus a CR3 takes 16 reads of 9.7 KB (NEF 12 of 1.9 KB, ARW 11 of 2.0 KB): 0.06–0.07 ms cold (a fresh
+  APFS clone), 0.02 ms warm; the key's `perform` costs the main thread 0.02 ms and the zoom lands 1.4–3.5 ms later
+  (medians of 10). The area is mapped through the EXIF orientation into the picture as shown and zoomed with the face
+  zoom's `Renderer.zoom(toRegion:)`. Nothing of it runs at launch, in the probe or while browsing: the self-test's steps
+  take as much main-thread CPU as main's (6 rounds interleaved, 3 Hz: 1.87 ms from a performance core, 3.36 from an
+  efficiency core; main 1.81 and 3.38).
 - Compare (#104, `view.compare:2` / `:4`, `ComparePanes`): 2 or 4 consecutive photos, each pane a `CAMetalLayer` with a
   renderer of its own, inserted under the HUD's layer (and a black layer behind them, for the gaps) when the mode
   begins; nothing of it exists before, and the single view's renderer keeps its state and draws nothing meanwhile
