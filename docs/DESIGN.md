@@ -348,11 +348,15 @@ viewers score 21–26 dB and alias 10–25× more.
   off; continuous motion (pinch, momentum, held pan keys) turns it back on so frames never tear.
 - **Drawable taken ahead** (#188): each renderer takes the drawable of its next frame on a queue of its own as soon as
   a frame is presented. `nextDrawable` on the main thread within a refresh of the frame before (a zoom pressed as a
-  photo lands) waited there for the compositor, 8–9 ms; the one taken ahead is there by then. A frame asked for while
-  it is still being taken waits for the rest of that wait, never for a second one: when none came (a throttled layer
-  gives none within a second), the frame is skipped and drawn as soon as a retried take brings one. A take for the old
-  size or format is not waited for: the first frame, and the first after a resize, a switch of dynamic range or a trim
-  (which lets go of the drawable held), take theirs on the main thread as before.
+  photo lands, every frame of a pan, pinch or momentum) waited there for the compositor, 8–9 ms headless (4.5 ms per
+  120 Hz pan frame); the one taken ahead is there by then. A frame asked for while it is still being taken waits for
+  the rest of that wait, never for a second one: when none came (a throttled layer gives none within a second), the
+  frame is skipped and drawn as soon as a retried take brings one. The drawable is held until the next frame however
+  long that takes (one let go of after an idle 0.1 s left a step after a pause without a third drawable, and a zoom
+  right after it waited 9 ms again); it costs an idle window one drawable's memory more (measured +60 to +150 MB for a
+  5120×2880 drawable), which a trim (memory pressure, the window closed) gives back. The first two frames of a size
+  and format (the first frames, every frame of a live resize, a switch of dynamic range, after a trim) take theirs on
+  the main thread as before, and a take for the old size is never waited for.
 
 ## 5. App & UX
 

@@ -698,7 +698,7 @@ public final class Renderer {
     /// Give back GPU memory (memory pressure; the host's window closed). Lets go of everything held for images other
     /// than the shown one — the prepared neighbours with their pixels (which return to the pool or the system once the
     /// pipeline has evicted them too), pyramids and fit canvases — and of the previous tier, a canvas no longer on
-    /// screen, the scratch textures and the weight tables; all are rebuilt lazily, so the next navigation to a dropped
+    /// screen, the scratch textures, the weight tables and the drawable taken ahead (#188); all are rebuilt lazily, so the next navigation to a dropped
     /// neighbour rasterises instead of presenting. `critical` also frees the shown image's pyramid levels above the one
     /// its view reads (rebuilt when a view reads them). The view on screen stays present-only. A host that also trims
     /// its decode cache calls this first, so the pixel buffers released here reach its pool before it is drained.
@@ -1202,11 +1202,14 @@ public final class Renderer {
     public var onPresent: ((CAMetalDrawable) -> Void)?
 
     /// The drawable of the next frame, taken off the main thread as soon as a frame is presented (#188): taken on the
-    /// main thread within a refresh of the frame before (a zoom pressed as a photo lands), `nextDrawable` waited there
-    /// until the compositor gave one back, 8–9 ms headless, while the one taken ahead is there by then. A frame asked
-    /// for while it is still being taken waits for it (at most the rest of that take's wait, never a second one); when
-    /// no drawable came (a throttled layer: none within a second), the frame is skipped and drawn once one comes. The
-    /// first frame, and the first after a resize, a switch of dynamic range or a trim, take theirs on the main thread.
+    /// main thread within a refresh of the frame before (a zoom pressed as a photo lands, every frame of a pan or pinch),
+    /// `nextDrawable` waited there until the compositor gave one back, 8–9 ms headless, while the one taken ahead is
+    /// there by then. A frame asked for while it is still being taken waits for it (at most the rest of that take's wait,
+    /// never a second one); when none came (a throttled layer: none within a second), the frame is skipped and drawn
+    /// once one comes. It is held until the next frame however long that takes: one let go of after an idle 0.1 s
+    /// left the step after a pause without a third drawable, and its zoom waited 9 ms again. A trim (memory pressure,
+    /// the window closed) lets go of it. The first two frames of a size and format (the first frames, a live resize, a
+    /// switch of dynamic range, after a trim) take theirs on the main thread as before.
     private lazy var drawableAhead: DrawableAhead = {
         let ahead = DrawableAhead(layer: layer)
         ahead.onArrival = { [weak self] in self?.requestDisplay() }
@@ -1964,14 +1967,19 @@ private final class DrawableAhead: @unchecked Sendable {
     private var noneCame = false
     /// A frame was skipped: takes are retried until one comes, which asks for the frame.
     private var skipped = false
+    /// Frames presented since the size or format last changed: takes ahead start from the second (a live resize, each
+    /// frame of which has a new size, takes every drawable on the main thread as before, none on the queue).
+    private var presented = 0
 
     init(layer: CAMetalLayer) { self.layer = layer }
 
-    /// Takes the next drawable on the queue, unless one is held or being taken.
+    /// A frame was presented: takes the next drawable on the queue, unless one is held or being taken, or this was the
+    /// first frame of its size and format.
     func prefetch() {
         condition.lock()
         defer { condition.unlock() }
-        startTake()
+        presented += 1
+        if presented >= 2 { startTake() }
     }
 
     /// The drawable taken ahead, waiting for the take on its way (at most the rest of its wait); `.none` when there is
@@ -1999,6 +2007,7 @@ private final class DrawableAhead: @unchecked Sendable {
         drawable = nil
         noneCame = false
         skipped = false
+        presented = 0
     }
 
     /// Under the lock.
