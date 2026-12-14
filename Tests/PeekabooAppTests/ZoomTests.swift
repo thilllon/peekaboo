@@ -37,6 +37,33 @@ final class ZoomTests: ViewerTestCase {
         XCTAssertFalse(viewer.viewer(view, dragMovesWindowAt: middle), "full screen")
         viewer.perform(.fullscreen)
     }
+
+    /// A zoom pressed right after a step's frame (#188) draws its frame without waiting for a drawable: the one taken
+    /// on the main thread then waited until the compositor gave one back, 8–9 ms (`BlockedTime`), where the press
+    /// itself costs some 0.3 ms. 5 presses, each in the turn of a step whose photo was decoded ahead: at least 4 stay under
+    /// the bound (one may meet a busy runner).
+    func testAZoomRightAfterAStepWaitsForNoDrawable() throws {
+        let viewer = try makeViewer()
+        let files = writeSequence(6, width: 4000, height: 3000)
+        openAndWait(viewer, [files[0]])
+        let meter = BlockedTime()
+        defer { meter.stop() }
+        var blocked: [Double] = []
+        for i in 1...5 {
+            XCTAssertTrue(spin(5) { viewer.pipeline.best(for: viewer.pipeline.files[i]) != nil }, "img0\(i) decoded ahead")
+            spin(0.3)
+            let parts = meter.measure { split in
+                viewer.perform(.next)
+                split()
+                viewer.perform(.zoomActual)
+            }
+            XCTAssertEqual(viewer.displayedFile?.name, files[i].lastPathComponent, "the step's frame showed its photo")
+            XCTAssertEqual(renderer(viewer).zoomMode, .scale(1))
+            blocked.append(parts[1])
+            viewer.perform(.zoomFit)
+        }
+        XCTAssertGreaterThanOrEqual(blocked.filter { $0 < 3 }.count, 4, "blocked in each press (ms): \(blocked)")
+    }
 }
 
 /// 100 % while held (`zoom.hold`, #110): `` ` `` or a ⌘-click shows the photo at 100 % around the pointer, and letting

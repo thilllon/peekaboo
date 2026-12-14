@@ -33,9 +33,9 @@ protocol ViewerViewDelegate: AnyObject {
 
 /// `CAMetalLayer` that can report when each drawable it vends reaches the glass.
 ///
-/// The renderer obtains drawables through `nextDrawable()`; overriding it lets the app
-/// attach `addPresentedHandler` without touching the renderer. Tracking is off unless
-/// tracing or the self-test enables it, so normal frames pay one branch.
+/// The renderer hands each drawable to `track` right before presenting it (`Renderer.onPresent`; it may have taken the
+/// drawable off the main thread, #188). Tracking is off unless tracing or the self-test enables it, so normal frames
+/// pay one branch.
 final class PresentationTrackingLayer: CAMetalLayer {
     /// Called on the main thread with the tag set before the frame was rendered and the
     /// `CACurrentMediaTime`-based presentation time (0 = the drawable was dropped).
@@ -47,16 +47,13 @@ final class PresentationTrackingLayer: CAMetalLayer {
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { fatalError("unused") }
 
-    override func nextDrawable() -> CAMetalDrawable? {
-        let drawable = super.nextDrawable()
-        if let drawable, let onPresented {
-            let tag = nextTag
-            drawable.addPresentedHandler { presented in
-                let time = presented.presentedTime
-                DispatchQueue.main.async { onPresented(tag, time) }
-            }
+    func track(_ drawable: CAMetalDrawable) {
+        guard let onPresented else { return }
+        let tag = nextTag
+        drawable.addPresentedHandler { presented in
+            let time = presented.presentedTime
+            DispatchQueue.main.async { onPresented(tag, time) }
         }
-        return drawable
     }
 }
 
