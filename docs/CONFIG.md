@@ -430,8 +430,8 @@ recorded none (manual focus, another maker, an export without maker notes) says 
 whole at 100 % or more stays as it is.
 
 Nothing is read at launch or while you browse: the first `shift+a` on a photo reads a few KB of the file on a thread of
-its own (a CR3 0.1 ms warm, under 1 ms from a cold file), and the zoom follows when it lands, unless you zoom, pan, press
-another key or move on meanwhile. The answer is kept for the session, per file version.
+its own (a CR3: 9.7 KB in 16 reads, 0.02 ms from memory, 0.07 ms from the SSD), and the zoom follows when it lands,
+unless you zoom, pan, press another key or move on meanwhile. The answer is kept for the session, per file version.
 
 ### Inspection overlays
 
