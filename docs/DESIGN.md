@@ -614,6 +614,18 @@ viewers score 21–26 dB and alias 10–25× more.
   they listed it 6 times without the hold. Esc sets the job's flag, which the loops read before each file, and
   terminates the command that runs (`killpg`: a `Process` leads its own group); the key's turn pays one check of it, and
   nothing else of the batch is on the navigation path.
+  Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
+  (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
+  file it has not reached), checked before any is made (`FileOperations.renameConflict`: two `lstat`s a file, and two
+  photos of one name), then each photo and its companions are renamed with `renamex_np(RENAME_EXCL)`, never over another
+  item, as one change of the undo stack (`.renamed`). The listing at its end follows each photo by its old URL
+  (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot that left only when renames are pending), so the
+  photo on screen keeps the pixels it had (a rename by another app is followed by file ID, and decoded again: 24 MP, →
+  sharp 147 ms after the rename, where the app's own rename is sharp at its listing, 1.8 ms after the answer; medians of
+  10, release build, headless). The marks move by name (`PickSet.rename`), so the picks-only view keeps its picks
+  through that listing; the names and URLs come made from the job's queue (`Renames`): 1,000 picks renamed cost the main
+  thread 1.1–1.5 ms in the turn that ends the batch. Nothing of it is built or run at launch or on the navigation path:
+  the sheet (an `NSAlert` with a text field) is made when asked for.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
   rating, so the read builds every marked file's marks and the counts (rejects, one per star level) off the main
