@@ -1186,7 +1186,7 @@ final class ConfigFileTests: XCTestCase {
         let generation = bindings[0].generation
         XCTAssertEqual(generation, ConfigFile.generation)
         let key = "\"view.metadata\" = \"cmd+i\""
-        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.slideshow\" = \"cmd+shift+f\"\n" + key + "\n"), "in the View group")
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.exposure_boost\" = \"opt+e\"\n" + key + "\n"), "in the View group")
         let before = ConfigFile.text(.current, generation: generation - 1)
         XCTAssertFalse(before.contains("view.metadata"))
         for vim in [false, true] {
