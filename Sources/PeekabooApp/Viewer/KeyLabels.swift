@@ -141,6 +141,10 @@ enum KeyLabels {
         case .imageList: return "Show Image List"
         case .raw: return "Show RAW Decode at 100 %"
         case .pixelGrid: return "Show Pixel Grid"
+        case .histogram: return "Show Histogram"
+        case .clipping: return "Show Clipping"
+        case .focusPeaking: return "Show Focus Peaking"
+        case .exposureBoost: return "Brighten View"
         case .compare(let n): return n == 2 ? "Compare 2 Side by Side" : "Compare \(n)"
         case .trash: return "Move to Trash"
         case .delete: return "Delete Immediately"
@@ -219,7 +223,7 @@ enum KeyLabels {
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
              .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare, .slideshow,
-             .syncClock: return 3
+             .syncClock, .histogram, .clipping, .focusPeaking, .exposureBoost: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share:
             return 4
         case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .sharePicks, .filter, .copyFiltered, .trashRejects,

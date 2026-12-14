@@ -75,6 +75,7 @@ value it lists is the one in effect.
 | 19 | `[slideshow]` `interval = 3.0`, `loop = true` and `shuffle = false`, and `"view.slideshow" = "cmd+shift+f"`: the [slideshow](#slideshow)'s settings and key |
 | 20 | `"file.share" = "cmd+shift+s"`, the key of the [share sheet](#share-drag-out-and-the-context-menu) |
 | 21 | `"view.sync_clock" = "shift+o"`, the key that lines up a camera's clock for the [capture-time order](#capture-time-order) |
+| 22 | `[view] exposure_boost = 1.0` and `"view.histogram" = "opt+h"`, `"view.clipping" = "opt+c"`, `"view.focus_peaking" = "opt+f"`, `"view.exposure_boost" = "opt+e"`: the [inspection overlays](#inspection-overlays)' setting and keys |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -184,6 +185,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[view]` `sharpness` | `0.0` | −2 to 2: that kernel narrower (sharper, positive) or wider (softer, negative), 5 % per step; −2 costs about 5 % more GPU time |
 | `[view]` `anti_ringing` | `true` | keep that kernel's halos at hard edges within the neighbouring pixels (halves them); `false`: the kernel as it is |
 | `[view]` `face_zoom` | `true` | look for faces in the photo on screen and the two on each side, in the background, for the [face zoom](#face-zoom) (`shift+f`, `zoom.face`); `false`: no face is looked for, and the key says so |
+| `[view]` `exposure_boost` | `1.0` | 0.25 to 4: the stops the [exposure boost](#inspection-overlays) (`opt+e`, `view.exposure_boost`) brightens the view by, for viewing only; the file never changes |
 | `[fullscreen]` `mode` | `"instant"` | `"instant"` (borderless, no Space animation) or `"native"` (macOS full-screen Space) |
 | `[fullscreen]` `avoid_notch` | `true` | keep the image below the camera housing on notched displays |
 | `[hud]` `mode` | `"minimal"` | `"off"`, `"minimal"`, `"full"` (cycle with `i`) |
@@ -200,7 +202,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`21` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`22` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -405,6 +407,36 @@ unless you zoom or pan meanwhile. Nothing of it runs at
 launch: Vision is loaded at the first search. `[view] face_zoom = false` (Settings › Viewer) looks for no face, and
 `shift+f` says so.
 
+### Inspection overlays
+
+For checking exposure and focus while culling, four overlays, each turned on and off by its key for the session (View ›
+Show Histogram, Show Clipping, Show Focus Peaking, Brighten View; nothing is written):
+
+- **Histogram** (`opt+h`, `view.histogram`): R, G and B (white where all three overlap) and luma in gray, of the image's
+  pixels on screen (one of every 4 × 4), in a box at the top right (in a window under 860 points wide, below the toasts).
+  The border around the photo is not counted. The tallest bin but the two ends sets the height, so that clipped pixels
+  piling up at black or white do not flatten the rest. With an HDR photo shown in HDR (`[decode] hdr`), the box spans
+  up to the frame's headroom (8 × SDR white) instead of SDR white.
+- **Clipping** (`opt+c`, `view.clipping`): the photo's pixels at the display's white (a channel at 255 of the frame's
+  8 bits) red, those at its black (all three at 0) blue. It marks the photo as shown, before the exposure boost: a
+  channel an sRGB JPEG clipped at 255 shows in Display P3 below the display's white unless the pixel is white. With an
+  HDR photo shown in HDR, white is the frame's headroom (8 × SDR white, what the window asks the display for): a
+  highlight above SDR white is not marked unless it reaches it (a display with less headroom clips below it).
+- **Focus peaking** (`opt+f`, `view.focus_peaking`): the edges of the frame whose lightness (the luma of its encoded
+  values; with an HDR photo in HDR the square root of luminance) steps by 30 % or more from one pixel to the next (a
+  Sobel gradient) green: in a detailed landscape at fit
+  about a tenth of the pixels, in smooth skin only the sharpest lines. At fit it shows what is sharp at that size; zoom in to judge a detail.
+- **Exposure boost** (`opt+e`, `view.exposure_boost`): the photo on screen brighter by `[view] exposure_boost` stops (1
+  by default, 0.25 to 4), as an exposure change in linear light: dark venues become readable. The background around it
+  stays as it is. It brightens the 8 bits shown, so at several stops the deepest shadows show steps; highlights clip on
+  screen; the file never changes.
+
+All four are computed on the GPU from the displayed image (the frame on screen, at its zoom and in its colours), never
+from the file, which never changes; in [compare](#compare) each pane has its own. They cost nothing while off: the
+frame is drawn as without them, and their shaders are compiled the first time one is turned on, in the background (the
+frames before draw without them). While one is on, the frame is drawn into a texture of the window's size (in the screen's
+own 8 bits) and then to the screen with the overlays (see docs/DESIGN.md › Inspection overlays for the GPU time).
+
 ### Updates
 
 Peekaboo reads the manifest of the latest release on GitHub (`latest.json`, a few hundred bytes) — never
@@ -534,6 +566,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.hud`, `view.hud_hide` | cycle the HUD / hide everything |
 | `view.background` | cycle black → gray → checker |
 | `view.pixel_grid` | turn the pixel grid (`[view] pixel_grid`: from a zoom of 800 %, not at fit or fill) on or off for the session; nothing is written |
+| `view.histogram`, `view.clipping`, `view.focus_peaking`, `view.exposure_boost` | turn an [inspection overlay](#inspection-overlays) on or off for the session: the histogram of the image on screen, its clipped highlights and shadows, focus peaking, the view brighter by `[view] exposure_boost` stops; nothing is written, and the file never changes |
 | `view.rotate_cw`, `view.rotate_ccw`, `view.flip_h`, `view.flip_v` | rotate / flip the view (the file is not changed) |
 | `view.play_pause` | play or pause an animation (GIF, APNG, WebP, HEIC / AVIF sequence); after its last loop, play again |
 | `view.frame_next`, `view.frame_prev` | pause the animation and step one frame (wraps around; hold to keep stepping) |
@@ -678,6 +711,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.compare:2` / `view.compare:4` | `shift+s` / `shift+d` |
 | `view.slideshow` | `cmd+shift+f` |
 | `view.sync_clock` | `shift+o` |
+| `view.histogram` / `view.clipping` / `view.focus_peaking` / `view.exposure_boost` | `opt+h` / `opt+c` / `opt+f` / `opt+e` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

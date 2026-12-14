@@ -156,6 +156,10 @@ final class ViewerPane: SettingsForm, SettingsPane {
         note("Lines between the image's pixels, not at fit or fill; ' (apostrophe) toggles them while viewing.")
         row("", checkbox("Find faces for the face zoom", "view", "face_zoom", default: true))
         note("⇧F zooms to 100 % on a face, and again on the next one; faces are looked for in the background.")
+        row("Exposure boost:", number("view", "exposure_boost", default: 1, range: 0.25...4, step: 0.25, integer: false,
+                                      unit: "stops"))
+        note("⌥E brightens the view by this much for viewing; the file never changes. ⌥H, ⌥C and ⌥F show the histogram, "
+             + "clipping and focus peaking of the image on screen.")
         row("Zoom step:", number("view", "zoom_step", default: 1.25, range: 1.01...8, step: 0.05, integer: false,
                                  unit: "× per zoom in / out"))
         row("Refine after:", number("view", "refine_delay_ms", default: 90, range: 0...2000, step: 10, integer: true,

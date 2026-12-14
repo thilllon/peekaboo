@@ -54,6 +54,8 @@ public struct AppConfig: Sendable, Equatable {
     /// `view.face_zoom`: look for faces in the photo on screen and the two on each side, in the background, for
     /// `zoom.face` (#105); off, no face is looked for and the key says so.
     public var faceZoom = true
+    /// `view.exposure_boost`: the stops `view.exposure_boost` (the action) brightens the view by, for viewing only (#116).
+    public var exposureBoost = 1.0
     /// `general.recursive`: a folder opened alone browses the images of its subfolders too, depth first (#120).
     public var recursive = true
     /// `general.pair_raw_jpeg`: a RAW and a JPEG of the same name stem are one photo, shown as the JPEG; a move, a copy

@@ -323,6 +323,25 @@ viewers score 21–26 dB and alias 10–25× more.
 - **Tiling** above 16384 px (Apple9 limit, verified): level-0 tiles with an 8 px apron, visible tiles first.
 - **Pacing**: event-driven immediate render for discrete actions; a `CADisplayLink` only while animating;
   one drawable per refresh.
+- **Inspection overlays** (#116, `opt+h` histogram, `opt+c` clipping, `opt+f` focus peaking, `opt+e` exposure boost):
+  computed on the GPU from the frame on screen, never from the file. All off, a frame is encoded exactly as before (one
+  present pass, no texture, no buffer); their shaders are a library of their own (`InspectShaders`), compiled the first
+  time one is on, on a utility thread (frames draw without them until then; every renderer that asked meanwhile, each
+  compare pane and window, is redrawn when they are made), so launch compiles what it did. While one is on and an
+  image is shown, the present pass draws the frame it would draw into a texture of the drawable's format (SDR: its
+  8 bits, encoded and dithered as on screen; EDR: linear `rgba16Float`), which only grows, in steps of 256 px, so a
+  live resize allocates now and then, never per frame; `histogramCount` (one pixel of every 4 × 4 inside the image
+  rectangle, threadgroup atomics, 128 × 128 px per threadgroup) and `histogramScale` fill 256 bins of R, G, B and
+  luma, never read back to the CPU; `inspectFS` draws the frame to the drawable, copying every pixel no overlay
+  changes, with peaking (Sobel from four bilinear reads of 2 × 2 means, on the luma of the encoded values, ≥ 0.3 per
+  pixel → green), clipping (before the boost: a channel at 255 → red, all at 0 → blue; with an HDR image in EDR
+  against the headroom, 8 × SDR white) and the boost (× 2^stops in linear light, the image only: SDR through a
+  256-entry table of the 8-bit values, then dithered again, so several stops show steps in the deepest shadows);
+  `histogramFS` draws the box at the top right (under the toasts in a view under 860 pt wide); the HUD's boxes go over
+  both. GPU per 3456×2234 frame (`peekaboo-bench render`, 24 MP JPEG, median of 20, three interleaved runs alike):
+  present-only at fit 0.30 ms off → 0.45 (clipping), 0.47 (boost or histogram), 0.54 (peaking), 0.64 (all four); at
+  1.0× 0.33 → 0.67 all four; at 8× 0.72 → 1.06. The settle frame at fit (canvas re-rendered) 3.14 → 3.48 ms with all
+  four, within the 3.5 ms budget. (A linear `rgba16Float` frame for SDR too, read with nine taps, cost 3.68 ms there.)
 - **Present latency**: measured present → glass on the built-in 120 Hz panel (random key timing): 13.6 ms median with
   `displaySyncEnabled = true`, 12.5 ms with 2 drawables, **5.9 ms with `displaySyncEnabled = false`**, 23.3 ms with
   `presentsWithTransaction`. Discrete updates (navigation, single zoom steps, refinements) present with display sync

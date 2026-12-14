@@ -584,6 +584,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             lastAppliedPixelGrid = config.pixelGrid
             renderer.settings.pixelGrid = config.pixelGrid
         }
+        if renderer.settings.exposureStops != config.exposureBoost { renderer.settings.exposureStops = config.exposureBoost }
         if !config.faceZoom { faceIndexMade?.cancel(pipeline: pipeline) }
         let refine = Double(max(config.refineDelayMs, 0))
         if renderer.settings.refineDelayMs != refine { renderer.settings.refineDelayMs = refine }
@@ -3058,6 +3059,35 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
+    // MARK: Inspection overlays (#116)
+
+    /// Turn an inspection overlay on or off for the session: a flag the renderer reads per frame (compare's panes take
+    /// it from it), nothing written or decoded again. The first one on has the renderer compile their pipelines on a
+    /// utility thread, the frames drawing without them until then.
+    private func toggleInspection(_ action: Action) {
+        var settings = renderer.settings
+        let toast: String
+        switch action {
+        case .histogram:
+            settings.histogram.toggle()
+            toast = settings.histogram ? "Histogram: on (of the image on screen)" : "Histogram: off"
+        case .clipping:
+            settings.clipping.toggle()
+            toast = settings.clipping ? "Clipping: on (as displayed: red at white, blue at black)" : "Clipping: off"
+        case .focusPeaking:
+            settings.focusPeaking.toggle()
+            toast = settings.focusPeaking ? "Focus peaking: on (sharp edges on screen in green)" : "Focus peaking: off"
+        default:
+            settings.exposureBoost.toggle()
+            let stops = settings.exposureStops.formatted(.number.precision(.fractionLength(0...2)))
+            toast = settings.exposureBoost ? "Exposure boost: +\(stops) EV (the view only; the file is unchanged)"
+                                           : "Exposure boost: off"
+        }
+        renderer.settings = settings
+        renderFrame()
+        hud.showToast(toast)
+    }
+
     // MARK: Actions
 
     /// Whether a menu item for `action` should be enabled (`keyWindow`: the app's key window).
@@ -3070,7 +3100,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         switch action {
         case .open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo, .background,
-             .autoAdvance, .pixelGrid, .bursts:
+             .autoAdvance, .pixelGrid, .bursts, .histogram, .clipping, .focusPeaking, .exposureBoost:
             return true
         case .fullscreen, .fullscreenNative, .close, .escape, .imageList:
             return window?.isVisible == true
@@ -3090,6 +3120,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .imageList: return imageListOpen ? .on : .off
         case .compare(let panes): return compare?.count == panes ? .on : .off
         case .pixelGrid: return renderer.settings.pixelGrid ? .on : .off
+        case .histogram: return renderer.settings.histogram ? .on : .off
+        case .clipping: return renderer.settings.clipping ? .on : .off
+        case .focusPeaking: return renderer.settings.focusPeaking ? .on : .off
+        case .exposureBoost: return renderer.settings.exposureBoost ? .on : .off
         case .autoAdvance: return autoAdvance ? .on : .off
         case .bursts: return burstView ? .on : .off
         case .slideshow: return slideshow != nil ? .on : .off
@@ -3202,6 +3236,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             renderFrame()
             hud.showToast(renderer.settings.pixelGrid ? "Pixel grid: on (from 800 %, not at fit or fill)"
                                                       : "Pixel grid: off")
+        case .histogram, .clipping, .focusPeaking, .exposureBoost:
+            toggleInspection(action)
         case .hud:
             hud.hidesAll = false
             let all = AppConfig.HUDMode.allCases

@@ -10,7 +10,8 @@ import QuartzCore
 ///
 /// GPU time per frame of the PPR renderer at fit / 0.5 / 1.0 / 2.5 / 5 / 8× (settle frame = pyramid level + residual
 /// Lanczos-3 into the canvas + present; canvas reuse = present only; gesture = trilinear; 5× and 8× = sharp bilinear,
-/// present only), the pixel grid at 8× off and on, compare mode's 2 and 4 panes (#104), plus the pyramid build and the
+/// present only), the pixel grid at 8× off and on, the inspection overlays (#116) off, each alone and all four at fit, 1.0×
+/// and 8×, compare mode's 2 and 4 panes (#104), plus the pyramid build and the
 /// memory `Renderer.trim` gives back.
 /// The default image is `$PEEKABOO_CORPUS/jpeg/jpeg_24mp_5947x3964.jpg`.
 func runRenderBench(_ args: ArraySlice<String>) throws {
@@ -137,6 +138,74 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
         }
     }
     renderer.settings.pixelGrid = grid
+    // The inspection overlays (#116): GPU time of a frame with each on alone and all four, against all off (the frame as
+    // without them), at fit (canvas reused: present only), 1.0x (exact copy) and 8x (sharp bilinear). The pipelines are
+    // made first, as the app's first frame with an overlay waits for nothing either. Frames interleave the variants; as
+    // turning every overlay off releases their frame, an unrecorded frame with them on follows each one with them off, so
+    // that the recorded ones find the frame made, as they do while overlays stay on.
+    RenderContext.shared.prepareInspection()
+    let plain = renderer.settings
+    let overlays: [(String, (inout RenderSettings) -> Void)] = [
+        ("off", { _ in }), ("histogram", { $0.histogram = true }), ("clipping", { $0.clipping = true }),
+        ("focus peaking", { $0.focusPeaking = true }), ("exposure boost", { $0.exposureBoost = true }),
+        ("all four", { $0.histogram = true; $0.clipping = true; $0.focusPeaking = true; $0.exposureBoost = true }),
+    ]
+    let overlayZooms: [(String, ZoomMode)] = [("fit", .fit), ("1.0x", .scale(1)), ("8x", .scale(8))]
+    var overlayTimes = [[Double]](repeating: [], count: overlays.count * overlayZooms.count)
+    for (z, (_, mode)) in overlayZooms.enumerated() {
+        renderer.setZoom(mode)
+        _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)   // settle the canvas
+        for _ in 0..<frames {
+            for (v, overlay) in overlays.enumerated() {
+                var s = plain
+                overlay.1(&s)
+                renderer.settings = s
+                _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+                overlayTimes[v * overlayZooms.count + z].append(renderer.lastFrameGPUms)
+                if v == 0 {
+                    overlays[overlays.count - 1].1(&s)
+                    renderer.settings = s
+                    _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+                }
+            }
+        }
+        if let pngDir {
+            for (name, overlay) in overlays {
+                var s = plain
+                overlay(&s)
+                renderer.settings = s
+                if let frame = renderer.renderOffscreen(format: .bgra8Unorm) {
+                    savePNG(frame, to: "\(pngDir)/render-\(overlayZooms[z].0)-\(name.replacingOccurrences(of: " ", with: "-")).png")
+                }
+            }
+        }
+    }
+    // The settle frame at fit (the high-quality canvas rendered again) with all four on, against off.
+    renderer.setZoom(.fit)
+    var settleOff: [Double] = [], settleAll: [Double] = []
+    for _ in 0..<frames {
+        for all in [false, true] {
+            var s = plain
+            if all {
+                overlays[overlays.count - 1].1(&s)
+                renderer.settings = s
+                _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+            }
+            renderer.settings = s
+            renderer.discardCanvas()
+            _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+            if all { settleAll.append(renderer.lastFrameGPUms) } else { settleOff.append(renderer.lastFrameGPUms) }
+        }
+    }
+    renderer.settings = plain
+    print(String(format: "overlays at fit, settle frame: off %.3f ms, all four %.3f ms", median(settleOff), median(settleAll)))
+    print("overlay        | " + overlayZooms.map { ($0.0 + " ms").padding(toLength: 9, withPad: " ", startingAt: 0) }
+        .joined(separator: " | "))
+    for (v, overlay) in overlays.enumerated() {
+        print(overlay.0.padding(toLength: 14, withPad: " ", startingAt: 0) + " | "
+              + overlayZooms.indices.map { String(format: "%9.3f", median(overlayTimes[v * overlayZooms.count + $0])) }
+              .joined(separator: " | "))
+    }
     // The high-quality pass's kernels (`[view] resample_filter`, #114): the settle frame (residual pass + present) of
     // every kernel at sharpness 0, −2 (widest: most taps) and +2, at fit, at 0.51× (residual r ≈ 1.96 at level 0: the
     // most taps per pixel) and at 2.5× (enlarging). Frames interleave the variants, so that a GPU clock change hits all

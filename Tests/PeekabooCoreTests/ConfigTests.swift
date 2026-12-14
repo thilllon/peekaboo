@@ -114,6 +114,17 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(errors("[hud]\npixel_grid = true\n"), ["config.toml:2: unknown key \"hud.pixel_grid\" (it belongs under [view])"])
     }
 
+    /// `[view] exposure_boost` (#116): 1 stop by default, a number of 0.25…4 stops, and a key of `[view]` only.
+    func testTheExposureBoostSetting() throws {
+        XCTAssertEqual(AppConfig.default.exposureBoost, 1)
+        XCTAssertEqual(try AppConfig(toml: "[view]\nexposure_boost = 2.5\n").exposureBoost, 2.5)
+        XCTAssertEqual(try AppConfig(toml: "[view]\nexposure_boost = 3\n").exposureBoost, 3)
+        XCTAssertEqual(errors("[view]\nexposure_boost = 5\n"), ["config.toml:2: view.exposure_boost must be a number in 0.25…4.0"])
+        XCTAssertEqual(errors("[view]\nexposure_boost = 0\n"), ["config.toml:2: view.exposure_boost must be a number in 0.25…4.0"])
+        XCTAssertEqual(errors("[hud]\nexposure_boost = 1\n"),
+                       ["config.toml:2: unknown key \"hud.exposure_boost\" (it belongs under [view])"])
+    }
+
     /// The high-quality pass's `[view] resample_filter`, `sharpness` and `anti_ringing` (#114): Lanczos-3, 0 and on by
     /// default; only the kernels that fit the GPU budget (no `flat`), a sharpness of −2…+2, keys of `[view]` only.
     func testTheResamplingSettings() throws {

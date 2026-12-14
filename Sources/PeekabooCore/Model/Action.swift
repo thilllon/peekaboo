@@ -52,6 +52,10 @@ public enum Action: Hashable, Sendable {
     /// Turn the pixel grid (`[view] pixel_grid`: lines between the image's pixels at a zoom of 800 % and beyond, never
     /// at fit or fill) on or off for the session. The config file is not written.
     case pixelGrid
+    /// The inspection overlays (#116), each on or off for the session: the histogram of the image on screen, clipped
+    /// highlights and shadows, focus peaking, and the exposure boost (`[view] exposure_boost` stops brighter). All are
+    /// computed from the displayed image; the file never changes, and the config file is not written.
+    case histogram, clipping, focusPeaking, exposureBoost
     /// Compare 2 or 4 photos side by side (#104): the photo on screen and the ones after it, each in a pane, with zoom and
     /// pan locked across the panes. The selected pane is the photo on screen: the arrows move the selection (past the
     /// last pane the panes move on by one), a click selects a pane, and ratings, labels and flags apply to it. Run again
@@ -117,6 +121,8 @@ public enum Action: Hashable, Sendable {
         "view.play_pause": .playPause, "view.frame_next": .frameNext, "view.frame_prev": .framePrevious,
         "view.picks_only": .picksOnly, "view.bursts": .bursts, "view.image_list": .imageList, "view.raw": .raw,
         "view.pixel_grid": .pixelGrid, "view.slideshow": .slideshow, "view.sync_clock": .syncClock,
+        "view.histogram": .histogram, "view.clipping": .clipping, "view.focus_peaking": .focusPeaking,
+        "view.exposure_boost": .exposureBoost,
         "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,

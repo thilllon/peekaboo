@@ -91,6 +91,11 @@ public enum ConfigFile {
                 generation: 14) {
             .bool($0.faceZoom)
         },
+        // Generation 22 (#116): full files written before get it appended once, at the end of [view].
+        Setting("view", "exposure_boost",
+                "0.25 ... 4: stops the exposure boost brightens the view by (opt+e; the file never changes)", generation: 22) {
+            .float($0.exposureBoost)
+        },
         Setting("fullscreen", "mode", "instant (borderless, no Space animation) | native (macOS Space)") {
             .string($0.fullscreen.rawValue)
         },
@@ -177,7 +182,9 @@ public enum ConfigFile {
     /// 19: the slideshow's `[slideshow]` and its `cmd+shift+f` (`view.slideshow`, #123).
     /// 20: the share sheet's `cmd+shift+s` (`file.share`, #122).
     /// 21: the camera clock's `shift+o` (`view.sync_clock`, #119).
-    public static let generation = 21
+    /// 22: the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (`view.histogram`, `view.clipping`,
+    /// `view.focus_peaking`, `view.exposure_boost`) and `[view] exposure_boost` (#116).
+    public static let generation = 22
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
