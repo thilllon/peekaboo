@@ -413,23 +413,29 @@ For checking exposure and focus while culling, four overlays, each turned on and
 Show Histogram, Show Clipping, Show Focus Peaking, Brighten View; nothing is written):
 
 - **Histogram** (`opt+h`, `view.histogram`): R, G and B (white where all three overlap) and luma in gray, of the image's
-  pixels on screen (one of every 2 × 2), in a box at the top right. The border around the photo is not counted. The tallest bin but the two
-  ends sets the height, so that clipped pixels piling up at black or white do not flatten the rest.
+  pixels on screen (one of every 4 × 4), in a box at the top right (in a window under 860 points wide, below the toasts).
+  The border around the photo is not counted. The tallest bin but the two ends sets the height, so that clipped pixels
+  piling up at black or white do not flatten the rest. With an HDR photo shown in HDR (`[decode] hdr`), the box spans
+  up to the frame's headroom (8 × SDR white) instead of SDR white.
 - **Clipping** (`opt+c`, `view.clipping`): the photo's pixels at the display's white (a channel at 255 of the frame's
   8 bits) red, those at its black (all three at 0) blue. It marks the photo as shown, before the exposure boost: a
-  channel an sRGB JPEG clipped at 255 shows in Display P3 below the display's white unless the pixel is white.
-- **Focus peaking** (`opt+f`, `view.focus_peaking`): the edges of the frame whose lightness (the square root of luminance)
-  steps by 30 % or more from one pixel to the next (a Sobel gradient) green: in a detailed landscape at fit
+  channel an sRGB JPEG clipped at 255 shows in Display P3 below the display's white unless the pixel is white. With an
+  HDR photo shown in HDR, white is the frame's headroom (8 × SDR white, what the window asks the display for): a
+  highlight above SDR white is not marked unless it reaches it (a display with less headroom clips below it).
+- **Focus peaking** (`opt+f`, `view.focus_peaking`): the edges of the frame whose lightness (the luma of its encoded
+  values; with an HDR photo in HDR the square root of luminance) steps by 30 % or more from one pixel to the next (a
+  Sobel gradient) green: in a detailed landscape at fit
   about a tenth of the pixels, in smooth skin only the sharpest lines. At fit it shows what is sharp at that size; zoom in to judge a detail.
-- **Exposure boost** (`opt+e`, `view.exposure_boost`): the view brighter by `[view] exposure_boost` stops (1 by default,
-  0.25 to 4), as an exposure change in linear light: dark venues become readable. Highlights clip on screen; the file
-  never changes.
+- **Exposure boost** (`opt+e`, `view.exposure_boost`): the photo on screen brighter by `[view] exposure_boost` stops (1
+  by default, 0.25 to 4), as an exposure change in linear light: dark venues become readable. The background around it
+  stays as it is. It brightens the 8 bits shown, so at several stops the deepest shadows show steps; highlights clip on
+  screen; the file never changes.
 
 All four are computed on the GPU from the displayed image (the frame on screen, at its zoom and in its colours), never
 from the file, which never changes; in [compare](#compare) each pane has its own. They cost nothing while off: the
 frame is drawn as without them, and their shaders are compiled the first time one is turned on, in the background (the
-frames before draw without them). While one is on, the frame is drawn into a texture of the window's size and then to
-the screen with the overlays (see docs/DESIGN.md › Inspection overlays for the GPU time).
+frames before draw without them). While one is on, the frame is drawn into a texture of the window's size (in the screen's
+own 8 bits) and then to the screen with the overlays (see docs/DESIGN.md › Inspection overlays for the GPU time).
 
 ### Updates
 

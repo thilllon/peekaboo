@@ -2,15 +2,22 @@
 // (`RenderContext.prepareInspection`), so that launch compiles exactly what it compiled before and nothing of it runs
 // while every overlay is off.
 //
-// While one is on, the present pass draws the frame into a linear float texture (`frame`: linear Display P3, the
-// background composited, what the drawable would show before its encoding), and these passes read it:
-//   * `histogramCount` / `histogramScale`: 256 bins of R, G, B and luma of the frame's encoded values inside the
-//     image's rectangle (never the background around it), and the height they are drawn to, all on the GPU;
-//   * `inspectFS`: the frame to the drawable with the exposure boost, focus peaking and clipping painted in, and the
-//     drawable's encoding and dither (the present pass's own, unchanged);
-//   * `histogramFS`: the histogram's box over it, blended like the HUD's boxes, which are drawn after it.
+// While one is on, the present pass draws the frame it would draw into a texture of the drawable's format (`frame`: for
+// the SDR drawable its 8 bits, encoded Display P3 and dithered, as on screen; for a float drawable linear Display P3), the
+// background composited, and these passes read it:
+//   * `histogramCount`: 256 bins of R, G, B and luma of the frame's encoded values inside the image's rectangle (never
+//     the background around it), all on the GPU;
+//   * `inspectFS`: the frame to the drawable with the exposure boost, focus peaking and clipping painted in (a pixel
+//     none of them changes is copied as it is);
+//   * `histogramVS` / `histogramFS`: the histogram's box over it (its height from the tallest bin), blended like the
+//     HUD's boxes, which are drawn after it.
 // Everything is computed from the displayed image (the frame on screen at its zoom), never from the file.
 enum InspectShaders {
+    /// The histogram counts one pixel of every 4 x 4; a thread of its 16 x 16 counts `histogramPerThread`² of them, so a
+    /// threadgroup counts a block of `histogramBlock`² pixels (the count's time hardly depends on it).
+    static let histogramPerThread = 2
+    static let histogramBlock = 64 * histogramPerThread
+
     static let source = """
     #include <metal_stdlib>
     using namespace metal;
@@ -20,29 +27,39 @@ enum InspectShaders {
     inline float hash12(float2 p) { float3 p3 = fract(float3(p.xyx) * 0.1031f); p3 += dot(p3, p3.yzx + 33.33f); return fract((p3.x + p3.y) * p3.z); }
     // Luma of encoded Display P3 (its primaries' Y), as a histogram and the eye weigh it.
     constant float3 LUMA = float3(0.2290f, 0.6917f, 0.0793f);
-    // Focus peaking's lightness: the square root of linear luminance, close to the encoded curve at one square root per
-    // pixel instead of three powers (it reads nine pixels per pixel).
-    inline float lightness(float3 lin) { return sqrt(clamp(dot(lin, LUMA), 0.0f, 1.0f)); }
+    // Focus peaking's lightness: the luma of an encoded frame's values, or for a linear frame the square root of its
+    // luminance (`white`: the frame's top), which follows the encoded curve closely at one square root.
+    inline half lightness(half3 v, bool encoded, half white) {
+        return encoded ? dot(v, half3(LUMA)) : sqrt(clamp(dot(v, half3(LUMA)) / white, 0.0h, 1.0h));
+    }
 
     // ---------------- histogram ----------------
+    struct HistogramCountP {
+        int4 rect;             // the image's pixels in the drawable (x0, y0, x1, y1), x1 and y1 excluded
+        float white;           // a linear frame's top (SDR white, or the EDR headroom with an HDR image)
+        int encoded;           // 1: the frame holds encoded values (SDR); 0: linear
+        float pad0, pad1;
+    };
     // bins[0..255] R, [256..511] G, [512..767] B, [768..1023] luma; bins[1024]: the count drawn at the box's full height.
-    // One pixel of every 2 x 2 is counted (a quarter of the reads and atomics; the shape is the same). A threadgroup of
-    // 16 x 16 threads counts 4 x 4 of them each, a 128 x 128 block of the frame, in threadgroup memory, then adds its
-    // non-zero bins to the buffer: about 500 blocks at 3456 x 2234.
+    // One pixel of every 4 x 4 is counted (a sixteenth of the reads and atomics; at 3456 x 2234 still about 480,000
+    // pixels for 256 bins, so the shape is the same). A threadgroup of 16 x 16 threads counts 2 x 2 of them each, a
+    // 128 x 128 block of the frame, in threadgroup memory, then adds its non-zero bins to the buffer: about 500 blocks at
+    // 3456 x 2234.
     kernel void histogramCount(texture2d<float, access::read> frame [[texture(0)]],
-                               device atomic_uint* bins [[buffer(0)]], constant int4& rect [[buffer(1)]],
+                               device atomic_uint* bins [[buffer(0)]], constant HistogramCountP& p [[buffer(1)]],
                                uint2 group [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]],
                                uint li [[thread_index_in_threadgroup]])
     {
         threadgroup atomic_uint local[1024];
         for (uint i = li; i < 1024; i += 256) atomic_store_explicit(&local[i], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        int2 base = rect.xy + int2(group) * 128 + int2(tid) * 2;
-        for (int j = 0; j < 4; j++) {
-            for (int i = 0; i < 4; i++) {
-                int2 p = base + int2(i * 32, j * 32);
-                if (p.x >= rect.z || p.y >= rect.w) continue;
-                float3 e = enc3(clamp(frame.read(uint2(p)).rgb, 0.0f, 1.0f));
+        int2 base = p.rect.xy + int2(group) * \(histogramBlock) + int2(tid) * 4;
+        for (int j = 0; j < \(histogramPerThread); j++) {
+            for (int i = 0; i < \(histogramPerThread); i++) {
+                int2 q = base + int2(i * 64, j * 64);
+                if (q.x >= p.rect.z || q.y >= p.rect.w) continue;
+                float3 v = frame.read(uint2(q)).rgb;
+                float3 e = p.encoded != 0 ? v : enc3(clamp(v / p.white, 0.0f, 1.0f));
                 uint3 b = uint3(min(e * 256.0f, 255.0f));
                 uint l = uint(min(dot(e, LUMA) * 256.0f, 255.0f));
                 atomic_fetch_add_explicit(&local[b.x], 1u, memory_order_relaxed);
@@ -77,55 +94,59 @@ enum InspectShaders {
     // ---------------- the frame to the drawable ----------------
     struct InspectP {
         float4 imageRect;      // the image in drawable pixels (x0, y0, x1, y1): overlays only inside it
+        float2 peakLo, peakHi; // the centres of the image's first and last pixels (peaking reads within them)
         float gain;            // the exposure boost, 2^stops (1: none)
         int clipping;          // 1: clipped highlights red, clipped shadows blue
         int peaking;           // 1: sharp edges green
-        int encode;            // 1: sRGB-curve encode + dither (8-bit drawable); 0: linear (EDR / float)
-        float ditherAmp;
+        int encoded;           // 1: the frame and the drawable hold encoded, dithered 8-bit values (SDR); 0: linear
+        float ditherAmp;       // the dither of a pixel the boost changes (SDR: +-1 LSB)
         float peakThreshold;   // lightness step per pixel (Sobel / 4) from which an edge is painted
-        float pad0, pad1;
+        float white;           // a linear frame's top: SDR white, or the EDR headroom with an HDR image
+        float pad0;
     };
     struct VOut { float4 position [[position]]; };
     vertex VOut inspectVS(uint vid [[vertex_id]]) {
         float2 p = float2(float((vid << 1) & 2), float(vid & 2));
         VOut o; o.position = float4(p * 2.0f - 1.0f, 0.0f, 1.0f); return o;
     }
-    // Clipped: a channel at the drawable's white (255 of 8 bits) or all three at its black (0), before the boost, so
-    // that the marks are the photo's as shown, not the boost's.
+    // Clipped: a channel at the frame's white (255 of 8 bits; with an HDR image the headroom) or all three at its black
+    // (0), before the boost, so that the marks are the photo's as shown, not the boost's.
     constant float CLIP_HI = 0.99568f;     // linear of 254.5 / 255
     constant float CLIP_LO = 0.000152f;    // linear of 0.5 / 255
-    fragment float4 inspectFS(VOut in [[stage_in]], texture2d<float, access::read> frame [[texture(0)]],
-                              constant InspectP& p [[buffer(0)]])
+    constexpr sampler bilinear(coord::pixel, filter::linear, address::clamp_to_edge);
+    fragment half4 inspectFS(VOut in [[stage_in]], texture2d<half> frame [[texture(0)]], constant InspectP& p [[buffer(0)]],
+                             constant half* boosted [[buffer(1)]])
     {
         float2 frag = in.position.xy;
-        int2 px = int2(floor(frag));
-        float3 lin = frame.read(uint2(px)).rgb;
-        float3 shown = lin * p.gain;
+        bool encoded = p.encoded != 0;
+        half3 v = frame.read(uint2(frag)).rgb;
         bool inside = frag.x > p.imageRect.x && frag.y > p.imageRect.y && frag.x < p.imageRect.z && frag.y < p.imageRect.w;
-        if (inside) {
-            if (p.peaking != 0) {
-                // Neighbours within the image's pixels: its own edge against the background is not an edge of the photo.
-                int2 lo = int2(floor(p.imageRect.xy - 0.5f)) + 1;
-                int2 hi = min(int2(ceil(p.imageRect.zw - 0.5f)), int2(frame.get_width(), frame.get_height())) - 1;
-                float l[9];
-                for (int j = 0; j < 3; j++)
-                    for (int i = 0; i < 3; i++)
-                        l[j * 3 + i] = lightness(frame.read(uint2(clamp(px + int2(i - 1, j - 1), max(lo, int2(0)), hi))).rgb);
-                float gx = (l[2] + 2.0f * l[5] + l[8]) - (l[0] + 2.0f * l[3] + l[6]);
-                float gy = (l[6] + 2.0f * l[7] + l[8]) - (l[0] + 2.0f * l[1] + l[2]);
-                if (length(float2(gx, gy)) * 0.25f >= p.peakThreshold) shown = float3(0.0f, 1.0f, 0.0f);
-            }
-            if (p.clipping != 0) {
-                if (max3(lin.r, lin.g, lin.b) >= CLIP_HI) shown = float3(1.0f, 0.0f, 0.0f);
-                else if (max3(lin.r, lin.g, lin.b) <= CLIP_LO) shown = float3(0.0f, 0.0f, 1.0f);
-            }
+        if (!inside) return half4(v, 1.0h);
+        if (p.peaking != 0) {
+            // Sobel from four bilinear reads, each the mean of the 2 x 2 pixels around one of the pixel's corners: (right
+            // pair - left pair) and (bottom pair - top pair) of them are Sobel's gradients / 4, from four reads instead of
+            // nine. Their centres stay within the image's pixels: its own edge against the background is not an edge of
+            // the photo.
+            half white = half(p.white);
+            half a = lightness(frame.sample(bilinear, clamp(frag + float2(-0.5f, -0.5f), p.peakLo, p.peakHi)).rgb, encoded, white);
+            half b = lightness(frame.sample(bilinear, clamp(frag + float2(0.5f, -0.5f), p.peakLo, p.peakHi)).rgb, encoded, white);
+            half d = lightness(frame.sample(bilinear, clamp(frag + float2(-0.5f, 0.5f), p.peakLo, p.peakHi)).rgb, encoded, white);
+            half e = lightness(frame.sample(bilinear, clamp(frag + float2(0.5f, 0.5f), p.peakLo, p.peakHi)).rgb, encoded, white);
+            if (length(half2((b + e) - (a + d), (d + e) - (a + b))) >= half(p.peakThreshold)) return half4(0.0h, 1.0h, 0.0h, 1.0h);
         }
-        if (p.encode != 0) {
-            float3 rgb = enc3(clamp(shown, 0.0f, 1.0f));
-            rgb += (hash12(frag) + hash12(frag + 17.13f) - 1.0f) * p.ditherAmp;   // TPDF +-1 LSB, as the present pass
-            return float4(rgb, 1.0f);
+        if (p.clipping != 0) {
+            float top = float(max3(v.r, v.g, v.b));
+            if (top >= (encoded ? 254.5f / 255.0f : CLIP_HI * p.white)) return half4(1.0h, 0.0h, 0.0h, 1.0h);
+            if (top <= (encoded ? 0.5f / 255.0f : CLIP_LO)) return half4(0.0h, 0.0h, 1.0h, 1.0h);
         }
-        return float4(shown, 1.0f);
+        if (p.gain == 1.0f) return half4(v, 1.0h);
+        // The boost, in linear light. An encoded frame's 8-bit values index `boosted`: each one decoded, brightened and
+        // encoded again (the renderer's table for this gain), then dithered.
+        if (!encoded) return half4(half3(float3(v) * p.gain), 1.0h);
+        uint3 k = uint3(float3(v) * 255.0f + 0.5f);
+        float3 rgb = float3(boosted[k.r], boosted[k.g], boosted[k.b]);
+        rgb += (hash12(frag) + hash12(frag + 17.13f) - 1.0f) * p.ditherAmp;   // TPDF +-1 LSB, as the present pass
+        return half4(half3(rgb), 1.0h);
     }
 
     // ---------------- the histogram's box ----------------

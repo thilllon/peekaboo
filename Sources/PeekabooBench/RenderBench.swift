@@ -140,7 +140,9 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
     renderer.settings.pixelGrid = grid
     // The inspection overlays (#116): GPU time of a frame with each on alone and all four, against all off (the frame as
     // without them), at fit (canvas reused: present only), 1.0x (exact copy) and 8x (sharp bilinear). The pipelines are
-    // made first, as the app's first frame with an overlay waits for nothing either. Frames interleave the variants.
+    // made first, as the app's first frame with an overlay waits for nothing either. Frames interleave the variants; as
+    // turning every overlay off releases their frame, an unrecorded frame with them on follows each one with them off, so
+    // that the recorded ones find the frame made, as they do while overlays stay on.
     RenderContext.shared.prepareInspection()
     let plain = renderer.settings
     let overlays: [(String, (inout RenderSettings) -> Void)] = [
@@ -160,6 +162,11 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
                 renderer.settings = s
                 _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
                 overlayTimes[v * overlayZooms.count + z].append(renderer.lastFrameGPUms)
+                if v == 0 {
+                    overlays[overlays.count - 1].1(&s)
+                    renderer.settings = s
+                    _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+                }
             }
         }
         if let pngDir {
@@ -179,7 +186,11 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
     for _ in 0..<frames {
         for all in [false, true] {
             var s = plain
-            if all { overlays[overlays.count - 1].1(&s) }
+            if all {
+                overlays[overlays.count - 1].1(&s)
+                renderer.settings = s
+                _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+            }
             renderer.settings = s
             renderer.discardCanvas()
             _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
