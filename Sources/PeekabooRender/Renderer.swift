@@ -1470,7 +1470,8 @@ public final class Renderer {
     static let histogramBinCount = 4 * 256 + 1
 
     /// Clear the bins and count the frame's pixels inside the image (`imageRect`, drawable pixels: a pixel whose centre
-    /// is inside, as the overlays have it), then the height they are drawn to: three GPU commands, nothing on the CPU.
+    /// is inside, as the overlays have it; one of every 2 × 2), then the height they are drawn to: three GPU commands,
+    /// nothing on the CPU.
     private func countHistogram(_ commands: MTLCommandBuffer, _ p: RenderContext.InspectPipelines, frame: MTLTexture,
                                 imageRect r: SIMD4<Float>) -> MTLBuffer? {
         if histogramBins == nil {
@@ -1488,7 +1489,7 @@ public final class Renderer {
             compute.setTexture(frame, index: 0)
             compute.setBuffer(bins, offset: 0, index: 0)
             compute.setBytes(&rect, length: MemoryLayout<SIMD4<Int32>>.stride, index: 1)
-            compute.dispatchThreadgroups(MTLSize(width: (x1 - x0 + 63) / 64, height: (y1 - y0 + 63) / 64, depth: 1),
+            compute.dispatchThreadgroups(MTLSize(width: (x1 - x0 + 127) / 128, height: (y1 - y0 + 127) / 128, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         }
         compute.setComputePipelineState(p.scale)
@@ -1498,7 +1499,8 @@ public final class Renderer {
         return bins
     }
 
-    /// The luma step per pixel (a Sobel gradient / 4, of encoded luma) from which focus peaking paints an edge.
+    /// The lightness step per pixel (a Sobel gradient / 4, of the square root of luminance) from which focus peaking
+    /// paints an edge.
     static let peakThreshold: Float = 0.12
 
     /// The histogram's box in drawable pixels: 256 × 96 points at the top right, 12 points from the right edge and 40

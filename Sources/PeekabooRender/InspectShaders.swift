@@ -20,12 +20,15 @@ enum InspectShaders {
     inline float hash12(float2 p) { float3 p3 = fract(float3(p.xyx) * 0.1031f); p3 += dot(p3, p3.yzx + 33.33f); return fract((p3.x + p3.y) * p3.z); }
     // Luma of encoded Display P3 (its primaries' Y), as a histogram and the eye weigh it.
     constant float3 LUMA = float3(0.2290f, 0.6917f, 0.0793f);
-    inline float lumaOf(float3 lin) { return dot(enc3(clamp(lin, 0.0f, 1.0f)), LUMA); }
+    // Focus peaking's lightness: the square root of linear luminance, close to the encoded curve at one square root per
+    // pixel instead of three powers (it reads nine pixels per pixel).
+    inline float lightness(float3 lin) { return sqrt(clamp(dot(lin, LUMA), 0.0f, 1.0f)); }
 
     // ---------------- histogram ----------------
     // bins[0..255] R, [256..511] G, [512..767] B, [768..1023] luma; bins[1024]: the count drawn at the box's full height.
-    // A threadgroup of 16 x 16 threads counts a 64 x 64 block of the frame in threadgroup memory, then adds its non-zero
-    // bins to the buffer: about 1,900 blocks at 3456 x 2234.
+    // One pixel of every 2 x 2 is counted (a quarter of the reads and atomics; the shape is the same). A threadgroup of
+    // 16 x 16 threads counts 4 x 4 of them each, a 128 x 128 block of the frame, in threadgroup memory, then adds its
+    // non-zero bins to the buffer: about 500 blocks at 3456 x 2234.
     kernel void histogramCount(texture2d<float, access::read> frame [[texture(0)]],
                                device atomic_uint* bins [[buffer(0)]], constant int4& rect [[buffer(1)]],
                                uint2 group [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]],
@@ -34,10 +37,10 @@ enum InspectShaders {
         threadgroup atomic_uint local[1024];
         for (uint i = li; i < 1024; i += 256) atomic_store_explicit(&local[i], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        int2 base = rect.xy + int2(group) * 64 + int2(tid);
+        int2 base = rect.xy + int2(group) * 128 + int2(tid) * 2;
         for (int j = 0; j < 4; j++) {
             for (int i = 0; i < 4; i++) {
-                int2 p = base + int2(i * 16, j * 16);
+                int2 p = base + int2(i * 32, j * 32);
                 if (p.x >= rect.z || p.y >= rect.w) continue;
                 float3 e = enc3(clamp(frame.read(uint2(p)).rgb, 0.0f, 1.0f));
                 uint3 b = uint3(min(e * 256.0f, 255.0f));
@@ -79,7 +82,7 @@ enum InspectShaders {
         int peaking;           // 1: sharp edges green
         int encode;            // 1: sRGB-curve encode + dither (8-bit drawable); 0: linear (EDR / float)
         float ditherAmp;
-        float peakThreshold;   // luma step per pixel (Sobel / 4) from which an edge is painted
+        float peakThreshold;   // lightness step per pixel (Sobel / 4) from which an edge is painted
         float pad0, pad1;
     };
     struct VOut { float4 position [[position]]; };
@@ -107,7 +110,7 @@ enum InspectShaders {
                 float l[9];
                 for (int j = 0; j < 3; j++)
                     for (int i = 0; i < 3; i++)
-                        l[j * 3 + i] = lumaOf(frame.read(uint2(clamp(px + int2(i - 1, j - 1), max(lo, int2(0)), hi))).rgb);
+                        l[j * 3 + i] = lightness(frame.read(uint2(clamp(px + int2(i - 1, j - 1), max(lo, int2(0)), hi))).rgb);
                 float gx = (l[2] + 2.0f * l[5] + l[8]) - (l[0] + 2.0f * l[3] + l[6]);
                 float gy = (l[6] + 2.0f * l[7] + l[8]) - (l[0] + 2.0f * l[1] + l[2]);
                 if (length(float2(gx, gy)) * 0.25f >= p.peakThreshold) shown = float3(0.0f, 1.0f, 0.0f);

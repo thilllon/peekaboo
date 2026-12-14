@@ -173,7 +173,21 @@ func runRenderBench(_ args: ArraySlice<String>) throws {
             }
         }
     }
+    // The settle frame at fit (the high-quality canvas rendered again) with all four on, against off.
+    renderer.setZoom(.fit)
+    var settleOff: [Double] = [], settleAll: [Double] = []
+    for _ in 0..<frames {
+        for all in [false, true] {
+            var s = plain
+            if all { overlays[overlays.count - 1].1(&s) }
+            renderer.settings = s
+            renderer.discardCanvas()
+            _ = renderer.renderOffscreen(format: .bgra8Unorm, reuseTarget: true)
+            if all { settleAll.append(renderer.lastFrameGPUms) } else { settleOff.append(renderer.lastFrameGPUms) }
+        }
+    }
     renderer.settings = plain
+    print(String(format: "overlays at fit, settle frame: off %.3f ms, all four %.3f ms", median(settleOff), median(settleAll)))
     print("overlay        | " + overlayZooms.map { ($0.0 + " ms").padding(toLength: 9, withPad: " ", startingAt: 0) }
         .joined(separator: " | "))
     for (v, overlay) in overlays.enumerated() {
