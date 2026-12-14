@@ -184,7 +184,8 @@ public enum ConfigFile {
     /// 21: the camera clock's `shift+o` (`view.sync_clock`, #119).
     /// 22: the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (`view.histogram`, `view.clipping`,
     /// `view.focus_peaking`, `view.exposure_boost`) and `[view] exposure_boost` (#116).
-    public static let generation = 22
+    /// 23: the metadata window's `cmd+i` (`view.metadata`, #121).
+    public static let generation = 23
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

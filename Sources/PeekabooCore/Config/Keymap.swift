@@ -205,6 +205,9 @@ public struct Keymap: Sendable, Equatable {
                 n(.clipping, "opt+c").since(22),
                 n(.focusPeaking, "opt+f").since(22),
                 n(.exposureBoost, "opt+e").since(22),
+                // The metadata window (#121), on Preview's key for its inspector: generation 23, so a full file of 1 to 22
+                // gets it once.
+                n(.metadata, "cmd+i").since(23),
                 n(.rotateClockwise, "r", "cmd+r", ">"),
                 n(.rotateCounterClockwise, "shift+r", "cmd+l", "<"),
                 n(.flipHorizontal, "|"),

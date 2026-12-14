@@ -76,6 +76,7 @@ value it lists is the one in effect.
 | 20 | `"file.share" = "cmd+shift+s"`, the key of the [share sheet](#share-drag-out-and-the-context-menu) |
 | 21 | `"view.sync_clock" = "shift+o"`, the key that lines up a camera's clock for the [capture-time order](#capture-time-order) |
 | 22 | `[view] exposure_boost = 1.0` and `"view.histogram" = "opt+h"`, `"view.clipping" = "opt+c"`, `"view.focus_peaking" = "opt+f"`, `"view.exposure_boost" = "opt+e"`: the [inspection overlays](#inspection-overlays)' setting and keys |
+| 23 | `"view.metadata" = "cmd+i"`, the key of the [metadata window](#metadata-window) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -202,7 +203,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`22` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`23` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -577,6 +578,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.compare:2`, `view.compare:4` | [compare](#compare) 2 or 4 photos side by side, zoom and pan locked; again (or Esc): one photo; the other count: that many |
 | `view.slideshow` | start the [slideshow](#slideshow) of the photos browsed, from the photo on screen; any key or click stops it |
 | `view.sync_clock` | take the photo on screen's capture time as the reference, or, on a photo of another camera, line that camera's clock up with it for the [capture-time order](#capture-time-order); twice on one photo, its camera's clock as it was |
+| `view.metadata` | open or close the [metadata window](#metadata-window): every EXIF, IPTC and XMP field of the photo on screen, and a map where it has GPS |
 | `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again; a RAW+JPEG pair from its RAW's decode, or its JPEG again (see [RAW at 100 %](#raw-at-100-)) |
 | `view.help` | the key cheat sheet |
 
@@ -635,6 +637,26 @@ showed, so it is sharp at once; with `loop` the first photo is decoded ahead whi
 - While it plays, the display does not dim or sleep (nobody touches the Mac); it may again once the show stops.
 
 Nothing of it runs while it is off: no timer, no check per step.
+
+#### Metadata window
+
+**The metadata window** (`view.metadata`, `cmd+i`, View › Show Metadata) lists every metadata field of the photo on
+screen, as ImageIO reads it: the image's own values (pixel size, depth, colour model, profile, orientation), then EXIF,
+EXIF Aux, TIFF, GPS, IPTC and the other dictionaries the file has (the camera's maker notes ImageIO reads, JFIF, PNG,
+HEIF…), each sorted by name, then the XMP (the tags ImageIO fills from EXIF and TIFF left out, as those have their
+sections), then the XMP sidecar of a camera RAW (`IMG_0001.xmp`: Lightroom's, or the rating, label and flag Peekaboo
+writes with [`[rating] xmp`](#xmp-ratings)), every tag of it. A RAW+JPEG pair shows its JPEG's fields and the RAW's
+sidecar, not the RAW's own fields. A photo with a GPS position shows it on a map at the top of its GPS section, with a
+pin.
+
+- **Sections** collapse and expand with their triangles and stay as you left them, for every photo and across launches,
+  in Peekaboo's defaults (`PeekabooMetadataCollapsedSections`), not in this file. A collapsed GPS section makes no map.
+- **It follows the photo on screen once browsing pauses** (half a second after the last step), never while you skim or step: the
+  file's metadata is read in the background and only the photo you stopped on is shown; a photo saved over by another
+  app is read again. The window never takes the keys from the viewer: a right-click on a field copies its value, or its
+  name and value. It floats above the viewer, hides when Peekaboo is in the background, and closes with the viewer
+  window.
+- Nothing of it is built until you first open it, and the map framework (MapKit) is loaded only when a map first shows.
 
 ### Files
 
@@ -712,6 +734,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.slideshow` | `cmd+shift+f` |
 | `view.sync_clock` | `shift+o` |
 | `view.histogram` / `view.clipping` / `view.focus_peaking` / `view.exposure_boost` | `opt+h` / `opt+c` / `opt+f` / `opt+e` |
+| `view.metadata` | `cmd+i` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

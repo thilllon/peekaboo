@@ -1743,6 +1743,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let tracing = Trace.enabled
         let started = tracing ? Trace.now() : 0
         titleMayHaveChanged()
+        // The metadata window follows the photo on screen at a pause (#121): closed, this is one branch.
+        if metadataOpen { metadataMayHaveChanged() }
         // Another photo on screen is remembered at the next pause: while one is awaited, this is one branch.
         if resumeStore != nil, !pauseScheduled, !holdsPosition, let file = pipeline.currentFile,
            !Self.sameStamp(file, rememberedFile), configStore.config.resume {
@@ -2052,6 +2054,63 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     var titleQuietTime: TimeInterval = 1.5
     /// A pause is awaited to title the window with the photo on screen (`titleCheck`).
     private var titleCheckScheduled = false
+
+    // MARK: Metadata window (#121)
+
+    /// Built the first time `view.metadata` opens it, never at launch (tests read it).
+    private(set) var metadataWindow: MetadataWindowController?
+    /// The metadata window is open: it follows the photo on screen at pauses.
+    private var metadataOpen = false
+    /// A pause is awaited to show the photo on screen in the metadata window (`metadataCheck`).
+    private var metadataCheckScheduled = false
+    /// How long browsing must pause before the metadata window follows the photo on screen (internal for tests): its
+    /// AppKit update runs on the main thread, so never in a skim or between two steps of a cull at 3 Hz (the pause's
+    /// `quietTime`).
+    var metadataQuietTime: TimeInterval = 0.5
+
+    /// `view.metadata`: open the metadata window on the photo on screen (built the first time), or close it.
+    private func toggleMetadata() {
+        if metadataOpen {
+            metadataWindow?.close()
+            return
+        }
+        let started = Trace.now()
+        let building = metadataWindow == nil
+        if building {
+            let controller = MetadataWindowController(uiState: uiState, presentation: presentation)
+            // Its close button too.
+            controller.onClose = { [weak self] in self?.metadataOpen = false }
+            metadataWindow = controller
+        }
+        metadataOpen = true
+        metadataWindow?.open()
+        metadataWindow?.display(pipeline.currentFile)
+        Trace.log(String(format: "metadata window %@ in %.2f ms", building ? "built and opened" : "opened",
+                         Trace.ms(since: started)))
+    }
+
+    /// The photo on screen may have changed: the metadata window shows it once browsing pauses for
+    /// `metadataQuietTime`. A step costs this one branch while a pause is awaited.
+    private func metadataMayHaveChanged() {
+        guard !metadataCheckScheduled else { return }
+        metadataCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + metadataQuietTime) { [weak self] in self?.metadataCheck() }
+    }
+
+    /// The pause, unless the user navigated within `metadataQuietTime`: then a little later (as `titleCheck`).
+    private func metadataCheck() {
+        let quietMs = metadataQuietTime * 1000
+        let since = pipeline.navigation.msSinceNav(now: Trace.now())
+        if since < quietMs {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (quietMs - since) / 1000 + 0.005) { [weak self] in
+                self?.metadataCheck()
+            }
+            return
+        }
+        metadataCheckScheduled = false
+        guard metadataOpen else { return }
+        metadataWindow?.display(pipeline.currentFile)
+    }
 
     /// The window's title names the photo on screen for the Window menu, Mission Control and VoiceOver, which read it
     /// rarely, while setting it costs the main thread 2–4 ms in one turn (the setter and the commit it causes: 1.9 ms
@@ -3102,7 +3161,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo, .background,
              .autoAdvance, .pixelGrid, .bursts, .histogram, .clipping, .focusPeaking, .exposureBoost:
             return true
-        case .fullscreen, .fullscreenNative, .close, .escape, .imageList:
+        case .fullscreen, .fullscreenNative, .close, .escape, .imageList, .metadata:
             return window?.isVisible == true
         case .filter("none"), .copyFiltered:
             return filter != nil && pipeline.currentFile != nil
@@ -3118,6 +3177,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .picksOnly: return isPicksOnly ? .on : .off
         case .filter(let criterion): return filter?.includes(criterion) == true ? .on : .off
         case .imageList: return imageListOpen ? .on : .off
+        case .metadata: return metadataOpen ? .on : .off
         case .compare(let panes): return compare?.count == panes ? .on : .off
         case .pixelGrid: return renderer.settings.pixelGrid ? .on : .off
         case .histogram: return renderer.settings.histogram ? .on : .off
@@ -3208,6 +3268,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .picksOnly: changeFilter("picks")
         case .filter(let criterion): changeFilter(criterion)
         case .imageList: toggleImageList()
+        case .metadata: toggleMetadata()
         case .compare(let panes): toggleCompare(panes)
         case .copyPicks(let target): copyPicks(target)
         case .copyFiltered(let target): copyFiltered(target)
@@ -4479,6 +4540,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func windowWillClose(_ notification: Notification) {
         stopSlideshow(toast: nil)
+        // The metadata window goes with the viewer; it opens again with ⌘I.
+        if metadataOpen { metadataWindow?.close() }
         rememberPosition()
         leaveCompare(present: false, closing: true)
         stopAnimation()
