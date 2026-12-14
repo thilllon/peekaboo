@@ -1501,7 +1501,7 @@ public final class Renderer {
 
     /// The lightness step per pixel (a Sobel gradient / 4, of the square root of luminance) from which focus peaking
     /// paints an edge.
-    static let peakThreshold: Float = 0.12
+    static let peakThreshold: Float = 0.3
 
     /// The histogram's box in drawable pixels: 256 × 96 points at the top right, 12 points from the right edge and 40
     /// from the top (below the title bar, beside the toasts), narrower in a narrow view; nil when the view is too small.

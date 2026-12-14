@@ -323,6 +323,19 @@ viewers score 21–26 dB and alias 10–25× more.
 - **Tiling** above 16384 px (Apple9 limit, verified): level-0 tiles with an 8 px apron, visible tiles first.
 - **Pacing**: event-driven immediate render for discrete actions; a `CADisplayLink` only while animating;
   one drawable per refresh.
+- **Inspection overlays** (#116, `opt+h` histogram, `opt+c` clipping, `opt+f` focus peaking, `opt+e` exposure boost):
+  computed on the GPU from the frame on screen, never from the file. All off, a frame is encoded exactly as before (one
+  present pass, no texture, no buffer); their shaders are a library of their own (`InspectShaders`), compiled the first
+  time one is on, on a utility thread (frames draw without them until then), so launch compiles what it did. While one
+  is on, the present pass draws into a linear `rgba16Float` frame of the drawable's size; `histogramCount` (one pixel of
+  every 2 × 2 inside the image rectangle, threadgroup atomics, 128 × 128 px per threadgroup) and `histogramScale` fill
+  256 bins of R, G, B and luma, never read back to the CPU; `inspectFS` draws the frame to the drawable with the boost
+  (× 2^stops in linear light), peaking (Sobel on √luminance, 9 reads, ≥ 0.3 per pixel → green), clipping (before the
+  boost: a channel ≥ 254.5/255 → red, all ≤ 0.5/255 → blue) and the drawable's encoding and dither; `histogramFS` draws
+  the box at the top right; the HUD's boxes go over both. GPU per 3456×2234 frame (`peekaboo-bench render`, 24 MP JPEG,
+  median of 20, three runs alike): present-only at fit 0.30 ms off → 0.55 (clipping or boost alone), 0.66 (histogram),
+  0.75 (peaking), 0.85 (all four); at 1.0× 0.33 → 0.77 all four; at 8× 0.72 → 1.21. The settle frame at fit (canvas
+  re-rendered) 3.13 → 3.75 ms with all four, the one frame over the 3.5 ms budget.
 - **Present latency**: measured present → glass on the built-in 120 Hz panel (random key timing): 13.6 ms median with
   `displaySyncEnabled = true`, 12.5 ms with 2 drawables, **5.9 ms with `displaySyncEnabled = false`**, 23.3 ms with
   `presentsWithTransaction`. Discrete updates (navigation, single zoom steps, refinements) present with display sync

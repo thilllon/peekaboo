@@ -93,6 +93,9 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 - Face zoom for checking focus on the eyes: ⇧F shows the photo's first face at 100 %, ⇧F again the next one. Faces are
   found in the background (Vision, on the pixels already decoded for the photo on screen and the two on each side,
   never while you skim); `[view] face_zoom = false` turns it off.
+- Inspection overlays for checking exposure and focus, each on a key: a histogram, clipped highlights and shadows, focus
+  peaking, and an exposure boost that brightens the view of a dark photo. All are computed on the GPU from the image on
+  screen; the file never changes, and nothing of them runs while they are off.
 
 ## Install
 
@@ -149,6 +152,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | `=` `-` · pinch · ⌘-scroll | zoom around the pointer |
 | `'` | pixel grid from a zoom of 800 %, not at fit or fill (on by default) |
 | ⇧F | 100 % on a face; again: the next face |
+| ⌥H · ⌥C · ⌥F · ⌥E | histogram · clipping · focus peaking · exposure boost (`[view] exposure_boost` stops), of the image on screen |
 | `f` / Return · Esc | instant full screen · leave |
 | `i` · Tab · `b` · `?` | HUD (minimal → EXIF) · hide overlays · background · all shortcuts |
 | `r` `shift+r` · `\|` `_` | rotate · flip |
