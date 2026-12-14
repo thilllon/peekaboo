@@ -128,7 +128,8 @@ final class ViewerPane: SettingsForm, SettingsPane {
         note("The JPEG shows; moving, copying or trashing it takes the RAW along. Sidecars (.xmp) always go with their photo.")
         row("Sort by:", popup([("Name", "name"), ("Name, Z to A", "name-desc"),
                                ("Date modified, oldest first", "modified"), ("Date modified, newest first", "modified-desc"),
-                               ("Size, smallest first", "size"), ("Size, largest first", "size-desc")],
+                               ("Size, smallest first", "size"), ("Size, largest first", "size-desc"),
+                               ("Capture time, oldest first", "captured"), ("Capture time, newest first", "captured-desc")],
                               "general", "sort", default: "name"))
         row("", checkbox("Go from the last photo to the first", "general", "wrap", default: false))
         note("Next on the last photo shows the first, previous on the first the last.")

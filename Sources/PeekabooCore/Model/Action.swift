@@ -61,6 +61,11 @@ public enum Action: Hashable, Sendable {
     /// burst view) as `next` does, every `[slideshow] interval` seconds, looping and shuffled as `[slideshow]` says. Any
     /// key or click stops it.
     case slideshow
+    /// Line a camera's clock up with another's, for the capture-time order (#119, `[general] sort = "captured"`): run on a
+    /// photo, it takes that photo's capture time as the reference; run on a photo of another camera taken at the same
+    /// moment, it sets that camera's clock offset so that both times agree. Run twice on one photo, it clears the offset
+    /// of its camera. Offsets live in memory only, for the session.
+    case syncClock
     // file
     case trash, delete, reveal, copyPath, copyName, copyImage, openWithChooser
     /// Move / copy the current file: a slot name, a path (`~` and `./relative` allowed), `ask` or `last`.
@@ -111,7 +116,7 @@ public enum Action: Hashable, Sendable {
         "view.flip_h": .flipHorizontal, "view.flip_v": .flipVertical,
         "view.play_pause": .playPause, "view.frame_next": .frameNext, "view.frame_prev": .framePrevious,
         "view.picks_only": .picksOnly, "view.bursts": .bursts, "view.image_list": .imageList, "view.raw": .raw,
-        "view.pixel_grid": .pixelGrid, "view.slideshow": .slideshow,
+        "view.pixel_grid": .pixelGrid, "view.slideshow": .slideshow, "view.sync_clock": .syncClock,
         "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,

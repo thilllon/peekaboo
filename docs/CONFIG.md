@@ -74,6 +74,7 @@ value it lists is the one in effect.
 | 18 | `[general] sort = "name"` and `wrap = false` ([order and wrap](#order-and-wrap)). A file of an earlier generation keeps its header, whose list of planned settings still names `general.sort` and `general.wrap`: they are read now, as the lines appended to `[general]` say |
 | 19 | `[slideshow]` `interval = 3.0`, `loop = true` and `shuffle = false`, and `"view.slideshow" = "cmd+shift+f"`: the [slideshow](#slideshow)'s settings and key |
 | 20 | `"file.share" = "cmd+shift+s"`, the key of the [share sheet](#share-drag-out-and-the-context-menu) |
+| 21 | `"view.sync_clock" = "shift+o"`, the key that lines up a camera's clock for the [capture-time order](#capture-time-order) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -170,7 +171,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 |---|---|---|
 | `[general]` `recursive` | `true` | a folder opened alone browses the photos of its subfolders too, its own first (see [subfolders](#subfolders)); `false`: the folder's own photos only |
 | `[general]` `pair_raw_jpeg` | `true` | a RAW and a JPEG of the same name are one photo, shown as the JPEG (`j`: the RAW's decode); a move, a copy or the Trash takes the RAW along (see [RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)); `false`: two photos |
-| `[general]` `sort` | `"name"` | the order a folder's photos are browsed in (see [order and wrap](#order-and-wrap)): `"name"` (as Finder sorts names), `"modified"` (modification date, oldest first) or `"size"` (smallest first); each with `-desc` for the reverse: `"name-desc"`, `"modified-desc"` (newest first), `"size-desc"` |
+| `[general]` `sort` | `"name"` | the order a folder's photos are browsed in (see [order and wrap](#order-and-wrap)): `"name"` (as Finder sorts names), `"modified"` (modification date, oldest first), `"size"` (smallest first) or `"captured"` ([capture time](#capture-time-order), oldest first); each with `-desc` for the reverse: `"name-desc"`, `"modified-desc"` (newest first), `"size-desc"`, `"captured-desc"` |
 | `[general]` `wrap` | `false` | `true`: `nav.next` on the last photo goes to the first and `nav.prev` on the first to the last (see [order and wrap](#order-and-wrap)) |
 | `[view]` `background` | `"black"` | `"black"`, `"gray"`, `"checker"` (cycle with `b`) |
 | `[view]` `keep_zoom` | `false` | keep zoom and pan when moving to another image (toggle with `shift+z`) |
@@ -199,7 +200,7 @@ whole keymap; on, the built-in shortcuts it does not list apply too. Actions wit
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`20` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`21` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -286,12 +287,41 @@ takes only the file on screen (and its sidecars).
 
 A folder's photos are browsed by name, as Finder sorts them (`IMG_2` before `IMG_10`), unless `[general] sort` (Settings ›
 Viewer › Folders) says otherwise: `"modified"` by modification date, oldest first, `"size"` by size, smallest first,
-and each of the three with `-desc` the other way round (`"modified-desc"`: newest first). Photos of the same date or
+`"captured"` by [capture time](#capture-time-order), and each of them with `-desc` the other way round
+(`"modified-desc"`: newest first). Photos of the same date or
 size keep their name order, and a descending order is exactly the ascending one reversed. A [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars)
 goes by its JPEG's date and size. Changing the order lists the folder again in the background and keeps the photo on
 screen; the [picks-only view](#picks), the [filters](#filters), [bursts](#bursts) (photos next to each other in the
 new order) and [compare](#compare) follow it. Several folders, or a folder with its [subfolders](#subfolders), keep
 their folders in place and order the photos within each.
+
+#### Capture-time order
+
+`[general] sort = "captured"` (Settings › Viewer › Folders › Sort by: Capture time) browses the photos in the order they
+were taken, by `DateTimeOriginal` with its fraction of a second (`SubSecTimeOriginal`): a wedding shot by two
+photographers, both cards copied into one folder, plays as one shoot. The order applies within each folder: a folder
+opened with its subfolders (`recursive`) or several folders opened together keep their folders where they are, so two
+cards in two subfolders (`Wedding/CamA`, `Wedding/CamB`) are not merged. When every photo with a capture time gives its
+offset from UTC (`OffsetTimeOriginal`) they are compared in UTC (cameras set to different time zones line up), otherwise
+by the cameras' clocks (a body that writes no offset beside one that does, both on the local time). Photos without a
+capture time (screenshots, exports without EXIF) come after the others, in name order; `"captured-desc"` is newest
+first, with them still last.
+
+The capture times come from the background read of the folder's metadata (the one [bursts](#bursts) use), which starts
+after the first photo is on screen: the folder shows in name order at once, and takes the capture-time order once every
+photo is read (5,000 RAW files: 10–15 s of idle time; the read pauses while you skim or while a photo decodes). The
+folder is then listed again in the background: the photo on screen stays, with every photo decoded around it, and only
+its neighbours change. Bursts are made for the new order.
+
+A camera whose clock was off: `shift+o` (`view.sync_clock`, View › Sync Camera Clock) on a photo takes it as the
+reference (`Clock reference: Canon EOS R5 #0123…`); `shift+o` again on a photo of another camera taken at the same
+moment (the first kiss, the same flash) sets that camera's offset so that the two agree (`Clock of NIKON Z 8 #3456: +1 h
+02 min 03 s to match …`), and the order follows at once. A camera is its make, model and serial number when the file
+gives one (`BodySerialNumber`), so two such bodies of one model each have their own; bodies of one model that write no
+serial number share an offset and cannot be lined up with each other. `shift+o` twice on one photo puts its camera's
+clock back as it was. An offset is kept both on the cameras' clocks and in UTC, so it stays right when a photo without
+an offset from UTC turns the folder to clock time. Offsets live in memory only: nothing is written to the files or the
+config, and they are gone when Peekaboo quits.
 
 With `[general] wrap = true`, → (`nav.next`) on the last photo goes on at the first one and ← (`nav.prev`) on the first
 at the last, and a toast says so (`Wrapped to the first image`); in the picks-only view and with a filter, at the ends of
@@ -513,6 +543,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
 | `view.compare:2`, `view.compare:4` | [compare](#compare) 2 or 4 photos side by side, zoom and pan locked; again (or Esc): one photo; the other count: that many |
 | `view.slideshow` | start the [slideshow](#slideshow) of the photos browsed, from the photo on screen; any key or click stops it |
+| `view.sync_clock` | take the photo on screen's capture time as the reference, or, on a photo of another camera, line that camera's clock up with it for the [capture-time order](#capture-time-order); twice on one photo, its camera's clock as it was |
 | `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again; a RAW+JPEG pair from its RAW's decode, or its JPEG again (see [RAW at 100 %](#raw-at-100-)) |
 | `view.help` | the key cheat sheet |
 
@@ -646,6 +677,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.pixel_grid` | `'` |
 | `view.compare:2` / `view.compare:4` | `shift+s` / `shift+d` |
 | `view.slideshow` | `cmd+shift+f` |
+| `view.sync_clock` | `shift+o` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

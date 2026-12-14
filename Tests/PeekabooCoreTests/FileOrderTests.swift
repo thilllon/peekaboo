@@ -85,10 +85,116 @@ final class FileOrderTests: XCTestCase {
         let config = try AppConfig(toml: "[general]\nsort = \"modified-desc\"\nwrap = true\n")
         XCTAssertEqual(config.sort, .modifiedDescending)
         XCTAssertTrue(config.wrap)
+        XCTAssertEqual(try AppConfig(toml: "[general]\nsort = \"captured-desc\"\n").sort, .capturedDescending)
         XCTAssertEqual(AppConfig.default.sort, .name)
         XCTAssertFalse(AppConfig.default.wrap)
         XCTAssertThrowsError(try AppConfig(toml: "[general]\nsort = \"date\"\n")) { error in
             XCTAssertTrue("\(error)".contains("general.sort must be one of \"name\", \"name-desc\", \"modified\""), "\(error)")
+        }
+    }
+
+    // MARK: Capture time (#119)
+
+    /// Capture times of `files` as the metadata sweep would index them: `(file, local seconds, offset minutes, camera)`.
+    private func captures(_ entries: [(ImageFile, Double?, Int?, String?)], offsets: [String: Double] = [:],
+                          utcOffsets: [String: Double]? = nil) -> CaptureTimes {
+        var index: [URL: CaptureIndex.Entry] = [:]
+        for (file, local, offset, camera) in entries {
+            let time = local.map { CaptureTime(local: $0, offsetMinutes: offset) }
+            index[file.url] = CaptureIndex.Entry(stamp: FileStamp(file)!, metadata: CaptureMetadata(time: time, camera: camera))
+        }
+        return CaptureTimes(index: CaptureIndex(entries: index, isComplete: true), offsets: offsets, utcOffsets: utcOffsets)
+    }
+
+    /// Two cameras' photos in one capture order: the photos with a capture time by it (ties in Finder order), those
+    /// without one (or not read) after them in name order, either way; a camera's clock offset moves its photos; without
+    /// capture times, name order.
+    func testTheCaptureTimeOrder() {
+        let a1 = file("A_001.jpg", size: 1, modified: 1), a2 = file("A_002.jpg", size: 1, modified: 1),
+            a3 = file("A_003.jpg", size: 1, modified: 1), b1 = file("B_001.jpg", size: 1, modified: 1),
+            b2 = file("B_002.jpg", size: 1, modified: 1), shot = file("Screenshot.png", size: 1, modified: 1),
+            unread = file("C_unread.jpg", size: 1, modified: 1), tie = file("B_000.jpg", size: 1, modified: 1)
+        let listing = [a1, a2, a3, tie, b1, b2, unread, shot]  // Finder order
+        // A's clock is 60 s behind B's: B_001 was taken between A_001 and A_002 by the true time.
+        let times = captures([(a1, 100, nil, "Canon"), (a2, 200, nil, "Canon"), (a3, 300, nil, "Canon"),
+                              (b1, 210, nil, "Sony #1"), (b2, 330, nil, "Sony #1"), (tie, 100, nil, "Sony #1"),
+                              (shot, nil, nil, nil)])
+        XCTAssertEqual(names(FileOrder.captured.arrange(listing, captures: times)),
+                       ["A_001.jpg", "B_000.jpg", "A_002.jpg", "B_001.jpg", "A_003.jpg", "B_002.jpg", "C_unread.jpg",
+                        "Screenshot.png"], "by the cameras' clocks, a tie in Finder order, the rest by name")
+        XCTAssertEqual(names(FileOrder.capturedDescending.arrange(listing, captures: times)),
+                       ["B_002.jpg", "A_003.jpg", "B_001.jpg", "A_002.jpg", "B_000.jpg", "A_001.jpg", "C_unread.jpg",
+                        "Screenshot.png"], "newest first; the photos without a time still last, by name")
+        let synced = captures([(a1, 100, nil, "Canon"), (a2, 200, nil, "Canon"), (a3, 300, nil, "Canon"),
+                               (b1, 210, nil, "Sony #1"), (b2, 330, nil, "Sony #1"), (tie, 100, nil, "Sony #1"),
+                               (shot, nil, nil, nil)], offsets: ["Canon": 60])
+        XCTAssertEqual(names(FileOrder.captured.arrange(listing, captures: synced)),
+                       ["B_000.jpg", "A_001.jpg", "B_001.jpg", "A_002.jpg", "B_002.jpg", "A_003.jpg", "C_unread.jpg",
+                        "Screenshot.png"], "Canon's clock 60 s on")
+        XCTAssertEqual(FileOrder.captured.arrange(listing, captures: nil), listing, "name order until the times are read")
+        XCTAssertEqual(FileOrder.capturedDescending.arrange(listing, captures: nil), listing)
+        XCTAssertEqual(FileOrder.captured.arrange(listing, captures: captures([])), listing)
+        // A file written since it was read is not known: it goes with the photos without a time.
+        let rewritten = ImageFile(url: a1.url, name: a1.name, byteSize: 2, modified: 1, fileID: 0)
+        XCTAssertEqual(names(FileOrder.captured.arrange([rewritten, a2, b1], captures: times)),
+                       ["A_002.jpg", "B_001.jpg", "A_001.jpg"])
+        // The listing arranges by the times the viewer set (`FolderScanner.captures`) when the order is by capture.
+        FolderScanner.captures = synced
+        defer { FolderScanner.captures = nil }
+        XCTAssertEqual(FileOrder.captured.sort(listing.reversed()), FileOrder.captured.arrange(listing, captures: synced))
+        XCTAssertEqual(FileOrder.name.arrange(listing), listing)
+    }
+
+    /// The UTC moment when every photo with a capture time gives its offset from UTC (cameras in other time zones), else
+    /// every photo's clock time (a camera without an offset beside one with it, both on local time).
+    func testTheCaptureTimeOrderTakesTheOffsetFromUTCWhenEveryPhotoHasOne() {
+        let seoul = file("seoul.jpg", size: 1, modified: 1), paris = file("paris.jpg", size: 1, modified: 1),
+            local = file("local.jpg", size: 1, modified: 1)
+        // 12:00 in Seoul (03:00 UTC) and 05:00 in Paris (04:00 UTC).
+        let zones = captures([(seoul, 12 * 3600, 540, "A"), (paris, 5 * 3600, 60, "B")])
+        XCTAssertTrue(zones.usesUTC)
+        XCTAssertEqual(names(FileOrder.captured.arrange([paris, seoul], captures: zones)), ["seoul.jpg", "paris.jpg"])
+        // With a photo that gives no offset, every photo goes by its clock: 05:00, 11:00, 12:00.
+        let mixed = captures([(seoul, 12 * 3600, 540, "A"), (paris, 5 * 3600, 60, "B"), (local, 11 * 3600, nil, "C")])
+        XCTAssertFalse(mixed.usesUTC)
+        XCTAssertEqual(names(FileOrder.captured.arrange([local, paris, seoul], captures: mixed)),
+                       ["paris.jpg", "local.jpg", "seoul.jpg"])
+        // B synced to A at one moment is -1 h in UTC but +7 h on the clocks: each index takes the offset of its basis, so
+        // a photo without an offset read later keeps B lined up.
+        let early = file("early.jpg", size: 1, modified: 1)
+        let syncedZones = captures([(seoul, 12 * 3600, 540, "A"), (paris, 5 * 3600, 60, "B"), (early, 11 * 3600 + 1800, 540, "A")],
+                                   offsets: ["B": 7 * 3600], utcOffsets: ["B": -3600])
+        XCTAssertEqual(syncedZones.offsets, ["B": -3600])
+        XCTAssertEqual(names(FileOrder.captured.arrange([early, paris, seoul], captures: syncedZones)),
+                       ["early.jpg", "paris.jpg", "seoul.jpg"], "Paris's 05:00 is Seoul's 12:00 in UTC with B's offset")
+        let syncedMixed = captures([(seoul, 12 * 3600, 540, "A"), (paris, 5 * 3600, 60, "B"), (early, 11 * 3600 + 1800, 540, "A"),
+                                    (local, 11 * 3600, nil, "C")], offsets: ["B": 7 * 3600], utcOffsets: ["B": -3600])
+        XCTAssertEqual(syncedMixed.offsets, ["B": 7 * 3600])
+        XCTAssertEqual(names(FileOrder.captured.arrange([local, early, paris, seoul], captures: syncedMixed)),
+                       ["local.jpg", "early.jpg", "paris.jpg", "seoul.jpg"], "and the same moment on the clocks")
+        XCTAssertEqual(captures([(paris, 5 * 3600, 60, "B")], offsets: ["B": 5]).offsets, ["B": 5], "one set for both")
+    }
+
+    /// `precedes` agrees with the capture-time order too (a file put back among a listing in it).
+    func testPrecedesAgreesWithTheCaptureTimeOrder() {
+        let files = [file("b10.jpg", size: 5, modified: 3), file("b2.jpg", size: 5, modified: 1), file("A.jpg", size: 9, modified: 1),
+                     file("c.jpg", size: 1, modified: 7), file("b1.jpg", size: 2, modified: 3), file("d.jpg", size: 2, modified: 3)]
+        let times = captures([(files[0], 50, nil, "X"), (files[1], 50, nil, "Y"), (files[2], 10, nil, "X"),
+                              (files[3], nil, nil, "X")], offsets: ["Y": 5])
+        FolderScanner.captures = times
+        defer { FolderScanner.captures = nil }
+        for order in [FileOrder.captured, .capturedDescending] {
+            let sorted = order.sort(files)
+            XCTAssertEqual(Set(sorted.suffix(3).map(\.name)), ["b1.jpg", "c.jpg", "d.jpg"], "\(order): the photos without a time last")
+            for (a, b) in zip(sorted, sorted.dropFirst()) {
+                XCTAssertTrue(order.precedes(a, b), "\(order): \(a.name) before \(b.name)")
+                XCTAssertFalse(order.precedes(b, a), "\(order): \(b.name) not before \(a.name)")
+            }
+            for i in sorted.indices {
+                var rest = sorted
+                let taken = rest.remove(at: i)
+                XCTAssertEqual(rest.firstIndex { order.precedes(taken, $0) } ?? rest.count, i, "\(order): \(taken.name)")
+            }
         }
     }
 
