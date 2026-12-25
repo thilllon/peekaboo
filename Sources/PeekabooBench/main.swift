@@ -12,6 +12,7 @@ let suites: [String: (ArraySlice<String>) throws -> Void] = [
     "pipeline": runPipelineBench,
     "render": runRenderBench,
     "thumbs": runThumbsBench,
+    "tiles": runTilesBench,
 ]
 
 let args = CommandLine.arguments.dropFirst()
