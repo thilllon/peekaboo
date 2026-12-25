@@ -1653,4 +1653,47 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertLessThan(rowViews, 100)
         XCTAssertEqual(list.selectedRow, 4999)
     }
+
+    /// A scroll of the list by a screenful draws every row's name in its commit, on the main thread, and waits for no
+    /// other thread there (#201). Drawn asynchronously, a large enough text layer (a row's name at 2×: 304 × 30 pixels)
+    /// went to Core Animation's drawing queue, and the commit waited for it (`CABackingStoreGetFrontTexture`): 1.5 ms
+    /// blocked per screenful (median) on an M4 Pro. At 1× (CI) the names were drawn inline and nothing waited, so the
+    /// rows' text layers are checked too. Measured with the window's layout and display pass and the commit
+    /// (`measureTurn`); the median of 12 scrolls, so that a busy machine's odd wait does not count.
+    func testScrollingAScreenfulWaitsForNoOtherThread() throws {
+        let viewer = try makeViewer(uiState: .inMemory(imageListOpen: true))
+        let urls = writeFolder(400)
+        openAndWait(viewer, [urls[0]])
+        // Built once the image on screen is sharp.
+        guard settleNavigation(viewer, "before the scrolls") else { return }
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        let window = try XCTUnwrap(viewer.window)
+        var texts: [CATextLayer] = []
+        list.table.enumerateAvailableRowViews { row, _ in
+            for case let cell as ImageListCell in row.subviews {
+                texts += (cell.layer?.sublayers ?? []).compactMap { $0 as? CATextLayer }
+            }
+        }
+        XCTAssertFalse(texts.isEmpty)
+        XCTAssertFalse(texts.contains { $0.drawsAsynchronously }, "a row's text is drawn on another thread")
+        let meter = BlockedTime()
+        defer { meter.stop() }
+        let clip = list.scrollView.contentView
+        var commits: [Double] = [], blocked: [Double] = []
+        for _ in 0..<12 {
+            let parts = measureTurn(window, meter) {
+                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: clip.bounds.minY + clip.bounds.height))
+                list.scrollView.reflectScrolledClipView(clip)
+            }
+            blocked.append(parts[NavigationCosts.Part.blocked.rawValue])
+            commits.append(parts[NavigationCosts.Part.blockedInCommit.rawValue])
+            drainMainQueue()
+            spin(0.05)
+        }
+        let median = { (values: [Double]) in values.sorted()[values.count / 2] }
+        print(String(format: "image list, a scroll by a screenful at %.0f×: blocked %.3f ms median "
+                     + "(in the commit %.3f)", window.backingScaleFactor, median(blocked), median(commits)))
+        XCTAssertLessThan(median(commits), 0.2, "the commit of a scroll waits for another thread")
+    }
 }

@@ -20,7 +20,8 @@ import PeekabooCore
 ///   The rows read the pipeline's set when they need it (`source`) and tell a new one from its revision, and the picks
 ///   they flag from the picks' revision: the list holds no array, so a restamp never copies the set and a replaced set is
 ///   never freed on the main thread here, and a step looks up no pick.
-/// - Rows are layers (thumbnail, name, flag): no controls and no view drawing; text is rasterised off the main thread.
+/// - Rows are layers (thumbnail, name, flag): no controls and no view drawing; Core Animation draws a row's text in the
+///   commit, on the main thread, and waits for no other thread there (#201).
 /// - Thumbnails come from `ThumbnailLoader`: for the rows the table holds only (those on screen, and the row on each
 ///   side once the image on screen comes next to their edge), off the main thread, paused while the viewer decodes the
 ///   image on screen, decoding a file only when the viewer's pipeline is idle.
@@ -794,9 +795,11 @@ final class ImageListCell: NSView {
             sublayer.actions = Self.noActions
             layer?.addSublayer(sublayer)
         }
-        // Text is rasterised off the main thread when the layer tree is committed.
-        name.drawsAsynchronously = true
-        flag.drawsAsynchronously = true
+        // The name and the flag are drawn on the main thread in the commit (the layer's default), as the HUD's text
+        // boxes are (#199). Drawn asynchronously, a large enough text layer (a row's name on a Retina display: 304 × 30
+        // pixels) goes to Core Animation's drawing queue, and the same commit waits for it there
+        // (`CABackingStoreGetFrontTexture`, a `dispatch_sync`): a scroll by a screenful was blocked 1.5 ms (median, on
+        // an M4 Pro), and took no less of the main thread's CPU time than drawing in the commit does (#201).
         thumbnail.contentsGravity = .resize
         thumbnail.cornerRadius = 3
         thumbnail.masksToBounds = true
