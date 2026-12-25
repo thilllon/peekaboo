@@ -1656,10 +1656,10 @@ final class ImageListTests: ViewerTestCase {
 
     /// A scroll of the list by a screenful draws every row's name in its commit, on the main thread, and waits for no
     /// other thread there (#201). Drawn asynchronously, a large enough text layer (a row's name at 2×: 304 × 30 pixels)
-    /// went to Core Animation's drawing queue, and the commit waited for it (`CABackingStoreGetFrontTexture`): 1–3 ms
-    /// blocked per screenful on an M4 Pro. At 1× (CI) the names were drawn inline and nothing waited, so the rows' text
-    /// layers are checked too. Measured with the window's layout and display pass and the commit (`measureTurn`); the
-    /// median of 12 scrolls, so that a busy machine's odd wait does not count.
+    /// went to Core Animation's drawing queue, and the commit waited for it (`CABackingStoreGetFrontTexture`): 1.5 ms
+    /// blocked per screenful (median) on an M4 Pro. At 1× (CI) the names were drawn inline and nothing waited, so the
+    /// rows' text layers are checked too. Measured with the window's layout and display pass and the commit
+    /// (`measureTurn`); the median of 12 scrolls, so that a busy machine's odd wait does not count.
     func testScrollingAScreenfulWaitsForNoOtherThread() throws {
         let viewer = try makeViewer(uiState: .inMemory(imageListOpen: true))
         let urls = writeFolder(400)

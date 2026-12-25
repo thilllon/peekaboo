@@ -691,11 +691,12 @@ viewers score 21–26 dB and alias 10–25× more.
   the image there is sharp, or its sharp tier failed or waits for the file to settle. Launched without a document, the
   empty window's first frame is as soon as with the list closed (41.6 against 40.9 ms cold, the list 5.5 ms after it;
   built ahead of the window, it had delayed that frame by 7 ms); with a 24 MP photo, the first frame's turn costs the
-  same and the list follows 7 ms after the sharp tier. Rows have a fixed height and are layers (thumbnail, name, ⚑; in
-  a set of several folders the name carries its folder's, as in the HUD), so only the rows on screen exist (with the
-  row a step needs next, below) and are reused (18 row views for 5,000 images). The list follows the viewer from
-  `updateHUD`. It holds no copy of the browsing set: it reads `pipeline.files` when a row needs it and tells a new set
-  by `ImagePipeline.filesRevision`, so a file
+  same and the list follows 7 ms after the sharp tier. Rows have a fixed height and are layers (thumbnail, name, ⚑; in a
+  set of several folders the name carries its folder's, as in the HUD; the name and ⚑ are drawn on the main thread in
+  the commit: drawn asynchronously, a name at 2× went to Core Animation's drawing queue and the commit waited for it,
+  1.5 ms per screenful scrolled, #201), so only the rows on screen exist (with the row a step needs next, below) and are
+  reused (18 row views for 5,000 images). The list follows the viewer from `updateHUD`. It holds no copy of the browsing
+  set: it reads `pipeline.files` when a row needs it and tells a new set by `ImagePipeline.filesRevision`, so a file
   restamped in place stays an O(1) write (a second owner of 50,000 files made each one copy the array, 0.63 ms) and a
   replaced set is freed by the pipeline's releaser, never on the main thread (5.7 ms for 50,000). A reload makes every
   row in view anew, their names drawn again: 12–14 ms of main thread with the display pass and the commit. So a file
