@@ -5,7 +5,8 @@ import Foundation
 /// together, 1-based, and their number; `{index:3}` pads to three digits), and from the photo's capture metadata (#168)
 /// `{date}` (`2024-08-20`), `{time}` (`121558`), `{year}` `{month}` `{day}` `{hour}` `{minute}` `{second}` and `{camera}`
 /// (make and model, without the body's serial number). A photo without a capture time takes its modification time, in
-/// this Mac's time zone; one that names no camera, an empty `{camera}`. A plain name is a template without placeholders.
+/// this Mac's time zone; one that names no camera, an empty `{camera}`. A plain name is a template without placeholders;
+/// `{{` and `}}` stand for the braces of a name that has some (`escaped`).
 ///
 /// The result is one file name: a `/` or a `:` becomes `-`, white space around it goes, and a name that would be empty,
 /// hidden (a leading `.`, which the folder listing skips) or longer than a file name may be is refused.
@@ -45,15 +46,27 @@ public struct RenameTemplate: Equatable, Sendable {
     public static let placeholderList = "{stem} {name} {ext} {index} {index:3} {count} {date} {time} {year} {month} {day} "
         + "{hour} {minute} {second} {camera}"
 
+    /// `name` as a template that gives it back: its braces doubled.
+    public static func escaped(_ name: String) -> String {
+        name.replacingOccurrences(of: "{", with: "{{").replacingOccurrences(of: "}", with: "}}")
+    }
+
     /// Parse `text`. Throws `Invalid` for an unknown placeholder (`{foo}`), an `{index:N}` whose N is not 1–9, or an
-    /// unclosed `{`.
+    /// unclosed `{`. `{{` is a `{` and `}}` a `}`; a lone `}` is itself.
     public init(_ text: String) throws {
         self.text = text
         var parts: [Part] = []
         var literal = ""
         var rest = Substring(text)
-        while let open = rest.firstIndex(of: "{") {
+        while let open = rest.firstIndex(where: { $0 == "{" || $0 == "}" }) {
             literal += rest[..<open]
+            let after = rest.index(after: open)
+            if rest[open] == "}" || (after < rest.endIndex && rest[after] == "{") {
+                literal.append(rest[open])
+                rest = rest[after...]
+                if rest.first == literal.last { rest = rest.dropFirst() }
+                continue
+            }
             guard let close = rest[open...].firstIndex(of: "}") else {
                 throw Invalid(reason: "a { without its } in \(text)")
             }
@@ -64,7 +77,7 @@ public struct RenameTemplate: Equatable, Sendable {
             } else if inner.hasPrefix("index:"), let width = Int(inner.dropFirst(6)), (1...9).contains(width) {
                 part = .index(width: width)
             } else {
-                throw Invalid(reason: "unknown placeholder {\(inner)} (\(Self.placeholderList))")
+                throw Invalid(reason: "unknown placeholder {\(inner)} (\(Self.placeholderList); {{ and }} for braces)")
             }
             if !literal.isEmpty { parts.append(.literal(literal)) }
             literal = ""

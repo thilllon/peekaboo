@@ -65,6 +65,59 @@ final class AppDelegateTests: ViewerTestCase {
         XCTAssertEqual(try Data(contentsOf: config), starter)
     }
 
+    /// A quit while a batch renames photos (#125) stops it, but not between a photo and its RAW and sidecar: the quit
+    /// waits for the photo the batch is at, and goes on without the main queue.
+    func testAQuitWaitsForThePhotoABatchRenames() throws {
+        let photos = try (1...3).map { i -> URL in
+            let url = writeImage(folder.appendingPathComponent("I\(i).jpg"), width: 90, height: 60, gray: 0.4)
+            for ext in ["CR3", "xmp"] { try Data("x".utf8).write(to: folder.appendingPathComponent("I\(i).\(ext)")) }
+            try FileOperations().setTags(FileOperations.Tags(names: ["Pick"]), of: url)
+            return url
+        }
+        guard photos.allSatisfy(FileOperations.isPicked) else { throw XCTSkip("volume does not store Finder tags") }
+        let delegate = AppDelegate()
+        delegate.presentation = .headless
+        self.delegate = delegate
+        var replies = 0
+        delegate.replyToTerminate = { replies += 1 }
+        delegate.application(NSApp, open: [photos[0]])
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow, "nothing runs")
+        let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
+        XCTAssertTrue(spin(10) { (self.property(viewer, "picksListing") as [ImageFile]?)?.count == 3 })
+        XCTAssertTrue(spin(10) { (self.property(viewer, "picks") as PickSet?)?.count == 3 })
+        let reached = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+        FileOperations.beforeRenaming = { url, _ in
+            guard url.lastPathComponent == "I2.CR3" else { return }
+            reached.signal()
+            _ = go.wait(timeout: .now() + 30)
+        }
+        defer {
+            FileOperations.beforeRenaming = nil
+            go.signal()
+        }
+        viewer.perform(.batch(.picks, .rename("W{index}")))
+        XCTAssertTrue(spin(20) { reached.wait(timeout: .now()) == .success })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("W2.jpg").path), "in the middle of a photo")
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateCancel, "a second quit")
+        spin(0.1)
+        XCTAssertEqual(replies, 0, "the photo is not whole yet")
+        go.signal()
+        // In a block of the main queue, which runs no other block until this one ends.
+        var ran = false
+        DispatchQueue.main.async {
+            let deadline = Date().addingTimeInterval(10)
+            while replies == 0, Date() < deadline { RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.01)) }
+            ran = true
+        }
+        XCTAssertTrue(spin(20) { ran })
+        XCTAssertEqual(replies, 1)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        XCTAssertEqual(names, ["I3.CR3", "I3.jpg", "I3.xmp", "W1.CR3", "W1.jpg", "W1.xmp", "W2.CR3", "W2.jpg", "W2.xmp"])
+        XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation })
+        XCTAssertEqual(replies, 1)
+    }
+
     /// Opening the file that was just closed (Esc, then a double-click in Finder within 1.5 s) shows it again.
     func testReopeningTheSameFileRightAfterClosingShowsIt() throws {
         let delegate = AppDelegate()

@@ -616,12 +616,20 @@ viewers score 21–26 dB and alias 10–25× more.
   nothing else of the batch is on the navigation path.
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
-  file it has not reached), checked before any is made (`FileOperations.renameConflict`: two `lstat`s a file, and two
-  photos of one name), then each photo and its companions are renamed with `renamex_np(RENAME_EXCL)`, never over another
-  item, as one change of the undo stack (`.renamed`). The listing at its end follows each photo by its old URL
-  (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot that left only when renames are pending), so the
-  photo on screen keeps the pixels it had (a rename by another app is followed by file ID, and decoded again: 24 MP, →
-  sharp 147 ms after the rename, where the app's own rename is sharp at its listing, 1.8 ms after the answer; medians of
+  file it has not reached), checked before any is made (`FileOperations.renameConflict`: each folder listed once into its name
+  stems, as the stem is what the listing pairs a RAW and a sidecar by, and a few `lstat`s a photo), then each photo and its
+  companions are renamed with `renamex_np(RENAME_EXCL)`, never over another item, all of them or none (`renameGroup` gives
+  the names back when one fails), as one change of the undo stack (`.renamed`). Each photo's renames run on the queue of
+  the XMP sidecar writes (`RenameGuard`), so that no write falls between a RAW's rename and its sidecar's: a write queued
+  before has made its sidecar, which goes along (those on disk at that moment do), and one queued after follows the names in flight
+  (`RenamesInFlight`), as marks and tag reads do until the main thread takes the result; the marks set meanwhile stay above
+  the batch on the undo stack, under the new names. A quit answers `terminateLater` until the photo at hand is whole. The
+  listing at its end follows each photo by its old URL
+  (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot that left only when renames are pending; pixels and
+  metadata only, never a failure, which may be of the old name), a set's own files by `BrowseSet.following`, and the
+  capture times by an alias to the entry of the old URL until the sweep's thread has moved it (`CaptureIndex.follow`). A
+  listing under way when the rename began is stale and made again. So the photo on screen keeps the pixels it had (a rename
+  by another app is followed by file ID, and decoded again: 24 MP, → sharp 147 ms after the rename, where the app's own rename is sharp at its listing, 1.8 ms after the answer; medians of
   10, release build, headless). The marks move by name (`PickSet.rename`), so the picks-only view keeps its picks
   through that listing; the names and URLs come made from the job's queue (`Renames`): 1,000 picks renamed cost the main
   thread 1.1–1.5 ms in the turn that ends the batch. Nothing of it is built or run at launch or on the navigation path:

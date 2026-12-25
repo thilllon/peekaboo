@@ -197,8 +197,8 @@ public struct PickSet: Equatable, Sendable {
     public mutating func rename(from: URL, fromName: String, to: URL, toName: String) {
         let marks = self.marks(from, fromName)
         guard !marks.isEmpty else { return }
-        set(from, fromName, CullMarks())
-        set(to, toName, marks)
+        _ = set(from, fromName, CullMarks())
+        _ = set(to, toName, marks)
     }
 
     /// One file's marks, as just written, read, or cleared (the file left the set). Returns the marks it had before.

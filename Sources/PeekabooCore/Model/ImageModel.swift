@@ -34,6 +34,12 @@ public struct ImageFile: Hashable, Sendable {
         ImageFile(url: url, name: name, byteSize: byteSize, modified: modified, fileID: fileID, companions: companions)
     }
 
+    /// The same file under the name of `url` (renamed, #125), with the companions it had.
+    public func renamed(to url: URL) -> ImageFile {
+        ImageFile(url: url, name: url.lastPathComponent, byteSize: byteSize, modified: modified, fileID: fileID,
+                  companions: companions)
+    }
+
     /// The RAW of the RAW+JPEG pair this file stands for (#107): its companion that is a camera RAW; nil for nearly every
     /// file (no companions: one test).
     public var pairedRAW: URL? {

@@ -171,7 +171,7 @@ public enum XMPSidecar {
     /// Apply `edit` to the sidecar of the photo at `image`, made when it has none: written to a hidden file in the same
     /// folder, then renamed over the sidecar, so another app never reads half a file. A sidecar it makes always holds a
     /// rating, the edit's or else the one the photo carries (`CaptureMetadata.rating`, 0 for none), since Lightroom and
-    /// Capture One read the sidecar instead of the photo.
+    /// Capture One read the sidecar instead of the photo; a photo that is gone (renamed or moved meanwhile) gets none.
     @discardableResult
     public static func write(_ edit: Edit, for image: URL) throws -> Written {
         let sidecar = url(for: image)
@@ -189,6 +189,9 @@ public enum XMPSidecar {
             created = false
         } else {
             guard errno == ENOENT else { throw Failure(description: "Cannot read \(name): \(String(cString: strerror(errno)))") }
+            guard FileOperations.itemExists(image) else {
+                throw Failure(description: "Cannot write \(name): \(image.lastPathComponent) is no longer there")
+            }
             metadata = CGImageMetadataCreateMutable()
             created = true
         }

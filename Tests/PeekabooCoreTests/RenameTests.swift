@@ -14,6 +14,8 @@ final class RenameTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        FileOperations.beforeRenaming = nil
+        FileOperations.renamesExclusively = true
         try? fm.removeItem(at: root)
     }
 
@@ -98,6 +100,19 @@ final class RenameTests: XCTestCase {
         XCTAssertEqual(Action(id: "batch.filtered:file.rename:{stem}-{index}"), .batch(.filtered, .rename("{stem}-{index}")))
         XCTAssertNil(Action(id: "file.rename:{foo}"))
         XCTAssertTrue(Action.rename(nil).isBatchable)
+    }
+
+    /// `{{` and `}}` are braces, so that a name with some can be asked for and kept; a lone `}` is itself.
+    func testBracesOfANameAreEscaped() throws {
+        XCTAssertEqual(RenameTemplate.escaped("{3F25}"), "{{3F25}}")
+        for stem in ["{3F25}", "{date}", "a}b{c", "{{x}}", "}{"] {
+            let template = try RenameTemplate(RenameTemplate.escaped(stem))
+            XCTAssertEqual(try template.name(for: root.appendingPathComponent(stem + ".jpg"), index: 0, count: 1, capture: nil,
+                                             modified: 0), stem + ".jpg")
+            XCTAssertFalse(template.readsCapture)
+        }
+        XCTAssertEqual(try name("{{{stem}}} edited}"), "{IMG_0042} edited}.CR3")
+        XCTAssertEqual(Action(id: "file.rename:{{x}}-{index}"), .rename("{{x}}-{index}"))
     }
 
     // MARK: Renaming files
@@ -205,8 +220,9 @@ final class RenameTests: XCTestCase {
     }
 
     /// Undo never renames over a file that took the old name meanwhile: it fails, and the rename stays on the stack for
-    /// another try. A file edited since its rename is left as it is (the change is dropped).
-    func testUndoRefusesATakenOldNameAndAnEditedFile() throws {
+    /// another try. A file edited since its rename goes back too (nothing is lost by a name); another file under the new
+    /// name does not (the change is dropped).
+    func testUndoRefusesATakenOldNameAndAnotherFile() throws {
         let a = try make("a.jpg")
         let ops = FileOperations()
         ops.record(try FileOperations.rename(FileOperations.Rename(url: a, name: "b.jpg")))
@@ -218,9 +234,193 @@ final class RenameTests: XCTestCase {
         XCTAssertEqual(listing(), ["a.jpg"])
         _ = try ops.redo()
         XCTAssertEqual(listing(), ["b.jpg"])
-        try Data("edited, longer".utf8).write(to: root.appendingPathComponent("b.jpg"))
-        XCTAssertThrowsError(try ops.undo())
-        XCTAssertTrue(ops.undoStack.isEmpty, "an edited file is left as it is")
+        let handle = try FileHandle(forWritingTo: root.appendingPathComponent("b.jpg"))
+        try handle.write(contentsOf: Data("edited, longer".utf8))
+        try handle.close()
+        _ = try ops.undo()
+        XCTAssertEqual(listing(), ["a.jpg"], "an edit does not keep the name")
+        _ = try ops.redo()
+        try make("new.jpg", "another photo")
+        XCTAssertEqual(Darwin.rename(root.appendingPathComponent("new.jpg").path, root.appendingPathComponent("b.jpg").path), 0)
+        XCTAssertThrowsError(try ops.undo()) {
+            XCTAssertEqual("\($0)", "b.jpg was replaced since it was renamed: left as it is")
+        }
+        XCTAssertTrue(ops.undoStack.isEmpty)
         XCTAssertEqual(listing(), ["b.jpg"])
+    }
+
+    // MARK: Stems
+
+    /// The stem is what must be free: another shot's RAW or sidecar of the new stem would become the photo's (#107), and
+    /// go to the Trash with it. An image of any other type is in the way too.
+    func testAStemOfAnotherShotIsTaken() throws {
+        let photo = try make("img00.jpg")
+        for other in ["Other.CR3", "Other.xmp", "Other.NEF.xmp", "Other.png"] {
+            let file = try make(other)
+            XCTAssertThrowsError(try FileOperations.rename(FileOperations.Rename(url: photo, name: "other.jpg")), other) {
+                XCTAssertEqual("\($0)", "img00.jpg: the name other is taken by \(other)")
+            }
+            XCTAssertEqual(listing(), [other, "img00.jpg"].sorted())
+            try fm.removeItem(at: file)
+        }
+        // A file that no listing pairs with a photo is not.
+        try make("other.txt")
+        _ = try FileOperations.rename(FileOperations.Rename(url: photo, name: "other.jpg"))
+        XCTAssertEqual(listing(), ["other.jpg", "other.txt"])
+    }
+
+    /// Two photos of a batch may not get one stem, whatever their types, unless they share one already (a RAW and a JPEG
+    /// browsed apart, `pair_raw_jpeg = false`).
+    func testTwoPhotosOfABatchDoNotBecomeAPair() throws {
+        let jpeg = try make("IMG_0001.JPG"), raw = try make("DSC_9.CR3"), xmp = try make("DSC_9.xmp")
+        let conflict = try XCTUnwrap(FileOperations.renameConflict([
+            FileOperations.Rename(url: jpeg, name: "2024.JPG"), FileOperations.Rename(url: raw, name: "2024.CR3", companions: [xmp]),
+        ]))
+        XCTAssertEqual(conflict.message, "IMG_0001.JPG and DSC_9.CR3 would both be named 2024")
+        XCTAssertEqual(conflict.count, 1)
+        let own = try make("DSC_9.JPG")
+        let apart = [FileOperations.Rename(url: own, name: "x_DSC_9.JPG"),
+                     FileOperations.Rename(url: raw, name: "x_DSC_9.CR3", companions: [xmp])]
+        XCTAssertNil(FileOperations.renameConflict(apart))
+        let batch = FileOperations.renameAll(apart)
+        XCTAssertEqual(batch.failures, [])
+        XCTAssertEqual(batch.renames[xmp]?.lastPathComponent, "x_DSC_9.xmp")
+        XCTAssertEqual(listing(), ["IMG_0001.JPG", "x_DSC_9.CR3", "x_DSC_9.JPG", "x_DSC_9.xmp"])
+    }
+
+    // MARK: A photo and its companions, all or none
+
+    private func undoOnce(_ ops: FileOperations) throws -> FileOperations.SlowResult {
+        let slow = try XCTUnwrap(ops.takeSlowUndo())
+        let result = FileOperations.perform(slow)
+        _ = try ops.finish(slow, with: result)
+        return result
+    }
+
+    /// A companion that cannot be renamed (a locked RAW, a name that is too long, one taken after the check) leaves the
+    /// photo and the others as they are; in a batch, the other photos are renamed.
+    func testAPhotoIsRenamedWithAllItsCompanionsOrNotAtAll() throws {
+        let jpeg = try make("IMG_1.JPG"), raw = try make("IMG_1.CR3"), xmp = try make("IMG_1.CR3.xmp")
+        let other = try make("IMG_2.JPG")
+        let before = listing()
+        let rename = FileOperations.Rename(url: jpeg, name: "W-1.JPG", companions: [raw, xmp])
+        XCTAssertEqual(lchflags(raw.path, UInt32(UF_IMMUTABLE)), 0)
+        let batch = FileOperations.renameAll([rename, FileOperations.Rename(url: other, name: "W-2.JPG")])
+        XCTAssertEqual(lchflags(raw.path, 0), 0)
+        XCTAssertEqual(batch.count, 1)
+        XCTAssertEqual(batch.failures, ["Cannot rename IMG_1.CR3: Operation not permitted (it is locked) (IMG_1.JPG left as it is)"])
+        XCTAssertEqual(listing(), ["IMG_1.CR3", "IMG_1.CR3.xmp", "IMG_1.JPG", "W-2.JPG"])
+        _ = FileOperations.renameAll([FileOperations.Rename(url: root.appendingPathComponent("W-2.JPG"), name: "IMG_2.JPG")])
+
+        let long = String(repeating: "x", count: 251)
+        XCTAssertThrowsError(try FileOperations.rename(FileOperations.Rename(url: jpeg, name: long + ".JPG", companions: [raw, xmp]))) {
+            XCTAssertTrue("\($0)".hasSuffix("is longer than a file name may be"), "\($0)")
+        }
+        XCTAssertEqual(listing(), before)
+
+        FileOperations.beforeRenaming = { [root] url, name in
+            if url == xmp, name == "W-1.CR3.xmp" { try? Data("new".utf8).write(to: root!.appendingPathComponent(name)) }
+        }
+        XCTAssertThrowsError(try FileOperations.rename(rename)) {
+            XCTAssertEqual("\($0)", "Cannot rename IMG_1.CR3.xmp: W-1.CR3.xmp is taken (IMG_1.JPG left as it is)")
+        }
+        XCTAssertEqual(listing(), (before + ["W-1.CR3.xmp"]).sorted(), "those renamed before it have their names back")
+    }
+
+    /// The sidecars a photo has by the time it is renamed, or its rename undone or redone, go along whether they were
+    /// listed, edited or made since; and one that cannot go back keeps the whole photo under its new name, for another try.
+    func testTheSidecarsAPhotoHasByNowGoAlong() throws {
+        let raw = try make("a.nef")
+        let old = try make("a.xmp", "rated 4")
+        let ops = FileOperations()
+        ops.record(try FileOperations.rename(FileOperations.Rename(url: raw, name: "W.nef")))  // listed without its sidecar
+        XCTAssertEqual(listing(), ["W.nef", "W.xmp"])
+        // Written over, as every sidecar write is, and one more made.
+        let written = root.appendingPathComponent("W.xmp")
+        try fm.removeItem(at: written)
+        try make("W.xmp", "rated 2, longer")
+        try make("W.nef.xmp", "darktable's")
+        try make("a.xmp", "a newcomer")
+        XCTAssertThrowsError(try undoOnce(ops)) {
+            XCTAssertEqual("\($0)", "Cannot rename W.xmp: a.xmp is taken (W.nef left as it is)")
+        }
+        XCTAssertEqual(listing(), ["W.nef", "W.nef.xmp", "W.xmp", "a.xmp"])
+        XCTAssertEqual(ops.undoStack.count, 1, "kept for another try")
+        try fm.removeItem(at: old)
+        let undone = try undoOnce(ops)
+        XCTAssertEqual(undone.failures, [])
+        XCTAssertEqual(undone.renames.count, 3)
+        XCTAssertEqual(listing(), ["a.nef", "a.nef.xmp", "a.xmp"])
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "rated 2, longer")
+        let redo = try XCTUnwrap(ops.takeSlowRedo())
+        _ = try ops.finish(redo, with: FileOperations.perform(redo))
+        XCTAssertEqual(listing(), ["W.nef", "W.nef.xmp", "W.xmp"])
+    }
+
+    /// An unlisted `<stem>.xmp` is the RAW's when a JPEG of that stem is renamed alone.
+    func testAJPEGDoesNotTakeTheSidecarOfARAWBesideIt() throws {
+        let jpeg = try make("a.jpg")
+        try make("a.nef")
+        try make("a.xmp")
+        _ = try FileOperations.rename(FileOperations.Rename(url: jpeg, name: "W.jpg"))
+        XCTAssertEqual(listing(), ["W.jpg", "a.nef", "a.xmp"])
+    }
+
+    /// A mark set, or a copy made, while a batch renames the photos follows them on the undo stack: undone first, the batch
+    /// after it. The same for one set while the batch is undone.
+    func testChangesMadeWhileABatchRunsFollowIt() throws {
+        let photo = try make("a.jpg")
+        let ops = FileOperations()
+        func tag(_ url: URL, _ name: String) throws {
+            try ops.setTags(FileOperations.Tags(names: [name]), of: url)
+            guard FileOperations.tags(of: url).names == [name] else { throw XCTSkip("volume does not store Finder tags") }
+        }
+        let since = ops.recordedChanges
+        try tag(photo, "two stars")
+        let batch = FileOperations.renameAll([FileOperations.Rename(url: photo, name: "W.jpg")])
+        ops.record(batch, since: since)
+        let renamed = root.appendingPathComponent("W.jpg")
+        guard case .tagged(let url, _, _)? = try ops.undo() else { return XCTFail("the mark is undone first") }
+        XCTAssertEqual(url, renamed)
+        XCTAssertEqual(FileOperations.tags(of: renamed).names, [])
+        let slow = try XCTUnwrap(ops.takeSlowUndo())
+        try tag(renamed, "three")
+        _ = try ops.finish(slow, with: FileOperations.perform(slow))
+        XCTAssertEqual(listing(), ["a.jpg"])
+        _ = try ops.undo()
+        XCTAssertEqual(FileOperations.tags(of: photo).names, [])
+    }
+
+    /// Without exclusive renames (some network volumes): a taken name, a dangling link too, is still refused, and a
+    /// letter-case rename made.
+    func testWithoutExclusiveRenames() throws {
+        FileOperations.renamesExclusively = false
+        let photo = try make("a.jpg", "mine")
+        try make("b.jpg", "theirs")
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("link.jpg").path, withDestinationPath: "/nonexistent")
+        for name in ["b.jpg", "link.jpg"] {
+            XCTAssertThrowsError(try FileOperations.renameItem(photo, as: name)) {
+                XCTAssertEqual("\($0)", "Cannot rename a.jpg: \(name) is taken")
+            }
+        }
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("b.jpg"), encoding: .utf8), "theirs")
+        // A lookup that fails says nothing: the name is not taken for free.
+        XCTAssertThrowsError(try FileOperations.renameItem(photo, as: String(repeating: "x", count: 300) + ".jpg"))
+        XCTAssertEqual(try FileOperations.renameItem(photo, as: "A.jpg").lastPathComponent, "A.jpg")
+        XCTAssertEqual(try FileOperations.renameItem(root.appendingPathComponent("A.jpg"), as: "c.jpg").lastPathComponent, "c.jpg")
+        XCTAssertEqual(listing(), ["b.jpg", "c.jpg", "link.jpg"])
+    }
+
+    /// Stopped (the app quits), an undo ends before its next photo: what is left stays on the stack.
+    func testAStoppedUndoKeepsTheRest() throws {
+        let photos = try (1...3).map { try make("\($0).jpg") }
+        let ops = FileOperations()
+        ops.record(FileOperations.renameAll(photos.enumerated().map { FileOperations.Rename(url: $1, name: "W\($0).jpg") }))
+        let slow = try XCTUnwrap(ops.takeSlowUndo())
+        var done = 0
+        _ = try ops.finish(slow, with: FileOperations.perform(slow, stop: { done == 1 }) { done = $0 })
+        XCTAssertEqual(listing(), ["3.jpg", "W0.jpg", "W1.jpg"])
+        _ = try undoOnce(ops)
+        XCTAssertEqual(listing(), ["1.jpg", "2.jpg", "3.jpg"])
     }
 }

@@ -211,7 +211,7 @@ final class ConfigTests: XCTestCase {
         // A rename's template with an unknown placeholder says which (#125).
         XCTAssertEqual(errors("[keys]\n\"1\" = \"file.rename:{foo}\"\n"),
                        ["config.toml:2: unknown action \"file.rename:{foo}\" (unknown placeholder {foo} ("
-                        + RenameTemplate.placeholderList + "))"])
+                        + RenameTemplate.placeholderList + "; {{ and }} for braces))"])
         XCTAssertEqual(errors("[keys]\n\"1\" = \"batch.pick:file.trash\"\n"),
                        ["config.toml:2: unknown action \"batch.pick:file.trash\" (did you mean \"batch.picks\"?)"])
         XCTAssertEqual(errors("[keys]\n\"1\" = [\"none\", \"nav.next\"]\n"), ["config.toml:2: \"none\" cannot be part of an action list"])

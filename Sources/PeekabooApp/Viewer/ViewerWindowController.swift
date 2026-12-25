@@ -81,6 +81,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         actions.onIdle = { [weak self] in self?.onFileOperationsEnded?() }
         actions.onSidecarWriteBegins = { [weak self] folder in self?.watcher(of: folder)?.ownChangeBegins() }
         actions.onSidecarWritten = { [weak self] write in self?.sidecarWritten(write) }
+        // A listing under way may see some of a rename's names (#125): stale, it lists again after the rename.
+        actions.onRenameBegins = { [weak self] in self?.listingEpoch &+= 1 }
         // Tests answer it themselves: a headless viewer never shows the destination picker.
         if presentation == .headless {
             actions.pickDestination = { _ in nil }
@@ -108,6 +110,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// A file operation runs in the background: a copy, a move to another volume, an undo or redo that copies across
     /// volumes, copying the picks, trashing or moving every reject, and the undo or redo of such a batch.
     var isRunningFileOperation: Bool { fileActions.isBusy }
+
+    /// The app quits: see `FileActions.stopForQuit`.
+    func stopFileOperationsForQuit(_ done: @escaping @Sendable () -> Void) -> Bool { fileActions.stopForQuit(done) }
     private let hud: HUD
     private lazy var gate = InteractionGate(
         begin: { [weak self] in self?.renderer.beginInteraction() },
@@ -2244,7 +2249,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // The tag attribute itself, as the folder-wide read does: the tags' colours too, which the filter reads. Its
             // label number from a fresh URL: NSURL caches resource values, which would hide a tag just written.
-            let tags = FileOperations.tags(of: URL(fileURLWithPath: url.path, isDirectory: false))
+            // A file that a rename under way has been past (#125) is read under its new name, never as one without tags.
+            var tags = FileOperations.Tags()
+            var place: URL
+            repeat {
+                place = FileActions.current(url)
+                tags = FileOperations.tags(of: URL(fileURLWithPath: place.path, isDirectory: false))
+            } while place != FileActions.current(url)
             let result = FileTags(names: tags.names, labelNumber: tags.label)
             let marks = FileOperations.marks(of: tags, star: star)
             DispatchQueue.main.async {
@@ -2864,8 +2875,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let question = FileActions.RenameQuestion(
                 title: "Rename “\(file.name)”",
                 informative: (ext.isEmpty ? "" : "It keeps its extension (.\(ext)).") + with
-                    + " Placeholders: \(RenameTemplate.placeholderList).",
-                text: stem, button: "Rename")
+                    + " Placeholders: \(RenameTemplate.placeholderList)"
+                    + (stem.contains { $0 == "{" || $0 == "}" } ? "; {{ and }} are the braces of its name." : "."),
+                text: RenameTemplate.escaped(stem), button: "Rename")
             fileActions.askRename(question, window) { [weak self] text in
                 // The photo it was asked for, if it is still the one on screen.
                 guard let self, let text, self.pipeline.currentFile == file else { return }
@@ -2877,11 +2889,27 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Files the app renamed (#125): their marks follow them at once (the picks-only view and the filters keep them
-    /// through the listing that follows), and so do their tags read for the HUD and, at that listing, what the pipeline
-    /// decoded of them (`pendingRenames`). The names come made: two lookups by name per file (1,000 picks: see the PR).
+    /// through the listing that follows), and so do their tags read for the HUD, their capture times (a capture-time order
+    /// keeps their places) and, at that listing, what the pipeline decoded of them (`pendingRenames`). The names come made:
+    /// two lookups by name per file (1,000 picks: see the PR).
     private func followRenames(_ renames: Renames) {
         guard !renames.isEmpty else { return }
-        if pendingRenames.isEmpty { pendingRenames = renames.map } else { pendingRenames.merge(renames.map) { $1 } }
+        // A listing under way may have begun before the last of them.
+        listingEpoch &+= 1
+        if pendingRenames.isEmpty {
+            pendingRenames = renames.map
+        } else {
+            // Renamed again before a listing took the last rename: from the name the set still lists.
+            for (from, to) in pendingRenames { if let next = renames.map[to] { pendingRenames[from] = next } }
+            pendingRenames.merge(renames.map) { $1 }
+        }
+        if let unlisted = unlistedFile, let to = renames.map[unlisted.url] { unlistedFile = unlisted.renamed(to: to) }
+        pipeline.followRenames(renames.old)
+        if sortsByCapture, let captures = FolderScanner.captures { FolderScanner.captures = captures.following(renames.old) }
+        // A decode that found nothing under an old name is no failure of the photo; one that failed is tried again.
+        for url in Array(failures.keys) where renames.map[url] != nil || renames.old[url] != nil { failures[url] = nil }
+        // A tag read on its way is of the old name.
+        for url in Array(tagReadSerials.keys) where renames.map[url] != nil { tagReadSerials[url] = nil }
         for file in renames.files { picks.rename(from: file.from, fromName: file.fromName, to: file.to, toName: file.toName) }
         // The tags read for the HUD (the photo on screen's, its neighbours', a few thousand at most): the smaller side.
         guard !tags.isEmpty || !tagSummaries.isEmpty else { return }
@@ -4971,6 +4999,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         rescanInFlight = true
         let base = rescanBase()
+        // The photo on screen, under its new name when the app renamed it (#125).
+        let shown = Self.following(pendingRenames, base.shown)
         let snapshot = browsingSnapshot
         let always = refusedListing != nil  // a folder that was refused lists now: its set, whatever it holds
         let config = self.config
@@ -4992,13 +5022,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                                                         growing: !always)
                 reopens = always && relisted?.hasSubfolders == true
                 rescan = reopens ? nil : relisted.map { relisted in
-                    relisted.tree.map { Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: base.shown) }
-                        ?? Rescan(folder: relisted.files, browsing: browsing, unlisted: base.unlisted, shown: base.shown,
+                    relisted.tree.map { Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: shown) }
+                        ?? Rescan(folder: relisted.files, browsing: browsing, unlisted: base.unlisted, shown: shown,
                                   always: always)
                 }
             } else {
                 rescan = (try? FolderScanner.scan(folder)).map {
-                    Rescan(folder: $0, browsing: browsing, unlisted: base.unlisted, shown: base.shown, always: always)
+                    Rescan(folder: $0, browsing: browsing, unlisted: base.unlisted, shown: shown, always: always)
                 }
             }
             let result = RescanHandover(rescan)
@@ -5077,6 +5107,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func applyRescan(_ rescan: Rescan, of folder: URL?, shown: ImageFile?) -> Bool {
         let endsBatch = listingEndsBatch
         listingEndsBatch = false
+        // The app's own renames (#125): each photo keeps what is decoded of it under its new name. This listing began after
+        // the last of them (`listingEpoch`), and the first after a rename lists every folder: none is left for a later one.
+        let renamed = pendingRenames
+        pendingRenames = [:]
+        let current = pipeline.currentFile
         // A folder that was refused lists now (allowed in System Settings, its permissions changed): browse it, and
         // watch it, which needed the same access.
         if refusedListing != nil, let folder {
@@ -5085,7 +5120,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             Trace.log("folder readable now: \(folder.lastPathComponent)")
         }
         var outcome = rescan.outcome
-        if let unlisted = unlistedFile, rescan.listsUnlisted || unlisted != pipeline.currentFile {
+        if let unlisted = unlistedFile, rescan.listsUnlisted || unlisted != Self.following(renamed, current) {
             unlistedFile = nil  // listed now, or the user moved on: it leaves the set with this listing
             if let without = rescan.withoutUnlisted { outcome = without }
         }
@@ -5094,13 +5129,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             showEmpty(folder)
             return true
         }
-        let current = pipeline.currentFile
         // Found off the main thread for the photo on screen as the listing began (renamed in Finder, by another app:
         // the same file under its new name stays on screen); the user may have moved on since.
-        let index = current == shown ? place : Rescan.place(of: current, in: files)
-        // The app's own renames (#125): each photo keeps what is decoded of it under its new name.
-        let renamed = pendingRenames
-        pendingRenames = [:]
+        let index = current == shown ? place : Rescan.place(of: Self.following(renamed, current), in: files)
         var ended: String?
         if let filter {
             // The filtered set follows the new listing: the photos the filter keeps, and the photo on screen if it is
@@ -5147,6 +5178,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         readPicks()
         Trace.log("folder rescanned: \(files.count) files")
         return true
+    }
+
+    /// `file` under its new name when `renames` (old URL to new) has it.
+    private static func following(_ renames: [URL: URL], _ file: ImageFile?) -> ImageFile? {
+        guard !renames.isEmpty, let file, let to = renames[file.url] else { return file }
+        return file.renamed(to: to)
     }
 
     // MARK: Several folders and files (#91)
@@ -5415,23 +5452,27 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setRescans.removeAll()
         let back = setFilesBack
         setFilesBack = []
-        guard !batch.isEmpty || !back.isEmpty else { return }
+        // Files of the set opened on their own that the app renamed (#125): no folder listing shows them either.
+        let renames = set.hasFileItems ? pendingRenames : [:]
+        guard !batch.isEmpty || !back.isEmpty || !renames.isEmpty else { return }
         rescanInFlight = true
         let base = rescanBase()
+        let shown = Self.following(pendingRenames, base.shown)
         let snapshot = browsingSnapshot
         let isTree = set.tree != nil
         // What a tree leaves out, worked out on the listing's thread (a walk of the keymap).
         let config = self.config
         let made = madeFolders
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            let (set, renamed) = renames.isEmpty ? (set, []) : set.following(renames)
             // A tree's folders are listed with their subfolders (#120): one made, removed or renamed regrows the tree.
             func list(_ k: Int) -> Result<FolderTree.Listing, Error> {
                 isTree ? set.listTree(k) : set.list(k).map { FolderTree.Listing(files: $0, subfolders: []) }
             }
             var listed = batch.map { (item: $0, result: list($0)) }
-            if !back.isEmpty {
-                // The set's own files that a batch left in place or put back: each looked at where it is now.
-                var files = Set<Int>()
+            if !back.isEmpty || !renamed.isEmpty {
+                // The set's own files that a batch left in place or put back, or renamed: each looked at where it is now.
+                var files = Set(renamed)
                 for urls in back {
                     for url in urls {
                         guard let k = set.item(of: url), case .file = set.items[k] else { continue }
@@ -5447,7 +5488,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // The photo on screen left its folder for another folder of the set (a Finder move, which both see): that
             // folder lists in this batch too, so the photo stays on screen at its new place, as a rename keeps it within
             // one folder, whichever folder's watcher fires first.
-            if let shown = base.shown, let k = set.item(of: shown.url),
+            if let shown, let k = set.item(of: shown.url),
                case .success(let listing)? = listed.first(where: { $0.item == k })?.result,
                let to = set.folder(whereMoved: shown, from: listing.files), !batch.contains(to) {
                 listed.append((to, list(to)))
@@ -5460,7 +5501,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 return Self.accessDeniedToast(error, folder: folder)
             }.first
             let items = listed.map(\.item)
-            let browsing = Self.merged(snapshot)
+            var browsing = Self.merged(snapshot)
+            if !renamed.isEmpty {
+                for i in browsing.indices {
+                    if let to = renames[browsing[i].url] { browsing[i] = browsing[i].renamed(to: to) }
+                }
+            }
             var skips = FolderTree.Skips()
             if isTree {
                 skips = FolderTree.Skips(config)
@@ -5468,9 +5514,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             let regrown = isTree
                 ? FolderTree.regrown(set, listed: listed, browsing: browsing, skips: skips, unlisted: base.unlisted) : nil
-            let rescan = regrown.map { Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: base.shown) }
+            let rescan = regrown.map { Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: shown) }
                 ?? Rescan(set: listed.map { ($0.item, $0.result.map(\.files)) }, browsing: browsing, in: set,
-                          unlisted: base.unlisted, shown: base.shown)
+                          unlisted: base.unlisted, shown: shown, renamed: !renamed.isEmpty)
             let result = RescanHandover(rescan)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -5500,7 +5546,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func applySetRescan(_ rescan: Rescan, items: [Int], refusal: String?, shown: ImageFile?) -> Bool {
         guard case .set(var set) = browseSource else { return false }
         var changed = !rescan.replaced.isEmpty
-        if let grown = rescan.set {
+        if let renamed = rescan.set, renamed.tree == nil {
+            // Files opened on their own were renamed (#125): the same items, under their new names.
+            Retired.release(browseSource)
+            set = renamed
+            changed = true
+        } else if let grown = rescan.set {
             // A tree's folders changed (#120): its new set, made off the main thread. The folders waiting to be listed
             // again are found in it by their paths.
             let waiting = setRescans.compactMap { set.items.indices.contains($0) ? set.items[$0].url.path : nil }

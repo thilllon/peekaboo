@@ -14,6 +14,8 @@ public struct CaptureIndex: Sendable {
     /// The sweep has been through every file of its set (`ImagePipeline.isMetadataComplete` says it of the set given
     /// last). A file written while it was read has no entry: it is read again when the set is given next.
     var isComplete = false
+    /// Files renamed since the entries were made (#125), new URL to the one their entry has.
+    private var renamed: [URL: URL] = [:]
 
     public init() {}
 
@@ -26,11 +28,31 @@ public struct CaptureIndex: Sendable {
     public var count: Int { entries.count }
 
     /// What `file`'s properties say: nil until the sweep or a decode has read them, and for a version of the file other
-    /// than the one listed (written since). One hash of its URL.
+    /// than the one listed (written since). One hash of its URL (two for one renamed since).
     public func metadata(of file: ImageFile) -> CaptureMetadata? {
-        guard let entry = entries[file.url] else { return nil }
+        if let known = metadata(of: file, at: file.url) { return known }
+        guard !renamed.isEmpty, let old = renamed[file.url] else { return nil }
+        return metadata(of: file, at: old)
+    }
+
+    private func metadata(of file: ImageFile, at url: URL) -> CaptureMetadata? {
+        guard let entry = entries[url] else { return nil }
         if let listed = FileStamp(file), listed != entry.stamp { return nil }
         return entry.metadata
+    }
+
+    /// Files were renamed (`old`: new URL to old): their entries are found under the new names. O(1), unless some were
+    /// renamed since the entries were made: then O(`old`).
+    mutating func follow(_ old: [URL: URL]) {
+        guard !renamed.isEmpty else { renamed = old; return }
+        for (to, from) in old { renamed[to] = renamed[from] ?? from }
+    }
+
+    /// The entry of each file renamed moves to its new URL.
+    mutating func move(_ old: [URL: URL]) {
+        // Taken out first, then put in: a name one file left may be another's now.
+        let moved = old.compactMap { to, from in entries.removeValue(forKey: from).map { (to, $0) } }
+        for (to, entry) in moved { entries[to] = entry }
     }
 }
 
@@ -104,6 +126,7 @@ final class MetadataSweep: @unchecked Sendable {
     private var incomingStart: ImageFile?
     private var incomingGeneration = 0
     private var probed: [Probed] = []
+    private var renames: [[URL: URL]] = []
     private var allowed = false
     private var hasWork = false
     private var waitsForIdle = false
@@ -171,6 +194,14 @@ final class MetadataSweep: @unchecked Sendable {
         condition.unlock()
     }
 
+    /// Files were renamed (#125; `old`: new URL to old): the next set given keeps what is known of them. Main thread; never
+    /// wakes the thread.
+    func follow(_ old: [URL: URL]) {
+        condition.lock()
+        renames.append(old)
+        condition.unlock()
+    }
+
     /// Whether the sweep may read now (main thread, every plan): the thread wakes when it may start, and when it waits
     /// for the scheduler and the scheduler is idle (a plan follows every decode: ~100 a second while the preview sweep
     /// runs, each of which would otherwise wake it to look and sleep again). One lock, and the scheduler's while the
@@ -217,6 +248,7 @@ final class MetadataSweep: @unchecked Sendable {
             var start: ImageFile?
             var setGeneration = 0
             var fed: [Probed] = []
+            var moved: [[URL: URL]] = []
             var reads = false
             // The probes are taken with a new set or before a read: never on their own, so they never make a batch.
             while !stopped {
@@ -227,6 +259,7 @@ final class MetadataSweep: @unchecked Sendable {
                     incoming = nil
                     incomingStart = nil
                     swap(&fed, &probed)
+                    swap(&moved, &renames)
                     break
                 }
                 if allowed && hasWork {
@@ -238,6 +271,7 @@ final class MetadataSweep: @unchecked Sendable {
             }
             guard !stopped else { condition.unlock(); return }
             condition.unlock()
+            for old in moved { index.move(old) }
             if let set { begin(set, from: start, generation: setGeneration) }
             if !fed.isEmpty { take(fed) }
             if reads {

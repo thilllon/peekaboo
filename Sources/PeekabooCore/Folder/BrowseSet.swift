@@ -29,7 +29,7 @@ public struct BrowseSet: Sendable {
         }
     }
 
-    public let items: [Item]
+    public private(set) var items: [Item]
     /// Folder items Peekaboo may not list (macOS privacy protection or the folder's permissions refused it): the viewer
     /// lists them again when they may have been allowed.
     public var refused: [Int]
@@ -40,10 +40,10 @@ public struct BrowseSet: Sendable {
     /// The item of each folder and of each file item, by path (`URL.path`, as the URLs of the set spell it). A folder is
     /// also found under the other paths the listing met it by (`aliases`).
     private let folderItems: [String: Int]
-    private let fileItems: [String: Int]
+    private var fileItems: [String: Int]
     /// Names a folder item leaves to file items of their own: files that came with a folder that could not be listed
     /// then (they keep their place when it lists).
-    private let ownFiles: [Int: Set<String>]
+    private var ownFiles: [Int: Set<String>]
 
     /// `aliases`: other paths of folder items (a symbolic link, another letter case), by path.
     public init(items: [Item], refused: [Int] = [], aliases: [String: Int] = [:]) {
@@ -198,6 +198,24 @@ public struct BrowseSet: Sendable {
     /// The set has image files opened on their own (file items), which no folder listing shows: a rescan that must find
     /// them as they are now lists them one by one (`list(_:)`). O(1).
     public var hasFileItems: Bool { !fileItems.isEmpty }
+
+    /// This set after some files were renamed (#125; old URL to new): its file items among them keep their places under
+    /// their new names. `renamed`: those items. Linear in the renames: off the main thread.
+    public func following(_ renames: [URL: URL]) -> (set: BrowseSet, renamed: [Int]) {
+        guard hasFileItems else { return (self, []) }
+        let moved = renames.compactMap { from, to in fileItems[from.path].map { (item: $0, from: from, to: to) } }
+        var set = self
+        for (_, from, _) in moved { set.fileItems[from.path] = nil }
+        for (k, from, to) in moved {
+            set.items[k] = .file(to)
+            set.fileItems[to.path] = k
+            if let folder = folderItems[Self.parent(from.path)] {
+                set.ownFiles[folder]?.remove(from.lastPathComponent)
+                set.ownFiles[folder]?.insert(to.lastPathComponent)
+            }
+        }
+        return (set, moved.map(\.item))
+    }
 
     /// The folder items, by item.
     public var folders: [(item: Int, url: URL)] {

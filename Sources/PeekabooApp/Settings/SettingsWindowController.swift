@@ -222,8 +222,7 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
     }
 }
 
-/// Text fields need the standard editing shortcuts, which the app's menu (built from the viewer's keymap) does not
-/// carry: ⌘X ⌘C ⌘V ⌘A ⌘Z ⇧⌘Z go to the field being edited, and ⌘W closes this window rather than the viewer.
+/// Text fields get the standard editing shortcuts (`EditingKeys`), and ⌘W closes this window rather than the viewer.
 final class SettingsWindow: NSWindow {
     /// Headless (tests): the frame stays where it is put, off every screen (`Presentation`).
     var staysOffScreen = false
@@ -235,24 +234,11 @@ final class SettingsWindow: NSWindow {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown, let chord = KeyChord(event: event), chord.modifiers.contains(.command),
               chord.modifiers.isDisjoint(with: [.option, .control]) else { return super.performKeyEquivalent(with: event) }
-        let shift = chord.modifiers.contains(.shift)
-        if chord.key == "w", !shift {
+        if chord.key == "w", !chord.modifiers.contains(.shift) {
             performClose(nil)
             return true
         }
-        if firstResponder is NSText {
-            let selector: Selector?
-            switch (chord.key, shift) {
-            case ("x", false): selector = #selector(NSText.cut(_:))
-            case ("c", false): selector = #selector(NSText.copy(_:))
-            case ("v", false): selector = #selector(NSText.paste(_:))
-            case ("a", false): selector = #selector(NSText.selectAll(_:))
-            case ("z", false): selector = Selector(("undo:"))
-            case ("z", true): selector = Selector(("redo:"))
-            default: selector = nil
-            }
-            if let selector, NSApp.sendAction(selector, to: nil, from: self) { return true }
-        }
+        if EditingKeys.perform(event, in: self) { return true }
         return super.performKeyEquivalent(with: event)
     }
 }

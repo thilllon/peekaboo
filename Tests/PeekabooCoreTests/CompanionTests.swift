@@ -129,7 +129,7 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(operations.undoStack.count, 1, "one change")
 
         let slow = try XCTUnwrap(operations.takeSlowUndo(), "several files: off the main thread")
-        XCTAssertTrue(slow.hasCompanions)
+        XCTAssertTrue(slow.changesFolder)
         try operations.finish(slow, with: FileOperations.perform(slow))
         XCTAssertEqual(listing(shoot), ["IMG_0001.CR3", "IMG_0001.JPG", "IMG_0001.xmp", "IMG_0002.JPG"])
         XCTAssertEqual(listing(trash), [])

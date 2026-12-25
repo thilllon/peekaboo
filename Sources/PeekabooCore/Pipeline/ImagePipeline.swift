@@ -214,6 +214,13 @@ public final class ImagePipeline {
         /// Something was decoded from the file (that a change on disk makes stale).
         var hasDecoded: Bool { hasPixels || failed != 0 || deferred != 0 }
         var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 || raw != nil || pairRAW != nil }
+
+        /// Every tier may be tried again: the file was renamed (#125), and a failure may be of its old name.
+        mutating func forgetFailures() {
+            failed = 0
+            deferred = 0
+            quickLookMissed = false
+        }
     }
 
     private var slots: [Slot] = []
@@ -224,7 +231,7 @@ public final class ImagePipeline {
 
     /// The slot of a file that left the browsing set while it held pixels, with the file as it was in that set.
     private struct SetAside {
-        let file: ImageFile
+        var file: ImageFile
         var slot: Slot
 
         /// Tiers decoded where `stat` failed take the stamp of the listing the file leaves: what it comes back with is
@@ -304,6 +311,8 @@ public final class ImagePipeline {
     /// Counts the sets given to the sweep (a batch of a set given before the last one is not taken), and the set of the
     /// last batch taken.
     private var metadataGeneration = 0
+    /// The files renamed since the set of that generation was given (`followRenames`), new URL to old.
+    private var metadataRenames: [(generation: Int, old: [URL: URL])] = []
     private var metadataTaken = 0
 
     public convenience init(decoder: ImageDecoder, pool: PixelBufferPool, config: PipelineConfig = PipelineConfig()) {
@@ -379,8 +388,9 @@ public final class ImagePipeline {
     /// back), which is no step of theirs, so the direction of travel and the rhythm stay (`NavModel.reposition`).
     /// `heading`: the way browsing goes on from such a jump (`NavModel.navigate`), where the set alone would not tell:
     /// the first images of a tree whose subfolders are still listing go on forwards from their last one, which is no end
-    /// of the set. `renamed`: files the app renamed (#125), old URL to new: each keeps what it holds under its new name,
-    /// as long as it is the same version of the file.
+    /// of the set. `renamed`: files the app renamed (#125), old URL to new: each keeps the pixels and the metadata it holds
+    /// under its new name, as long as it is the same version of the file, but no failure: a decode that began after its
+    /// rename and before this set found nothing under the old name.
     public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil,
                          settingAside: Bool = true, renamed: [URL: URL] = [:]) {
         let previous = currentFile
@@ -402,14 +412,25 @@ public final class ImagePipeline {
             if let j = position(of: oldFiles[i].url, name: oldFiles[i].name) {
                 take(&oldSlots[i], at: j)
             } else if !renamed.isEmpty, let to = renamed[oldFiles[i].url],
-                      let j = position(of: to, name: to.lastPathComponent), !slots[j].hasState {
+                      let j = position(of: to, name: to.lastPathComponent), !slots[j].hasState,
+                      oldSlots[i].hasPixels || oldSlots[i].info != nil {
+                oldSlots[i].forgetFailures()
                 take(&oldSlots[i], at: j)
+                if slots[j].unsettled { scheduleRecheck(files[j].url, afterMs: 0) }  // its recheck asks for the old name
             } else if settingAside, oldSlots[i].hasPixels {
                 leaving.append((distance(i, previousIndex, count: oldFiles.count), i))
             } else {
                 release(oldSlots[i])  // removed: pixels are released
                 oldSlots[i] = Slot()
             }
+        }
+        if !renamed.isEmpty {
+            for k in setAside.indices {
+                guard let to = renamed[setAside[k].file.url] else { continue }
+                setAside[k].file = setAside[k].file.renamed(to: to)
+                setAside[k].slot.forgetFailures()
+            }
+            if let url = fullRequested, let to = renamed[url] { fullRequested = to }
         }
         // Files set aside before that are back: their slot again if the set lists the same file (another file ID is
         // another file under that name; the stamps are compared as for every file), else they stay set aside. The
@@ -996,6 +1017,16 @@ public final class ImagePipeline {
         updateMetadataGate()
     }
 
+    /// The app renamed files (#125; `old`: new URL to old): what is known of their metadata counts under their new names at
+    /// once (`captureIndex`), and for the sweep of the set given next, which reads none of them again. O(1): the sweep's
+    /// thread moves its entries.
+    public func followRenames(_ old: [URL: URL]) {
+        guard metadataStarted, !old.isEmpty else { return }
+        captureIndex.follow(old)
+        metadataRenames.append((metadataGeneration, old))
+        metadata.follow(old)
+    }
+
     /// Whether the metadata sweep may read now: once started, after every plan (the end of a skim and of the decodes
     /// that follow a step each come with one). `skimming`: the plan's.
     private func updateMetadataGate(skimming: Bool? = nil) {
@@ -1024,6 +1055,11 @@ public final class ImagePipeline {
         }
         releaser.retire(captureIndex)
         captureIndex = batch.index
+        if !metadataRenames.isEmpty {
+            // A batch made before the sweep's thread took the renames has their old names; that of a set given since not.
+            metadataRenames.removeAll { $0.generation < batch.generation }
+            for (_, old) in metadataRenames { captureIndex.follow(old) }
+        }
         metadataTaken = batch.generation
         metadataPass = (batch.files, batch.known, batch.read)
         capturedRatings = batch.ratings

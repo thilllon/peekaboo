@@ -104,7 +104,7 @@ public enum FileOrder: String, Sendable, CaseIterable {
 /// the local time, line up out of the box, and so do cameras in different time zones that all write it. A value, made
 /// on the main thread once the sweep has read the whole set and handed to the listings' threads.
 public struct CaptureTimes: Sendable {
-    public let index: CaptureIndex
+    public private(set) var index: CaptureIndex
     /// Seconds added to each camera's capture times, by `CaptureMetadata.camera` ("" for photos that name no camera), in
     /// the basis the times compare in (`usesUTC`).
     public let offsets: [String: Double]
@@ -120,6 +120,14 @@ public struct CaptureTimes: Sendable {
         let usesUTC = index.entries.values.allSatisfy { $0.metadata.time.map { $0.offsetMinutes != nil } ?? true }
         self.usesUTC = usesUTC
         self.offsets = usesUTC ? utcOffsets ?? offsets : offsets
+    }
+
+    /// These times for files renamed since (#125; `old`: new URL to old), which keep their place. O(1), as
+    /// `CaptureIndex.follow`.
+    public func following(_ old: [URL: URL]) -> CaptureTimes {
+        var times = self
+        times.index.follow(old)
+        return times
     }
 
     /// When `file` was taken, corrected by its camera's offset; nil when the index does not know it (not read, or written

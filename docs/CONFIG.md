@@ -1204,6 +1204,7 @@ The name is a template of text and placeholders:
 | `{date}`, `{time}` | when it was taken, `2024-08-20` and `121558` |
 | `{year}` `{month}` `{day}` `{hour}` `{minute}` `{second}` | the same, each alone, padded (`08`) |
 | `{camera}` | the camera's make and model (`Canon EOS R5`), without its serial number; empty when the file does not say |
+| `{{`, `}}` | a brace: the sheet writes those of the photo's own name so |
 
 ```toml
 [keys]
@@ -1217,14 +1218,25 @@ its modification time, in this Mac's time zone. A `/` or `:` in the result becom
 name that would be empty, hidden (starting with `.`) or longer than 255 bytes is refused, and so is an unknown
 placeholder.
 
-- **Never over another file**: when a name is taken (by any file, a photo of the same batch too), or two photos would
-  get the same name (`{date}` alone for a burst), nothing is renamed, and the toast says why (`Nothing renamed:
-  IMG_0042.jpg and IMG_0043.jpg would both be 2024-08-20.jpg · {index} numbers them`). A name that differs only in
-  letter case from the photo's own is its own.
-- **One step of undo**: ⌘Z puts back every name of the photo or the batch (the RAW and sidecars too); a name another
-  file took meanwhile is left as it is, and says so.
-- The picks stay picks, the [filter](#filters) keeps what it kept, and the folder is listed once at the end. A photo
-  opened on its own together with other files or folders (rather than through its folder) leaves the set when renamed.
+- **Never over another file, nor into another shot's pair**: when a name is taken (by any file, a photo of the same
+  batch too), or two photos would get the same name (`{date}` alone for a burst), nothing is renamed, and the toast says
+  why (`Nothing renamed: IMG_0042.jpg and IMG_0043.jpg would both be 2024-08-20.jpg · {index} numbers them`). The name
+  without its extension is what counts: `IMG_0042.jpg` is not renamed to `Wedding-001.jpg` while a `Wedding-001.CR3` or
+  `Wedding-001.xmp` of another photo is there, which would become its RAW or its sidecar. A name that differs only in
+  letter case from the photo's own is its own. On a volume that cannot rename exclusively (some network shares) the name
+  is looked up right before each rename; a file made there in that instant could be replaced.
+- **All or none of a photo**: when its RAW or a sidecar cannot be renamed (it is locked, its name would be too long), the
+  photo keeps its name too, and the toast says why; the rest of the batch goes on.
+- **One step of undo**: ⌘Z puts back every name of the photo or the batch, with the sidecars each photo has by then, those
+  written or made since included, and whether or not the photo was edited. When another file took one of the old names, the
+  photo and its files all keep the new ones and the toast says so; ⌘Z tries again once the name is free.
+- **Meanwhile you can go on browsing and marking**: a rating or a flag reaches its photo (and its sidecar) whether the
+  batch has come to it or not, and its undo comes before the batch's. A photo already renamed that was not decoded yet
+  cannot be opened until the batch ends and the folder is listed. Quitting stops the batch like Esc, after the photo it
+  is at.
+- The picks stay picks, the [filter](#filters) keeps what it kept, a [capture-time order](#capture-time-order) its places,
+  and the folder is listed once at the end. A photo opened on its own together with other files or folders stays in the
+  set, at its place.
 
 ### Open with
 
