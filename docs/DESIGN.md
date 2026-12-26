@@ -566,7 +566,7 @@ viewers score 21–26 dB and alias 10–25× more.
   volume without a Trash can never be put away: its undo leaves it and drops the change, which would otherwise stay on
   top and fail every ⌘Z after it. An undo or a redo that gives a file back as a new one (copied from another volume, or
   copied once more) hands its new identity to the other changes on both stacks that are about that very file
-  (`NewFiles`): the rename before the move can be undone too (#125).
+  (`NewFiles`, by volume and file ID): the rename before the move can be undone too (#125).
 - Picks (no database: the Finder tag `Pick` on the file): the folder's tags are read once per listing on a utility
   queue after the first frame (one `getxattr` per file, four lanes: ~40 ms for 5,000 files; a rescan reads only the
   files that are new, changed in size, date or inode, or back after the viewer moved them out) and kept current from
@@ -647,7 +647,7 @@ viewers score 21–26 dB and alias 10–25× more.
   listing is refused too; one that fails, and any other file action that goes ahead (`runFileAction`), drops the rest. So
   the names on their way are always those of one rename, batch, undo or redo. The listing
   always ends that: a folder that cannot be listed (it is gone, or may not be read) keeps its photos under the names they
-  have now, but for one whose name a renamed one has: another app deleted it (`Rescan.kept`). The marks known of a photo that
+  have now, but for one whose name another of them got: another app deleted it (`Rescan.kept`). The marks known of a photo that
   cannot be found stay. It takes the names in one
   turn (`takeRenames`), and the renderer and the compare panes keep the zoom, the rotation and the frame they show under
   the new key (`keepShown`).

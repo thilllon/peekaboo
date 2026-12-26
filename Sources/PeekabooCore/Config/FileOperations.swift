@@ -172,8 +172,10 @@ public final class FileOperations {
 
         /// It goes by what its files are now, those of `files` among them: they are the files they were.
         mutating func follow(_ files: NewFiles) {
-            if let stamp, let now = files.now(stamp, renamed: isRename) { self.stamp = now }
-            for (name, id) in beside { if let now = files.now(id) { beside[name] = now } }
+            if let stamp {
+                for (name, id) in beside { if let now = files.now(id, on: stamp.device) { beside[name] = now } }
+                if let now = files.now(stamp, renamed: isRename) { self.stamp = now }
+            }
             for i in companions.indices { companions[i].follow(files) }
             for i in parts.indices { parts[i].follow(files) }
         }
@@ -181,7 +183,7 @@ public final class FileOperations {
 
     /// Files that an undo or a redo gave back as new ones, with another ID: copied back from another volume, or copied once
     /// more. What each was, by the ID it had, and what it is now, for the other changes on the stacks that name it.
-    fileprivate struct NewFiles: Sendable {
+    struct NewFiles: Sendable {
         private var files: [UInt64: [(was: Stamp, now: Stamp)]] = [:]
         var isEmpty: Bool { files.isEmpty }
 
@@ -191,12 +193,16 @@ public final class FileOperations {
         }
 
         /// The file of `stamp` now, when it is one of these as its change would know it (`renamed`: a rename's, #125, which
-        /// may have been edited since); nil for any other, one that replaced it included.
+        /// may have been edited since); nil for any other, one that replaced it included. On its volume only: a photo's copy on
+        /// another one has its size and date, and may have its ID. (So a card put in again since, under another number, is
+        /// another one here.)
         func now(_ stamp: Stamp, renamed: Bool) -> Stamp? {
-            files[stamp.inode]?.first { renamed ? stamp.isSameFile(as: $0.was) : stamp == $0.was }?.now
+            files[stamp.inode]?.first {
+                renamed ? stamp.isSameItem(as: $0.was) && stamp.isSameFile(as: $0.was) : stamp == $0.was
+            }?.now
         }
 
-        func now(_ id: UInt64) -> UInt64? { files[id]?.first?.now.inode }
+        func now(_ id: UInt64, on device: Int64) -> UInt64? { files[id]?.first { $0.was.device == device }?.now.inode }
     }
 
     private var undoEntries: [Entry] = []
@@ -787,7 +793,7 @@ public final class FileOperations {
     /// `change`, done to `url`, as an entry with what `work` then did to each of `companions`, under the name it follows
     /// (`url`'s new stem, when the change gave the photo another name). A companion that fails stays where it is: `failures`
     /// says why, and so of one that is gone, unless it was to go to the Trash. `work` returns nil to leave one as it is.
-    /// `was`: as `Entry.was` (the Trash is on the file's own volume: none).
+    /// `was`: as `Entry.was`.
     private static func grouped(_ change: Change, of url: URL, was: Stamp? = nil, companions: [URL], failures: inout [String],
                                 _ work: (_ companion: URL, _ name: String) throws -> Change?) -> Entry {
         var entry = Entry(change: change, stamp: stamp(undoing: change), was: was)

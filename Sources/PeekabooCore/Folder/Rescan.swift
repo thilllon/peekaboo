@@ -107,12 +107,15 @@ public struct Rescan: Sendable {
     }
 
     /// The photos of folders that cannot be listed after the app renamed files (`renames`, #125, old URL to new), and those
-    /// opened as files: `files` by the names they have now, with their companions. One whose place a renamed file has now,
+    /// opened as files: `files` by the names they have now, with their companions. One whose place another of them has now,
     /// without having been renamed itself, is gone (another app deleted it), and so is such a companion: listed by the same
     /// name, it would take the other one along to the Trash. In another letter case too, where the volume ignores it: that
-    /// is all it is asked, once per such file. Linear in the files: off the main thread.
+    /// is all it is asked, once per such file. A new name whose file `files` do not have by the old one is that file's: they
+    /// were listed since, while its batch ran. Linear in the files: off the main thread.
     public static func kept(_ files: [ImageFile], _ renames: [URL: URL]) -> [ImageFile] {
-        let given = Dictionary(grouping: renames.values) { FileOperations.folded($0.lastPathComponent) }
+        let given = Dictionary(grouping: files.flatMap { [$0.url] + $0.companionURLs }.compactMap { renames[$0] }) {
+            FileOperations.folded($0.lastPathComponent)
+        }
         func isGone(_ url: URL, _ name: String) -> Bool {
             guard let new = given[FileOperations.folded(name)], renames[url] == nil else { return false }
             let folder = url.deletingLastPathComponent().path

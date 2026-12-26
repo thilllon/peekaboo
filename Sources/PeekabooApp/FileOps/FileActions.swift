@@ -1794,7 +1794,8 @@ final class FileActions {
     /// says so, and so does one that cannot be renamed (a locked RAW). `capture`: what the viewer knows of the photo's
     /// capture metadata (#168), else read from the file when the template asks for it. The folder's rescans wait for it; its
     /// end lists the folder once (`.renamed`). One at a time, after whatever else changes files: the names it checks are
-    /// those the last change left, and the undos go in that order.
+    /// those the last change left, and the undos go in that order. (It does not wait for the copy of one photo without
+    /// companions, or its move to another volume: that change joins the undo stack as it ends, above this one.)
     func rename(_ file: ImageFile, as text: String, capture: CaptureMetadata?) -> FileActionResult {
         if let busy { return FileActionResult(toast: busy) }
         let template: RenameTemplate

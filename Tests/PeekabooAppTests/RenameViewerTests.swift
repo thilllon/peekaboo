@@ -39,6 +39,7 @@ final class RenameViewerTests: ViewerTestCase {
         }
 
         var isReached: Bool { reached.wait(timeout: .now()) == .success }
+        func wait() { _ = reached.wait(timeout: .now() + 30) }
         func release() { go.signal() }
     }
 
@@ -1056,6 +1057,36 @@ final class RenameViewerTests: ViewerTestCase {
             settle(viewer, since: again)
             XCTAssertEqual(names(viewer), ["W1.JPG", "W2.JPG", "W3.JPG", "D.JPG"], "\(how), moved on \(moves)")
         }
+    }
+
+    /// A tree opened again while a batch renames its photos lists some by their new names, one of them renamed since the open:
+    /// all stay when their folder cannot be listed at the batch's end.
+    func testATreeOpenedAgainWhileABatchRunsKeepsThePhotosOfAFolderThatCannotBeListed() throws {
+        let viewer = try makeViewer(toml: "[view]\nresume = false\n", resumeStore: ResumeMemory().store())
+        let one = folder.appendingPathComponent("one", isDirectory: true)
+        try pick(["A", "B", "C"].map { try write($0, 0.4, in: one) })
+        openAndWait(viewer, [folder], file: "A.JPG")
+        XCTAssertTrue(spin(20) { self.names(viewer) == ["A.JPG", "B.JPG", "C.JPG"] && !viewer.isListingTree })
+        waitForTags(viewer)
+        let first = Hold(before: "B.JPG")
+        viewer.perform(.batch(.picks, .rename("W{index}")))
+        XCTAssertTrue(spin(20) { first.isReached })
+        let second = Hold(before: "C.JPG")
+        defer { second.release() }
+        viewer.volumeIdentifier = .init { _ in  // asked for once the tree's own folder is listed, before `one` is
+            first.release()
+            second.wait()
+            return nil
+        }
+        openAndWait(viewer, [folder], file: "C.JPG")
+        XCTAssertTrue(spin(20) { self.names(viewer) == ["C.JPG", "W1.JPG", "W2.JPG"] && !viewer.isListingTree }, "\(names(viewer))")
+        let compared = viewer.rescanStats.compared
+        defer { chmod(one.path, 0o755) }
+        chmod(one.path, 0o300)
+        second.release()
+        settle(viewer, since: compared)
+        XCTAssertEqual(names(viewer), ["W1.JPG", "W2.JPG", "W3.JPG"])
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "W3.JPG")
     }
 
     /// A file is told by its ID and its volume: two volumes number theirs alike, as two cards from one camera do. (The system's

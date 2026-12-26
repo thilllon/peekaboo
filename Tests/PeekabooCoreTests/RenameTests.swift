@@ -1012,6 +1012,23 @@ final class RenameTests: XCTestCase {
         XCTAssertEqual(try undoOnce(ops).notes, [], "it was beside the photo")
     }
 
+    /// Also by its volume: a photo and its copy on another one, of one size and date, may have one file ID.
+    func testAFileThatCameBackAsAnotherIsKnownOnItsVolumeOnly() {
+        func stamp(_ volume: Int32, _ id: UInt64) -> FileOperations.Stamp {
+            var st = stat()
+            (st.st_dev, st.st_ino, st.st_size) = (volume, id, 1)
+            return FileOperations.Stamp(st)
+        }
+        var files = FileOperations.NewFiles()
+        files.add(stamp(2, 7), stamp(2, 8))
+        for renamed in [false, true] {
+            XCTAssertEqual(files.now(stamp(2, 7), renamed: renamed), stamp(2, 8))
+            XCTAssertNil(files.now(stamp(1, 7), renamed: renamed))
+        }
+        XCTAssertEqual(files.now(7, on: 2), 8)
+        XCTAssertNil(files.now(7, on: 1))
+    }
+
     /// Only the very file that was renamed or moved: one that replaced it before the move is not, though the move took that
     /// one away and back; nor, for the undo of a move, one edited since.
     func testAFileThatReplacedARenamedOneStaysAfterItsMove() throws {
@@ -1055,7 +1072,7 @@ final class RenameTests: XCTestCase {
 
     /// The photos of a folder that cannot be listed after a rename: one whose place a renamed one has now is gone, in another
     /// letter case too where the volume ignores it, and so is such a RAW. One renamed itself is not, nor one of that name in
-    /// another folder.
+    /// another folder, nor one listed by its new name already.
     func testWhatAFolderKeepsThatCannotBeListed() throws {
         let ignoresCase = pathconf(root.path, _PC_CASE_SENSITIVE) != 1
         func file(_ name: String, _ id: UInt64, _ companions: [String] = []) -> ImageFile {
@@ -1071,7 +1088,11 @@ final class RenameTests: XCTestCase {
         XCTAssertEqual(kept(files, ["B.JPG": "x.JPG"]), ["A.JPG+A.CR3 1", "x.JPG 2"] + (ignoresCase ? [] : ["X.JPG 3"]) + ["X.JPG 4"])
         XCTAssertEqual(kept(files, ["A.JPG": "B.JPG", "A.CR3": "B.CR3", "B.JPG": "X.JPG", "X.JPG": "a.JPG"]),
                        ["B.JPG+B.CR3 1", "X.JPG 2", "a.JPG 3", "X.JPG 4"], "each renamed itself")
-        XCTAssertEqual(kept(files, ["W.CR3": "A.CR3"]), ["A.JPG 1", "B.JPG 2", "X.JPG 3", "X.JPG 4"], "another shot's RAW")
+        XCTAssertEqual(kept(files + [file("W.CR3", 5)], ["W.CR3": "A.CR3"]),
+                       ["A.JPG 1", "B.JPG 2", "X.JPG 3", "X.JPG 4", "A.CR3 5"], "another shot's RAW")
+        XCTAssertEqual(kept([file("C.JPG", 3), file("W1.JPG", 1, ["W1.CR3"]), file("W2.JPG", 2)],
+                            ["A.JPG": "W1.JPG", "A.CR3": "W1.CR3", "B.JPG": "W2.JPG", "C.JPG": "W3.JPG"]),
+                       ["W3.JPG 3", "W1.JPG+W1.CR3 1", "W2.JPG 2"], "listed while the batch ran")
     }
 
     /// The folder's tag read finds a photo that a rename has taken meanwhile, and its sidecar, and looks up no photo that is
