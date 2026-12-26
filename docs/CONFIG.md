@@ -1246,12 +1246,14 @@ known yet.
   hand to a command goes by the name the file has by then. A renamed photo is not trashed, deleted, moved or copied until
   the folder is listed with its new name (at the end of a batch), and the toast says so; one that was not decoded yet
   cannot be opened until then. Nor is a photo marked or handed out that another app deleted while its name went to a
-  renamed one: the toast says that it is no longer there.
+  renamed one (in another letter case too, where the volume ignores it): the toast says that it is no longer there.
 - **One rename at a time**: until it is done and the folder is listed with the new names, another one, a batch and sharing
-  all picks are refused, and the toast says so. ⌘Z and ⇧⌘Z come after it instead (three presses undo three renames, one
-  after the other), until one fails or another file command (the Trash, a rating, Share) comes first. That listing takes
-  a few milliseconds, about 0.1 s in a folder of 12,000 photos, and longer on a slow network share or while the
-  subfolders of a large tree are still being listed.
+  all picks are refused, and the toast says so. ⌘Z and ⇧⌘Z come after it instead (three presses undo the last three
+  changes, one after the other, renames or not), and what is refused stays so until they are done. One that fails ends
+  those after it, and so does another file command that goes ahead (the Trash, a rating, Share); one that does nothing (a
+  slot that is not set, a question answered with Cancel) leaves them. That listing takes a few milliseconds, about 0.1 s
+  in a folder of 12,000 photos, and longer on a slow network share or while the subfolders of a large tree are still being
+  listed.
 - **Quitting stops the batch** after the photo it is at, as Esc does. The photos it has not reached keep their names; the
   others keep the new ones, as ⌘Z reaches back only to when Peekaboo was opened.
 - The photo on screen stays as it is, zoomed, turned and at its frame, and so do the panes of [compare](#compare). The

@@ -880,8 +880,8 @@ final class RenameViewerTests: ViewerTestCase {
             waitForTags(viewer)
             let picks: PickSet = try XCTUnwrap(property(viewer, "picks"))
             XCTAssertEqual([picks.count, picks.ratedCount(atLeast: 4)], [3, 1], how)
-            let line: HUDContent? = property(hud(viewer), "content")
-            XCTAssertEqual(line?.line.contains("★★★★"), true, "\(how): \(line?.line ?? "")")
+            func line() -> String { (property(hud(viewer), "content") as HUDContent?)?.line ?? "" }
+            XCTAssertTrue(spin(5) { line().contains("★★★★") }, "\(how): \(line())")
         }
     }
 
@@ -1277,16 +1277,17 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertEqual(listing(), ["A.JPG", "V.JPG", "W.JPG"])
     }
 
-    /// The photo gets its new name while a mark of it is written: before its tags, or between them and its label. The mark
-    /// reaches the file all the same, and its undo takes it away whole.
+    /// The photo gets its new name while a mark of it is written: before its tags, or between them and its label, which a
+    /// rating does not write. The mark reaches the file all the same, and its undo takes it away whole.
     func testAMarkInTheInstantOfARenameReachesThePhoto() throws {
         let viewer = try makeViewer()
         let a = try write("A", 0.4, in: folder), y = folder.appendingPathComponent("Y.JPG")
         try pick([a])
         openAndWait(viewer, [a])
         waitForTags(viewer)
-        for (mark, step, names, label) in [(Action.rate(3), 1, ["Pick", "★★★"], 0), (.label("red"), 1, ["Pick", "Red"], 6),
-                                           (.label("red"), 2, ["Pick", "Red"], 6)] {
+        for (mark, step, writes, names, label) in [(Action.rate(3), 1, 2, ["Pick", "★★★"], 0),
+                                                   (.label("red"), 1, 3, ["Pick", "Red"], 6),
+                                                   (.label("red"), 2, 4, ["Pick", "Red"], 6)] {
             let hold = Hold(before: "A.JPG")
             defer { hold.release() }
             var steps = 0
@@ -1301,7 +1302,7 @@ final class RenameViewerTests: ViewerTestCase {
             viewer.perform(mark)
             FileOperations.beforeTagging = nil
             let why = "\(mark.id), at \(step)"
-            XCTAssertGreaterThan(steps, step, why)
+            XCTAssertEqual(steps, writes, why)
             XCTAssertEqual(toastText(viewer), mark == .rate(3) ? "★★★" : "Label: Red", why)
             XCTAssertEqual([FileOperations.tags(of: y).names, ["\(FileOperations.tags(of: y).label)"]], [names, ["\(label)"]], why)
             XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.names(viewer) == ["Y.JPG"] }, why)

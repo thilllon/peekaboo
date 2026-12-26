@@ -632,13 +632,18 @@ viewers score 21–26 dB and alias 10–25× more.
   Until the listing after a rename, the viewer lists the files by their old names, and keeps all it knows of them
   (marks, tags, pixels) by those. `FileActions.current` says where a listed file is: `RenamesInFlight` is told of each
   one as it gets its name, and marks, tag reads, thumbnails, the AF point, the metadata window, a share, a drag or an
-  open look there (one lock; the folder-wide tag read only for a file it does not find). A photo that another app
-  deleted and whose name the rename gave to another (`FileActions.gone`) is neither marked nor handed out. What starts
-  from the listing is refused until it is there (`listsPresentNames`): another rename, a batch and a shuffled slideshow,
+  open look there (one lock; the folder-wide tag read only for a file it does not find). A mark whose file gets its name
+  while it is written is written once more where the file is by then (`FileActions.tag`). A photo that another app
+  deleted and whose name the rename gave to another (`FileActions.gone`) is neither marked nor handed out: the file there
+  has the ID of a renamed one, whatever its letter case, and not the photo's (one `stat`, only while names are on their
+  way). What starts from the listing is refused until it is there (`listsPresentNames`): another rename, a batch and a
+  shuffled slideshow,
   as the companions and the taken names are the listing's, and the Trash, a delete, a move or a copy of a photo whose
   name was left or given to another (`FileActions.isListed`). An undo and a redo may put another photo back under a name
-  that a renamed one is still listed by: they are remembered (`waitingUndos`), and each runs once the listing after the
-  rename before it is there. So the names on their way are always those of one rename, batch, undo or redo. The listing
+  that a renamed one is still listed by: they are remembered (`waitingUndos`), and each runs once the change before it,
+  whatever it was, is done, and listed if it was a rename (`takeWaitingUndos`). While one waits, what starts from the
+  listing is refused too; one that fails, and any other file action that goes ahead (`runFileAction`), drops the rest. So
+  the names on their way are always those of one rename, batch, undo or redo. The listing
   always ends that: a folder that cannot be listed (it is gone, or may not be read) keeps its photos under the names they
   have now (`ImageFile.following`), and the marks known of a photo that cannot be found stay. It takes the names in one
   turn (`takeRenames`), and the renderer and the compare panes keep the zoom, the rotation and the frame they show under
