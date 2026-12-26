@@ -67,6 +67,35 @@ final class ChordTests: XCTestCase {
         }
     }
 
+    /// Swipes, clicks and mouse buttons are named like keys (#129), with modifiers and in sequences.
+    func testPointerEvents() throws {
+        XCTAssertEqual(KeyChord(spec: "swipe_left"), chord("swipe_left"))
+        XCTAssertEqual(KeyChord(spec: "Shift+Middle_Click"), chord("middle_click", .shift))
+        XCTAssertEqual(KeyChord.sequence(spec: "g mouse4"), [chord("g"), chord("mouse4")])
+        XCTAssertNil(KeyChord(spec: "mouse6"))
+        XCTAssertEqual(KeyChord(spec: "opt+swipe_up")?.symbol, "⌥Swipe ↑")
+        for name in KeyChord.pointerEvents.keys {
+            let parsed = try XCTUnwrap(KeyChord(spec: name), name)
+            XCTAssertTrue(parsed.isPointer, name)
+            XCTAssertEqual(parsed.isSwipe, name.contains("swipe"), name)
+            XCTAssertEqual(parsed.spec, name)
+        }
+        for name in KeyChord.namedKeys { XCTAssertFalse(chord(name).isPointer, name) }
+
+        // As the issue binds them; the default keymap has none.
+        let config = try AppConfig(toml: """
+            [keys]
+            "nav.next" = ["right", "swipe_left"]
+            "nav.prev" = ["left", "swipe_right", "mouse4"]
+            [keys.zoomed]
+            "zoom.fit" = "g shift+click"
+            """)
+        XCTAssertEqual(config.keymap.resolve([chord("mouse4")], context: .normal), .actions([.previous]))
+        XCTAssertEqual(config.keymap.pointerChords,
+                       [chord("swipe_left"), chord("swipe_right"), chord("mouse4"), chord("click", .shift)])
+        XCTAssertEqual(Keymap.default.pointerChords, [])
+    }
+
     func testCanonicalSpecRoundTrips() {
         for spec in ["cmd+shift+k", "opt+1", "space", "shift+/", "ctrl+opt+shift+cmd+left", "kp+", "cmd+=", "f5"] {
             let parsed = KeyChord(spec: spec)

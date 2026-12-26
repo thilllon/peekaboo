@@ -33,14 +33,15 @@ enum KeyLabels {
         case "kpenter": return "⌤"
         default:
             if key.hasPrefix("kp"), key.count > 2 { return "Num" + key.dropFirst(2) }
-            return key.uppercased()
+            return KeyChord.pointerEvents[key] ?? key.uppercased()
         }
     }
 
     /// The chord a menu item shows for `action`: prefer ⌘ chords (they behave like menu
-    /// shortcuts everywhere), then ⌃, then plain keys; arrows before other plain keys.
+    /// shortcuts everywhere), then ⌃, then plain keys; arrows before other plain keys. Never a swipe or a mouse button,
+    /// which a menu cannot show.
     static func menuChord(for action: Action, in keymap: Keymap) -> KeyChord? {
-        let singles = keymap.sequences(for: action).filter { $0.count == 1 }.map { $0[0] }
+        let singles = keymap.sequences(for: action).filter { $0.count == 1 && !$0[0].isPointer }.map { $0[0] }
         func rank(_ c: KeyChord) -> (Int, Int, String) {
             let mods = c.modifiers.contains(.command) ? 0 : c.modifiers.contains(.control) ? 1 : 2
             let order = ["right", "left", "up", "down", "space", "return"]

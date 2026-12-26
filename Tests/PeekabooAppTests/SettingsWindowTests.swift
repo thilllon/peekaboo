@@ -438,6 +438,33 @@ final class SettingsWindowTests: ViewerTestCase {
         XCTAssertEqual(ShortcutsPane.label(exec.sequences[0]), "⌃X O")
     }
 
+    /// Another mouse button is recorded like a key (#129): it joins its action's line, and is named when it is taken. A
+    /// swipe written in the file is listed, and removed like a key.
+    func testMouseButtonsAreRecordedAndSwipesListed() throws {
+        let line = "\"nav.next\" = [\"right\", \"down\", \"space\", \"pagedown\""
+        let controller = try makeController(toml: ConfigFile.defaultText.replacingOccurrences(of: line + "]", with: line + ", \"swipe_left\"]"))
+        let pane = shortcuts(controller)
+        let press = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero,
+                                          mouseButton: try XCTUnwrap(CGMouseButton(rawValue: 3))).flatMap(NSEvent.init(cgEvent:)))
+        let mouse4 = [KeyChord(key: "mouse4")]
+        pane.record([.next])
+        pane.recorded(press)
+        XCTAssertNil(pane.recording)
+        XCTAssertTrue(spin(3) { self.store.config.keymap.resolve(mouse4, context: .normal) == .actions([.next]) })
+        XCTAssertTrue(fileText().contains(line + ", \"swipe_left\", \"mouse4\"]\n"), fileText())
+        pane.record([.previous])
+        pane.recorded(press)
+        XCTAssertTrue(pane.status.stringValue.contains("Mouse 4 is used by “Next Image”"), pane.status.stringValue)
+        pane.cancelRecording()
+        let row = try XCTUnwrap(pane.rows().first { $0.actions == [.next] })
+        let swipe = [KeyChord(key: "swipe_left")]
+        XCTAssertTrue(row.sequences.contains(swipe))
+        XCTAssertEqual(ShortcutsPane.label(swipe), "Swipe ←")
+        pane.remove(swipe, from: row)
+        XCTAssertTrue(spin(3) { self.store.config.keymap.resolve(swipe, context: .normal) == .unbound })
+        XCTAssertTrue(fileText().contains(line + ", \"mouse4\"]\n"), fileText())
+    }
+
     /// The animation actions are listed under View with their built-in keys, and a key they use is named when it is
     /// recorded for another action.
     func testAnimationActionsAreListedWithTheirKeys() throws {

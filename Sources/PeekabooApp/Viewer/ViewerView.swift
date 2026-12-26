@@ -1,4 +1,5 @@
 import AppKit
+import PeekabooCore
 import QuartzCore
 import UniformTypeIdentifiers
 
@@ -21,6 +22,13 @@ protocol ViewerViewDelegate: AnyObject {
     /// the window). True: the click did what it was for (it stopped the slideshow), and the rest of the press does
     /// nothing: its drag, its button coming up, a double click it begins.
     func viewer(_: ViewerView, mouseDownAt point: CGPoint) -> Bool
+    /// A pointer event named like a key (`KeyChord.pointerEvents`, #129): false when the keymap has nothing for it.
+    func viewer(_: NSView, pointer chord: KeyChord) -> Bool
+    /// The button went down at `point`: the click it may become, when the keymap has one there; nil: the press is the
+    /// viewer's own, as it is by default.
+    func viewer(_: ViewerView, clickOf event: NSEvent, at point: CGPoint) -> KeyChord?
+    /// Two fingers begin to scroll: whether that may be a swipe (one is bound, and there is nothing to pan).
+    func viewerSwipes(_: ViewerView) -> Bool
     /// Files or folders were dropped on the window. Return false to reject the drop.
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool
     /// The pointer moved inside the window (cursor / traffic-light auto-hide).
@@ -131,6 +139,21 @@ final class ViewerRootView: NSView {
 
     override func mouseMoved(with event: NSEvent) { delegate?.viewerPointerMoved(self) }
 
+    /// The other mouse buttons and a three-finger swipe act wherever the pointer is in the window (the responder chain
+    /// brings them here from the viewer view and the panel), as keys do.
+    override func otherMouseDown(with event: NSEvent) {
+        if !runsPointer(event) { super.otherMouseDown(with: event) }
+    }
+
+    override func swipe(with event: NSEvent) {
+        if !runsPointer(event) { super.swipe(with: event) }
+    }
+
+    private func runsPointer(_ event: NSEvent) -> Bool {
+        guard let chord = KeyChord(pointer: event) else { return false }
+        return delegate?.viewer(self, pointer: chord) == true
+    }
+
     // MARK: Drag & drop
 
     private func fileURLs(_ info: NSDraggingInfo) -> [URL] {
@@ -233,13 +256,42 @@ final class ViewerView: NSView, NSDraggingSource {
 
     override func smartMagnify(with event: NSEvent) { delegate?.viewerSmartMagnify(self, at: point(event)) }
 
+    /// The two-finger gesture under way that may be a swipe (`viewerSwipes`), from its first event to the last of its
+    /// momentum: how far the fingers went, until that is one. It runs one binding at most, and scrolls nothing.
+    private enum Swipe { case none, moving(CGVector), over }
+    private var swipe = Swipe.none
+    /// How far along one axis (pt) makes a swipe: a few events of a quick one, more than fingers coming to rest.
+    static let swipeDistance: CGFloat = 30
+
     override func scrollWheel(with event: NSEvent) {
+        if event.phase.contains(.began) {
+            // ⌘ zooms, whatever is bound.
+            let swipes = !event.modifierFlags.contains(.command) && delegate?.viewerSwipes(self) == true
+            swipe = swipes ? .moving(.zero) : .none
+        }
+        // A wheel (no phase at all) turning meanwhile is no part of it.
+        if case .none = swipe {} else if !event.phase.isEmpty || !event.momentumPhase.isEmpty {
+            guard case .moving(var movement) = swipe else { return }
+            let fingers = event.fingerMovement
+            movement.dx += fingers.dx
+            movement.dy += fingers.dy
+            swipe = .moving(movement)
+            if max(abs(movement.dx), abs(movement.dy)) >= Self.swipeDistance, let key = KeyChord.swipe(movement) {
+                swipe = .over
+                _ = delegate?.viewer(self, pointer: KeyChord(key: key, modifiers: KeyModifiers(event.modifierFlags)))
+            }
+            return
+        }
         let phase = event.phase.isEmpty ? event.momentumPhase : event.phase
         delegate?.viewer(self, scrollBy: CGVector(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY), at: point(event),
                          precise: event.hasPreciseScrollingDeltas, modifiers: event.modifierFlags, phase: phase)
     }
 
-    override func menu(for event: NSEvent) -> NSMenu? { delegate?.viewer(self, menuAt: point(event)) }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        // A control-click asks for the menu first; without one, it comes to `mouseDown`.
+        if event.type == .leftMouseDown, delegate?.viewer(self, clickOf: event, at: point(event)) != nil { return nil }
+        return delegate?.viewer(self, menuAt: point(event))
+    }
 
     /// An ⌥-drag drags the photo out of the window, as a file (#122): an ⌥-click with a photo waits for the first move
     /// to begin it, and neither pans nor moves the window.
@@ -275,15 +327,27 @@ final class ViewerView: NSView, NSDraggingSource {
     /// and the further clicks of it (a double click) do nothing, until the next first click.
     private var swallowingPress = false
 
+    /// The press of a click the keymap has (`clickOf`): the button coming up runs it, and a move of more than
+    /// `clickSlop` makes it the press it is without the binding (a drag, a window move, a hold), from where it went down.
+    private var click: (down: NSEvent, chord: KeyChord)?
+    private static let clickSlop: CGFloat = 3
+
     override func mouseDown(with event: NSEvent) {
         if event.clickCount > 1, swallowingPress { return }
         swallowingPress = false
-        if event.clickCount == 2 { delegate?.viewer(self, doubleClickAt: point(event)); return }
+        let chord = delegate?.viewer(self, clickOf: event, at: point(event))
+        // A bound click waits for no second one: a double click is two clicks.
+        if event.clickCount == 2, chord == nil { delegate?.viewer(self, doubleClickAt: point(event)); return }
         dragOut = .none
         if event.clickCount == 1, delegate?.viewer(self, mouseDownAt: point(event)) == true {
             swallowingPress = true
             return
         }
+        click = chord.map { (event, $0) }
+        if chord == nil { beginPress(event) }
+    }
+
+    private func beginPress(_ event: NSEvent) {
         if event.modifierFlags.contains(.option), !event.modifierFlags.contains(.command),
            let url = delegate?.viewer(self, dragOutFileAt: point(event)) {
             dragOut = .pending(url, point(event))
@@ -305,6 +369,12 @@ final class ViewerView: NSView, NSDraggingSource {
 
     override func mouseDragged(with event: NSEvent) {
         if swallowingPress { return }
+        if let down = click?.down {
+            let start = down.locationInWindow, now = event.locationInWindow
+            if hypot(now.x - start.x, now.y - start.y) <= Self.clickSlop { return }
+            click = nil
+            beginPress(down)
+        }
         switch dragOut {
         case .none: break
         case .pending(let url, let start):
@@ -322,6 +392,11 @@ final class ViewerView: NSView, NSDraggingSource {
 
     override func mouseUp(with event: NSEvent) {
         if swallowingPress { return }
+        if let chord = click?.chord {
+            click = nil
+            _ = delegate?.viewer(self, pointer: chord)
+            return
+        }
         if case .none = dragOut {} else {
             dragOut = .none
             return

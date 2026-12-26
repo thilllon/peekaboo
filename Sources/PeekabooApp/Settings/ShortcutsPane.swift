@@ -1,11 +1,11 @@
 import AppKit
-import Carbon.HIToolbox
 import PeekabooCore
 
 /// Settings › Keyboard: every bindable action with its keys, in the normal and in the zoomed-in context.
 ///
 /// + (or a key's menu › Change…) records the next key press, matched by physical key like the viewer does
-/// (`KeyChord(event:)`), so recording works with any input method. Keys another action uses are named, and pressing
+/// (`KeyChord(event:)`), so recording works with any input method, or the next press of another mouse button (swipes
+/// and clicks work this window: they are written in the file, like sequences). Keys another action uses are named, and pressing
 /// them again moves them (so does Move); keys that start a sequence, or a sequence that starts with them, are freed
 /// the same way. Every change is a minimal edit of config.toml (`ConfigEditor`): in the file Peekaboo writes, which
 /// lists the keymap, a key goes into its action's line, removing it deletes it there, and Change… replaces it in place;
@@ -109,7 +109,7 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
         let resetAll = NSButton(title: "Reset All…", target: self, action: #selector(confirmResetAll))
         let addRow = Self.hstack([NSTextField(labelWithString: "Add an action:"), actionField, add, NSView(), resetAll])
 
-        let hint = Self.noteLabel("Click + and press the new keys (Esc cancels). Keys in use are named: press them again to move them. Sequences such as “g g” are set in config.toml.")
+        let hint = Self.noteLabel("Click + and press the new keys or mouse button (Esc cancels). Keys in use are named: press them again to move them. Sequences (“g g”), swipes (“swipe_left”) and “click” are set in config.toml.")
         hint.preferredMaxLayoutWidth = 580
 
         let stack = NSStackView(views: [layers, filters, scroll, statusBar, addRow, hint])
@@ -249,7 +249,7 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
         recording = (actions, replacing)
         let title = actions.map(KeyLabels.title).joined(separator: " + ")
         showStatus("Press the new keys for “\(title)” · Esc cancels", cancel: true)
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown]) { [weak self] event in
             guard let self, self.recording != nil, event.window === self.view.window else { return event }
             self.recorded(event)
             return nil
@@ -257,15 +257,15 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
         reloadRows()
     }
 
-    /// A key press while recording (internal for tests).
+    /// A press of a key or a mouse button while recording (internal for tests).
     func recorded(_ event: NSEvent) {
         guard let (actions, replacing) = recording else { return }
-        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        if Int(event.keyCode) == kVK_Escape, flags.isEmpty {
+        let pressed = event.type == .keyDown ? KeyChord(event: event) : KeyChord(pointer: event)
+        if pressed == KeyChord(key: "esc") {
             cancelRecording()
             return
         }
-        guard let chord = KeyChord(event: event) else {
+        guard let chord = pressed else {
             NSSound.beep()
             return
         }

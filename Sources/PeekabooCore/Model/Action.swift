@@ -308,7 +308,8 @@ public struct KeyModifiers: OptionSet, Hashable, Sendable {
 /// "pageup", "pagedown", "f1"…"f20", "kp0"…"kp9", "kp+", "kp-", "kp*", "kp/",
 /// "kp.", "kpenter"). Shift is always a modifier: `?` is `shift+/`, `G` is
 /// `shift+g`. Matching on the physical key keeps bindings working while a
-/// non-Latin input method (e.g. Korean 2-Set) is active.
+/// non-Latin input method (e.g. Korean 2-Set) is active. A swipe, a click or a
+/// mouse button is a key too (`KeyChord.pointerEvents`).
 public struct KeyChord: Hashable, Sendable {
     public let key: String
     public let modifiers: KeyModifiers
