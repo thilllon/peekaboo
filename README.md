@@ -200,7 +200,7 @@ mise run deps             # static libjpeg-turbo and libwebp (pinned, checksum-v
 mise run install          # build the release app into /Applications (replacing the copy there)
 ```
 
-`swift build`, `swift test`, `mise run app`, `mise run dmg`, `peekaboo-bench <anim|config|decode|faces|metadata|picks|pipeline|render|thumbs|tiles>`.
+`swift build`, `swift test`, `mise run app`, `mise run dmg`, `peekaboo-bench <anim|best|config|decode|faces|metadata|picks|pipeline|render|thumbs|tiles>`.
 Releases: `mise run release` (see [AGENTS.md](AGENTS.md#releases)).
 
 ## How it works

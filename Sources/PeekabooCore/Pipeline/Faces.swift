@@ -22,7 +22,20 @@ public enum FaceDetector {
     /// orientation, and returns Vision's boxes (fractions of the picture as shown, origin at the bottom left).
     static func faces(in image: DecodedImage,
                       boxes: (CGImage, CGImagePropertyOrientation) -> [CGRect]) -> [CGRect] {
-        let pixels = image.pixels
+        // Vision's rectangles have their origin at the bottom left.
+        image.withPicture { boxes($0, image.orientation) }?
+            .map { CGRect(x: $0.minX, y: 1 - $0.maxY, width: $0.width, height: $0.height) }
+            .sorted { $0.midX != $1.midX ? $0.midX < $1.midX : $0.midY < $1.midY } ?? []
+    }
+
+    /// Vision could be loaded (tests).
+    static var isAvailable: Bool { VisionFaces.shared != nil }
+}
+
+extension DecodedImage {
+    /// What `body` makes of the picture over the pixels in place, not turned (`orientation`): the detectors' input. Nil when
+    /// CoreGraphics cannot show the pixels, or when `body` returns nil.
+    func withPicture<T>(_ body: (CGImage) -> T?) -> T? {
         // A surface ImageIO decoded into is read on the CPU while it is locked (read only: the renderer's GPU reads go on).
         var surface: IOSurfaceRef?
         if case .surface(let decodedInto) = pixels.storage { surface = decodedInto }
@@ -30,15 +43,8 @@ public enum FaceDetector {
         defer { if let surface { IOSurfaceUnlock(surface, .readOnly, nil) } }
         // Half floats (HDR) have no thumbnail bitmap info: their own layout's will do for finding faces.
         let info = Thumbnail.bitmapInfo(pixels.layout, pixels.alpha) ?? pixels.layout.cgBitmapInfo
-        guard let picture = Thumbnail.image(over: pixels, bitmapInfo: info) else { return [] }
-        // Vision's rectangles have their origin at the bottom left.
-        return boxes(picture, image.orientation)
-            .map { CGRect(x: $0.minX, y: 1 - $0.maxY, width: $0.width, height: $0.height) }
-            .sorted { $0.midX != $1.midX ? $0.midX < $1.midX : $0.midY < $1.midY }
+        return Thumbnail.image(over: pixels, bitmapInfo: info).flatMap(body)
     }
-
-    /// Vision could be loaded (tests).
-    static var isAvailable: Bool { VisionFaces.shared != nil }
 }
 
 /// Vision's face rectangles through the Objective-C runtime, so that nothing links Vision (`FaceDetector`). The
