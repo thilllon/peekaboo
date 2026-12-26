@@ -227,7 +227,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// known by URL (marks, tags, decoded pixels) stays with the names listed (`takeRenames`).
     private var landedRenames: [Renames] = []
     /// ⌘Z and ⇧⌘Z pressed while a rename runs, or before the listing after it (#125), in order: each comes after the rename
-    /// before it (`takeWaitingUndos`). Another file action, which would be the one undone, drops them.
+    /// before it (`takeWaitingUndos`). Another file action, which would be the one undone, drops them, and so does a photo
+    /// handed to another app (`handOut`), which goes by its name.
     private var waitingUndos: [Action] = []
     /// The latest tag read asked for each file: an older one that lands later is stale.
     private var tagReadSerials: [URL: Int] = [:]
@@ -3003,12 +3004,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `file.share`: the photo on screen (in compare mode, the selected pane's) to the share picker, at `point` of the
     /// view (the context menu's click), else under the pointer, else at the top of the view.
     private func share(at point: CGPoint?) {
-        guard let file = pipeline.currentFile else { return }
+        guard let url = handOut() else { return }
+        presentSharePicker([url], at: point)
+    }
+
+    /// The photo on screen for another app, by the name it has now (#125). Nil when it is no longer there, and said in a toast.
+    private func handOut() -> URL? {
+        guard let file = pipeline.currentFile else { return nil }
         if let gone = FileActions.gone(file) {
             hud.showToast(gone)
-            return
+            return nil
         }
-        presentSharePicker([FileActions.current(file.url)], at: point)
+        waitingUndos = []  // one could give that name to another photo while the app has it
+        return FileActions.current(file.url)
     }
 
     /// `file.share_picks`: every pick of the browsing set, in its order, to the share picker. The picks are those the
@@ -3045,9 +3053,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func viewer(_: ViewerView, dragOutFileAt point: CGPoint) -> URL? {
         // The title-bar strip moves the window, as on any Mac window.
-        if inTitleBarStrip(point) { return nil }
-        guard let file = pipeline.currentFile, FileActions.gone(file) == nil else { return nil }
-        return FileActions.current(file.url)
+        inTitleBarStrip(point) ? nil : handOut()
     }
 
     /// `point` of the viewer view is in the strip the title bar takes at the top of a window out of full screen.

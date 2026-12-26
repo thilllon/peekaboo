@@ -1249,7 +1249,7 @@ known yet.
   renamed one: the toast says that it is no longer there.
 - **One rename at a time**: until it is done and the folder is listed with the new names, another one, a batch and sharing
   all picks are refused, and the toast says so. ⌘Z and ⇧⌘Z come after it instead, each press after the one before it,
-  until one fails or another file command (the Trash, a rating, Copy Path) comes first. That listing takes a few
+  until one fails or another file command (the Trash, a rating, Share) comes first. That listing takes a few
   milliseconds, about 0.1 s in a folder of 12,000 photos, and longer on a slow network share or while the subfolders of
   a large tree are still being listed.
 - **Quitting stops the batch** after the photo it is at, as Esc does. The photos it has not reached keep their names; the

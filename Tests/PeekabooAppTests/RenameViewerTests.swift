@@ -980,8 +980,8 @@ final class RenameViewerTests: ViewerTestCase {
         }
     }
 
-    /// An undo that waits is dropped by another file action, which would be what it undoes, and by one that fails: its toast
-    /// stays.
+    /// An undo that waits is dropped by another file action, which would be what it undoes, by a photo handed to another app,
+    /// and by one that fails: its toast stays.
     func testAWaitingUndoGivesWay() throws {
         let viewer = try makeViewer()
         for stem in ["A", "B", "C"] { try write(stem, 0.4, in: folder) }
@@ -999,8 +999,27 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertEqual(listing(), ["B.JPG", "C.JPG", "X.JPG"])
         XCTAssertEqual(FileOperations.tags(of: folder.appendingPathComponent("C.JPG")).names, ["★★★"])
 
+        // A photo handed to another app keeps the name it has then: an undo that waits would take it away.
         viewer.perform(.undo)
         rename(viewer, "B.JPG", as: "Y")
+        let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
+        for drags in [false, true] {
+            var handed: URL?
+            viewer.showSharePicker = { urls, _, _ in handed = urls.first }
+            beforeTheListing(viewer, [.rename("W"), .undo, .undo]) {
+                if drags {
+                    handed = viewer.viewer(view, dragOutFileAt: CGPoint(x: view.bounds.midX, y: view.bounds.midY))
+                } else {
+                    viewer.perform(.share)
+                }
+            }
+            spin(0.3)
+            XCTAssertEqual(handed?.lastPathComponent, "W.JPG", "dragged \(drags)")
+            XCTAssertEqual(listing(), ["C.JPG", "W.JPG", "X.JPG"], "dragged \(drags)")
+            viewer.perform(.undo)
+            XCTAssertTrue(spin(10) { self.names(viewer) == ["C.JPG", "X.JPG", "Y.JPG"] }, "\(names(viewer))")
+        }
+
         try Data("another".utf8).write(to: folder.appendingPathComponent("B.JPG"))
         XCTAssertTrue(spin(10) { self.names(viewer).count == 4 })
         viewer.perform(.undo)
