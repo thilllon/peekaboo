@@ -1264,6 +1264,10 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertGreaterThan(thumbnails.jobs.filter(\.decoded).count, before, "nothing was left to decode in the skim")
     }
 
+    /// The sweep starts only where the previews' budget, a part of the Mac's memory, has room for more than those around the
+    /// photo on screen: not at once on one of 8 GB, as the CI's.
+    private static let sweepsAnywhere = "[cache]\nmemory_mb = 4096\n"
+
     /// A thumbnail that is decoded on the hardware engines (a HEIC's) never runs beside a decode of the preview sweep there.
     func testAThumbnailKeepsOffTheEnginesTheSweepHolds() throws {
         let decoder = RecordingDecoder()
@@ -1272,7 +1276,7 @@ final class ImageListTests: ViewerTestCase {
         let thumbnails = ThumbnailRecorder(needsDecode: { _ in true })
         let besideTheSweep = Locked(0)
         thumbnails.onDecode = { _ in if decoder.sweepDecodesInFlight > 0 { besideTheSweep.mutate { $0 += 1 } } }
-        let viewer = try makeViewer(thumbnailMaker: thumbnails.maker, decoder: decoder)
+        let viewer = try makeViewer(toml: Self.sweepsAnywhere, thumbnailMaker: thumbnails.maker, decoder: decoder)
         let urls = writeSequence(80, width: 320, height: 240)
         openAndWait(viewer, [urls[0]])
         viewer.perform(.imageList)
@@ -1297,7 +1301,7 @@ final class ImageListTests: ViewerTestCase {
         let thumbnails = ThumbnailRecorder(needsDecode: { _ in true })
         let early = Locked<[String]>([])
         thumbnails.onDecode = { name in if !decoder.sweptFiles.contains(name) { early.mutate { $0.append(name) } } }
-        let viewer = try makeViewer(thumbnailMaker: thumbnails.maker, decoder: decoder)
+        let viewer = try makeViewer(toml: Self.sweepsAnywhere, thumbnailMaker: thumbnails.maker, decoder: decoder)
         let urls = writeSequence(80, width: 320, height: 240)
         openAndWait(viewer, [urls[0]])
         viewer.perform(.imageList)
