@@ -427,8 +427,8 @@ final class ThumbnailLoaderTests: XCTestCase {
         XCTAssertTrue(idle.waiting.isEmpty)
     }
 
-    /// A tier no thumbnail can be drawn from (half floats, as OpenEXR and float TIFFs decode to, and the HDR screen tiers
-    /// of `[decode] hdr`) counts as none: a file with nothing embedded gets one cheap job, then a decode handed to the
+    /// A tier no thumbnail can be drawn from (half floats, as a half-float OpenEXR or TIFF decodes to, and the HDR screen
+    /// tiers of `[decode] hdr`) counts as none: a file with nothing embedded gets one cheap job, then a decode handed to the
     /// pipeline, never cheap job after cheap job. Nor does a job that had a tier and made nothing go back to the cheap lanes.
     func testATierNoThumbnailCanBeDrawnFromCountsAsNone() throws {
         let halfFloat = try makeTier(.rgba16f), hdr = try makeTier(.rgba16f, hdr: true), sdr = try makeTier(.bgra8)

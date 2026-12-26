@@ -1339,8 +1339,8 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertGreaterThan(list.thumbnails.bytes, 0)
     }
 
-    /// A folder of OpenEXR renders, which decode to half floats: no thumbnail can be drawn from the viewer's tiers of the
-    /// photo on screen and its neighbours, so their rows get theirs as the others do, from a decode once the pipeline
+    /// A folder of OpenEXR renders in half floats, which decode to these: no thumbnail can be drawn from the viewer's tiers
+    /// of the photo on screen and its neighbours, so their rows get theirs as the others do, from a decode once the pipeline
     /// is idle, drawn in SDR, and the list settles.
     func testHalfFloatImagesGetThumbnailsAndTheListSettles() throws {
         let exr = try XCTUnwrap(UTType("com.ilm.openexr-image"))
