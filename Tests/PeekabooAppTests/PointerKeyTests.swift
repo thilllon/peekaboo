@@ -417,18 +417,18 @@ final class PointerKeyTests: ViewerTestCase {
         view.mouseUp(with: mouse(view, .leftMouseUp, middle))
         XCTAssertEqual(viewer.pipeline.index, 2)
 
-        // At the left or the top edge. The drag of a hand is never quite straight, so its fling creeps along the edge.
+        // At each edge, and creeping along it either way: the drag of a hand is never quite straight.
         for (along, still) in [(0, true), (5, true), (40, false)] as [(CGFloat, Bool)] {
-            for left in [true, false] {
-                let index = viewer.pipeline.index
+            for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] as [(CGFloat, CGFloat)] {
+                viewer.perform(.first)
                 XCTAssertTrue(spin(10) { viewer.displayedFile == viewer.pipeline.currentFile })
                 viewer.perform(.zoomFit)
                 viewer.perform(.zoomActual)
-                renderer(viewer).pan(by: left ? CGVector(dx: 100_000, dy: 0) : CGVector(dx: 0, dy: 100_000))
-                motion.fling(left ? CGVector(dx: 900, dy: along) : CGVector(dx: along, dy: 900))
+                renderer(viewer).pan(by: CGVector(dx: dx * 100_000, dy: dy * 100_000))
+                motion.fling(CGVector(dx: dx * 900 + dy * along, dy: dy * 900 + dx * along))
                 click(view, middle)
                 XCTAssertEqual(motion.velocity, .zero)
-                XCTAssertEqual(viewer.pipeline.index, still ? index + 1 : index, "\(along) pt/s along the \(left ? "left" : "top") edge")
+                XCTAssertEqual(viewer.pipeline.index, still ? 1 : 0, "\(along) pt/s along the edge at \(dx), \(dy)")
             }
         }
     }

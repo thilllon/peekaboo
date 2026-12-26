@@ -507,7 +507,7 @@ final class SettingsWindowTests: ViewerTestCase {
         XCTAssertTrue(rest.contains { $0.count == 2 })
         XCTAssertEqual(menu.items.map { $0.submenu?.items.first?.title },
                        rest.map { $0.count == 1 ? "Change…" : "Sequences are changed in config.toml" })
-        // However wide the row is, … and + stay clear of ↺.
+        // However wide the row is, no cap is over another: the keys, … and +, then ↺.
         for width in stride(from: 340, through: 900, by: 4) {
             cell.frame.size.width = CGFloat(width)
             cell.layout()
@@ -515,7 +515,8 @@ final class SettingsWindowTests: ViewerTestCase {
             let reset = try XCTUnwrap(caps.first { $0.accessibilityLabel()?.hasPrefix("Reset ") == true })
             let add = try XCTUnwrap(caps.last)
             XCTAssertEqual(add.accessibilityLabel(), "Add keys for Previous Image")
-            XCTAssertLessThan(add.accessibilityFrameInParentSpace().maxX, reset.accessibilityFrameInParentSpace().minX, "\(width) pt")
+            let frames = (caps.filter { $0 !== reset } + [reset]).map { $0.accessibilityFrameInParentSpace() }
+            XCTAssertTrue(zip(frames, frames.dropFirst()).allSatisfy { $0.maxX < $1.minX }, "\(width) pt: \(frames)")
         }
         // Remove takes the key the item names.
         let remove = try XCTUnwrap(menu.items.last?.submenu?.items.last)
