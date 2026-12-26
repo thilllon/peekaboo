@@ -8,81 +8,6 @@ import XCTest
 @testable import PeekabooCore
 @testable import PeekabooRender
 
-/// Makes thumbnails instantly (or after `delay`) and records each one: the file, whether it was made on the main thread,
-/// whether a tier of the viewer's came with it, whether it was made by decoding the file, and how many ran at once. Files
-/// `needsDecode` names have no embedded preview: without a tier, their thumbnail is decoded (`Maker.decode`).
-final class ThumbnailRecorder: @unchecked Sendable {
-    struct Call {
-        let name: String
-        let onMainThread: Bool
-        let fromTier: Bool
-        let decoded: Bool
-    }
-
-    private let lock = NSLock()
-    private var calls: [Call] = []
-    private var running = 0
-    private var most = 0
-    private let delay: TimeInterval
-    private let needsDecode: @Sendable (String) -> Bool
-    /// Called as each decode starts, on the thread that runs it (set before the viewer uses the recorder).
-    var onDecode: (@Sendable (String) -> Void)?
-
-    init(delay: TimeInterval = 0, needsDecode: @escaping @Sendable (String) -> Bool = { _ in false }) {
-        self.delay = delay
-        self.needsDecode = needsDecode
-    }
-
-    var maker: ThumbnailLoader.Maker {
-        ThumbnailLoader.Maker(
-            cheap: { [self] url, tier, size in
-                if tier == nil, needsDecode(url.lastPathComponent) { return .needsDecode }
-                return .made(make(url, size, fromTier: tier != nil, decoded: false))
-            },
-            decode: { [self] url, size in
-                onDecode?(url.lastPathComponent)
-                return make(url, size, fromTier: false, decoded: true)
-            })
-    }
-
-    private func make(_ url: URL, _ size: Int, fromTier: Bool, decoded: Bool) -> CGImage {
-        lock.lock()
-        running += 1
-        most = max(most, running)
-        lock.unlock()
-        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-        let image = Self.image(min(size, 8))
-        lock.lock()
-        running -= 1
-        calls.append(Call(name: url.lastPathComponent, onMainThread: Thread.isMainThread, fromTier: fromTier, decoded: decoded))
-        lock.unlock()
-        return image
-    }
-
-    var made: [Call] {
-        lock.lock()
-        defer { lock.unlock() }
-        return calls
-    }
-
-    var mostAtOnce: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return most
-    }
-
-    func count(_ name: String) -> Int { made.filter { $0.name == name }.count }
-
-    private static func image(_ side: Int) -> CGImage {
-        let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
-                                space: CGColorSpace(name: CGColorSpace.displayP3)!,
-                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
-        context.setFillColor(gray: 0.5, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
-        return context.makeImage()!
-    }
-}
-
 /// The viewer's decoder (ImageIO), counting the decodes in flight on the pipeline's decode lanes (not its sweep), each of
 /// which takes `laneDelay` longer (as a large photo's would). The screen and full tiers of the files `failingSharp` names
 /// fail, after `sharpFailureDelay`; their previews decode, after `previewDelay`. Set before the viewer uses it.
@@ -90,10 +15,18 @@ final class RecordingDecoder: ImageDecoder, @unchecked Sendable {
     private let base = ImageIODecoder()
     private let lock = NSLock()
     private var inFlight = 0
+    private var sweeping = 0
+    private var swept = 0
+    /// The lane every decode says it takes (nil: ImageIO's answer).
+    var lane: DecodeLane?
     var laneDelay: TimeInterval = 0
     var failingSharp: Set<String> = []
     var previewDelay: TimeInterval = 0
     var sharpFailureDelay: TimeInterval = 0
+    /// How much longer a decode of the preview sweep takes.
+    var sweepDelay: TimeInterval = 0
+    /// Every image counts as HDR, as with `[decode] hdr`: no thumbnail is drawn from the viewer's tiers.
+    var isHDR = false
 
     /// Decodes running on the pipeline's decode lanes (the image on screen, its prefetch, a full resolution).
     var laneDecodesInFlight: Int {
@@ -104,7 +37,11 @@ final class RecordingDecoder: ImageDecoder, @unchecked Sendable {
 
     func probe(_ url: URL) throws -> ImageInfo { try base.probe(url) }
 
-    func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane { base.lane(for: url, info: info, tier: tier) }
+    /// Decodes of the preview sweep: running, and in all.
+    var sweepDecodesInFlight: Int { lock.withLock { sweeping } }
+    var sweepDecodes: Int { lock.withLock { swept } }
+
+    func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane { lane ?? base.lane(for: url, info: info, tier: tier) }
 
     func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
         try decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: nil)
@@ -116,6 +53,14 @@ final class RecordingDecoder: ImageDecoder, @unchecked Sendable {
         if onLane { lock.lock(); inFlight += 1; lock.unlock() }
         defer { if onLane { lock.lock(); inFlight -= 1; lock.unlock() } }
         if onLane, laneDelay > 0 { Thread.sleep(forTimeInterval: laneDelay) }
+        if Thread.current.name?.hasPrefix("peekaboo.sweep") == true {
+            lock.withLock {
+                sweeping += 1
+                swept += 1
+            }
+            Thread.sleep(forTimeInterval: sweepDelay)
+        }
+        defer { if Thread.current.name?.hasPrefix("peekaboo.sweep") == true { lock.withLock { sweeping -= 1 } } }
         if failingSharp.contains(url.lastPathComponent) {
             if tier != .preview {
                 if sharpFailureDelay > 0 { Thread.sleep(forTimeInterval: sharpFailureDelay) }
@@ -123,27 +68,9 @@ final class RecordingDecoder: ImageDecoder, @unchecked Sendable {
             }
             if previewDelay > 0 { Thread.sleep(forTimeInterval: previewDelay) }
         }
-        return try base.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: partial)
-    }
-}
-
-/// A maker (by default `ThumbnailLoader.standard`) counting its jobs per file, and the cheap ones given a tier.
-final class CountingMaker: @unchecked Sendable {
-    let cheap = Locked<[String: Int]>([:])
-    let givenATier = Locked<[String: Int]>([:])
-    let decodes = Locked<[String: Int]>([:])
-
-    func maker(_ base: ThumbnailLoader.Maker = ThumbnailLoader.standard) -> ThumbnailLoader.Maker {
-        ThumbnailLoader.Maker(
-            cheap: { [self] url, tier, size in
-                cheap.mutate { $0[url.lastPathComponent, default: 0] += 1 }
-                if tier != nil { givenATier.mutate { $0[url.lastPathComponent, default: 0] += 1 } }
-                return base.cheap(url, tier, size)
-            },
-            decode: { [self] url, size in
-                decodes.mutate { $0[url.lastPathComponent, default: 0] += 1 }
-                return base.decode(url, size)
-            })
+        let image = try base.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: partial)
+        return isHDR ? DecodedImage(pixels: image.pixels, tier: tier, fullWidth: image.fullWidth, fullHeight: image.fullHeight,
+                                    orientation: image.orientation, isHDR: true, decodeNanos: image.decodeNanos) : image
     }
 }
 
@@ -169,6 +96,12 @@ final class Locked<Value>: @unchecked Sendable {
 /// costing navigation nothing measurable. Headless viewers throughout.
 final class ImageListTests: ViewerTestCase {
     private func panel(_ viewer: ViewerWindowController) -> ImageListPanel? { property(viewer, "imageList") }
+    /// The thumbnail `cell` shows; nil while it shows the placeholder.
+    private func thumbnail(_ cell: ImageListCell) -> CGImage? {
+        let layer: CALayer? = property(cell, "thumbnail")
+        return layer?.contents.map { $0 as! CGImage }
+    }
+    private func showsThumbnail(_ cell: ImageListCell) -> Bool { thumbnail(cell) != nil }
     private func rootView(_ viewer: ViewerWindowController) -> ViewerRootView { property(viewer, "rootView")! }
     private func viewerView(_ viewer: ViewerWindowController) -> ViewerView { property(viewer, "viewerView")! }
 
@@ -244,7 +177,7 @@ final class ImageListTests: ViewerTestCase {
         drainMainQueue()
         XCTAssertNotNil(list.table.rowView(atRow: row, makeIfNecessary: false), "row \(row) was not made ahead", line: line)
         XCTAssertTrue(spin(2) {
-            (list.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageListCell)?.needsThumbnail == false
+            (list.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ImageListCell).map(self.showsThumbnail) == true
         }, "row \(row) has no thumbnail yet", line: line)
         let clip = list.scrollView.contentView.bounds, cells = list.cellRequests, selected = list.table.selectedRow
         let reloads = list.reloadCount
@@ -815,15 +748,14 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { thumbnails.count("img03.jpg") >= 1 }, "img03's row has no thumbnail")
         spin(0.2)
         let made = thumbnails.count("img03.jpg")
-        // Under memory pressure NSCache evicts on its own, and a row configured again makes its thumbnail again.
-        if list.thumbnails.evicted == 0 { XCTAssertEqual(made, 1, "made again for the same version") }
+        XCTAssertEqual(made, 1, "made again for the same version")
         let before = try XCTUnwrap(list.files.first { $0.name == "img03.jpg" })
         atomicallyReplace(urls[3], width: 640, height: 480, gray: 0.9, type: .jpeg)
         XCTAssertTrue(spin(30) {
             guard let now = list.files.first(where: { $0.name == "img03.jpg" }), now.version != before.version else { return false }
             self.display(viewer)
             return self.cells(list).first { $0.file?.name == "img03.jpg" }
-                .map { $0.key == ThumbnailLoader.key(now) && !$0.needsThumbnail } ?? false
+                .map { $0.key == ThumbnailLoader.Key(now) && self.showsThumbnail($0) } ?? false
         }, "the photo saved anew kept its old thumbnail")
         XCTAssertGreaterThan(thumbnails.count("img03.jpg"), made)
     }
@@ -1189,7 +1121,7 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertFalse(made.contains { $0.onMainThread }, "a thumbnail was made on the main thread")
         XCTAssertEqual(Set(made.map(\.name)), firstScreen, "made for rows that are not on screen")
         XCTAssertLessThanOrEqual(thumbnails.mostAtOnce, ThumbnailLoader.lanes)
-        XCTAssertTrue(cells(list).filter { firstScreen.contains($0.file?.name ?? "") }.allSatisfy { !$0.needsThumbnail })
+        XCTAssertTrue(cells(list).filter { firstScreen.contains($0.file?.name ?? "") }.allSatisfy(showsThumbnail))
 
         // Scroll far and back at once: the rows that left before their thumbnails started never get one.
         for row in [499, 0, 250] {
@@ -1197,24 +1129,21 @@ final class ImageListTests: ViewerTestCase {
             display(viewer)
         }
         XCTAssertTrue(spin(10) { list.thumbnails.pendingCount == 0 })
-        XCTAssertGreaterThan(list.thumbnails.cancelled, 0, "no job was dropped")
         let lastScreen = Set(rowsOnScreen(list).map { list.files[$0].name })
         XCTAssertTrue(lastScreen.isSubset(of: Set(thumbnails.made.map(\.name))))
         XCTAssertLessThan(thumbnails.made.count, firstScreen.count * 4, "thumbnails for rows passed over")
         // Back to the first screen by jumping far and back before the list followed (End, Home): only the first screen's
-        // rows come into view, from the cache (unless memory pressure made NSCache let some go).
+        // rows come into view, from the cache (unless memory pressure let some go).
+        let pressure = MemoryPressureEvents()
         let before = thumbnails.made.count
         viewer.perform(.last)
         viewer.perform(.first)
         XCTAssertTrue(spin(5) { self.isOnScreen(list, 0) }, "the list did not follow Home")
         display(viewer)
         spin(0.2)
-        if list.thumbnails.evicted == 0 {
-            XCTAssertEqual(thumbnails.made.count, before, "cached thumbnails were made again")
-            for name in firstScreen { XCTAssertEqual(thumbnails.count(name), 1, name) }
-        } else {
-            print("image list: the cache evicted \(list.thumbnails.evicted) thumbnails (memory pressure), not checked")
-        }
+        try pressure.skipIfAny(dropping: "cached thumbnails")
+        XCTAssertEqual(thumbnails.made.count, before, "cached thumbnails were made again")
+        for name in firstScreen { XCTAssertEqual(thumbnails.count(name), 1, name) }
     }
 
     /// No thumbnail starts while the viewer decodes the image on screen; they follow once it is sharp.
@@ -1269,97 +1198,6 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { far.isSubset(of: Set(thumbnails.made.map(\.name))) }, "the rows got no thumbnails")
     }
 
-    /// Each thumbnail comes from the cheapest source, decided when its job starts: a tier the viewer holds (also one that
-    /// landed while the job waited), else the file's embedded preview, else a decode of the file, which is handed to the
-    /// pipeline to run once it is idle (on the hardware lane for a HEIC). A tier that lands while that decode waits is
-    /// used instead, and a pause (the viewer decodes the image on screen) holds the waiting decodes in the pipeline.
-    func testThumbnailsComeFromTheCheapestSource() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
-        let pool = PixelBufferPool(device: device)
-        let pixels = try XCTUnwrap(pool.make(width: 64, height: 48, layout: .bgra8, alpha: .opaque,
-                                             colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!))
-        let tier = DecodedImage(pixels: pixels, tier: .screen, fullWidth: 640, fullHeight: 480, orientation: .up,
-                                isHDR: false, decodeNanos: 0)
-        let names = ["p0.jpg", "p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg", "p5.jpg", "d6.heic", "d7.heic", "d8.png"]
-        let files = names.map { name in
-            ImageFile(url: folder.appendingPathComponent(name), name: name, byteSize: 100, modified: 1, fileID: 0)
-        }
-        // Files named d… have no embedded preview.
-        let thumbnails = ThumbnailRecorder(needsDecode: { $0.hasPrefix("d") })
-        let loader = ThumbnailLoader(maxPixelSize: ImageListPanel.thumbnailPixels, maker: thumbnails.maker)
-        var held: Set<String> = ["p0.jpg", "p3.jpg"]
-        loader.tier = { file in held.contains(file.name) ? tier : nil }
-        // The pipeline: idle only when the test says so.
-        var idle: [(ticket: Int, lane: DecodeLane, work: @Sendable () -> Void)] = []
-        var tickets = 0
-        loader.whenIdle = { lane, work in
-            tickets += 1
-            idle.append((tickets, lane, work))
-            return tickets
-        }
-        loader.cancelIdle = { ticket in
-            guard let i = idle.firstIndex(where: { $0.ticket == ticket }) else { return false }
-            idle.remove(at: i)
-            return true
-        }
-        loader.isPaused = true
-        for file in files { loader.request(file, key: ThumbnailLoader.key(file)) }
-        held.insert("p5.jpg")  // landed while the jobs waited
-        loader.isPaused = false
-        XCTAssertTrue(spin(5) { loader.pendingCount == 3 && idle.count == 3 }, "\(loader.pendingCount) pending")
-        XCTAssertEqual(Set(thumbnails.made.filter(\.fromTier).map(\.name)), ["p0.jpg", "p3.jpg", "p5.jpg"])
-        XCTAssertEqual(Set(thumbnails.made.filter { !$0.fromTier }.map(\.name)), ["p1.jpg", "p2.jpg", "p4.jpg"])
-        XCTAssertFalse(thumbnails.made.contains { $0.decoded }, "a file was decoded before the pipeline was idle")
-        // HEIC decodes take the HEVC engine, the PNG's a core.
-        XCTAssertEqual(idle.filter { $0.lane == .hardware }.count, 2)
-        XCTAssertEqual(idle.filter { $0.lane == .cpu }.count, 1)
-        XCTAssertEqual(loader.madeFromTiers, 3)
-
-        // A tier of d6 lands while its decode waits: the thumbnail is drawn from it.
-        held.insert("d6.heic")
-        loader.tierLanded(files[6])
-        XCTAssertTrue(spin(5) { thumbnails.count("d6.heic") == 1 })
-        XCTAssertEqual(thumbnails.made.first { $0.name == "d6.heic" }?.fromTier, true)
-        XCTAssertEqual(idle.count, 2)
-
-        // The viewer decodes the image on screen again: the decodes that wait are held where they are, and let go after
-        // it; none is taken back or handed to the pipeline again.
-        var holds: [Bool] = []
-        loader.holdIdle = { holds.append($0) }
-        let handed = tickets
-        loader.isPaused = true
-        XCTAssertEqual(holds, [true], "the pipeline's idle work was not held")
-        XCTAssertEqual(idle.count, 2, "a waiting decode was taken back")
-        loader.isPaused = false
-        XCTAssertEqual(holds, [true, false])
-        XCTAssertEqual(idle.count, 2)
-        XCTAssertEqual(tickets, handed, "waiting decodes were handed to the pipeline again")
-
-        // The pipeline is idle: the decodes run, one after the other, off the main thread.
-        var ran = 0
-        while !idle.isEmpty {
-            DispatchQueue.global(qos: .utility).async(execute: idle.removeFirst().work)
-            ran += 1
-            XCTAssertTrue(spin(5) { loader.madeByDecoding == ran })
-        }
-        XCTAssertTrue(spin(5) { loader.pendingCount == 0 })
-        XCTAssertEqual(Set(thumbnails.made.filter(\.decoded).map(\.name)), ["d7.heic", "d8.png"])
-        XCTAssertFalse(thumbnails.made.contains { $0.onMainThread })
-        XCTAssertEqual(loader.made, names.count)
-
-        // The list's loader asks the viewer's pipeline for the smallest tier it holds.
-        let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker)
-        let urls = writeSequence(6, width: 1200, height: 800)
-        openAndWait(viewer, [urls[0]])
-        viewer.perform(.imageList)
-        let list = try XCTUnwrap(panel(viewer))
-        XCTAssertTrue(spin(20) { viewer.pipeline.files.contains { viewer.pipeline.smallestTier(for: $0) != nil } },
-                      "the pipeline holds no tier")
-        for file in viewer.pipeline.files {
-            XCTAssertTrue(list.thumbnails.tier(file)?.pixels === viewer.pipeline.smallestTier(for: file)?.pixels, file.name)
-        }
-    }
-
     /// The row of the photo on screen takes its thumbnail from the viewer's tier of it; rows of files the viewer holds
     /// nothing of have their files decoded, and never beside a decode of the viewer's (the image on screen, its
     /// prefetch, a full resolution).
@@ -1394,68 +1232,90 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { list.thumbnails.pendingCount == 0 })
     }
 
-    /// A tier no thumbnail can be drawn from (half floats, as OpenEXR and float TIFFs decode to, and the HDR screen tiers
-    /// of `[decode] hdr`) counts as none: a file without an embedded preview gets one cheap job, then a decode handed to
-    /// the pipeline, never cheap job after cheap job. Nor does a job that had a tier and made nothing go back to the cheap
-    /// lanes.
-    func testATierNoThumbnailCanBeDrawnFromCountsAsNone() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
-        let pool = PixelBufferPool(device: device)
-        func tier(_ layout: PixelLayout, hdr: Bool) throws -> DecodedImage {
-            let space = CGColorSpace(name: layout == .rgba16f ? CGColorSpace.extendedLinearDisplayP3 : CGColorSpace.sRGB)!
-            let pixels = try XCTUnwrap(pool.make(width: 64, height: 48, layout: layout,
-                                                 alpha: layout == .rgba16f ? .premultiplied : .opaque, colorSpace: space))
-            return DecodedImage(pixels: pixels, tier: .screen, fullWidth: 640, fullHeight: 480, orientation: .up,
-                                isHDR: hdr, decodeNanos: 0)
+    /// A skim (key repeat) that begins while the rows' files are being decoded for their thumbnails starts none of them, though
+    /// the viewer has nothing left to decode: they go on once it ends.
+    func testASkimStartsNoThumbnailDecode() throws {
+        let decoder = RecordingDecoder()
+        decoder.isHDR = true
+        let thumbnails = ThumbnailRecorder(delay: 0.02, needsDecode: { _ in true })
+        let skimming = Locked(false), started = Locked(0)
+        thumbnails.onDecode = { _ in if skimming.value { started.mutate { $0 += 1 } } }
+        let viewer = try makeViewer(thumbnailMaker: thumbnails.maker, decoder: decoder)
+        let urls = writeSequence(60, width: 320, height: 240)
+        openAndWait(viewer, [urls[0]])
+        spin(0.5)
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        XCTAssertTrue(spin(10) { thumbnails.jobs.contains(where: \.decoded) })
+        for i in 0..<8 {
+            viewer.perform(i % 2 == 0 ? .next : .previous, isRepeat: i > 0)
+            skimming.mutate { $0 = i > 0 }
+            spin(0.04)
         }
-        let halfFloat = try tier(.rgba16f, hdr: false), hdr = try tier(.rgba16f, hdr: true), sdr = try tier(.bgra8, hdr: false)
-        XCTAssertFalse(Thumbnail.canMake(from: halfFloat))
-        XCTAssertFalse(Thumbnail.canMake(from: hdr))
-        XCTAssertTrue(Thumbnail.canMake(from: sdr))
-        // PNGs have no embedded preview.
-        let files = ["float.png", "hdr.png"].map { name in
-            let url = writeImage(folder.appendingPathComponent(name), width: 64, height: 48, gray: 0.5, type: .png)
-            return ImageFile(url: url, name: name, byteSize: 100, modified: 1, fileID: 0)
-        }
-        let counts = CountingMaker()
-        let loader = ThumbnailLoader(maxPixelSize: ImageListPanel.thumbnailPixels, maker: counts.maker())
-        loader.tier = { $0.name == "float.png" ? halfFloat : hdr }
-        var handed = 0
-        loader.whenIdle = { _, _ in
-            handed += 1
-            return handed
-        }
-        for file in files { loader.request(file, key: ThumbnailLoader.key(file)) }
-        XCTAssertTrue(spin(5) { handed == 2 }, "\(handed) decodes handed to the pipeline, cheap jobs: \(counts.cheap.value)")
-        spin(0.3)
-        XCTAssertEqual(counts.cheap.value, ["float.png": 1, "hdr.png": 1], "cheap jobs ran again")
-        XCTAssertEqual(counts.givenATier.value, [:], "a tier no thumbnail can be drawn from was given to the maker")
-        XCTAssertEqual(handed, 2)
-        XCTAssertEqual(loader.made, 0)
-        XCTAssertEqual(loader.pendingCount, 2, "the decodes no longer wait for the pipeline")
+        skimming.mutate { $0 = false }
+        XCTAssertEqual(started.value, 0, "a skim started thumbnail decodes")
+        let before = thumbnails.jobs.filter(\.decoded).count
+        XCTAssertTrue(spin(30) { list.thumbnails.pendingCount == 0 && self.cells(list).allSatisfy(self.showsThumbnail) })
+        XCTAssertGreaterThan(thumbnails.jobs.filter(\.decoded).count, before, "nothing was left to decode in the skim")
+    }
 
-        // A maker that makes nothing from a tier it was given (here never anything): one cheap job, then the pipeline.
-        let tries = Locked(0)
-        let never = ThumbnailLoader.Maker(cheap: { _, _, _ in
-            tries.mutate { $0 += 1 }
-            return .needsDecode
-        }, decode: { _, _ in nil })
-        let stubborn = ThumbnailLoader(maxPixelSize: ImageListPanel.thumbnailPixels, maker: never)
-        stubborn.tier = { _ in sdr }
-        var decodes = 0
-        stubborn.whenIdle = { _, _ in
-            decodes += 1
-            return decodes
+    /// A thumbnail that is decoded on the hardware engines (a HEIC's) never runs beside a decode of the preview sweep there.
+    func testAThumbnailKeepsOffTheEnginesTheSweepHolds() throws {
+        let decoder = RecordingDecoder()
+        decoder.lane = .hardware
+        decoder.sweepDelay = 0.03
+        let thumbnails = ThumbnailRecorder(needsDecode: { _ in true })
+        let besideTheSweep = Locked(0)
+        thumbnails.onDecode = { _ in if decoder.sweepDecodesInFlight > 0 { besideTheSweep.mutate { $0 += 1 } } }
+        let viewer = try makeViewer(thumbnailMaker: thumbnails.maker, decoder: decoder)
+        let urls = writeSequence(80, width: 320, height: 240)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        for row in [79, 40, 60] {  // the sweep goes on from the first photo
+            list.table.scrollRowToVisible(row)
+            display(viewer)
+            XCTAssertTrue(spin(30) { list.thumbnails.pendingCount == 0 && self.cells(list).allSatisfy(self.showsThumbnail) })
+            spin(0.1)
         }
-        stubborn.request(files[0], key: ThumbnailLoader.key(files[0]))
-        XCTAssertTrue(spin(5) { decodes == 1 }, "\(tries.value) cheap jobs, no decode")
-        spin(0.3)
-        XCTAssertEqual(tries.value, 1, "a job that made nothing of its tier went back to the cheap lanes")
+        XCTAssertGreaterThan(decoder.sweepDecodes, 0, "the sweep did not run")
+        XCTAssertGreaterThan(thumbnails.jobs.filter(\.decoded).count, 0, "no thumbnail here needs a decode")
+        XCTAssertEqual(besideTheSweep.value, 0)
+    }
+
+    /// The list closes while the viewer decodes the image on screen: its thumbnails are let go, nothing more is made for it,
+    /// and the pipeline is not left holding the other idle work (the face searches). Opened again, the rows get theirs.
+    func testClosingTheListLetsGoOfItsThumbnailsAndOfThePipeline() throws {
+        let decoder = RecordingDecoder()
+        decoder.laneDelay = 0.5
+        let thumbnails = ThumbnailRecorder()
+        let viewer = try makeViewer(thumbnailMaker: thumbnails.maker, decoder: decoder)
+        let urls = writeSequence(60, width: 320, height: 240)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        XCTAssertTrue(spin(10) { list.thumbnails.pendingCount == 0 && list.thumbnails.bytes > 0 })
+        viewer.perform(.last)
+        XCTAssertTrue(viewer.pipeline.holdsIdleWork)
+        viewer.perform(.imageList)
+        XCTAssertFalse(viewer.pipeline.holdsIdleWork, "the closed list holds the pipeline's idle work")
+        XCTAssertEqual(list.thumbnails.bytes, 0, "the closed list keeps its thumbnails")
+        let made = thumbnails.made.count
+        XCTAssertTrue(spin(10) { viewer.displayedFile == viewer.pipeline.currentFile })
+        spin(0.1)
+        XCTAssertEqual(thumbnails.made.count, made, "a thumbnail was made for the closed list")
+        XCTAssertEqual(list.thumbnails.bytes, 0)
+        viewer.perform(.imageList)
+        display(viewer)
+        XCTAssertTrue(spin(10) { self.isOnScreen(list, 59) && self.cells(list).allSatisfy(self.showsThumbnail) })
+        XCTAssertGreaterThan(list.thumbnails.bytes, 0)
     }
 
     /// A folder of OpenEXR renders, which decode to half floats: no thumbnail can be drawn from the viewer's tiers of the
     /// photo on screen and its neighbours, so their rows get theirs as the others do, from a decode once the pipeline
-    /// is idle (QuickLook, else ImageIO: 8-bit SDR), and the list settles.
+    /// is idle, drawn in SDR, and the list settles.
     func testHalfFloatImagesGetThumbnailsAndTheListSettles() throws {
         let exr = try XCTUnwrap(UTType("com.ilm.openexr-image"))
         guard (CGImageDestinationCopyTypeIdentifiers() as? [String])?.contains(exr.identifier) == true else {
@@ -1465,11 +1325,12 @@ final class ImageListTests: ViewerTestCase {
             writeImage(folder.appendingPathComponent(String(format: "render%02d.exr", i)), width: 320, height: 240,
                        gray: CGFloat(i) / 12 + 0.05, type: exr)
         }
-        let counts = CountingMaker()
-        let viewer = try makeViewer(thumbnailMaker: counts.maker())
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let counts = CountingMaker(ThumbnailLoader.standard(decoder: ImageIODecoder(), pool: PixelBufferPool(device: device)))
+        let viewer = try makeViewer(thumbnailMaker: counts.maker)
         openAndWait(viewer, [urls[0]])
         XCTAssertTrue(spin(10) { viewer.shownTierForTests.map { $0 >= .screen } ?? false })
-        let shown = try XCTUnwrap(viewer.pipeline.smallestTier(for: viewer.pipeline.files[0]))
+        let shown = try XCTUnwrap(viewer.pipeline.tier(for: viewer.pipeline.files[0], atLeast: 96))
         try XCTSkipIf(Thumbnail.canMake(from: shown), "ImageIO decoded the OpenEXR file to \(shown.pixels.layout)")
         viewer.perform(.imageList)
         let list = try XCTUnwrap(panel(viewer))
@@ -1479,7 +1340,7 @@ final class ImageListTests: ViewerTestCase {
         // At most a second one, drawing from an 8-bit preview the sweep took from QuickLook while the decode waited.
         XCTAssertTrue(counts.cheap.value.values.allSatisfy { $0 <= 2 }, "cheap jobs ran again: \(counts.cheap.value)")
         display(viewer)
-        XCTAssertTrue(cells(list).allSatisfy { !$0.needsThumbnail }, "rows without thumbnails")
+        XCTAssertTrue(cells(list).allSatisfy(showsThumbnail), "rows without thumbnails")
     }
 
     /// The real thumbnails reach the rows: small images, from the embedded previews or the viewer's.
@@ -1490,15 +1351,12 @@ final class ImageListTests: ViewerTestCase {
         viewer.perform(.imageList)
         let list = try XCTUnwrap(panel(viewer))
         display(viewer)
-        XCTAssertTrue(spin(10) { list.thumbnails.made >= 5 && self.cells(list).allSatisfy { !$0.needsThumbnail } },
+        XCTAssertTrue(spin(10) { self.cells(list).allSatisfy(self.showsThumbnail) },
                       "rows without thumbnails")
         XCTAssertEqual(cells(list).count, 5)
         for cell in cells(list) {
-            let layer: CALayer = try XCTUnwrap(property(cell, "thumbnail"))
-            let contents = try XCTUnwrap(layer.contents, cell.file?.name ?? "?")
-            XCTAssertEqual(CFGetTypeID(contents as CFTypeRef), CGImage.typeID)
-            let image = contents as! CGImage
-            XCTAssertEqual(max(image.width, image.height), ImageListPanel.thumbnailPixels, cell.file?.name ?? "?")
+            let image = try XCTUnwrap(thumbnail(cell), cell.file?.name ?? "?")
+            XCTAssertEqual([image.width, image.height], [96, 64], cell.file?.name ?? "?")
             XCTAssertEqual(image.colorSpace?.name, CGColorSpace.displayP3)
         }
     }
@@ -1576,9 +1434,7 @@ final class ImageListTests: ViewerTestCase {
             moves.append(NavigationMove(name: "next from an un-picked photo, picks only", start: 0, view: .picksOnly,
                                         before: .flag("none"), actions: [.next], rounds: 10))
         }
-        // Built and laid out before the first round, so that no round pays for that, once the image on screen is sharp:
-        // the list opened while the viewer decodes that image holds idle work, and closed before it is sharp it keeps the
-        // hold until it opens again.
+        // Built and laid out before the first round, so that no round pays for that, once the image on screen is sharp.
         guard settleNavigation(viewer, "before the list is built") else { return }
         viewer.perform(.imageList)
         let list = try XCTUnwrap(panel(viewer))

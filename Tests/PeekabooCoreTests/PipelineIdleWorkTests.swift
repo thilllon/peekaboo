@@ -2,9 +2,9 @@ import CoreGraphics
 import XCTest
 @testable import PeekabooCore
 
-/// What the image list asks of the pipeline: idle work that waits for every decode of the viewer's, keeps off the
-/// hardware engines while a sweep job holds them and waits while it is held, whether a sharp tier is still to come, the
-/// revision of the set, and the smallest tier held of a file.
+/// What the image list asks of the pipeline: idle work that waits for every decode of the viewer's and for the end of a skim,
+/// keeps off the hardware engines while a sweep job holds them and waits while it is held, whether a sharp tier is still to
+/// come, the revision of the set, and the tier held of a file for a thumbnail.
 ///
 /// Told by the order of events (#155), not by how long a decode or a wait takes: a decode that idle work must wait for
 /// runs until the test lets it go (`FakeDecoder.hold`), and the idle work that must then start does so within
@@ -81,6 +81,31 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         XCTAssertTrue(has(pipeline, files[1], .screen))
         let after = ms(try XCTUnwrap(decoder.calls.compactMap(\.end).max()), try XCTUnwrap(starts.value.first?.at))
         XCTAssertLessThan(after, Self.promptMs, "idle work started \(after) ms after the last decode")
+    }
+
+    /// No idle work starts in a skim, over photos that are decoded already too, whose plans have nothing to decode; it starts
+    /// once the skim ends, without another navigation.
+    func testIdleWorkWaitsForTheEndOfASkim() throws {
+        let pipeline = makePipeline(FakeDecoder(latencyMs: [.preview: 1, .screen: 1, .full: 1]))
+        let files = makeFiles(8)
+        pipeline.setFiles(files, index: 0)
+        for i in [3, 7, 0] {  // every photo decoded, wherever the prefetch ends
+            pipeline.navigate(to: i, isRepeat: false)
+            XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[i], .screen) })
+            spin(for: 0.15)
+        }
+        let started = LockedValue<UInt64?>(nil)
+        for i in 1...7 {
+            pipeline.navigate(to: i, isRepeat: i > 1)
+            if i == 2 { pipeline.runWhenIdle(lane: .cpu) { started.value = Trace.now() } }
+            if i < 7 { spin(for: 0.05) }
+        }
+        let last = Trace.now()
+        XCTAssertTrue(started.value == nil, "idle work started in a skim")
+        XCTAssertTrue(spin(timeout: 10) { started.value != nil }, "idle work never started after the skim")
+        let after = ms(last, try XCTUnwrap(started.value)), interval = pipeline.config.tuning.skimIntervalMs
+        XCTAssertGreaterThan(after, interval - 5, "idle work started \(after) ms after the last step")
+        XCTAssertLessThan(after, interval + Self.promptMs)
     }
 
     /// Idle work on the hardware engines waits for a sweep job on them; idle work on a core does not. A prefetch job
@@ -298,8 +323,8 @@ final class PipelineIdleWorkTests: PipelineTestCase {
     }
 
     /// The revision changes with the set and with a file the decode's `stat` restamps, not with a navigation. The
-    /// smallest tier held is the preview, else the screen tier; none for another version of the file.
-    func testTheRevisionAndTheSmallestTier() throws {
+    /// tier held for a thumbnail is the smallest with enough pixels, else the largest; none for another version of the file.
+    func testTheRevisionAndTheTierForAThumbnail() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("peekaboo-idle-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -327,10 +352,15 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         XCTAssertTrue(spin(timeout: 10) {
             self.has(pipeline, pipeline.files[0], .preview) && self.has(pipeline, pipeline.files[0], .screen)
         })
-        XCTAssertEqual(pipeline.smallestTier(for: pipeline.files[0])?.tier, .preview)
-        XCTAssertNil(pipeline.smallestTier(for: listed), "a tier of another version of the file")
+        let preview = try XCTUnwrap(pipeline.tier(for: pipeline.files[0], atLeast: 1))
+        XCTAssertEqual(preview.tier, .preview)
+        let side = max(preview.pixels.width, preview.pixels.height)
+        XCTAssertEqual(pipeline.tier(for: pipeline.files[0], atLeast: side)?.tier, .preview)
+        XCTAssertEqual(pipeline.tier(for: pipeline.files[0], atLeast: side + 1)?.tier, .screen, "a preview that is too small")
+        XCTAssertEqual(pipeline.tier(for: pipeline.files[0], atLeast: 1 << 20)?.tier, .screen, "not the largest there is")
+        XCTAssertNil(pipeline.tier(for: listed, atLeast: 1), "a tier of another version of the file")
         // img0001's preview fails: its screen tier is the smallest.
         XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[2], .screen) })
-        XCTAssertEqual(pipeline.smallestTier(for: files[2])?.tier, .screen)
+        XCTAssertEqual(pipeline.tier(for: files[2], atLeast: 1)?.tier, .screen)
     }
 }

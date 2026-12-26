@@ -85,8 +85,8 @@ struct LaneLimits: Sendable, Equatable {
 ///   CPU fills the rest);
 /// - sweep jobs run on their own utility lanes only while no decode-lane work is queued or gated;
 /// - idle work from outside the pipeline (`submitIdle`) runs on a thread of its own only while no decode-lane work is
-///   queued or running, the plan after the last decode queued none and it is not held (`holdIdle`), one job at a time,
-///   deferred jobs last;
+///   queued or running, the plan after the last decode queued none, the user does not skim and it is not held
+///   (`holdIdle`), one job at a time, deferred jobs last;
 /// - the metadata sweep (`MetadataSweep`, a thread of its own outside the scheduler) reads a file only while nothing
 ///   at all is queued or running but deferred idle jobs that wait (`isIdle`).
 final class DecodeScheduler: @unchecked Sendable {
@@ -118,7 +118,8 @@ final class DecodeScheduler: @unchecked Sendable {
     /// pipeline has seen its outcome and planned again (the image on screen sharp, it plans the neighbours), so idle work
     /// never starts in the moment between a decode and the plan that follows it, not even after a plan made before the
     /// pipeline saw that outcome (two decodes end together: the plan the first outcome queued is submitted after the
-    /// second decode ended and before its outcome is handled).
+    /// second decode ended and before its outcome is handled). Nor is a plan made in a skim idle: the next key repeat is
+    /// some 30 ms away.
     private var planIsIdle = false
     /// No idle work starts, whatever the lanes (`holdIdle`: the viewer decodes the image on screen).
     private var idleHeld = false
@@ -187,8 +188,9 @@ final class DecodeScheduler: @unchecked Sendable {
 
     /// Replace the queued set with `jobs` (keys already running or awaiting delivery are skipped).
     /// `visible` names the visible image's tiers: while one of them runs, prefetch is gated. `partial` names the tiers
-    /// whose decodes should hand over an early rendition (queued or already running).
-    func submit(_ jobs: [DecodeJob], visible: Set<JobKey>, partial: Set<JobKey> = []) {
+    /// whose decodes should hand over an early rendition (queued or already running). `skimming`: no idle work starts before
+    /// the next plan, however little there is to decode (over photos decoded already the plans of a skim are empty).
+    func submit(_ jobs: [DecodeJob], visible: Set<JobKey>, partial: Set<JobKey> = [], skimming: Bool = false) {
         condition.lock()
         var next: [JobKey: DecodeJob] = [:]
         next.reserveCapacity(jobs.count)
@@ -205,7 +207,7 @@ final class DecodeScheduler: @unchecked Sendable {
         visibleKeys = visible
         partialKeys = partial
         // A decode that ended without its outcome seen yet was not planned on: idle work waits for the plan after it.
-        planIsIdle = !next.values.contains { $0.kind != .sweep }
+        planIsIdle = !skimming && !next.values.contains { $0.kind != .sweep }
             && !active.values.contains { !$0.running && $0.job.kind != .sweep }
         condition.broadcast()
         condition.unlock()

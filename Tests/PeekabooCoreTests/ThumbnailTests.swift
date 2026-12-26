@@ -6,8 +6,8 @@ import UniformTypeIdentifiers
 import XCTest
 @testable import PeekabooCore
 
-/// The image list's thumbnails (`Thumbnail.make`): from the embedded preview where there is one, small, turned like the
-/// photo, in the layout Core Animation shows as it is.
+/// The pictures of lists and grids of photos (`Thumbnail`): from a rendition in the file where there is one, exactly as large
+/// as their box holds, turned like the photo, in the layout Core Animation and the grid's tiles show as it is.
 final class ThumbnailTests: XCTestCase {
     private var directory: URL!
 
@@ -74,6 +74,34 @@ final class ThumbnailTests: XCTestCase {
         }!.0
     }
 
+    private let list = PictureBox(width: 96, height: 96)
+    /// A cell of the grid at 160 pt and 2x.
+    private let cell = PictureBox(width: 296, height: 256)
+
+    private func pool() throws -> PixelBufferPool {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        return PixelBufferPool(device: device)
+    }
+
+    /// The picture of `url` from its image, decoded.
+    private func decode(_ url: URL, _ box: PictureBox) throws -> CGImage? {
+        Thumbnail.decode(url, in: box, decoder: ImageIODecoder(), pool: try pool())
+    }
+
+    /// The picture of `url` from a rendition in the file, and whether it is sharp; nil when it has none.
+    private func embedded(_ url: URL, _ box: PictureBox, sharp: Bool = false) -> (image: CGImage, isSharp: Bool)? {
+        guard case .picture(let image, let isSharp) = Thumbnail.embedded(url, in: box, sharp: sharp) else { return nil }
+        return (image, isSharp)
+    }
+
+    private func needsDecode(_ url: URL, _ box: PictureBox, sharp: Bool = false) -> Bool {
+        if case .needsDecode = Thumbnail.embedded(url, in: box, sharp: sharp) { return true }
+        return false
+    }
+
+    /// Every way there is to make the picture of a file: from a rendition in it, else from its image.
+    private func picture(_ url: URL, _ box: PictureBox) throws -> CGImage? { try embedded(url, box)?.image ?? decode(url, box) }
+
     private func assertLayout(_ image: CGImage, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(image.bitsPerComponent, 8, file: file, line: line)
         XCTAssertEqual(image.bitsPerPixel, 32, file: file, line: line)
@@ -82,15 +110,34 @@ final class ThumbnailTests: XCTestCase {
         XCTAssertEqual(image.colorSpace?.name, CGColorSpace.displayP3, file: file, line: line)
     }
 
+    /// A picture has the photo's shape and all the pixels its box holds, small photos scaled up.
+    func testPicturesFillTheirBoxInThePhotosShape() {
+        for (box, photo, expected) in [(list, (6000, 4000), (96, 64)), (list, (4000, 6000), (64, 96)), (cell, (6000, 4000), (296, 197)),
+                                       (cell, (4000, 6000), (171, 256)), (cell, (40, 20), (296, 148)), (list, (1, 1), (96, 96)),
+                                       (list, (22705, 3184), (96, 13)), (list, (100_000, 1), (96, 1)), (list, (1, 100_000), (1, 96))] {
+            let size = box.fit(photo.0, photo.1)
+            XCTAssertEqual([size.width, size.height], [expected.0, expected.1], "\(photo) in \(box)")
+        }
+        // What a file or a view says is never a crash.
+        XCTAssertEqual(PictureBox(width: 0, height: -5), PictureBox(width: 1, height: 1))
+        XCTAssertEqual(list.fit(0, 0).width, 96)
+    }
+
     func testAJPEGWithAnEmbeddedThumbnailUsesIt() throws {
         let url = write(quarters(3000, 2000), "embedded.jpg", embedThumbnail: true)
-        let made = try XCTUnwrap(Thumbnail.make(url, maxPixelSize: 96))
-        XCTAssertEqual(made.source, .embedded)
-        XCTAssertLessThanOrEqual(max(made.image.width, made.image.height), 96)
-        XCTAssertEqual(Double(made.image.width) / Double(made.image.height), 1.5, accuracy: 0.03)
+        let made = try XCTUnwrap(embedded(url, list))
+        XCTAssertTrue(made.isSharp)
+        XCTAssertEqual([made.image.width, made.image.height], [96, 64])
         assertLayout(made.image)
         XCTAssertEqual(quarter(made.image, 0.1, 0.1), "red")
         XCTAssertEqual(quarter(made.image, 0.9, 0.9), "white")
+        // In a larger box it is a first picture, of the size the sharp one will have, and there is no sharp one in the file.
+        let blurred = try XCTUnwrap(embedded(url, cell))
+        XCTAssertFalse(blurred.isSharp)
+        XCTAssertEqual([blurred.image.width, blurred.image.height], [296, 197])
+        XCTAssertTrue(needsDecode(url, cell, sharp: true))
+        let sharp = try XCTUnwrap(decode(url, cell))
+        XCTAssertEqual([sharp.width, sharp.height], [296, 197])
     }
 
     /// A HEIC's thumbnail item is its embedded preview; without one the image is decoded.
@@ -100,51 +147,70 @@ final class ThumbnailTests: XCTestCase {
         }
         for embed in [true, false] {
             let url = write(quarters(1200, 800), "photo-\(embed).heic", type: .heic, embedThumbnail: embed)
-            let made = try XCTUnwrap(Thumbnail.make(url, maxPixelSize: 96))
-            XCTAssertEqual(made.source, embed ? .embedded : .image)
-            XCTAssertEqual([made.image.width, made.image.height], [96, 64])
-            assertLayout(made.image)
-            XCTAssertEqual(quarter(made.image, 0.9, 0.1), "green")
+            XCTAssertEqual(needsDecode(url, list), !embed)
+            let made = try XCTUnwrap(picture(url, list))
+            XCTAssertEqual([made.width, made.height], [96, 64])
+            assertLayout(made)
+            XCTAssertEqual(quarter(made, 0.9, 0.1), "green")
         }
     }
 
+    /// A file with nothing embedded, whatever its format, layout and size, is decoded; small images and those of one pixel are
+    /// scaled up to the box. The first picture of an animation. Garbage and a missing file give none.
     func testAnImageWithoutAThumbnailIsMadeFromTheImage() throws {
-        for (name, type) in [("plain.jpg", UTType.jpeg), ("plain.png", .png)] {
+        for (name, type) in [("plain.jpg", UTType.jpeg), ("plain.png", .png), ("plain.tiff", .tiff), ("plain.gif", .gif), ("plain.bmp", .bmp)] {
             let url = write(quarters(1200, 800), name, type: type)
-            let made = try XCTUnwrap(Thumbnail.make(url, maxPixelSize: 96), name)
-            XCTAssertEqual(made.source, .image, name)
-            XCTAssertEqual(made.image.width, 96, name)
-            XCTAssertEqual(made.image.height, 64, name)
-            assertLayout(made.image)
-            XCTAssertEqual(quarter(made.image, 0.1, 0.9), "blue", name)
+            XCTAssertTrue(needsDecode(url, list), name)
+            for (box, expected) in [(list, [96, 64]), (cell, [296, 197])] {
+                let made = try XCTUnwrap(decode(url, box), name)
+                XCTAssertEqual([made.width, made.height], expected, name)
+                assertLayout(made)
+                XCTAssertEqual(quarter(made, 0.1, 0.9), "blue", name)
+                XCTAssertEqual(quarter(made, 0.9, 0.1), "green", name)
+            }
         }
-        // Smaller than asked for: kept at its size.
-        let small = write(quarters(40, 20), "small.png", type: .png)
-        let made = try XCTUnwrap(Thumbnail.make(small, maxPixelSize: 96))
-        XCTAssertEqual([made.image.width, made.image.height], [40, 20])
-        XCTAssertNil(Thumbnail.make(directory.appendingPathComponent("missing.jpg"), maxPixelSize: 96))
+        for (name, image, expected) in [("small.png", quarters(40, 20, alpha: true), [96, 48]), ("dot.png", quarters(1, 1), [96, 96]),
+                                        ("dot.jpg", quarters(1, 1), [96, 96]), ("line.png", quarters(3000, 2), [96, 1])] {
+            let url = write(image, name, type: name.hasSuffix("png") ? .png : .jpeg)
+            let made = try XCTUnwrap(decode(url, list), name)
+            XCTAssertEqual([made.width, made.height], expected, name)
+            assertLayout(made)
+        }
+        let animation = directory.appendingPathComponent("moving.gif")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(animation as CFURL, UTType.gif.identifier as CFString, 2, nil))
+        CGImageDestinationAddImage(destination, quarters(300, 200), nil)
+        CGImageDestinationAddImage(destination, quarters(300, 200).cropping(to: CGRect(x: 0, y: 0, width: 150, height: 100))!, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let first = try XCTUnwrap(decode(animation, list))
+        XCTAssertEqual([first.width, first.height], [96, 64])
+        XCTAssertEqual(quarter(first, 0.9, 0.9), "white", "not the animation's first picture")
+
         let garbage = directory.appendingPathComponent("garbage.jpg")
         try Data("not an image".utf8).write(to: garbage)
-        XCTAssertNil(Thumbnail.make(garbage, maxPixelSize: 96))
-    }
-
-    /// Turned like the photo (EXIF orientation 6: shown rotated a quarter turn clockwise), from the embedded thumbnail
-    /// and from the image alike.
-    func testTheThumbnailIsTurnedLikeThePhoto() throws {
-        for embed in [true, false] {
-            let url = write(quarters(1200, 800), "turned-\(embed).jpg", orientation: 6, embedThumbnail: embed)
-            let made = try XCTUnwrap(Thumbnail.make(url, maxPixelSize: 96))
-            XCTAssertEqual(made.source, embed ? .embedded : .image)
-            XCTAssertLessThan(made.image.width, made.image.height, "not turned (embedded: \(embed))")
-            // A quarter turn clockwise puts the stored top left (red) at the top right.
-            XCTAssertEqual(quarter(made.image, 0.9, 0.1), "red", "embedded: \(embed)")
-            XCTAssertEqual(quarter(made.image, 0.1, 0.9), "white", "embedded: \(embed)")
+        for url in [directory.appendingPathComponent("missing.jpg"), garbage] {
+            guard case .unreadable = Thumbnail.embedded(url, in: list) else { return XCTFail("\(url.lastPathComponent) was readable") }
+            XCTAssertNil(try decode(url, list))
         }
     }
 
-    /// `redraw` turns pixels for each of the 8 EXIF orientations exactly as ImageIO's own transform does (it turns the
+    /// Turned like the photo (EXIF orientation 6: shown rotated a quarter turn clockwise, and 7: that mirrored), from the
+    /// embedded thumbnail and from the image alike.
+    func testTheThumbnailIsTurnedLikeThePhoto() throws {
+        for embed in [true, false] {
+            for (orientation, topLeft) in [(6, "blue"), (7, "white")] {
+                let url = write(quarters(1200, 800), "turned-\(embed)-\(orientation).jpg", orientation: orientation, embedThumbnail: embed)
+                XCTAssertEqual(needsDecode(url, list), !embed)
+                let made = try XCTUnwrap(picture(url, list))
+                XCTAssertEqual([made.width, made.height], [64, 96], "not turned (embedded: \(embed))")
+                XCTAssertEqual(quarter(made, 0.1, 0.1), topLeft, "embedded: \(embed), orientation \(orientation)")
+                XCTAssertEqual(quarter(made, 0.9, 0.9), topLeft == "blue" ? "green" : "red", "embedded: \(embed), orientation \(orientation)")
+            }
+        }
+    }
+
+    /// `draw` turns pixels for each of the 8 EXIF orientations exactly as ImageIO's own transform does (it turns the
     /// renditions of a CR3, which carry no orientation of their own).
-    func testRedrawTurnsLikeImageIOForEveryOrientation() throws {
+    func testDrawTurnsLikeImageIOForEveryOrientation() throws {
         let image = quarters(60, 40)
         for orientation in 1...8 {
             let url = write(image, "o\(orientation).tiff", type: .tiff, orientation: orientation)
@@ -154,8 +220,8 @@ final class ThumbnailTests: XCTestCase {
                                             kCGImageSourceThumbnailMaxPixelSize: 60]
             let reference = try XCTUnwrap(CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary))
             let stored = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
-            let turned = try XCTUnwrap(Thumbnail.redraw(stored, maxPixelSize: 60,
-                                                         orientation: CGImagePropertyOrientation(rawValue: UInt32(orientation))!))
+            let turned = try XCTUnwrap(Thumbnail.draw(stored, size: (reference.width, reference.height),
+                                                      orientation: CGImagePropertyOrientation(rawValue: UInt32(orientation))!))
             XCTAssertEqual([turned.width, turned.height], [reference.width, reference.height], "orientation \(orientation)")
             for (x, y) in [(0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8)] {
                 XCTAssertEqual(quarter(turned, x, y), quarter(reference, x, y), "orientation \(orientation) at \(x), \(y)")
@@ -170,15 +236,151 @@ final class ThumbnailTests: XCTestCase {
         for (orientation, bars, expected) in [(1, quarters(160, 120), [160, 107]), (6, quarters(120, 160), [107, 160])] {
             let photo = write(quarters(300, 200), "photo-\(orientation).jpg", orientation: orientation)
             let source = try XCTUnwrap(CGImageSourceCreateWithURL(photo as CFURL, nil))
-            let trimmed = Thumbnail.trimmed(bars, source: source, index: 0)
+            let trimmed = Thumbnail.trimmed(bars, to: try XCTUnwrap(Thumbnail.Photo(source, 0)))
             XCTAssertEqual([trimmed.width, trimmed.height], expected, "orientation \(orientation)")
         }
         // A thumbnail of the photo's own shape is kept as it is.
         let photo = write(quarters(300, 200), "fits.jpg")
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(photo as CFURL, nil))
         let fitting = quarters(150, 100)
-        XCTAssertTrue(Thumbnail.trimmed(fitting, source: source, index: 0) === fitting)
+        XCTAssertTrue(Thumbnail.trimmed(fitting, to: try XCTUnwrap(Thumbnail.Photo(source, 0))) === fitting)
     }
+
+    // MARK: Previews appended to a JPEG
+
+    /// A JPEG of one colour.
+    private func flat(_ width: Int, _ height: Int, _ rgb: [CGFloat], space: CFString = CGColorSpace.sRGB, orientation: Int = 1,
+                      embedThumbnail: Bool = false) throws -> Data {
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: space)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.setFillColor(CGColor(colorSpace: CGColorSpace(name: space)!, components: rgb + [1])!)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return try Data(contentsOf: write(context.makeImage()!, "flat.jpg", orientation: orientation, embedThumbnail: embedThumbnail))
+    }
+
+    private func write(_ data: Data, _ name: String) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try data.write(to: url)
+        return url
+    }
+
+    /// Cameras append 640–1,920 px previews to a JPEG (MPF): the smallest of the photo's shape and with enough pixels gives the
+    /// sharp picture, where the EXIF thumbnail, which gives the first one, has too few; without that thumbnail the smallest of
+    /// them all gives the first one. One of another shape (a letterboxed one) is not used.
+    func testAPreviewAppendedToAJPEGGivesTheSharpPicture() throws {
+        let previews: [(type: UInt32, jpeg: Data)] = [(0x010002, try flat(1920, 1280, [0, 0, 1])), (0x010001, try flat(150, 100, [1, 1, 1])),
+                                                      (0x010001, try flat(640, 480, [0, 0, 0])), (0x010001, try flat(720, 480, [0, 1, 0]))]
+        let url = try write(DecodePreviewTests.mpfFile(primary: flat(3000, 2000, [1, 0, 0], embedThumbnail: true), secondaries: previews),
+                            "camera.jpg")
+        let first = try XCTUnwrap(embedded(url, cell)), sharp = try XCTUnwrap(embedded(url, cell, sharp: true))
+        XCTAssertFalse(first.isSharp)
+        XCTAssertTrue(sharp.isSharp)
+        XCTAssertEqual(quarter(first.image, 0.5, 0.5), "red", "the first picture is not the EXIF thumbnail's")
+        XCTAssertEqual(quarter(sharp.image, 0.5, 0.5), "green", "not the smallest preview that is large enough and of the photo's shape")
+        for made in [first, sharp] {
+            XCTAssertEqual([made.image.width, made.image.height], [296, 197])
+            assertLayout(made.image)
+        }
+        let huge = PictureBox(width: 1500, height: 1500)
+        XCTAssertEqual(try quarter(XCTUnwrap(embedded(url, huge, sharp: true)).image, 0.5, 0.5), "blue")
+        XCTAssertTrue(needsDecode(url, PictureBox(width: 2900, height: 2900), sharp: true))
+
+        let bare = try write(DecodePreviewTests.mpfFile(primary: flat(3000, 2000, [1, 0, 0]), secondaries: Array(previews.dropFirst())),
+                             "bare.jpg")
+        let small = try XCTUnwrap(embedded(bare, cell))
+        XCTAssertEqual(quarter(small.image, 0.1, 0.1), "white")
+        XCTAssertFalse(small.isSharp)
+        let other = try write(DecodePreviewTests.mpfFile(primary: flat(3000, 2000, [1, 0, 0]), secondaries: [previews[2]]), "other.jpg")
+        XCTAssertTrue(needsDecode(other, cell), "a preview of another shape was used")
+    }
+
+    /// An appended preview carries neither the photo's orientation nor its colour space: the photo's apply.
+    func testAnAppendedPreviewIsTurnedAndColouredLikeThePhoto() throws {
+        let preview = try Data(contentsOf: write(quarters(960, 640), "preview.jpg"))
+        let turned = try write(DecodePreviewTests.mpfFile(primary: flat(3000, 2000, [1, 0, 0], orientation: 7),
+                                                          secondaries: [(0x010001, preview)]), "turned.jpg")
+        let made = try XCTUnwrap(embedded(turned, cell, sharp: true)).image
+        XCTAssertEqual([made.width, made.height], [171, 256])
+        XCTAssertEqual(quarter(made, 0.1, 0.1), "white")
+        XCTAssertEqual(quarter(made, 0.9, 0.9), "red")
+
+        let vivid = try write(DecodePreviewTests.mpfFile(primary: flat(3000, 2000, [0, 1, 0], space: CGColorSpace.displayP3),
+                                                         secondaries: [(0x010001, try flat(960, 640, [0, 1, 0]))]), "vivid.jpg")
+        let green = try XCTUnwrap(embedded(vivid, cell, sharp: true)).image
+        // Display P3's green as stored in the picture; sRGB's would be (117, 251, 76).
+        let bytes = try XCTUnwrap(green.dataProvider?.data as Data?), p = green.bytesPerRow * 100 + 4 * 100
+        XCTAssertEqual(Double(bytes[p + 2]), 0, accuracy: 12, "not in the photo's colours")
+        XCTAssertEqual(Double(bytes[p + 1]), 255, accuracy: 6)
+    }
+
+    /// Where a preview lies, how long and how large it is, is what the file says: an index that points past the end, into the
+    /// photo or at nothing, or a file cut short, asks for a decode, and no mutation of a file makes a picture that is not of its box.
+    func testALyingOrCutIndexIsNotTrusted() throws {
+        let preview = try flat(960, 640, [0, 1, 0])
+        let good = try [UInt8](DecodePreviewTests.mpfFile(primary: flat(1200, 800, [1, 0, 0]), secondaries: [(0x010001, preview)]))
+        XCTAssertNotNil(embedded(try write(Data(good), "good.jpg"), cell, sharp: true))
+        // The second entry of the index: its size at +4, its offset at +8.
+        let mark = try XCTUnwrap(good.indices.first { good[$0...].starts(with: Array("MPF\0".utf8)) })
+        let entry = mark + 4 + 8 + 2 + 3 * 12 + 4 + 16
+        XCTAssertEqual(Int(good[entry + 6]) << 8 | Int(good[entry + 7]), preview.count & 0xFFFF)
+        func lying(_ name: String, size: UInt32? = nil, offset: UInt32? = nil, keep: Int? = nil) throws -> URL {
+            var bytes = good
+            func put(_ value: UInt32, at place: Int) { for i in 0..<4 { bytes[place + i] = UInt8(value >> (24 - 8 * i) & 0xFF) } }
+            if let size { put(size, at: entry + 4) }
+            if let offset { put(offset, at: entry + 8) }
+            return try write(Data(bytes.prefix(keep ?? bytes.count)), name)
+        }
+        for (name, url) in [("past the end", try lying("a.jpg", offset: UInt32(good.count))), ("far past the end", try lying("b.jpg", offset: .max)),
+                            ("nothing", try lying("c.jpg", size: 0)), ("too long", try lying("d.jpg", size: .max)),
+                            ("longer than the file", try lying("e.jpg", size: UInt32(good.count))),
+                            ("into the photo", try lying("f.jpg", offset: 700)), ("overflowing", try lying("g.jpg", size: .max, offset: .max)),
+                            ("cut inside the preview", try lying("h.jpg", keep: good.count - preview.count / 2)),
+                            ("cut at the preview", try lying("i.jpg", keep: good.count - preview.count))] {
+            XCTAssertTrue(needsDecode(url, cell, sharp: true), "\(name): a preview was made")
+        }
+
+        var random = SplitMix(state: 115)
+        var made = 0
+        for round in 0..<600 {
+            var bytes = good
+            // In the segments before the photo, where every offset, count and size is, or at the preview's own header.
+            for _ in 0..<Int.random(in: 1...6, using: &random) {
+                let header = Bool.random(using: &random) ? entry + 16 : good.count - preview.count + 600
+                let place = max(2, header - Int.random(in: 1...(header < 1000 ? header - 2 : 600), using: &random))
+                bytes[place] = [0, 1, 0x7F, 0x80, 0xFF, UInt8.random(in: 0...255, using: &random)].randomElement(using: &random)!
+            }
+            if round % 5 == 0 { bytes = Array(bytes.prefix(Int.random(in: 0...bytes.count, using: &random))) }
+            let url = try write(Data(bytes), "mutated.jpg")
+            for sharp in [false, true] {
+                guard let picture = embedded(url, cell, sharp: sharp) else { continue }
+                made += 1
+                XCTAssertTrue((1...296).contains(picture.image.width) && (1...256).contains(picture.image.height), "round \(round)")
+            }
+        }
+        XCTAssertGreaterThan(made, 100, "the mutations break every file: they test nothing")
+    }
+
+    /// `reduced` decodes no more than the picture needs: a progressive JPEG's eighth where that is enough (its other scans
+    /// cost seven times as much), a TIFF at the size asked for; always SDR, also for files the viewer shows in HDR.
+    func testADecodeForAThumbnailIsAsSmallAsItMayBe() throws {
+        let pool = try pool(), decoder = ImageIODecoder()
+        let progressive = directory.appendingPathComponent("progressive.jpg")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(progressive as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, quarters(3000, 2000), [
+            kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: true],
+        ] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        XCTAssertEqual(try XCTUnwrap(JPEGScan.scan(url: progressive)).coding, .progressive)
+        for (longSide, expected) in [(96, 375), (375, 375), (376, 750)] {
+            let decoded = try decoder.reduced(progressive, longSide: longSide, pool: pool)
+            XCTAssertEqual(decoded.pixels.width, expected, "for \(longSide) px")
+            XCTAssertEqual([decoded.fullWidth, decoded.fullHeight], [3000, 2000])
+        }
+        XCTAssertEqual(quarter(try XCTUnwrap(decode(progressive, cell)), 0.1, 0.9), "blue")
+        let tiff = write(quarters(1200, 800), "large.tiff", type: .tiff)
+        XCTAssertEqual(try decoder.reduced(tiff, longSide: 96, pool: pool).pixels.width, 96)
+    }
+
 
     /// The viewer's preview of a file (a `PixelBuffer`, in each 8- and 16-bit layout the decoders hand over) makes the
     /// thumbnail without the file, turned by its orientation; the padding byte of an opaque buffer is ignored. HDR
@@ -205,13 +407,13 @@ final class ThumbnailTests: XCTestCase {
                 }
             }
             for orientation in [CGImagePropertyOrientation.up, .right] {
-                let decoded = DecodedImage(pixels: pixels, tier: .preview, fullWidth: 64, fullHeight: 40,
+                let turned = orientation == .right
+                let decoded = DecodedImage(pixels: pixels, tier: .preview, fullWidth: turned ? 40 : 64, fullHeight: turned ? 64 : 40,
                                            orientation: orientation, isHDR: false, decodeNanos: 0)
                 XCTAssertTrue(Thumbnail.canMake(from: decoded), "\(layout)")
-                let made = try XCTUnwrap(Thumbnail.make(from: decoded, maxPixelSize: 96), "\(layout)")
+                let made = try XCTUnwrap(Thumbnail.make(from: decoded, in: list), "\(layout)")
                 assertLayout(made)
-                let turned = orientation == .right
-                XCTAssertEqual([made.width, made.height], turned ? [40, 64] : [64, 40], "\(layout)")
+                XCTAssertEqual([made.width, made.height], turned ? [60, 96] : [96, 60], "\(layout)")
                 XCTAssertEqual(quarter(made, turned ? 0.8 : 0.2, 0.2), "red", "\(layout) \(orientation)")
                 XCTAssertEqual(quarter(made, turned ? 0.2 : 0.8, 0.8), "white", "\(layout) \(orientation)")
             }
@@ -223,7 +425,7 @@ final class ThumbnailTests: XCTestCase {
             let decoded = DecodedImage(pixels: hdr, tier: .preview, fullWidth: 8, fullHeight: 8, orientation: .up,
                                        isHDR: isHDR, decodeNanos: 0)
             XCTAssertFalse(Thumbnail.canMake(from: decoded), "HDR \(isHDR)")
-            XCTAssertNil(Thumbnail.make(from: decoded, maxPixelSize: 96), "HDR \(isHDR)")
+            XCTAssertNil(Thumbnail.make(from: decoded, in: list), "HDR \(isHDR)")
         }
         let sdr = try XCTUnwrap(pool.make(width: 8, height: 8, layout: .bgra8, alpha: .opaque, colorSpace: space))
         XCTAssertFalse(Thumbnail.canMake(from: DecodedImage(pixels: sdr, tier: .screen, fullWidth: 8, fullHeight: 8,
@@ -259,11 +461,11 @@ final class ThumbnailTests: XCTestCase {
                 try XCTUnwrap(pixels.makeContext(), "\(layout)").draw(image, in: CGRect(x: 0, y: 0, width: 3000, height: 1800))
             }
             for orientation in [CGImagePropertyOrientation.up, .right] {
-                let decoded = DecodedImage(pixels: pixels, tier: .screen, fullWidth: 6000, fullHeight: 3600,
-                                           orientation: orientation, isHDR: false, decodeNanos: 0)
-                let made = try XCTUnwrap(Thumbnail.make(from: decoded, maxPixelSize: 96), "\(layout)")
-                assertLayout(made)
                 let turned = orientation == .right
+                let decoded = DecodedImage(pixels: pixels, tier: .screen, fullWidth: turned ? 3600 : 6000,
+                                           fullHeight: turned ? 6000 : 3600, orientation: orientation, isHDR: false, decodeNanos: 0)
+                let made = try XCTUnwrap(Thumbnail.make(from: decoded, in: list), "\(layout)")
+                assertLayout(made)
                 XCTAssertEqual([made.width, made.height], turned ? [58, 96] : [96, 58], "\(layout) \(orientation)")
                 XCTAssertEqual(quarter(made, turned ? 0.8 : 0.2, 0.2), "red", "\(layout) \(orientation)")
                 XCTAssertEqual(quarter(made, turned ? 0.8 : 0.2, 0.8), turned ? "green" : "blue", "\(layout) \(orientation)")
@@ -281,7 +483,7 @@ final class ThumbnailTests: XCTestCase {
         }
         let striped = try XCTUnwrap(Thumbnail.make(from: DecodedImage(pixels: stripes, tier: .screen, fullWidth: 2000,
                                                                       fullHeight: 1200, orientation: .up, isHDR: false,
-                                                                      decodeNanos: 0), maxPixelSize: 96))
+                                                                      decodeNanos: 0), in: list))
         for (x, y) in [(0.25, 0.25), (0.5, 0.5), (0.75, 0.75)] {
             for channel in colour(striped, x, y) { XCTAssertEqual(Double(channel), 128, accuracy: 40, "stripes alias at \(x), \(y)") }
         }
@@ -329,41 +531,13 @@ final class ThumbnailTests: XCTestCase {
         for (label, pixels) in [("10-bit", deep), ("IOSurface", surfacePixels)] {
             let decoded = DecodedImage(pixels: pixels, tier: .screen, fullWidth: 640, fullHeight: 400, orientation: .up,
                                        isHDR: false, decodeNanos: 0)
-            let made = try XCTUnwrap(Thumbnail.make(from: decoded, maxPixelSize: 96), label)
+            let made = try XCTUnwrap(Thumbnail.make(from: decoded, in: list), label)
             assertLayout(made)
-            XCTAssertEqual([made.width, made.height], [64, 40], label)
+            XCTAssertEqual([made.width, made.height], [96, 60], label)
             XCTAssertEqual(quarter(made, 0.2, 0.2), "red", label)
             XCTAssertEqual(quarter(made, 0.8, 0.2), "green", label)
             XCTAssertEqual(quarter(made, 0.2, 0.8), "blue", label)
             XCTAssertEqual(quarter(made, 0.8, 0.8), "white", label)
-        }
-    }
-
-    /// `embedded` never decodes the image: a file without an embedded preview says so (`fromImage` then makes it), one
-    /// ImageIO cannot read is unreadable. The decode of a HEIC or AVIF takes the hardware engines, any other a core.
-    func testTheEmbeddedPreviewIsToldFromADecode() throws {
-        let embedded = write(quarters(1200, 800), "with.jpg", embedThumbnail: true)
-        let plain = write(quarters(1200, 800), "without.jpg")
-        guard case .image(let image, .embedded) = Thumbnail.embedded(embedded, maxPixelSize: 96) else {
-            return XCTFail("the EXIF thumbnail was not used")
-        }
-        assertLayout(image)
-        guard case .needsDecode = Thumbnail.embedded(plain, maxPixelSize: 96) else {
-            return XCTFail("a JPEG without EXIF thumbnail was decoded, or not readable")
-        }
-        let decoded = try XCTUnwrap(Thumbnail.fromImage(plain, maxPixelSize: 96))
-        assertLayout(decoded)
-        XCTAssertEqual([decoded.width, decoded.height], [96, 64])
-        XCTAssertEqual(quarter(decoded, 0.1, 0.1), "red")
-        let garbage = directory.appendingPathComponent("garbage.png")
-        try Data("not an image".utf8).write(to: garbage)
-        guard case .unreadable = Thumbnail.embedded(garbage, maxPixelSize: 96) else { return XCTFail("garbage was readable") }
-        XCTAssertNil(Thumbnail.fromImage(garbage, maxPixelSize: 96))
-        for name in ["a.heic", "b.HEIF", "c.avif", "d.hif"] {
-            XCTAssertEqual(Thumbnail.decodeLane(for: URL(fileURLWithPath: "/x/\(name)")), .hardware, name)
-        }
-        for name in ["a.jpg", "b.png", "c.webp", "d.tiff"] {
-            XCTAssertEqual(Thumbnail.decodeLane(for: URL(fileURLWithPath: "/x/\(name)")), .cpu, name)
         }
     }
 
@@ -375,10 +549,9 @@ final class ThumbnailTests: XCTestCase {
         guard let name = (try? FileManager.default.contentsOfDirectory(atPath: raw.path))?.first(where: { $0.lowercased().hasSuffix(".cr3") })
         else { throw XCTSkip("no CR3 in the corpus (mise run corpus)") }
         let started = Trace.now()
-        let made = try XCTUnwrap(Thumbnail.make(raw.appendingPathComponent(name), maxPixelSize: 96))
-        print(String(format: "CR3 thumbnail: %dx%d from its %@ in %.1f ms", made.image.width, made.image.height,
-                     made.source.rawValue, Trace.ms(since: started)))
-        XCTAssertEqual(made.source, .container)
+        let made = try XCTUnwrap(embedded(raw.appendingPathComponent(name), list))
+        print(String(format: "CR3 thumbnail: %dx%d in %.1f ms", made.image.width, made.image.height, Trace.ms(since: started)))
+        XCTAssertTrue(made.isSharp)
         XCTAssertEqual(max(made.image.width, made.image.height), 96)
         assertLayout(made.image)
     }

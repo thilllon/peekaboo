@@ -4,143 +4,131 @@ import ImageIO
 import IOSurface
 import UniformTypeIdentifiers
 
-/// Small thumbnails for lists (the viewer's image list): an 8-bit BGRA image (premultiplied, Display P3) whose long side
-/// is at most the size asked for, turned the way the photo is shown, in the format Core Animation composites as it is (a
-/// layer's `contents` in another format is converted on the main thread when the layer tree is committed).
+/// The box a thumbnail is shown in, in pixels: its picture is as large as the box holds.
+public struct PictureBox: Hashable, Sendable {
+    public var width: Int
+    public var height: Int
+
+    public init(width: Int, height: Int) {
+        self.width = max(width, 1)
+        self.height = max(height, 1)
+    }
+
+    /// The longest a picture in it can be.
+    public var longSide: Int { max(width, height) }
+
+    /// The size of a picture of a photo of `width`×`height`: the photo's shape, as large as the box holds (a small photo's is
+    /// scaled up), in whole pixels.
+    public func fit(_ width: Int, _ height: Int) -> (width: Int, height: Int) {
+        let w = Double(max(width, 1)), h = Double(max(height, 1))
+        let scale = min(Double(self.width) / w, Double(self.height) / h)
+        return (max(1, Int((w * scale).rounded())), max(1, Int((h * scale).rounded())))
+    }
+}
+
+/// Thumbnails for lists and grids of photos (the viewer's image list): pictures of exactly the size their box holds
+/// (`PictureBox.fit`), turned the way the photo is shown, 8-bit BGRA (premultiplied) in Display P3, which Core Animation
+/// composites as it is (a layer's `contents` in another format is converted on the main thread when the layer tree is
+/// committed) and a tile of the grid copies (`TilePainter`: scaling or converting it there costs four to ten times as much).
 ///
 /// From the cheapest source there is:
 /// - a decoded tier the viewer holds (`make(from:)`): no file read, no decode, 0.1–1.5 ms (a large one is sampled);
-/// - the file's embedded preview (`embedded`): the EXIF thumbnail of a JPEG (without the black bars cameras add to fit a
-///   3:2 photo into 4:3; 0.3–3 ms), the thumbnail item of a HEIC (1–3 ms), the preview of a camera RAW (11–33 ms), the
-///   container rendition of a CR3 (13 ms), for which ImageIO has no preview (asking it runs a RAW decode);
-/// - QuickLook's thumbnail cache (`quickLook`: ≈ 1.2 ms for a file seen before);
-/// - the image itself (`fromImage`) for a file without an embedded preview (PNG, WebP, a HEIC without thumbnail item, a
-///   JPEG without EXIF thumbnail), which decodes the whole file: 24 MP JPEG 34–69 ms, HEIC 48–77 ms (on the HEVC engine,
-///   which the viewer's decodes need), PNG 119–288 ms, WebP 327–386 ms.
-/// Times: `peekaboo-bench thumbs`, 96 px, warm. Blocking: call them off the main thread.
+/// - a small rendition in the file (`embedded`): the EXIF thumbnail of a JPEG (without the black bars cameras add to fit a
+///   3:2 photo into 4:3) or one of the previews cameras append to it (MPF), the thumbnail item of a HEIC, the preview of a
+///   camera RAW, the container rendition of a CR3, for which ImageIO has no preview (asking it runs a RAW decode);
+/// - the image itself (`decode`), through the viewer's decoder, for a file with nothing embedded, or nothing large enough
+///   (PNG, WebP, a HEIC without thumbnail item, a JPEG with only its EXIF thumbnail in a large box).
+/// Times: `peekaboo-bench thumbs`. Blocking: call them off the main thread.
 public enum Thumbnail {
-    /// Where the pixels came from.
-    public enum Source: String, Sendable {
-        /// The file's embedded thumbnail or preview.
-        case embedded
-        /// A rendition in the file's container that ImageIO does not expose (CR3).
-        case container
-        /// The image itself (no embedded preview).
-        case image
-    }
-
     /// What a file gives without decoding its image.
     public enum Embedded {
-        /// Its embedded preview (or a CR3's container rendition) as a thumbnail.
-        case image(CGImage, Source)
-        /// It has none: only decoding the image makes one (`fromImage`).
+        /// A picture for the box; `isSharp`: made from enough pixels for it (`sharpness`), or from all the photo has.
+        case picture(CGImage, isSharp: Bool)
+        /// The file has none (none sharp, when one was asked for): only decoding the image makes one (`decode`).
         case needsDecode
         /// Not an image ImageIO reads, or its preview cannot be read.
         case unreadable
     }
 
-    /// The thumbnail of `url`: its embedded preview, else the image decoded (`embedded`, then `fromImage`).
-    public static func make(_ url: URL, maxPixelSize: Int) -> (image: CGImage, source: Source)? {
-        switch embedded(url, maxPixelSize: maxPixelSize) {
-        case .image(let image, let source): return (image, source)
-        case .needsDecode: return fromImage(url, maxPixelSize: maxPixelSize).map { ($0, .image) }
-        case .unreadable: return nil
-        }
-    }
+    /// A picture made from at least this share of its own size in pixels passes for sharp: another one is not worth a decode.
+    static let sharpness = 0.7
 
-    /// The thumbnail of `url` from its embedded preview, never decoding the image: `.needsDecode` when it has none.
-    public static func embedded(_ url: URL, maxPixelSize: Int) -> Embedded {
-        let size = max(maxPixelSize, 1)
+    /// The picture of `url` from a rendition embedded in the file, never decoding the image: the smallest, or with `sharp` the
+    /// smallest of those large enough for `box`.
+    public static func embedded(_ url: URL, in box: PictureBox, sharp: Bool = false) -> Embedded {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, DecodeProbe.sourceOptions),
               CGImageSourceGetCount(source) > 0 else { return .unreadable }
         let index = CGImageSourceGetPrimaryImageIndex(source)
         let type = CGImageSourceGetType(source) as String? ?? ""
-        if type == cr3Type {
-            return containerPreview(url, raw: source, index: index, size: size).map { .image($0, .container) } ?? .unreadable
-        }
-        // ImageIO takes the embedded thumbnail when there is one, and otherwise makes one from the image, with or
-        // without `…FromImageIfAbsent` (macOS 26). What the file holds says which it would be.
-        let embedded: Bool
-        let exifThumbnail = type == UTType.jpeg.identifier && JPEGScan.scan(url: url)?.hasEXIFThumbnail == true
+        let made: Embedded
         if type == UTType.jpeg.identifier {
-            embedded = exifThumbnail
-        } else if heifTypes.contains(type) {
-            embedded = hasThumbnailItem(source, index)
+            guard let scan = JPEGScan.scan(url: url) else { return .needsDecode }
+            made = embeddedInJPEG(url, scan, source: source, index: index, box: box, sharp: sharp)
+        } else if type == cr3Type {
+            made = containerPreview(url, raw: source, index: index, box: box, sharp: sharp)
+        } else if DecodeProbe.heifTypes.contains(type) ? hasThumbnailItem(source, index)
+                    : UTType(type)?.conforms(to: .rawImage) ?? false {
+            guard let image = thumbnail(source, index, in: box) else { return .unreadable }
+            made = picture(image, photo: Photo(source, index), in: box)
         } else {
-            embedded = UTType(type)?.conforms(to: .rawImage) ?? false
+            return .needsDecode
         }
-        guard embedded else { return .needsDecode }
-        let options: [CFString: Any] = [
-            kCGImageSourceThumbnailMaxPixelSize: size,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-            kCGImageSourceShouldCache: false,
-        ]
-        guard let made = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return .unreadable }
-        let thumbnail = exifThumbnail ? trimmed(made, source: source, index: index) : made
-        return redraw(thumbnail, maxPixelSize: size).map { .image($0, .embedded) } ?? .unreadable
+        if sharp, case .picture(_, isSharp: false) = made { return .needsDecode }
+        return made
     }
 
-    /// The thumbnail of `url` made from its image: the whole file is decoded (ImageIO: a HEIC or AVIF on the hardware
-    /// engines, anything else on this thread; `decodeLane`). For a file without an embedded preview.
-    public static func fromImage(_ url: URL, maxPixelSize: Int) -> CGImage? {
-        let size = max(maxPixelSize, 1)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, DecodeProbe.sourceOptions),
-              CGImageSourceGetCount(source) > 0 else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceThumbnailMaxPixelSize: size,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCache: false,
-        ]
-        guard let made = CGImageSourceCreateThumbnailAtIndex(source, CGImageSourceGetPrimaryImageIndex(source),
-                                                             options as CFDictionary) else { return nil }
-        return redraw(made, maxPixelSize: size)
+    /// The picture of `url` from its image, decoded by the viewer's decoder at the smallest size that covers `box`
+    /// (`ImageDecoder.reduced`); nil when it cannot be.
+    public static func decode(_ url: URL, in box: PictureBox, decoder: ImageDecoder, pool: PixelBufferPool) -> CGImage? {
+        (try? decoder.reduced(url, longSide: box.longSide, pool: pool)).flatMap { drawn($0, in: box) }
     }
 
-    /// QuickLook's thumbnail of `url` (turned like the photo), from its persistent cache when QuickLook has seen the file
-    /// (≈ 1.2 ms, any app's view of it counts), else made by QuickLook in its own processes (≈ 85 ms, which decode it as
-    /// `fromImage` would); nil when it has none or `timeout` passes.
-    public static func quickLook(_ url: URL, maxPixelSize: Int, timeout: TimeInterval) -> CGImage? {
-        let size = max(maxPixelSize, 1)
-        return QuickLookPreview.image(url, longSide: size, timeout: timeout).flatMap { redraw($0, maxPixelSize: size) }
-    }
-
-    /// The resource decoding `url`'s image for a thumbnail occupies (`fromImage`, or QuickLook making it): the hardware
-    /// engines for HEIC and AVIF (HEVC, AV1: 73 ms of engine time for 6 ms of CPU on a 12 MP HEIC), a CPU core for the
-    /// rest (ImageIO reduces a JPEG in software: 38 ms of CPU in 38 ms on the corpus's 12 MP photos).
-    public static func decodeLane(for url: URL) -> DecodeLane {
-        switch url.pathExtension.lowercased() {
-        case "heic", "heif", "hif", "heics", "avif", "avis", "avci": return .hardware
-        default: return .cpu
-        }
-    }
-
-    /// A decoded tier of the file (the viewer's) as a thumbnail: no file read and no decode, its pixels drawn smaller.
-    /// A tier more than four times the thumbnail's size (a screen tier, a large preview) is first reduced to twice its
+    /// The picture of a decoded tier of the file (the viewer's): no file read and no decode, its pixels drawn smaller.
+    /// A tier more than four times the picture's size (a screen tier, a large preview) is first reduced to twice its
     /// size by averaging a few samples per block (`sampled`), which CoreGraphics' filter then finishes: 0.6–1.5 ms on a
-    /// utility thread for a 15–24 MP screen tier, where that filter over every pixel took 25–55 ms, and 0.1–0.9 ms for
-    /// previews (`peekaboo-bench thumbs`, the corpus's `nav/`). Nil for HDR and half-float pixels, which the file then
+    /// utility thread for a 15–24 MP screen tier at 96 px, where that filter over every pixel took 25–55 ms, and 0.1–0.9 ms
+    /// for previews (`peekaboo-bench thumbs`, the corpus's `nav/`). Nil for HDR and half-float pixels, which the file then
     /// gives.
-    public static func make(from decoded: DecodedImage, maxPixelSize: Int) -> CGImage? {
+    public static func make(from decoded: DecodedImage, in box: PictureBox) -> CGImage? {
+        canMake(from: decoded) ? drawn(decoded, in: box) : nil
+    }
+
+    /// `make(from:)` draws a picture from `decoded`: an SDR tier of 8, 10 or 16 bits (not HDR, not half floats).
+    public static func canMake(from decoded: DecodedImage) -> Bool {
+        !decoded.isHDR && bitmapInfo(decoded.pixels.layout, decoded.pixels.alpha) != nil
+    }
+
+    /// `decoded` has the pixels for a sharp picture in `box` (`Embedded.picture`).
+    public static func isSharp(_ decoded: DecodedImage, in box: PictureBox) -> Bool {
+        let full = max(decoded.fullWidth, decoded.fullHeight)
+        return isSharp(max(decoded.pixels.width, decoded.pixels.height), of: full,
+                       for: box.fit(decoded.fullWidth, decoded.fullHeight))
+    }
+
+    /// `pixels` along the long side of a rendition are enough for a picture of `size`, or all that the photo (`full`) has.
+    private static func isSharp(_ pixels: Int, of full: Int, for size: (width: Int, height: Int)) -> Bool {
+        pixels >= full || Double(pixels) >= sharpness * Double(max(size.width, size.height))
+    }
+
+    /// `decoded` drawn for `box`, in any layout (half floats are clamped to SDR).
+    private static func drawn(_ decoded: DecodedImage, in box: PictureBox) -> CGImage? {
         let pixels = decoded.pixels
-        guard !decoded.isHDR, let info = bitmapInfo(pixels.layout, pixels.alpha) else { return nil }
         // A surface ImageIO decoded into is read on the CPU while it is locked (read only: the renderer's GPU reads go on).
         var surface: IOSurfaceRef?
         if case .surface(let decodedInto) = pixels.storage { surface = decodedInto }
         if let surface { IOSurfaceLock(surface, .readOnly, nil) }
         defer { if let surface { IOSurfaceUnlock(surface, .readOnly, nil) } }
-        let size = max(maxPixelSize, 1)
-        let longSide = max(pixels.width, pixels.height)
-        if longSide > 4 * size {
-            let scale = Double(2 * size) / Double(longSide)
-            let width = max(1, Int((Double(pixels.width) * scale).rounded()))
-            let height = max(1, Int((Double(pixels.height) * scale).rounded()))
-            guard let reduced = sampled(pixels, width: width, height: height, bitmapInfo: info) else { return nil }
-            return redraw(reduced, maxPixelSize: size, orientation: decoded.orientation)
+        let info = bitmapInfo(pixels.layout, pixels.alpha) ?? pixels.layout.cgBitmapInfo
+        let size = box.fit(decoded.fullWidth, decoded.fullHeight)
+        let target = max(size.width, size.height), longSide = max(pixels.width, pixels.height)
+        var source: CGImage?
+        if longSide > 4 * target {
+            let scale = Double(2 * target) / Double(longSide)
+            source = sampled(pixels, width: max(1, Int((Double(pixels.width) * scale).rounded())),
+                             height: max(1, Int((Double(pixels.height) * scale).rounded())), bitmapInfo: info)
         }
-        guard let image = image(over: pixels, bitmapInfo: info) else { return nil }
-        return redraw(image, maxPixelSize: size, orientation: decoded.orientation)
+        guard let image = source ?? image(over: pixels, bitmapInfo: info) else { return nil }
+        return draw(image, size: size, orientation: decoded.orientation)
     }
 
     /// An image that reads `pixels` in place (no copy) and keeps them alive until it is let go (a pooled buffer is reused
@@ -240,11 +228,6 @@ public enum Thumbnail {
                        shouldInterpolate: true, intent: .defaultIntent)
     }
 
-    /// `make(from:)` draws a thumbnail from `decoded`: an SDR tier of 8, 10 or 16 bits (not HDR, not half floats).
-    public static func canMake(from decoded: DecodedImage) -> Bool {
-        !decoded.isHDR && bitmapInfo(decoded.pixels.layout, decoded.pixels.alpha) != nil
-    }
-
     /// CoreGraphics' description of `layout` with `alpha` (an opaque buffer's fourth byte is padding).
     static func bitmapInfo(_ layout: PixelLayout, _ alpha: AlphaMode) -> UInt32? {
         func info(last: Bool) -> CGImageAlphaInfo {
@@ -266,9 +249,22 @@ public enum Thumbnail {
     }
 
     private static let cr3Type = "com.canon.cr3-raw-image"
-    private static let heifTypes: Set<String> = ["public.heic", "public.heif", "public.avif", "public.heics", "public.avci",
-                                                 "public.avis"]
     private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
+
+    /// A photo's size as shown and its orientation, from its properties (0.1 ms).
+    struct Photo {
+        var width = 0
+        var height = 0
+        var orientation = CGImagePropertyOrientation.up
+
+        init?(_ source: CGImageSource, _ index: Int) {
+            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, DecodeProbe.sourceOptions) as? [CFString: Any],
+                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                  let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else { return nil }
+            orientation = (properties[kCGImagePropertyOrientation] as? UInt32).flatMap(CGImagePropertyOrientation.init) ?? .up
+            (self.width, self.height) = Thumbnail.swapsAxes(orientation) ? (height, width) : (width, height)
+        }
+    }
 
     /// The HEIF's primary image has a thumbnail item.
     private static func hasThumbnailItem(_ source: CGImageSource, _ index: Int) -> Bool {
@@ -279,47 +275,98 @@ public enum Thumbnail {
         return !((image[kCGImagePropertyThumbnailImages] as? [Any])?.isEmpty ?? true)
     }
 
-    /// A JPEG's EXIF thumbnail letterboxed to another aspect ratio than the photo's (cameras store 160×120 with black bars
-    /// above and below a 3:2 photo): its middle, at the photo's aspect ratio. The photo's size and orientation come from
-    /// its properties (0.1 ms).
-    static func trimmed(_ thumbnail: CGImage, source: CGImageSource, index: Int) -> CGImage {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, DecodeProbe.sourceOptions) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else { return thumbnail }
-        let orientation = (properties[kCGImagePropertyOrientation] as? UInt32).flatMap(CGImagePropertyOrientation.init)
-        let turned = orientation.map(swapsAxes) ?? false
-        let photo = turned ? Double(height) / Double(width) : Double(width) / Double(height)
-        let w = Double(thumbnail.width), h = Double(thumbnail.height)
-        guard abs(w / h - photo) > 0.01 * photo else { return thumbnail }
-        let rect: CGRect
-        if photo > w / h {
-            let kept = (w / photo).rounded()
-            rect = CGRect(x: 0, y: ((h - kept) / 2).rounded(), width: w, height: kept)
-        } else {
-            let kept = (h * photo).rounded()
-            rect = CGRect(x: ((w - kept) / 2).rounded(), y: 0, width: kept, height: h)
+    /// The thumbnail ImageIO takes from the file, turned like the photo and scaled down to `box` if it is larger. ImageIO takes
+    /// the embedded one when there is one, and otherwise makes one from the image, with or without `…FromImageIfAbsent`
+    /// (macOS 26): ask only for a file that has one.
+    private static func thumbnail(_ source: CGImageSource, _ index: Int, in box: PictureBox) -> CGImage? {
+        CGImageSourceCreateThumbnailAtIndex(source, index, [
+            kCGImageSourceThumbnailMaxPixelSize: box.longSide,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceShouldCache: false,
+        ] as CFDictionary)
+    }
+
+    /// A JPEG's smallest rendition: its EXIF thumbnail (160×120), else the smallest preview of the photo's shape a camera
+    /// appended to it (MPF: 640 to 1,920 px). `sharp`: the smallest of these previews that is large enough; the EXIF thumbnail
+    /// was not, or none would be asked for.
+    private static func embeddedInJPEG(_ url: URL, _ scan: JPEGScan, source: CGImageSource, index: Int, box: PictureBox,
+                                       sharp: Bool) -> Embedded {
+        if scan.hasEXIFThumbnail, !sharp {
+            guard let image = thumbnail(source, index, in: box) else { return .unreadable }
+            let photo = Photo(source, index)
+            return picture(photo.map { trimmed(image, to: $0) } ?? image, photo: photo, in: box)
         }
-        return thumbnail.cropping(to: rect) ?? thumbnail
+        let shape = Double(scan.width) / Double(scan.height), size = box.fit(scan.width, scan.height)
+        let previews = scan.mpfPreviews.filter {
+            abs(Double($0.width) / Double($0.height) - shape) <= ImageIODecoder.previewAspectTolerance * shape
+                && (!sharp || isSharp(max($0.width, $0.height), of: max(scan.width, scan.height), for: size))
+        }
+        // Its place in the file is what the file says: read within the file's bounds.
+        guard let pick = previews.min(by: { $0.width * $0.height < $1.width * $1.height }), let photo = Photo(source, index),
+              let bytes = ImageIODecoder.read(url: url, data: nil, offset: pick.offset, length: pick.length),
+              let image = reduced(bytes, in: box) else { return .needsDecode }
+        // It is stored like the photo: the photo's orientation and colours apply.
+        let space = CGImageSourceCreateImageAtIndex(source, index, DecodeProbe.sourceOptions)?.colorSpace
+        return picture(space.flatMap { image.copy(colorSpace: $0) } ?? image, photo: photo, turned: photo.orientation, in: box)
     }
 
     /// The smallest rendition of a CR3's container (`CR3Preview`: a 1620×1080 JPEG, or HEVC from bodies shooting HDR PQ, as
     /// ImageIO's tone-mapped SDR rendition), scaled by ImageIO and turned by the RAW's orientation (the rendition carries
-    /// none of its own).
-    private static func containerPreview(_ url: URL, raw: CGImageSource, index: Int, size: Int) -> CGImage? {
-        guard let candidate = CR3Preview.candidates(url: url).first,
-              let bytes = CR3Preview.bytes(url: url, candidate),
-              let preview = CGImageSourceCreateWithData(bytes as CFData, DecodeProbe.sourceOptions) else { return nil }
+    /// none of its own). `sharp`: the smallest that is large enough.
+    private static func containerPreview(_ url: URL, raw: CGImageSource, index: Int, box: PictureBox, sharp: Bool) -> Embedded {
+        let candidates = CR3Preview.candidates(url: url)
+        guard let pick = candidates.first(where: {
+            !sharp || isSharp(max($0.width, $0.height), of: .max, for: box.fit($0.width, $0.height))
+        }) else { return candidates.isEmpty ? .unreadable : .needsDecode }
+        guard let bytes = CR3Preview.bytes(url: url, pick),
+              let image = reduced(bytes, in: box, request: pick.isHEVC ? kCGImageSourceDecodeToSDR : nil) else { return .unreadable }
+        let photo = Photo(raw, index)
+        return picture(image, photo: photo, turned: photo?.orientation ?? .up, in: box)
+    }
+
+    /// The image in `bytes` (a rendition cut from a file) as it is stored, scaled down to `box` by ImageIO.
+    private static func reduced(_ bytes: Data, in box: PictureBox, request: CFString? = nil) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, DecodeProbe.sourceOptions) else { return nil }
         var options: [CFString: Any] = [
-            kCGImageSourceThumbnailMaxPixelSize: size,
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceThumbnailMaxPixelSize: box.longSide,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCache: false,
         ]
-        if candidate.isHEVC { options[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToSDR }
-        guard let image = CGImageSourceCreateThumbnailAtIndex(preview, CGImageSourceGetPrimaryImageIndex(preview),
-                                                              options as CFDictionary) else { return nil }
-        let properties = CGImageSourceCopyPropertiesAtIndex(raw, index, DecodeProbe.sourceOptions) as? [CFString: Any]
-        let orientation = (properties?[kCGImagePropertyOrientation] as? UInt32).flatMap(CGImagePropertyOrientation.init)
-        return redraw(image, maxPixelSize: size, orientation: orientation ?? .up)
+        if let request { options[kCGImageSourceDecodeRequest] = request }
+        return CGImageSourceCreateThumbnailAtIndex(source, CGImageSourceGetPrimaryImageIndex(source), options as CFDictionary)
+    }
+
+    /// `image`, a rendition of `photo` that is still to be turned by `turned`, as the picture in `box`. It takes the photo's
+    /// shape: a rendition's own is a pixel off, and the picture would change its size when the next one replaces it. One of
+    /// another shape (a RAW whose preview is cropped) keeps its own.
+    private static func picture(_ image: CGImage, photo: Photo?, turned: CGImagePropertyOrientation = .up,
+                                in box: PictureBox) -> Embedded {
+        let (width, height) = swapsAxes(turned) ? (image.height, image.width) : (image.width, image.height)
+        var size = box.fit(width, height)
+        if let photo {
+            let shape = box.fit(photo.width, photo.height)
+            if abs(shape.width - size.width) <= 2, abs(shape.height - size.height) <= 2 { size = shape }
+        }
+        guard let drawn = draw(image, size: size, orientation: turned) else { return .unreadable }
+        return .picture(drawn, isSharp: isSharp(max(width, height), of: photo.map { max($0.width, $0.height) } ?? .max, for: size))
+    }
+
+    /// A JPEG's EXIF thumbnail letterboxed to another shape than the photo's (cameras store 160×120 with black bars above and
+    /// below a 3:2 photo): its middle, in the photo's shape.
+    static func trimmed(_ thumbnail: CGImage, to photo: Photo) -> CGImage {
+        let shape = Double(photo.width) / Double(photo.height)
+        let w = Double(thumbnail.width), h = Double(thumbnail.height)
+        guard abs(w / h - shape) > 0.01 * shape else { return thumbnail }
+        let rect: CGRect
+        if shape > w / h {
+            let kept = max((w / shape).rounded(), 1)
+            rect = CGRect(x: 0, y: ((h - kept) / 2).rounded(), width: w, height: kept)
+        } else {
+            let kept = max((h * shape).rounded(), 1)
+            rect = CGRect(x: ((w - kept) / 2).rounded(), y: 0, width: kept, height: h)
+        }
+        return thumbnail.cropping(to: rect) ?? thumbnail
     }
 
     static func swapsAxes(_ orientation: CGImagePropertyOrientation) -> Bool {
@@ -329,20 +376,19 @@ public enum Thumbnail {
         }
     }
 
-    /// `image` drawn into an 8-bit BGRA bitmap (premultiplied, Display P3) at most `maxPixelSize` on its long side,
-    /// turned by `orientation` (EXIF).
-    static func redraw(_ image: CGImage, maxPixelSize: Int, orientation: CGImagePropertyOrientation = .up) -> CGImage? {
-        let turned = swapsAxes(orientation)
-        let storedWidth = Double(image.width), storedHeight = Double(image.height)
-        let shownWidth = turned ? storedHeight : storedWidth, shownHeight = turned ? storedWidth : storedHeight
-        guard shownWidth > 0, shownHeight > 0 else { return nil }
-        let scale = min(1, Double(maxPixelSize) / max(shownWidth, shownHeight))
-        let width = max(1, Int((shownWidth * scale).rounded())), height = max(1, Int((shownHeight * scale).rounded()))
-        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+    /// `picture`, made for a larger box, drawn smaller for `box`: the file is not read again.
+    public static func redraw(_ picture: CGImage, in box: PictureBox) -> CGImage? {
+        draw(picture, size: box.fit(picture.width, picture.height))
+    }
+
+    /// `image` drawn into an 8-bit BGRA bitmap (premultiplied, Display P3) of `size`, turned by `orientation` (EXIF).
+    static func draw(_ image: CGImage, size: (width: Int, height: Int),
+                     orientation: CGImagePropertyOrientation = .up) -> CGImage? {
+        guard let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: displayP3, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                                         | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
         context.interpolationQuality = .high
-        let w = CGFloat(width), h = CGFloat(height)
+        let w = CGFloat(size.width), h = CGFloat(size.height)
         // Stored pixels → shown ones, in the context's coordinates (origin bottom left).
         let transform: CGAffineTransform
         switch orientation {
@@ -357,6 +403,7 @@ public enum Thumbnail {
         @unknown default: transform = .identity
         }
         context.concatenate(transform)
+        let turned = swapsAxes(orientation)
         context.draw(image, in: CGRect(x: 0, y: 0, width: turned ? h : w, height: turned ? w : h))
         return context.makeImage()
     }

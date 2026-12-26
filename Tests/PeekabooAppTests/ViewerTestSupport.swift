@@ -57,9 +57,9 @@ class ViewerTestCase: XCTestCase {
 
     /// A headless viewer with the default configuration, or `toml` as its config file. Window state (`uiState`) is kept
     /// in memory, never in the defaults, and so are the folders' positions (`resumeStore`, none by default);
-    /// `thumbnailMaker` makes the image list's thumbnails, `decoder` decodes the images.
+    /// `thumbnailMaker` makes the image list's thumbnails (nil: the standard one), `decoder` decodes the images.
     func makeViewer(toml: String? = nil, uiState: ViewerUIState = .inMemory(), resumeStore: ResumeStore? = nil,
-                    thumbnailMaker: ThumbnailLoader.Maker = ThumbnailLoader.standard,
+                    thumbnailMaker: ThumbnailLoader.Maker? = nil,
                     decoder: ImageDecoder = ImageIODecoder()) throws -> ViewerWindowController {
         let configURL = root.appendingPathComponent("config.toml")
         if let toml { try Data(toml.utf8).write(to: configURL) }

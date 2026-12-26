@@ -869,14 +869,17 @@ public final class ImagePipeline {
 
     // MARK: Introspection (tests, bench, HUD)
 
-    /// The smallest tier of `file` (as listed) the cache holds: its preview, else its screen tier (the image on screen and
-    /// its prefetched neighbours have one), else its full resolution. The image list draws its thumbnail from it, without
-    /// reading or decoding the file. Nil while the tiers are of another version of the file (one written in place keeps
-    /// its old tiers until it is quiet).
-    public func smallestTier(for file: ImageFile) -> DecodedImage? {
+    /// The smallest tier of `file` (as listed) the cache holds that has `longSide` pixels along its long side, else the
+    /// largest: a preview, or a screen tier (the image on screen and its prefetched neighbours have one). The image list
+    /// draws its thumbnail from it, without reading or decoding the file. Nil while the tiers are of another version of the
+    /// file (one written in place keeps its old tiers until it is quiet).
+    public func tier(for file: ImageFile, atLeast longSide: Int) -> DecodedImage? {
         guard let i = slotIndex(of: file) else { return nil }
         if let decoded = slots[i].stamp, let listed = FileStamp(file), decoded != listed { return nil }
-        return slots[i].preview ?? slots[i].screen ?? slots[i].full
+        func covers(_ tier: DecodedImage?) -> Bool { tier.map { max($0.pixels.width, $0.pixels.height) >= longSide } ?? false }
+        if covers(slots[i].preview) { return slots[i].preview }
+        if covers(slots[i].screen) { return slots[i].screen }
+        return slots[i].full ?? slots[i].screen ?? slots[i].preview
     }
 
     /// The tier of `file` (as listed) its faces are looked for in (`FaceIndex`, #105): its screen tier, else its full
@@ -949,8 +952,8 @@ public final class ImagePipeline {
     // MARK: Idle work
 
     /// Run `work` (blocking, on a utility thread of the pipeline's) once no decode is queued or running and the plan after
-    /// the last one has nothing more: after the image on screen, its neighbours and any full resolution. The image list
-    /// decodes a file for its thumbnail this way.
+    /// the last one has nothing more, never in a skim: after the image on screen, its neighbours and any full resolution. The
+    /// image list decodes a file for its thumbnail this way.
     /// `lane` is the resource the work occupies: it and a sweep job never take the hardware engines together. One job at
     /// a time, oldest first; one running when the user moves on finishes. `deferred` work (the face searches, #105) starts
     /// only when no other may, and does not hold the metadata sweep back while it waits. Returns a ticket for
@@ -1198,7 +1201,9 @@ public final class ImagePipeline {
                 estimateMs: estimate(j, planned.tier), quickLook: planned.quickLook, info: slots[j].info,
                 fromRAW: planned.tier == .full && wantsRAW(j)))
         }
-        scheduler.submit(jobs, visible: visible, partial: partial)
+        // The plan of a skim is followed by one at its end (`Plan.wakeAfterMs`), which lets the idle work go.
+        let skimming = navigation.isSkimming(now: now, tuning: tuning)
+        scheduler.submit(jobs, visible: visible, partial: partial, skimming: skimming)
         // The end of a pressure window plans again: the budgets and the sweeps come back without a step.
         var wake = plan.wakeAfterMs
         if underPressure {
@@ -1206,11 +1211,10 @@ public final class ImagePipeline {
             wake = min(wake ?? left, left)
         }
         armWake(afterMs: wake)
-        let skimming = navigation.isSkimming(now: now, tuning: tuning)
         updateMetadataGate(skimming: skimming)
         if config.readAhead { issueReadAhead(plan, skimming: skimming) }
         if Trace.enabled {
-            Trace.log("plan cursor=\(index) skim=\(navigation.isSkimming(now: now, tuning: tuning)) jobs=\(jobs.count) "
+            Trace.log("plan cursor=\(index) skim=\(skimming) jobs=\(jobs.count) "
                       + "visible=\(plan.jobs.filter { $0.kind == .visible }.map { $0.tier.rawValue }) "
                       + "ms=\(String(format: "%.3f", Trace.ms(since: now)))")
         }
