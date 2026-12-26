@@ -157,6 +157,19 @@ final class PicksTests: XCTestCase {
                                               unknown: [d])
         XCTAssertEqual(fourth.picks, [])
         XCTAssertEqual(fourth.read, 1)
+
+        // A file renamed, whose marks have followed it, that cannot be found when it is read (a share that hung up).
+        let e = root.appendingPathComponent("shoot/e.jpg"), away = root.appendingPathComponent("away.jpg")
+        try tag(a, ["Pick\n0"])
+        try fm.moveItem(at: a, to: e)
+        let renamed = file(e)
+        try fm.moveItem(at: e, to: away)
+        var known = fourth.marks
+        known.set(renamed, marks: CullMarks(pick: true))
+        XCTAssertEqual(FileOperations.readPicks(of: [renamed], previous: fourth.listing, known: known).picks, [e])
+        try fm.moveItem(at: away, to: e)
+        try tag(e, [])
+        XCTAssertEqual(FileOperations.readPicks(of: [renamed], previous: fourth.listing, known: known).picks, [])
     }
 
     func testReadingFiveThousandFilesIsQuick() throws {

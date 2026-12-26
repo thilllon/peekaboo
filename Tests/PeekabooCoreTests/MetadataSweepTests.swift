@@ -172,7 +172,7 @@ final class MetadataSweepTests: PipelineTestCase {
         XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
         XCTAssertEqual(pipeline.captureIndex.count, 19)
         var next = set
-        next[5] = set[5].renamed(to: URL(fileURLWithPath: "/peekaboo-test/renamed05.jpg"))
+        next[5] = set[5].following([set[5].url: URL(fileURLWithPath: "/peekaboo-test/renamed05.jpg")])
         pipeline.followRenames([next[5].url: set[5].url])
         pipeline.sweepMetadata(of: next)
         XCTAssertTrue(spin(timeout: 30) { pipeline.captureIndex.count == 20 && pipeline.isMetadataComplete })
@@ -195,10 +195,10 @@ final class MetadataSweepTests: PipelineTestCase {
         reads.delayMs = 400
         pipeline.sweepMetadata(of: set + makeOthers(1, from: 5000))
         spin(for: 0.1)
-        set[5] = first.renamed(to: URL(fileURLWithPath: "/peekaboo-test/renamed05.jpg"))
+        set[5] = first.following([first.url: URL(fileURLWithPath: "/peekaboo-test/renamed05.jpg")])
         pipeline.followRenames([set[5].url: first.url])
         pipeline.sweepMetadata(of: set)
-        set[6] = second.renamed(to: first.url)
+        set[6] = second.following([second.url: first.url])
         pipeline.followRenames([first.url: second.url])
         XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
         for _ in 0..<2 {

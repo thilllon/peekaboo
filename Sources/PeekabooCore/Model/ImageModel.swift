@@ -34,10 +34,18 @@ public struct ImageFile: Hashable, Sendable {
         ImageFile(url: url, name: name, byteSize: byteSize, modified: modified, fileID: fileID, companions: companions)
     }
 
-    /// The same file under the name of `url` (renamed, #125), with the companions it had.
-    public func renamed(to url: URL) -> ImageFile {
-        ImageFile(url: url, name: url.lastPathComponent, byteSize: byteSize, modified: modified, fileID: fileID,
-                  companions: companions)
+    /// The same file by the name it has now (`renames`: files the app renamed, #125, old URL to new), with the companions
+    /// that still go with it: those renamed when it was, by their new names, or not renamed when it was not.
+    public func following(_ renames: [URL: URL]) -> ImageFile {
+        let to = renames[url]
+        guard to != nil || !companions.isEmpty else { return self }
+        let companions = companionURLs.compactMap { from in
+            let now = renames[from]
+            return (now == nil) == (to == nil) ? (now ?? from).lastPathComponent : nil
+        }
+        let url = to ?? url
+        return ImageFile(url: url, name: url.lastPathComponent, byteSize: byteSize, modified: modified, fileID: fileID,
+                         companions: companions)
     }
 
     /// The RAW of the RAW+JPEG pair this file stands for (#107): its companion that is a camera RAW; nil for nearly every

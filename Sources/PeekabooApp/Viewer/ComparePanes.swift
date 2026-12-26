@@ -300,8 +300,8 @@ final class ComparePanes {
     /// Photos were renamed (#125; old URL to new): each stays in its pane, at its zoom and turned as it is.
     func follow(_ renames: [URL: URL], key: (ImageFile) -> AnyHashable) {
         for pane in panes {
-            guard let file = pane.file, let to = renames[file.url] else { continue }
-            let renamed = file.renamed(to: to)
+            guard let file = pane.file, renames[file.url] != nil else { continue }
+            let renamed = file.following(renames)
             pane.rename(to: renamed, key: key(renamed))
         }
     }

@@ -149,6 +149,9 @@ final class FileActions {
         /// The file listed at `url` has that name, and no other file got it.
         func isListed(_ url: URL) -> Bool { lock.withLock { renames[url] == nil && names[url] == nil } }
 
+        /// Another file got the name of the one listed at `url`, which no rename took away from there: it is gone.
+        func isGone(_ url: URL) -> Bool { lock.withLock { renames[url] == nil && names[url] != nil } }
+
         /// The file at `from` is `to` now, or again (a rename taken back). All are of one rename or batch, or of its undo or
         /// redo: the next one waits for the listing (`ViewerWindowController.listsPresentNames`).
         func add(_ from: URL, _ to: URL) {
@@ -185,6 +188,10 @@ final class FileActions {
     static func isListed(_ file: ImageFile) -> Bool {
         renaming.isListed(file.url) && file.companionURLs.allSatisfy(renaming.isListed)
     }
+
+    /// What a toast says for `file` when it is not there any more (another app deleted it) and a rename gave its name to
+    /// another photo that is not listed by it yet: nothing marks that one, takes it or hands it out for `file`. Else nil.
+    static func gone(_ file: ImageFile) -> String? { renaming.isGone(file.url) ? "\(file.name) is no longer there" : nil }
 
     /// Where the file the viewer lists at `url` is now, a rename that runs counted. Any thread: one lock.
     static func current(_ url: URL) -> URL { renaming.current(url) }
@@ -614,9 +621,11 @@ final class FileActions {
         switch action {
         case .undo: return undo()
         case .redo: return redo()
+        case .configFile, .reloadConfig, .makeDefault: break
         case .trash, .delete, .move, .copy:
             if let refusal = renamedSinceListed(context.file) { return refusal }
-        default: break
+        default:
+            if let gone = Self.gone(context.file) { return FileActionResult(toast: gone) }
         }
         switch action {
         case .trash:
@@ -703,7 +712,7 @@ final class FileActions {
     /// not the photo's either.
     private func renamedSinceListed(_ file: ImageFile, asked: UInt64? = nil) -> FileActionResult? {
         if Self.isListed(file), asked == nil || asked == FileOperations.imageFile(at: file.url).fileID { return nil }
-        return FileActionResult(toast: busyBatch ?? "Still reading the folder: try again in a moment")
+        return FileActionResult(toast: Self.gone(file) ?? busyBatch ?? "Still reading the folder: try again in a moment")
     }
 
     /// Asks before `file.delete`: its message and informative text, true to delete. An alert; tests answer it.

@@ -758,10 +758,11 @@ final class RenameViewerTests: ViewerTestCase {
             let light = FileOperations.imageFile(at: urls[0]).fileID, dark = FileOperations.imageFile(at: urls[2]).fileID
             let viewer = try makeViewer()
             viewer.confirm = { _, _, _ in true }
-            /// `step`, then `next` as it ends: refused, and so is what takes a photo. The set is on disk's then.
+            /// `step`, then `next` as it ends: it does not run then, and nothing takes a photo. The set is on disk's then.
             func waitsAfter(_ step: Action, _ next: Action, _ names: [String], _ line: UInt = #line, _ more: @escaping () -> Void = {}) {
                 beforeTheListing(viewer, [step, next], line: line) {
-                    XCTAssertEqual(self.toastText(viewer), waits, line: line)
+                    XCTAssertEqual(self.toastText(viewer), next == .undo ? "Undo waits for the last rename"
+                                   : next == .redo ? "Redo waits for the last rename" : waits, line: line)
                     XCTAssertEqual(self.listing(), names, line: line)
                     self.assertNothingTakes(viewer, waits, "\(step.id), as files \(asFiles)", line: line)
                     more()
@@ -813,37 +814,205 @@ final class RenameViewerTests: ViewerTestCase {
         openAndWait(viewer, [folder.appendingPathComponent("A.JPG")])
         viewer.perform(.last)
         try FileManager.default.removeItem(at: folder.appendingPathComponent("A.JPG"))
+        viewer.showSharePicker = { _, _, _ in XCTFail("shared another photo") }
+        let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
         beforeTheListing(viewer, [.rename("A"), .first]) {
             XCTAssertEqual(self.names(viewer), ["A.JPG", "B.JPG", "X.JPG"])
-            self.assertNothingTakes(viewer, waits, "the one that is gone")
+            self.assertNothingTakes(viewer, "A.JPG is no longer there", "the one that is gone")
+            for action in [Action.rate(5), .label("red"), .flag("pick"), .share, .openWith("/System/Applications/Preview.app"),
+                           .exec("touch '\(self.root.path)/ran'"), .copyPath] {
+                viewer.perform(action)
+                XCTAssertEqual(self.toastText(viewer), "A.JPG is no longer there", action.id)
+            }
+            XCTAssertNil(viewer.viewer(view, dragOutFileAt: CGPoint(x: view.bounds.midX, y: view.bounds.midY)))
             viewer.perform(.next)
             viewer.perform(.trash)
             XCTAssertEqual(self.toastText(viewer), "Moved to Trash · ⌘Z")
         }
+        XCTAssertEqual(FileOperations.tags(of: folder.appendingPathComponent("A.JPG")).names, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("ran").path))
     }
 
-    /// The listing after a rename fails (a share that hangs up for a moment, and tells nobody that it is back): what waits for it
-    /// asks for it again.
-    func testWhatWaitsForAListingThatFailedAsksForItAgain() throws {
-        FileOperations.trashFolder = root.appendingPathComponent("Trash", isDirectory: true)
+    /// Renames the photo listed as `name`, `text` its new name, and waits for the listing with it.
+    private func rename(_ viewer: ViewerWindowController, _ name: String, as text: String, line: UInt = #line) {
+        let compared = viewer.rescanStats.compared
+        show(viewer, name, line: line)
+        viewer.perform(.rename(text))
+        settle(viewer, since: compared, line: line)
+        XCTAssertTrue(names(viewer).contains(text + ".JPG"), "\(names(viewer)), \(toastText(viewer) ?? "")", line: line)
+    }
+
+    /// Goes to the photo listed as `name`.
+    private func show(_ viewer: ViewerWindowController, _ name: String, line: UInt = #line) {
+        guard let i = names(viewer).firstIndex(of: name) else { return XCTFail("\(name) is not in \(names(viewer))", line: line) }
+        viewer.perform(.jump(i - viewer.pipeline.index))
+    }
+
+    /// `stem.JPG` of `gray` in `directory`, made if it is not there.
+    @discardableResult
+    private func write(_ stem: String, _ gray: CGFloat, in directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return writeImage(directory.appendingPathComponent(stem + ".JPG"), width: 600, height: 400, gray: gray)
+    }
+
+    /// The folder cannot be listed after a rename (a share that hangs up, permissions): alone, in a tree and of two folders
+    /// opened together. Its photos stay, under the names they have now, their RAW and sidecars too. So the light photo is not
+    /// listed any more by the name under which the next undo brings the dark one back, and what takes the photo on screen
+    /// takes that one.
+    func testAFolderThatCannotBeListedAfterARenameKeepsItsPhotosUnderTheirNewNames() throws {
+        let trash = root.appendingPathComponent("Trash", isDirectory: true)
+        FileOperations.trashFolder = trash
         defer { FileOperations.trashFolder = nil }
+        func id(_ url: URL) -> UInt64 { FileOperations.imageFile(at: url).fileID }
+        for how in ["folder", "tree", "folders"] {
+            let base = root.appendingPathComponent(how, isDirectory: true)
+            let one = base.appendingPathComponent("one", isDirectory: true), two = base.appendingPathComponent("two", isDirectory: true)
+            let a = try write("A", 0.2, in: one), b = try write("B", 0.8, in: one)
+            try write("C", 0.5, in: one)
+            try write("D", 0.4, in: two)
+            for name in ["B.CR3", "B.xmp"] { try Data(name.utf8).write(to: one.appendingPathComponent(name)) }
+            let dark = id(a), light = id(b)
+            let others = how == "folder" ? ["C.JPG"] : ["C.JPG", "D.JPG"]
+            let viewer = try makeViewer()
+            viewer.confirm = { _, _, _ in true }
+            openAndWait(viewer, how == "folder" ? [a] : how == "tree" ? [base] : [one, two], file: "A.JPG")
+            XCTAssertTrue(spin(20) { self.names(viewer) == ["A.JPG", "B.JPG"] + others && !viewer.isListingTree }, how)
+            waitForTags(viewer)
+            viewer.perform(.trash)
+            rename(viewer, "B.JPG", as: "A")
+            XCTAssertEqual(pairs(viewer), ["A.JPG + A.CR3 + A.xmp"] + others, how)
+
+            defer { chmod(one.path, 0o755) }
+            FileOperations.beforeRenaming = { [path = one.path] _, _ in chmod(path, 0o300) }
+            viewer.perform(.undo)
+            XCTAssertTrue(spin(5) { self.names(viewer).first == "B.JPG" }, "\(how): \(names(viewer)), \(toastText(viewer) ?? "")")
+            FileOperations.beforeRenaming = nil
+            XCTAssertEqual(pairs(viewer), ["B.JPG + B.CR3 + B.xmp"] + others, how)
+            viewer.perform(.undo)
+            XCTAssertEqual(pairs(viewer), ["A.JPG", "B.JPG + B.CR3 + B.xmp"] + others, "\(how): \(toastText(viewer) ?? "")")
+            XCTAssertEqual(viewer.pipeline.files.prefix(2).map(\.fileID), [dark, light], how)
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, "A.JPG", how)
+            viewer.perform(.rate(5))
+            XCTAssertEqual(FileOperations.tags(of: a).names, ["★★★★★"], how)
+            viewer.perform(.trash)
+            XCTAssertEqual([toastText(viewer)], ["Moved to Trash · ⌘Z"], how)
+            XCTAssertEqual(id(trash.appendingPathComponent("A.JPG")), dark, how)
+            viewer.perform(.undo)
+            viewer.perform(.delete)
+            XCTAssertEqual(toastText(viewer), "Deleted A.JPG", how)
+            show(viewer, "B.JPG")
+            viewer.perform(.trash)
+            XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.listing(trash) == ["B.CR3", "B.JPG", "B.xmp"] }, how)
+            XCTAssertEqual(id(trash.appendingPathComponent("B.JPG")), light, how)
+            chmod(one.path, 0o755)
+            XCTAssertEqual(listing(one), ["C.JPG"], how)
+            for name in listing(trash) { try FileManager.default.removeItem(at: trash.appendingPathComponent(name)) }
+            viewer.window?.close()
+        }
+    }
+
+    /// ⌘Z pressed three times at once after three renames: each comes after the one before it and its listing, and all three
+    /// names are back; so do three ⇧⌘Z. Also when what is browsed by then cannot be listed: a folder that is gone, one that may
+    /// not be read any more or never could, or files alone.
+    func testEveryUndoPressedComesAfterTheOneBeforeIt() throws {
+        for how in ["the folder", "gone", "unreadable", "refused", "files"] {
+            let one = root.appendingPathComponent("one " + how, isDirectory: true)
+            let two = root.appendingPathComponent("two " + how, isDirectory: true)
+            for stem in ["A", "B", "C"] { try write(stem, 0.4, in: one) }
+            let others = try ["M", "N"].map { try write($0, 0.6, in: two) }
+            defer { chmod(two.path, 0o755) }
+            let viewer = try makeViewer()
+            openAndWait(viewer, [one.appendingPathComponent("A.JPG")])
+            for (old, new) in [("A.JPG", "X"), ("B.JPG", "Y"), ("C.JPG", "Z")] { rename(viewer, old, as: new) }
+            switch how {
+            case "the folder": break
+            case "refused":
+                chmod(two.path, 0o300)
+                viewer.open([two])
+                XCTAssertTrue(spin(20) { !viewer.isListingPendingForTests })
+            case "files": openAndWait(viewer, others)
+            default: openAndWait(viewer, [others[0]])
+            }
+            XCTAssertTrue(spin(20) { !viewer.isListingPendingForTests })
+            if how == "gone" { try FileManager.default.moveItem(at: two, to: root.appendingPathComponent("away")) }
+            if how == "unreadable" { chmod(two.path, 0o300) }
+            let browsed = how == "the folder" ? ["A.JPG", "B.JPG", "C.JPG"] : names(viewer)
+            for _ in 0..<3 { viewer.perform(.undo) }
+            XCTAssertTrue(spin(10) { self.listing(one) == ["A.JPG", "B.JPG", "C.JPG"] }, "\(how): \(listing(one)), \(toastText(viewer) ?? "")")
+            XCTAssertTrue(spin(10) { FileActions.renamesInFlight.isEmpty && self.toastText(viewer) == "Undo: Rename to X.JPG" }, how)
+            XCTAssertTrue(spin(10) { self.names(viewer) == browsed }, "\(how): \(names(viewer))")
+            for _ in 0..<3 { viewer.perform(.redo) }
+            XCTAssertTrue(spin(10) { self.listing(one) == ["X.JPG", "Y.JPG", "Z.JPG"] }, "\(how): \(listing(one)), \(toastText(viewer) ?? "")")
+            XCTAssertTrue(spin(10) { FileActions.renamesInFlight.isEmpty && !viewer.isRunningFileOperation }, how)
+            if how == "refused" {
+                let refusal: String? = property(viewer, "refusedListing")
+                XCTAssertNotNil(refusal, "the folder is still refused")
+            }
+            viewer.window?.close()
+        }
+    }
+
+    /// Files are opened between the last file of a rename and its result: none of theirs has another name, and no folder is
+    /// listed for them. The undo comes all the same.
+    func testFilesOpenedAsARenameEndsHoldNothingUp() throws {
+        let others = try ["M", "N"].map { try write($0, 0.6, in: root.appendingPathComponent("two", isDirectory: true)) }
+        for action in [Action.rename("W"), .batch(.picks, .rename("W{index}"))] {
+            let one = root.appendingPathComponent("one \(action.id.prefix(5))", isDirectory: true)
+            let urls = try ["A", "B"].map { try write($0, 0.4, in: one) }
+            try pick(urls)
+            let viewer = try makeViewer()
+            openAndWait(viewer, [urls[0]])
+            waitForTags(viewer)
+            let hold = Hold(before: "A.JPG")
+            defer { hold.release() }
+            viewer.perform(action)
+            XCTAssertTrue(spin(20) { hold.isReached })
+            hold.release()
+            // The main thread takes no turn until the files are opened: the result comes after them.
+            let last = one.appendingPathComponent(action == .rename("W") ? "W.JPG" : "W2.JPG")
+            for _ in 0..<5000 where !FileManager.default.fileExists(atPath: last.path) { usleep(1000) }
+            viewer.open(others)
+            XCTAssertTrue(spin(20) { !viewer.isListingPendingForTests && !viewer.isRunningFileOperation })
+            viewer.perform(.undo)
+            XCTAssertTrue(spin(5) { self.listing(one) == ["A.JPG", "B.JPG"] }, "\(action.id): \(listing(one)), \(toastText(viewer) ?? "")")
+            XCTAssertTrue(spin(5) { FileActions.renamesInFlight.isEmpty && !viewer.isRunningFileOperation })
+            viewer.perform(.rename("O"))
+            XCTAssertTrue(spin(5) { self.names(viewer) == ["O.JPG", "N.JPG"] }, "\(names(viewer)), \(toastText(viewer) ?? "")")
+            viewer.perform(.undo)
+            XCTAssertTrue(spin(5) { self.names(viewer) == ["M.JPG", "N.JPG"] }, "\(names(viewer)), \(toastText(viewer) ?? "")")
+            viewer.window?.close()
+        }
+    }
+
+    /// An undo that waits is dropped by another file action, which would be what it undoes, and by one that fails: its toast
+    /// stays.
+    func testAWaitingUndoGivesWay() throws {
         let viewer = try makeViewer()
-        for stem in ["A", "B"] { writeImage(folder.appendingPathComponent(stem + ".JPG"), width: 600, height: 400, gray: 0.4) }
+        for stem in ["A", "B", "C"] { try write(stem, 0.4, in: folder) }
         openAndWait(viewer, [folder.appendingPathComponent("A.JPG")])
-        defer { chmod(folder.path, 0o755) }
-        FileOperations.beforeRenaming = { [path = folder.path] _, _ in chmod(path, 0o300) }
-        viewer.perform(.rename("W"))
+        waitForTags(viewer)
+        rename(viewer, "A.JPG", as: "X")
+        rename(viewer, "B.JPG", as: "Y")
+        show(viewer, "C.JPG")
+        viewer.perform(.undo)
+        viewer.perform(.undo)
+        XCTAssertEqual(toastText(viewer), "Undo waits for the last rename")
+        viewer.perform(.rate(3))
+        XCTAssertTrue(spin(10) { self.names(viewer) == ["B.JPG", "C.JPG", "X.JPG"] })
+        spin(0.3)
+        XCTAssertEqual(listing(), ["B.JPG", "C.JPG", "X.JPG"])
+        XCTAssertEqual(FileOperations.tags(of: folder.appendingPathComponent("C.JPG")).names, ["★★★"])
+
+        viewer.perform(.undo)
+        rename(viewer, "B.JPG", as: "Y")
+        try Data("another".utf8).write(to: folder.appendingPathComponent("B.JPG"))
+        XCTAssertTrue(spin(10) { self.names(viewer).count == 4 })
+        viewer.perform(.undo)
+        viewer.perform(.undo)
         idle(viewer)
-        FileOperations.beforeRenaming = nil
-        spin(0.5)
-        XCTAssertEqual(names(viewer), ["A.JPG", "B.JPG"], "listed after all")
-        chmod(folder.path, 0o755)
-        spin(0.5)
-        viewer.perform(.trash)
-        XCTAssertEqual(toastText(viewer), waits)
-        XCTAssertTrue(spin(10) { self.names(viewer) == ["B.JPG", "W.JPG"] }, "the refusal never ends")
-        viewer.perform(.trash)
-        XCTAssertEqual(listing(), ["B.JPG"])
+        spin(0.3)
+        XCTAssertEqual(listing(), ["B.JPG", "C.JPG", "X.JPG", "Y.JPG"])
+        XCTAssertEqual(toastText(viewer)?.hasPrefix("Undo failed: "), true, toastText(viewer) ?? "")
     }
 
     /// While a batch runs, the photos it has been past and the one it is at keep out of the way of what takes a photo, also

@@ -418,9 +418,8 @@ public final class ImagePipeline {
             }
         }
         if !renamed.isEmpty {
-            for k in setAside.indices {
-                guard let to = renamed[setAside[k].file.url] else { continue }
-                setAside[k].file = setAside[k].file.renamed(to: to)
+            for k in setAside.indices where renamed[setAside[k].file.url] != nil {
+                setAside[k].file = setAside[k].file.following(renamed)
             }
             if let url = fullRequested, let to = renamed[url] { fullRequested = to }
         }
