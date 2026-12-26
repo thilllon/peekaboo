@@ -1245,10 +1245,13 @@ known yet.
   batch has come to it or not, and its undo comes before the batch's. What you share, drag out, open with another app or
   hand to a command goes by the name the file has by then. A renamed photo is not trashed, deleted, moved or copied until
   the folder is listed with its new name (at the end of a batch), and the toast says so; one that was not decoded yet
-  cannot be opened until then.
-- **One rename at a time**: until it is done and the folder is listed with the new names, another one, a batch, sharing all
-  picks, ⌘Z and ⇧⌘Z are refused, and the toast says so. That listing takes a few milliseconds, about 0.1 s in a folder
-  of 12,000 photos, and longer on a slow network share or while the subfolders of a large tree are still being listed.
+  cannot be opened until then. Nor is a photo marked or handed out that another app deleted while its name went to a
+  renamed one: the toast says that it is no longer there.
+- **One rename at a time**: until it is done and the folder is listed with the new names, another one, a batch and sharing
+  all picks are refused, and the toast says so. ⌘Z and ⇧⌘Z come after it instead, each press after the one before it,
+  until one fails or another file command (the Trash, a rating, Copy Path) comes first. That listing takes a few
+  milliseconds, about 0.1 s in a folder of 12,000 photos, and longer on a slow network share or while the subfolders of
+  a large tree are still being listed.
 - **Quitting stops the batch** after the photo it is at, as Esc does. The photos it has not reached keep their names; the
   others keep the new ones, as ⌘Z reaches back only to when Peekaboo was opened.
 - The photo on screen stays as it is, zoomed, turned and at its frame, and so do the panes of [compare](#compare). The

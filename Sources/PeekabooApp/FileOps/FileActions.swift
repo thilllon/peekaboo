@@ -153,7 +153,7 @@ final class FileActions {
         func isGone(_ url: URL) -> Bool { lock.withLock { renames[url] == nil && names[url] != nil } }
 
         /// The file at `from` is `to` now, or again (a rename taken back). All are of one rename or batch, or of its undo or
-        /// redo: the next one waits for the listing (`ViewerWindowController.listsPresentNames`).
+        /// redo: the viewer begins none before the listing after the last one (`listsPresentNames`, `waitingUndos`).
         func add(_ from: URL, _ to: URL) {
             lock.withLock {
                 let listed = names.removeValue(forKey: from) ?? from
