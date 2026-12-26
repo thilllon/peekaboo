@@ -195,7 +195,8 @@ public final class FileOperations {
         /// The file of `stamp` now, when it is one of these as its change would know it (`renamed`: a rename's, #125, which
         /// may have been edited since); nil for any other, one that replaced it included. On its volume only: a photo's copy on
         /// another one has its size and date, and may have its ID. (So a card put in again since, under another number, is
-        /// another one here.)
+        /// another one here. And two photos of one size that had one ID in turn are one, for their renames: a nearly full card
+        /// gives the ID of a photo that was moved away to the next one that comes back. An undo is refused then, for good.)
         func now(_ stamp: Stamp, renamed: Bool) -> Stamp? {
             files[stamp.inode]?.first {
                 renamed ? stamp.isSameItem(as: $0.was) && stamp.isSameFile(as: $0.was) : stamp == $0.was

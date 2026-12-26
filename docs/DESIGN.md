@@ -574,7 +574,9 @@ viewers score 21–26 dB and alias 10–25× more.
   volume without a Trash can never be put away: its undo leaves it and drops the change, which would otherwise stay on
   top and fail every ⌘Z after it. An undo or a redo that gives a file back as a new one (copied from another volume, or
   copied once more) hands its new identity to the other changes on both stacks that are about that very file
-  (`NewFiles`, by volume and file ID): the rename before the move can be undone too (#125).
+  (`NewFiles`, by volume and file ID): the rename before the move can be undone too (#125). Not always on a nearly full
+  card, which can give the ID of a photo that was moved away to the next one that comes back: of two photos of exactly
+  one size that had one ID in turn, the undo of one's rename is refused as if the photo had been replaced.
 - Picks (no database: the Finder tag `Pick` on the file): the folder's tags are read once per listing on a utility
   queue after the first frame (one `getxattr` per file, four lanes: ~40 ms for 5,000 files; a rescan reads only the
   files that are new, changed in size, date or inode, or back after the viewer moved them out) and kept current from
