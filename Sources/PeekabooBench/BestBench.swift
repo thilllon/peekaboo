@@ -54,7 +54,7 @@ func bestBench(_ args: ArraySlice<String>, say: (String) -> Void) throws {
     say("photos: \(files.count)" + (files.count < found ? " (the first of \(found))" : "")
         + ", \(photos.filter { $0.taken == nil }.count) of them without a capture time")
     let listed = files.count
-    (files, photos) = withoutCopies(files, photos)
+    (files, photos) = withoutCopies(files, photos, in: Bursts(files, index: captured, gap: options.gap))
     if files.count < listed {
         say("copies: \(listed - files.count) of them are in another folder too (the same name, taken in the same second) and left out, so that a "
             + "burst counts once; a photo without marks takes its copy's")
@@ -139,25 +139,29 @@ struct BestPhoto: Equatable {
 }
 
 /// `files` with each photo once. One that is in two folders of the tree (the exports of a shoot, its RAWs and its JPEGs, a
-/// backup) would count its burst twice, as if somebody had chosen twice, and the odds with it. It is known by its name
-/// without the extension and the second it was taken in, not by its camera: an export may leave that out. The folder with the
-/// most photos keeps its own, since its bursts are the whole ones, and a photo without marks takes its copy's.
-func withoutCopies(_ files: [ImageFile], _ photos: [BestPhoto]) -> (files: [ImageFile], photos: [BestPhoto]) {
+/// backup, the selects of many shoots) would count its burst twice, as if somebody had chosen twice, and the odds with it.
+/// It is known by its name without the extension and the second it was taken in, not by its camera: an export may leave that
+/// out. The copy that stays is the one with the most of its burst (`bursts`, those of `files`) in its own folder, so that
+/// no kept frame leaves the ones it was chosen from; of two such the one in the larger folder, then the first. Without
+/// marks it takes its copy's.
+func withoutCopies(_ files: [ImageFile], _ photos: [BestPhoto], in bursts: Bursts) -> (files: [ImageFile], photos: [BestPhoto]) {
     struct Shot: Hashable { let name: String, second: Double }
-    let folders = Dictionary(grouping: files.indices) { files[$0].url.deletingLastPathComponent().path }.values
-        .sorted { ($1.count, $0[0]) < ($0.count, $1[0]) }
-    var photos = photos, seen: [Shot: (photo: Int, folder: Int)] = [:], copies: Set<Int> = []
-    for (folder, own) in folders.enumerated() {
-        for i in own {
-            guard let taken = photos[i].taken else { continue }
-            let shot = Shot(name: (files[i].name as NSString).deletingPathExtension.lowercased(), second: taken.rounded(.down))
-            guard let original = seen[shot] else { seen[shot] = (i, folder); continue }
-            // In one folder it is a RAW beside its JPEG: compared, as the app would.
-            guard original.folder != folder else { continue }
-            copies.insert(i)
-            let kept = photos[original.photo]
-            if !kept.pick, !kept.reject, kept.stars == 0 { photos[original.photo] = photos[i] }
-        }
+    /// A burst may run on into the next folder: only its photos in one folder.
+    struct Run: Hashable { let folder: String, burst: Int }
+    let runs = files.indices.map { Run(folder: files[$0].url.deletingLastPathComponent().path, burst: bursts.burst(containing: $0)) }
+    let lengths = Dictionary(runs.map { ($0, 1) }, uniquingKeysWith: +)
+    let folders = Dictionary(runs.map { ($0.folder, 1) }, uniquingKeysWith: +)
+    func rank(_ i: Int) -> (Int, Int, Int) { (-lengths[runs[i]]!, -folders[runs[i].folder]!, i) }
+    var photos = photos, seen: [Shot: Int] = [:], copies: Set<Int> = []
+    for i in files.indices.sorted(by: { rank($0) < rank($1) }) {
+        guard let taken = photos[i].taken else { continue }
+        let shot = Shot(name: (files[i].name as NSString).deletingPathExtension.lowercased(), second: taken.rounded(.down))
+        guard let original = seen[shot] else { seen[shot] = i; continue }
+        // Two of one name in one folder that the listing does not pair, as a HEIC beside a JPEG: compared, as the app would.
+        guard runs[original].folder != runs[i].folder else { continue }
+        copies.insert(i)
+        let kept = photos[original]
+        if !kept.pick, !kept.reject, kept.stars == 0 { photos[original] = photos[i] }
     }
     let left = files.indices.filter { !copies.contains($0) }
     return (left.map { files[$0] }, left.map { photos[$0] })
@@ -182,6 +186,8 @@ private struct Row {
     let kept: (BestPhoto) -> Bool
     /// The groups with some photos kept and some not, and in how many of them each frame was kept.
     private(set) var groups = 0, best = 0, sharpest = 0, first = 0, last = 0
+    /// The same of those groups in which faces decide: only there may the best frame be another than the sharpest.
+    private(set) var faced = (groups: 0, best: 0, sharpest: 0)
     /// Groups in which a frame drawn at random would be a kept one, on average.
     private(set) var chance = 0.0
     /// `distribution[n]`: how likely n of the groups' frames, one drawn at random from each, are kept ones.
@@ -210,6 +216,11 @@ private struct Row {
         if kept[group.sharpest] { sharpest += 1 }
         if kept[group.first] { first += 1 }
         if kept[group.last] { last += 1 }
+        if group.facesDecide {
+            faced.groups += 1
+            if kept[0] { faced.best += 1 }
+            if kept[group.sharpest] { faced.sharpest += 1 }
+        }
         chance += share
         distribution = zip(distribution + [0], [0] + distribution).map { $0 * (1 - share) + $1 * share }
     }
@@ -306,13 +317,19 @@ func bestReport(_ photos: [BestPhoto], _ groups: [BestGroup]) -> String {
                      + "nothing to do\n  with the best frame. A single YES near 1 in \(Int(1 / Row.odds)) while the other rows say no is weak: try "
                      + "a second folder.")
     }
-    let helped = passed.filter { ($0.best - $0.sharpest) * 100 > 3 * $0.groups }
-    if !groups.contains(where: \.facesDecide) {
-        lines.append("- Whether to look for faces this folder cannot tell: they decide in none of its groups.")
+    // As many groups as the rule asks for: one of 50 is 2 points, one of 33 would be over 3 already.
+    let faced = passed.filter { $0.faced.groups >= Row.enough }
+    let helped = faced.filter { ($0.faced.best - $0.faced.sharpest) * 100 > 3 * $0.faced.groups }
+    func hits(_ rows: [Row]) -> String { names(rows) { " (\($0.faced.best) and \($0.faced.sharpest) of \($0.faced.groups))" } }
+    if faced.isEmpty {
+        lines.append("- Whether to look for faces this folder cannot tell: that takes \(Row.enough) groups in which they decide, and these rows "
+                     + "have fewer:\n  \(names(passed) { " (\($0.faced.groups) of \($0.groups))" }).")
     } else if helped.isEmpty {
-        lines.append("- The faces can be left out: in these rows the sharpest frame was kept at most 3 points less often than the best.")
+        lines.append("- The faces can be left out: in the groups in which they decide the best frame was kept at most 3 points more often than "
+                     + "the\n  sharpest: \(hits(faced)).")
     } else {
-        lines.append("- The faces are worth their time: the best frame was kept over 3 points more often than the sharpest for\n  \(names(helped)).")
+        lines.append("- The faces are worth their time: in the groups in which they decide the best frame was kept over 3 points more often "
+                     + "than\n  the sharpest: \(hits(helped)).")
     }
     let hiding = passed.filter { $0.best * 2 < $0.groups }
     if hiding.isEmpty {

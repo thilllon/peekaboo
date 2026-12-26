@@ -48,18 +48,32 @@ final class BestBenchTests: XCTestCase {
         let stars = "★1 or more, ★2 or more, ★3 or more, ★4 or more"
         assert(report(groups), says: "It is MET by this folder: picks, \(stars).",
                "is not worth building: it would hide every kept frame in over half of the groups of picks (59 of 100).",
-               "over 3 points more often than the sharpest for \(stars).", never: "is worth building")
+               "The faces are worth their time: in the groups in which they decide the best frame was kept over 3 points more often than "
+                   + "the sharpest: ★1 or more (60 and 41 of 100), ★2 or more (60 and 41 of 100), ★3 or more (60 and 41 of 100), "
+                   + "★4 or more (60 and 41 of 100).", never: "is worth building")
         // Half of the groups or more in every row: exactly half is enough.
         assert(report((0..<100).map { group(pick: $0 < 50 ? 0 : 1 + $0 % 3) }), says: "is worth building: in each of these rows",
                "The faces can be left out", never: "is not worth building")
-        // Three points are within three points, four are not.
-        for (sharpest, needed) in [(47, false), (46, true)] {
-            let text = report((0..<100).map { group(pick: $0 < 50 ? 0 : 3, sharpest: $0 < sharpest ? 0 : 1) })
-            assert(text, says: needed ? "The faces are worth their time" : "The faces can be left out")
+    }
+
+    /// The faces are most of the cost of a look: they are judged by the groups in which they decide, among those a row counts.
+    func testTheFacesAreJudgedWhereTheyDecide() {
+        /// `faces` groups in which faces decide, the best frame picked, the sharpest in all but `missed`; `landscapes` without
+        /// faces, `spare` with them but without a pick.
+        func said(faces: Int, missed: Int, landscapes: Int, spare: Int = 0) -> String {
+            report((0..<faces).map { group(pick: 0, sharpest: $0 < missed ? 1 : 0) }
+                   + (0..<landscapes).map { _ in group(pick: 0, faces: false) } + (0..<spare).map { _ in group() })
         }
-        // Without faces, the best frame is the sharpest: that says nothing for leaving them out.
-        assert(report((0..<100).map { group(pick: $0 < 50 ? 0 : 3, faces: false) }), says: "MET by this folder: picks.",
-               "Whether to look for faces this folder cannot tell", never: "can be left out")
+        // Three points are within three points, four are not; groups without faces do not thin them out.
+        assert(said(faces: 100, missed: 3, landscapes: 0), says: "The faces can be left out", "at most 3 points", "picks (100 and 97 of 100).")
+        assert(said(faces: 100, missed: 4, landscapes: 0), says: "The faces are worth their time", "picks (100 and 96 of 100).")
+        assert(said(faces: 50, missed: 2, landscapes: 100), says: "The faces are worth their time", "picks (50 and 48 of 50).")
+        // Fewer than 50 groups say as little of the faces as of the best frame: two of them, or none, are no verdict.
+        let unknown = "Whether to look for faces this folder cannot tell: that takes 50 groups in which they decide, and these rows have fewer: "
+        for (faces, missed, landscapes, spare) in [(49, 0, 51, 0), (2, 2, 70, 0), (0, 0, 60, 30), (0, 0, 100, 0)] {
+            assert(said(faces: faces, missed: missed, landscapes: landscapes, spare: spare), says: "MET by this folder: picks.",
+                   unknown + "picks (\(faces) of \(faces + landscapes)).", never: "can be left out", "worth their time")
+        }
     }
 
     /// Six rows are looked at, so one of them passes by luck more often than the rule's 1 in 100.
@@ -94,17 +108,18 @@ final class BestBenchTests: XCTestCase {
         }
     }
 
-    /// Photos by their paths, with these marks and times.
-    private func photos(_ paths: [String], _ photos: [BestPhoto]) -> (files: [ImageFile], photos: [BestPhoto]) {
-        (paths.enumerated().map { i, path in
-            let url = URL(fileURLWithPath: "/shoot/" + path)
-            return ImageFile(url: url, name: url.lastPathComponent, byteSize: 1, modified: 1, fileID: UInt64(i + 1))
-        }, photos)
-    }
-
     func testAPhotoInTwoFoldersCountsOnce() {
+        /// What stays of the photos at `paths`, of one camera, with these marks and times.
         func left(_ paths: [String], _ marks: [BestPhoto], line: UInt = #line) -> [String: BestPhoto] {
-            let all = photos(paths, marks), once = withoutCopies(all.files, all.photos)
+            let files = paths.enumerated().map { i, path in
+                let url = URL(fileURLWithPath: "/shoot/" + path)
+                return ImageFile(url: url, name: url.lastPathComponent, byteSize: 1, modified: 1, fileID: UInt64(i + 1))
+            }
+            let known = zip(files, marks).map { file, photo in
+                (file.url, CaptureIndex.Entry(stamp: FileStamp(file)!, metadata: CaptureMetadata(time: photo.taken.map { CaptureTime(local: $0) })))
+            }
+            let bursts = Bursts(files, index: CaptureIndex(entries: Dictionary(uniqueKeysWithValues: known), isComplete: true), gap: 2)
+            let once = withoutCopies(files, marks, in: bursts)
             XCTAssertEqual(once.files.count, once.photos.count, line: line)
             return Dictionary(uniqueKeysWithValues: zip(once.files.map { String($0.url.path.dropFirst(7)) }, once.photos))
         }
@@ -113,27 +128,42 @@ final class BestBenchTests: XCTestCase {
                             [BestPhoto(stars: 4, taken: 2), BestPhoto(taken: 1.3), BestPhoto(taken: 2.7), BestPhoto(taken: 3)])
         XCTAssertEqual(exported.keys.sorted(), ["RAW/A.CR3", "RAW/C.CR3", "RAW/b.CR3"])
         XCTAssertEqual(exported.mapValues(\.stars), ["RAW/A.CR3": 0, "RAW/b.CR3": 4, "RAW/C.CR3": 0])
+        // The selects of many shoots are the larger folder, and have one frame of the burst. It comes a second after the
+        // burst's last in the listing, but is no part of it.
+        let selected = left(["Day/A.jpg", "Day/B.jpg", "Day/C.jpg", "Selects/B.jpg", "Selects/X.jpg", "Selects/Y.jpg", "Selects/Z.jpg"],
+                            [1, 2, 3, 2, 100, 200, 300].map { BestPhoto(pick: $0 == 2, taken: $0) })
+        XCTAssertEqual(selected.keys.sorted(), ["Day/A.jpg", "Day/B.jpg", "Day/C.jpg", "Selects/X.jpg", "Selects/Y.jpg", "Selects/Z.jpg"])
+        // Of two with as much of the burst, the one in the larger folder.
+        XCTAssertEqual(left(["Few/A.jpg", "Few/B.jpg", "Many/A.jpg", "Many/B.jpg", "Many/C.jpg"], [1, 2, 1, 2, 50].map { BestPhoto(taken: $0) })
+                       .keys.sorted(), ["Many/A.jpg", "Many/B.jpg", "Many/C.jpg"])
         // Marks of its own stay, whatever an older backup says. Of two folders as large, the first in the tree is taken.
         let backup = left(["Day/A.jpg", "Day/B.jpg", "Old/A.jpg", "Old/B.jpg"], [
             BestPhoto(reject: true, taken: 1), BestPhoto(taken: 2), BestPhoto(pick: true, taken: 1), BestPhoto(pick: true, taken: 2)])
         XCTAssertEqual(backup.keys.sorted(), ["Day/A.jpg", "Day/B.jpg"])
         XCTAssertEqual([backup["Day/A.jpg"]?.pick, backup["Day/A.jpg"]?.reject, backup["Day/B.jpg"]?.pick], [false, true, true])
-        // Not the same photo: another second, another name, no capture time to tell by, a RAW beside its JPEG in one folder.
-        let others = ["A/1.jpg", "B/1.jpg", "B/2.jpg", "B/3.jpg", "A/3.jpg", "A/4.CR3", "A/4.jpg"]
+        // Not the same photo: another second, another name, no capture time to tell by, a HEIC beside a JPEG in one folder
+        // (a RAW beside its JPEG is one photo of the listing).
+        let others = ["A/1.jpg", "B/1.jpg", "B/2.jpg", "B/3.jpg", "A/3.jpg", "A/4.heic", "A/4.jpg"]
         XCTAssertEqual(left(others, [1, 5, 1, nil, nil, 9, 9].map { BestPhoto(taken: $0) }).keys.sorted(), others.sorted())
     }
 
-    /// The whole command on JPEGs made here, bursts of three frames of which the sharpest has four stars in the file.
-    func testABackupInTheFolderChangesNoCount() throws {
+    /// The whole command on JPEGs made here: four shoots of one burst of three frames, of which the sharpest has four stars in
+    /// the file. A folder with the kept frames of all of them, larger than any shoot, and a backup change no count.
+    func testCopiesInTheFolderChangeNoCount() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("peekaboo-bestbench-\(UUID().uuidString)", isDirectory: true)
-        let shoot = root.appendingPathComponent("Shoot", isDirectory: true)
-        try FileManager.default.createDirectory(at: shoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        for burst in 0..<2 {
+        func folder(_ name: String) throws -> URL {
+            let url = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        var shots: [URL] = []
+        for shoot in 0..<4 {
+            let day = try folder("Day\(shoot)")
             for frame in 0..<3 {
-                try writeJPEG(contrast: [4, 12, 8][frame], stars: frame == 1 ? 4 : 0, time: String(format: "2024:05:0%d 10:00:0%d", burst + 1, frame),
-                              to: shoot.appendingPathComponent("IMG_\(burst)\(frame).jpg"))
+                shots.append(day.appendingPathComponent("IMG_\(shoot)\(frame).jpg"))
+                try writeJPEG(contrast: [4, 12, 8][frame], stars: frame == 1 ? 4 : 0, time: "2024:05:0\(shoot + 1) 10:00:0\(frame)", to: shots.last!)
             }
         }
         func run() throws -> String {
@@ -141,19 +171,23 @@ final class BestBenchTests: XCTestCase {
             try bestBench([root.path]) { lines.append($0) }
             return lines.joined(separator: "\n")
         }
-        let once = try run()
-        assert(once, says: "The question: does Peekaboo find the best frame", "The best frame: of the frames of a burst",
-               "photos: 6, 0 of them without", "marks: 0 picks, 2 with stars, 0 rejects", ": 2 with 6 photos, the longest 3",
-               "★4 or more 2 2 100 % 100 % 0 % 0 % 33 % 11 % no: 2 of 50 groups needed", never: "copies:")
-        try FileManager.default.copyItem(at: shoot, to: root.appendingPathComponent("Backup", isDirectory: true))
-        let twice = try run()
-        assert(twice, says: "photos: 12, 0 of them without", "copies: 6 of them are in another folder too")
         func counts(_ text: String) -> [Substring] {
             text.split(separator: "\n").filter { line in ["marks:", "bursts,", "groups of", "  ★"].contains(where: line.hasPrefix) }
         }
+        let once = try run()
+        assert(once, says: "The question: does Peekaboo find the best frame", "The best frame: of the frames of a burst",
+               "photos: 12, 0 of them without", "marks: 0 picks, 4 with stars, 0 rejects", ": 4 with 12 photos, the longest 3",
+               "★4 or more 4 4 100 % 100 % 0 % 0 % 33 % 1 in 81 no: 4 of 50 groups needed", never: "copies:")
         XCTAssertEqual(counts(once).count, 3 + 4)
-        XCTAssertEqual(counts(twice), counts(once))
-        for name in ["Shoot", "Backup", "IMG_", root.lastPathComponent] { XCTAssertFalse(twice.contains(name)) }
+        for (name, copied) in [("Selects", shots.filter { $0.lastPathComponent.hasSuffix("1.jpg") }), ("Backup", shots)] {
+            let copies = try folder(name)
+            for shot in copied { try FileManager.default.copyItem(at: shot, to: copies.appendingPathComponent(shot.lastPathComponent)) }
+            let twice = try run()
+            assert(twice, says: "photos: \(12 + copied.count), 0 of them without", "copies: \(copied.count) of them are in another folder too")
+            XCTAssertEqual(counts(twice), counts(once), name)
+            for word in ["Day", "IMG_", name, root.lastPathComponent] { XCTAssertFalse(twice.contains(word)) }
+            try FileManager.default.removeItem(at: copies)
+        }
     }
 
     /// A smooth scene with a pattern of `contrast` over it: the more, the sharper.
