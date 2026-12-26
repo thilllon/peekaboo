@@ -145,12 +145,13 @@ written, and while the file has an error (from an edit in your editor) the windo
 until it is fixed; a file that is not UTF-8 text is never rewritten. Saving the file in an editor
 updates the window.
 
-**Keyboard.** Every action is listed with its keys, for the normal and the zoomed-in context. Click **+**
-and press the new keys (Esc cancels); recording matches the physical key like the viewer, so it works
-under any input method. A key another action uses is named (`F is used by “Full Screen”`); press it again
-(or click Move) to move it. A key that starts a sequence, or a sequence it starts, is freed the same way.
-A key's menu changes or removes it, ↺ resets an action to its built-in keys, and Reset All resets them
-all. How the file changes depends on its [form](#key-bindings):
+**Keyboard.** Every action is listed with its keys, for the normal and the zoomed-in context. Click **+** and
+press the new keys or another mouse button (Esc cancels); recording matches the physical key like the viewer,
+so it works under any input method. A key another action uses is named (`F is used by “Full Screen”`); press
+it again (or click Move) to move it. A key that starts a sequence, or a sequence it starts, is freed the same
+way. A key's menu changes or removes it (keys a row has no room for are in the menu of its **…**), ↺ resets an
+action to its built-in keys, and Reset All resets them all. How the file changes depends on its
+[form](#key-bindings):
 
 - In the file Peekaboo writes, which lists the keymap: a new key joins its action's line
   (`"view.fullscreen" = ["f", "return", "ctrl+cmd+f", "g"]`, or a new line for an action that has none),
@@ -166,7 +167,8 @@ all. How the file changes depends on its [form](#key-bindings):
 The first checkbox is `[keymap] defaults`: off (as Peekaboo writes the file), config.toml's keys are the
 whole keymap; on, the built-in shortcuts it does not list apply too. Actions with an argument
 (`file.move:keep`, `meta.rate:4`, `nav.jump:+5`, `exec:…`) are added by typing their id. Sequences
-(`"g g"`) are shown and can be removed, but are written in the file.
+(`"g g"`), and [swipes and clicks](#swipes-clicks-and-mouse-buttons), which work the window itself, are
+shown and can be removed, but are written in the file.
 
 ## Settings
 
@@ -544,6 +546,8 @@ chord   := ( modifier "+" )* key
   and the named keys `left right up down space return tab esc backspace forwarddelete home end pageup
   pagedown f1`…`f20 kp0`…`kp9 kp+ kp- kp* kp/ kp. kpenter`. Aliases: `enter` = `return`,
   `escape` = `esc`, `delete` = `backspace`, `del` = `forwarddelete`, `pgup` / `pgdn`.
+- **Swipes, clicks and mouse buttons** are keys too: `swipe_left`, `swipe_right`, `swipe_up`, `swipe_down`, `click`,
+  `middle_click`, `mouse4`, `mouse5` ([below](#swipes-clicks-and-mouse-buttons)).
 - **Shift is a modifier.** An uppercase letter or a shifted symbol means shift plus the key that
   produces it on a US keyboard: `G` = `shift+g`, `?` = `shift+/`, `+` = `shift+=`, `<` = `shift+,`,
   `>` = `shift+.`, `|` = `shift+\`, `_` = `shift+-`, `!` = `shift+1`, `)` = `shift+0`, `cmd++` = `cmd+shift+=`.
@@ -564,6 +568,39 @@ chord   := ( modifier "+" )* key
 
 Leave the system shortcuts alone: ⌃Space and ⌘Space (input source, Spotlight), ⌃arrows (Mission
 Control), ⌘Tab, ⌘\`, ⌘H, ⌥⌘H, ⌘M, ⇧⌘3/4/5, ⌃⌘Q, ⌥⌘Esc and ⌃1…9 never reach the app or are best kept free.
+
+### Swipes, clicks and mouse buttons
+
+None is bound by default. Name them wherever a key goes, with modifiers, in `[keys.zoomed]` or in a sequence:
+
+```toml
+[keys]
+"nav.next" = ["right", "down", "space", "pagedown", "swipe_left", "mouse5"]
+"nav.prev" = ["left", "up", "shift+space", "backspace", "pageup", "swipe_right", "mouse4"]
+"zoom.toggle" = ["z", "middle_click"]
+```
+
+- **`swipe_left` … `swipe_down`** are named for the way the fingers go, with natural scrolling or without. A
+  **two-finger** swipe (one finger on a Magic Mouse) runs its action once, as soon as the fingers have clearly gone
+  one way (30 pt), however far or fast they go on and whatever momentum follows; the next swipe is the next step. It
+  is one only while the photo fits the window: zoomed in (before the swipe, or by a key during it), two fingers pan,
+  to the photo's edge and no further, and with ⌘ they zoom, so `cmd+swipe_left` takes three fingers. Over the image
+  list they scroll the list. A **three-finger** swipe works zoomed in and over the list too, if macOS sends it (System
+  Settings › Trackpad › More Gestures › Swipe between pages, set to three fingers, or two or three).
+- **`click`** runs as the button comes up, at once: it never waits to see whether a second click follows, so a double
+  click runs it twice, and zooms no more (use `z`, or bind `zoom.toggle` to another button). Its second click runs
+  only what is bound then: after `"zoom.fit" = "click"` in `[keys.zoomed]`, or `"g click"`, that is nothing. A double
+  click without a binding for its first click (other modifiers, or a context without one) still zooms. A press that
+  moves more than 3 pt is no click: it pans, moves the window, or drags the photo out (⌥), as without the binding. A
+  press that stops a photo gliding after a drag does only that. ⌘-click holds 100 % unless `cmd+click` is bound, and
+  `ctrl+click` takes the place of the context menu there (a right-click still opens it). Clicks in the title-bar
+  strip, in [compare](#compare) (they select a pane), in the image list, and the one that brings the window forward
+  run nothing.
+- **`middle_click`, `mouse4`, `mouse5`** (the side buttons, back and forward) run as the button goes down, wherever the
+  pointer is in the window.
+
+As with a key, a swipe or a button stops the [slideshow](#slideshow) and does nothing else. Nothing is held with them: a
+`pan.*` moves one step, and `zoom.hold` stays until it is run again.
 
 ## Actions
 
@@ -742,7 +779,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `nav.jump:-10` / `nav.jump:+10` | `[` / `]` |
 | `nav.next_folder` / `nav.prev_folder` | `opt+down` / `opt+up` |
 | `nav.next_burst` / `nav.prev_burst` | `opt+right` / `opt+left` |
-| `zoom.toggle` | `z` (also double-click) |
+| `zoom.toggle` | `z` (also double-click, unless `click` is bound) |
 | `zoom.fit` | `cmd+0` `cmd+9` |
 | `zoom.actual` | `cmd+1` |
 | `zoom.set:2` / `zoom.set:4` | `cmd+2` / `cmd+4` |

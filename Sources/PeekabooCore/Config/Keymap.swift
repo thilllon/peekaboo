@@ -52,6 +52,16 @@ public struct Keymap: Sendable, Equatable {
         }
     }
 
+    /// The pointer events (`KeyChord.pointerEvents`) any binding uses, in either context: every other one is told from
+    /// them by one lookup (none by default: the set is empty).
+    public var pointerChords: Set<KeyChord> {
+        var chords: Set<KeyChord> = []
+        for table in bindings.values {
+            for sequence in table.keys { for chord in sequence where chord.isPointer { chords.insert(chord) } }
+        }
+        return chords
+    }
+
     /// Bind a sequence; `[.none]` removes the binding from that context (`zoomed` then falls back to `normal`).
     public mutating func bind(_ sequence: [KeyChord], to actions: [Action], context: KeyContext = .normal) {
         if actions.count == 1, actions[0] == .none {

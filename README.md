@@ -178,7 +178,8 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⌘C · ⌥⌘C · ⇧⌘R · `e` | copy image · copy path · reveal in Finder · open in editor |
 | ⇧⌘S · ⌥-drag · right-click | share sheet (File › Share All Picks… shares every pick) · drag the photo out into Finder or another app · file actions and marks |
 
-Every binding is configurable; the full table is in [docs/CONFIG.md](docs/CONFIG.md#default-keymap).
+Every binding is configurable, and swipes, clicks and mouse buttons can be bound like keys (`swipe_left`, `mouse4`;
+none is by default); the full table is in [docs/CONFIG.md](docs/CONFIG.md#default-keymap).
 
 Command line: `peekaboo <image-or-folder> …`, `peekaboo --version` (linked by the Homebrew cask, or installed into `~/.local/bin` by `mise run install`).
 

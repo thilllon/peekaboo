@@ -548,7 +548,7 @@ final class HUD {
             }
             columns[columns.count - 1].append(("", false, ""))
         }
-        let keyWidth = min(sections.flatMap { $0.lines.map(\.keys.count) }.max() ?? 8, 22)
+        let keyWidth = min(sections.flatMap { $0.lines.map(\.keys.count) }.max() ?? 8, KeyLabels.helpKeyWidth)
         transaction {
             for column in helpColumns { column.removeFromSuperlayer() }
             helpColumns.removeAll()

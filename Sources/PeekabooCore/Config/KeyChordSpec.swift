@@ -63,6 +63,7 @@ extension KeyChord {
         if let name = namedKeys.contains(lower) ? lower : namedKeyAliases[lower] {
             return KeyChord(key: name, modifiers: modifiers)
         }
+        if pointerEvents[lower] != nil { return KeyChord(key: lower, modifiers: modifiers) }
         if token.contains("+") {
             let mod = token.split(separator: "+").first.map(String.init) ?? token
             throw KeySpecError("unknown modifier \"\(mod)\" (use cmd, opt, ctrl or shift)")
@@ -86,7 +87,8 @@ extension KeyChord {
         var out = ""
         var shown = modifiers
         // A shifted symbol reads better as the symbol itself ("?" not "⇧/").
-        var keyText = KeyChord.keyGlyphs[key] ?? (key.count == 1 ? key.uppercased() : key.capitalized)
+        var keyText = KeyChord.keyGlyphs[key] ?? KeyChord.pointerEvents[key]
+            ?? (key.count == 1 ? key.uppercased() : key.capitalized)
         if modifiers.contains(.shift), key.count == 1, let character = key.first {
             if let shifted = KeyChord.shiftOf[character] { keyText = String(shifted); shown.remove(.shift) }
         }
@@ -155,6 +157,17 @@ extension KeyChord {
         for n in 0...9 { names.insert("kp\(n)") }
         return names
     }()
+
+    /// The pointer events bound like keys (#129), with their labels: a swipe is named for the way the fingers go, and
+    /// `mouse4` and `mouse5` are the side buttons (back and forward). None is bound by default.
+    public static let pointerEvents: [String: String] = [
+        "swipe_left": "Swipe ←", "swipe_right": "Swipe →", "swipe_up": "Swipe ↑", "swipe_down": "Swipe ↓",
+        "click": "Click", "middle_click": "Middle Click", "mouse4": "Mouse 4", "mouse5": "Mouse 5",
+    ]
+
+    /// A pointer event rather than a key.
+    public var isPointer: Bool { KeyChord.pointerEvents[key] != nil }
+    public var isSwipe: Bool { key.hasPrefix("swipe_") }
 
     static let namedKeyAliases: [String: String] = [
         "enter": "return", "escape": "esc", "delete": "backspace", "del": "forwarddelete",

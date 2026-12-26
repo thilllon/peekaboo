@@ -33,14 +33,15 @@ enum KeyLabels {
         case "kpenter": return "⌤"
         default:
             if key.hasPrefix("kp"), key.count > 2 { return "Num" + key.dropFirst(2) }
-            return key.uppercased()
+            return KeyChord.pointerEvents[key] ?? key.uppercased()
         }
     }
 
     /// The chord a menu item shows for `action`: prefer ⌘ chords (they behave like menu
-    /// shortcuts everywhere), then ⌃, then plain keys; arrows before other plain keys.
+    /// shortcuts everywhere), then ⌃, then plain keys; arrows before other plain keys. Never a swipe or a mouse button,
+    /// which a menu cannot show.
     static func menuChord(for action: Action, in keymap: Keymap) -> KeyChord? {
-        let singles = keymap.sequences(for: action).filter { $0.count == 1 }.map { $0[0] }
+        let singles = keymap.sequences(for: action).filter { $0.count == 1 && !$0[0].isPointer }.map { $0[0] }
         func rank(_ c: KeyChord) -> (Int, Int, String) {
             let mods = c.modifiers.contains(.command) ? 0 : c.modifiers.contains(.control) ? 1 : 2
             let order = ["right", "left", "up", "down", "space", "return"]
@@ -239,6 +240,22 @@ enum KeyLabels {
 
     static let sectionNames = ["Navigate", "Zoom", "Pan (zoomed)", "View", "File", "Rate, Label & Pick", "App"]
 
+    /// The widest the help overlay's key column gets, in characters: longer keys are cut.
+    static let helpKeyWidth = 22
+
+    /// The keys of a help line: the four shortest labels. Swipes, clicks and mouse buttons have long ones: they come after
+    /// the keys, in place of those that leave them no room.
+    private static func helpKeys(_ sequences: [[KeyChord]]) -> String {
+        func labels(_ sequences: [[KeyChord]]) -> [String] {
+            Set(sequences.map { label($0) }).sorted { a, b in a.count != b.count ? a.count < b.count : a < b }
+        }
+        let pointer = labels(sequences.filter { $0.contains(where: \.isPointer) })
+        var keys = labels(sequences.filter { !$0.contains(where: \.isPointer) }).prefix(4)
+        func line() -> String { (keys + pointer).joined(separator: "  ") }
+        while !pointer.isEmpty, keys.count > 1, line().count > helpKeyWidth { keys.removeLast() }
+        return line()
+    }
+
     /// Help text generated from the live keymap: one line per binding target, grouped by section.
     static func helpSections(_ keymap: Keymap) -> [(title: String, lines: [(keys: String, title: String)])] {
         var byAction: [[Action]: [[KeyChord]]] = [:]
@@ -251,11 +268,9 @@ enum KeyLabels {
         var sections: [[Line]] = Array(repeating: [], count: sectionNames.count)
         for (actions, sequences) in byAction {
             guard let first = actions.first else { continue }
-            let labels: [String] = Array(Set(sequences.map { label($0) }))
-            let keys = labels.sorted { a, b in a.count != b.count ? a.count < b.count : a < b }
             let title = actions.map { KeyLabels.title($0) }.joined(separator: " + ")
             let order = actions.map { $0.id }.joined()
-            sections[section(first)].append(Line(keys: keys.prefix(4).joined(separator: "  "), title: title, order: order))
+            sections[section(first)].append(Line(keys: helpKeys(sequences), title: title, order: order))
         }
         var result: [(title: String, lines: [(keys: String, title: String)])] = []
         for (i, lines) in sections.enumerated() where !lines.isEmpty {

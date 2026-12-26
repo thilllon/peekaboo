@@ -138,6 +138,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     var onOpenSettings: (() -> Void)?
 
     private var pendingChords: [KeyChord] = []
+    /// The swipes, clicks and mouse buttons the keymap has (#129): none by default, so that such an event costs one
+    /// lookup in an empty set. Read from the keymap at the first pointer event after launch or a reload.
+    private var pointerChords: Set<KeyChord> {
+        if let pointerChordsRead { return pointerChordsRead }
+        let read = config.keymap.pointerChords
+        pointerChordsRead = read
+        return read
+    }
+    private var pointerChordsRead: Set<KeyChord>?
+    /// When the window last became key (`NSEvent.timestamp`'s clock): a press from before brought it forward.
+    private var keySince: TimeInterval = 0
     private var keyMonitor: Any?
     /// `zoom.hold` held (#110): what ends it, the photo and the zoom and pan to go back to.
     private struct ZoomHold {
@@ -445,6 +456,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var dragging = false
     private var dragVelocity = CGVector.zero
     private var lastDragEvent: UInt64 = 0
+    /// The time of a drag's events, which its fling is as fast as (internal for tests).
+    var dragClock = Trace.now
+    /// How far a press that may still be a click has moved (`dragBy` `.mayBegin`), for the drag it may become to catch up;
+    /// nil: there is no such press.
+    private var pressMoved: CGVector?
 
     // Rendering
     private var renderScheduled = false
@@ -575,6 +591,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Apply a (re)loaded configuration.
     func apply(_ config: AppConfig) {
         applySwitches(config)
+        pointerChordsRead = nil
         // Only a changed value overrides what the user picked at run time (`zoom.keep`, `view.background`, `view.hud`,
         // `view.pixel_grid`).
         if lastAppliedKeepZoom != config.keepZoom {
@@ -3157,6 +3174,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 return false
             }
         }
+        return press(chord, context: context, keyCode: event.keyCode)
+    }
+
+    /// `chord` pressed: a key of code `keyCode`, or a pointer event bound like one (nil: nothing is held, so a pan moves
+    /// one step and `zoom.hold` stays until it is run again). True when it was handled.
+    private func press(_ chord: KeyChord, context: KeyContext, keyCode: UInt16?) -> Bool {
         pendingChords.append(chord)
         var result = config.keymap.resolve(pendingChords, context: context)
         if case .unbound = result, pendingChords.count > 1 {
@@ -3168,12 +3191,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .actions(var actions):
             let sequence = pendingChords
             pendingChords.removeAll()
-            if actions.count == 1, case .pan(let direction) = actions[0] {
-                motion.pressPanKey(event.keyCode, direction: direction)
+            if let keyCode, actions.count == 1, case .pan(let direction) = actions[0] {
+                motion.pressPanKey(keyCode, direction: direction)
                 return true
             }
-            if actions == [.zoomHold] {
-                beginZoomHold(.key(event.keyCode), anchor: mouseInView())
+            if let keyCode, actions == [.zoomHold] {
+                beginZoomHold(.key(keyCode), anchor: mouseInView())
                 return true
             }
             // Auto-advance turned on or off for the session (`meta.auto_advance`): a plain rating, label or flag key gains
@@ -3191,6 +3214,49 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             pendingChords.removeAll()
             return false
         }
+    }
+
+    // MARK: Swipes, clicks and mouse buttons as keys (#129)
+
+    /// A bound swipe, click or mouse button does what a key bound to the same does, on the same path: during the
+    /// slideshow it stops it, and does nothing else.
+    func viewer(_: NSView, pointer chord: KeyChord) -> Bool {
+        guard pointerChords.contains(chord) else { return false }
+        if slideshow != nil {
+            stopSlideshow()
+            return true
+        }
+        return press(chord, context: renderer.isZoomedBeyondFit ? .zoomed : .normal, keyCode: nil)
+    }
+
+    /// A press in the title-bar strip stays the window's, one in compare mode the panes', and one that brought the window
+    /// forward does only that.
+    func viewer(_: ViewerView, clickOf event: NSEvent, at point: CGPoint) -> KeyChord? {
+        guard !pointerChords.isEmpty, let chord = KeyChord(pointer: event), pointerChords.contains(chord), compare == nil,
+              event.timestamp > keySince, !inTitleBarStrip(point) else { return nil }
+        // Bound where the viewer is now (zoomed in or not), on its own or after the keys of a sequence?
+        let context: KeyContext = renderer.isZoomedBeyondFit ? .zoomed : .normal
+        guard config.keymap.resolve([chord], context: context) != .unbound
+            || config.keymap.resolve(pendingChords + [chord], context: context) != .unbound else { return nil }
+        return chord
+    }
+
+    /// Asked at a bound click's press only. A fling that holds the photo at its edge moves nothing, or next to nothing:
+    /// the drag of a hand is never quite straight, so the photo still creeps along the edge.
+    func viewerGlides(_: ViewerView) -> Bool {
+        let velocity = motion.velocity
+        guard velocity != .zero else { return false }
+        func moving(_ speed: CGFloat) -> CGFloat { abs(speed) < MotionDriver.stillSpeed ? 0 : speed }
+        let view = renderer.viewState
+        renderer.pan(by: CGVector(dx: moving(velocity.dx), dy: moving(velocity.dy)))
+        defer { renderer.restore(view) }
+        return renderer.viewState != view
+    }
+
+    /// Two fingers pan a photo larger than the view, to its edge and no further; a gesture that stops the slideshow (or
+    /// goes on after it) does only that.
+    func viewerSwipes(_: ViewerView) -> Bool {
+        pointerChords.contains(where: \.isSwipe) && !renderer.isZoomedBeyondFit && !swallowsGesture()
     }
 
     /// Actions that run again on key auto-repeat (a held pan key moves from key state instead).
@@ -4725,6 +4791,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func windowDidBecomeKey(_ notification: Notification) {
         lastPointerMove = Trace.now()
+        keySince = ProcessInfo.processInfo.systemUptime
         scheduleIdleCheck()
         // Back from System Settings, where the folder may have been allowed: list it again (off the main thread).
         if refusedListing != nil { rescanFolder() }
@@ -6107,25 +6174,35 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     func viewer(_: ViewerView, dragBy delta: CGVector, phase: NSEvent.Phase) {
-        let now = Trace.now()
+        let now = dragClock()
         pendingZoom = nil
         switch phase {
-        case .began:
+        case .began, .mayBegin:
             motion.stopMomentum()
-            if !dragging { dragging = true; gate.acquire() }
+            if phase == .began, !dragging { dragging = true; gate.acquire() }
+            pressMoved = phase == .began ? nil : .zero
             dragVelocity = .zero
             lastDragEvent = now
-        case .ended:
+        case .ended, .cancelled:
+            pressMoved = nil
+            // A click ends a drag too, one whose button-up never came.
             guard dragging else { return }
             dragging = false
             // Momentum only if the pointer was still moving when released.
-            if Double(now &- lastDragEvent) / 1e6 < 50 { motion.fling(dragVelocity) }
+            if phase == .ended, Double(now &- lastDragEvent) / 1e6 < 50 { motion.fling(dragVelocity) }
             gate.release()
         default:
             let dt = max(Double(now &- lastDragEvent) / 1e9, 1.0 / 240)
             lastDragEvent = now
             let v = CGVector(dx: delta.dx / dt, dy: delta.dy / dt)
             dragVelocity = CGVector(dx: 0.6 * v.dx + 0.4 * dragVelocity.dx, dy: 0.6 * v.dy + 0.4 * dragVelocity.dy)
+            var delta = delta
+            if let moved = pressMoved {
+                delta = CGVector(dx: moved.dx + delta.dx, dy: moved.dy + delta.dy)
+                pressMoved = phase == .stationary ? delta : nil
+                if phase == .stationary { return }
+                if !dragging { dragging = true; gate.acquire() }
+            }
             renderer.pan(by: delta)
             renderFrame()
         }

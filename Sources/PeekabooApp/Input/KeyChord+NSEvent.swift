@@ -2,18 +2,59 @@ import AppKit
 import Carbon.HIToolbox
 import PeekabooCore
 
+extension KeyModifiers {
+    init(_ flags: NSEvent.ModifierFlags) {
+        self = []
+        if flags.contains(.command) { insert(.command) }
+        if flags.contains(.option) { insert(.option) }
+        if flags.contains(.control) { insert(.control) }
+        if flags.contains(.shift) { insert(.shift) }
+    }
+}
+
+extension NSEvent {
+    /// How the fingers of a scroll or a three-finger swipe moved, right and down positive. The deltas are the content's
+    /// movement: it follows the fingers with "natural scrolling" (the flag, which swipes carry too) and goes against
+    /// them without.
+    var fingerMovement: CGVector {
+        let sign: CGFloat = isDirectionInvertedFromDevice ? 1 : -1
+        return type == .swipe ? CGVector(dx: sign * deltaX, dy: sign * deltaY)
+            : CGVector(dx: sign * scrollingDeltaX, dy: sign * scrollingDeltaY)
+    }
+}
+
 extension KeyChord {
+    /// The chord of a mouse button going down or of a three-finger swipe (`KeyChord.pointerEvents`); nil for a button
+    /// without a name.
+    init?(pointer event: NSEvent) {
+        let key: String
+        switch event.type {
+        case .leftMouseDown: key = "click"
+        case .otherMouseDown where event.buttonNumber == 2: key = "middle_click"
+        case .otherMouseDown where event.buttonNumber == 3: key = "mouse4"
+        case .otherMouseDown where event.buttonNumber == 4: key = "mouse5"
+        case .swipe:
+            guard let swipe = KeyChord.swipe(event.fingerMovement) else { return nil }
+            key = swipe
+        default: return nil
+        }
+        self.init(key: key, modifiers: KeyModifiers(event.modifierFlags))
+    }
+
+    /// The swipe of fingers that moved by `movement` (right and down positive); nil when it is not clearly along one axis.
+    static func swipe(_ movement: CGVector) -> String? {
+        let x = abs(movement.dx), y = abs(movement.dy)
+        if x > 2 * y { return movement.dx < 0 ? "swipe_left" : "swipe_right" }
+        if y > 2 * x { return movement.dy < 0 ? "swipe_up" : "swipe_down" }
+        return nil
+    }
+
     /// The chord of a key event. Named keys go by key code; printable keys through the current
     /// ASCII-capable layout (US/ABC under Korean 2-Set), so bindings work whatever the input method, and
     /// in the US spelling of `KeyChord(spec:)` (`?` is `shift+/`, `G` is `shift+g`) on any layout: on a
     /// German keyboard the `+` key is `+` and ⇧ß is `?` (see `KeyboardLayout`).
     init?(event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        var modifiers: KeyModifiers = []
-        if flags.contains(.command) { modifiers.insert(.command) }
-        if flags.contains(.option) { modifiers.insert(.option) }
-        if flags.contains(.control) { modifiers.insert(.control) }
-        if flags.contains(.shift) { modifiers.insert(.shift) }
+        let modifiers = KeyModifiers(event.modifierFlags)
         let code = Int(event.keyCode)
         if let name = KeyChord.namedKeys[code] {
             self.init(key: name, modifiers: modifiers)
