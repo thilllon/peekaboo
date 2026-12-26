@@ -957,8 +957,9 @@ public final class ImagePipeline {
     /// `lane` is the resource the work occupies: it and a sweep job never take the hardware engines together. One job at
     /// a time, oldest first; one running when the user moves on finishes. `deferred` work (the face searches, #105) starts
     /// only when no other may, and does not hold the metadata sweep back while it waits. Work for a small picture of `file`
-    /// waits while the preview sweep is about to make that file's preview, whose landing should drop it; while any other
-    /// work that is not deferred runs or may start, the sweep starts nothing. Returns a ticket for `cancelWhenIdle`.
+    /// waits while the preview sweep is about to make that file's preview, whose landing should drop it (for 20 ms after a
+    /// step, before the sweep is planned again, it may be any file's); while any other work that is not deferred runs or may
+    /// start, the sweep starts nothing. Returns a ticket for `cancelWhenIdle`.
     @discardableResult
     public func runWhenIdle(lane: DecodeLane, deferred: Bool = false, for file: URL? = nil,
                             _ work: @escaping @Sendable () -> Void) -> Int {
@@ -1205,7 +1206,7 @@ public final class ImagePipeline {
         }
         // The plan of a skim is followed by one at its end (`Plan.wakeAfterMs`), which lets the idle work go.
         let skimming = navigation.isSkimming(now: now, tuning: tuning)
-        scheduler.submit(jobs, visible: visible, partial: partial, skimming: skimming)
+        scheduler.submit(jobs, visible: visible, partial: partial, skimming: skimming, sweepFollows: plan.sweepFollows)
         // The end of a pressure window plans again: the budgets and the sweeps come back without a step.
         var wake = plan.wakeAfterMs
         if underPressure {

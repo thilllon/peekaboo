@@ -305,6 +305,87 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         XCTAssertTrue(spin(timeout: 10) { started.value == [3, 0, 1] }, "\(started.value)")
     }
 
+    /// A pipeline of 60 photos around the 13th, those from the 10th to the 16th decoded and every preview the windows of a step
+    /// among them reach made: such a step has nothing to decode. Its sweep, on one lane, stays at its first file from the 26th
+    /// on until `sweepGoes` opens.
+    private func pipelineInItsSweep(_ files: [ImageFile], _ sweepGoes: Gate) -> (ImagePipeline, FakeDecoder) {
+        let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 1], lanes: [.preview: .general, .screen: .hardware])
+        let far = Set(files[25...].map(\.url))
+        decoder.hold = { url, _ in
+            guard far.contains(url) else { return false }
+            sweepGoes.wait()
+            return true
+        }
+        let pipeline = makePipeline(decoder) { config in
+            config.sweepLanes = 1
+            config.tuning.fullMaxCostMs = 0
+            config.tuning.cheapPreviewMs = .infinity
+            config.tuning.skimIntervalMs = 0  // the steps here are as quick as the decodes
+            config.tuning.screenMaxAhead = 2
+            config.tuning.previewMaxAhead = 4
+        }
+        pipeline.setFiles(files, index: 9)
+        for i in [10, 11, 12, 13, 14, 15, 14, 13, 12] {
+            pipeline.navigate(to: i, isRepeat: false)
+            XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[i], .screen) })
+        }
+        XCTAssertTrue(spin(timeout: 10) { decoder.calls.contains { far.contains($0.url) } }, "the sweep did not get there")
+        return (pipeline, decoder)
+    }
+
+    /// The plan that answers a step leaves the sweep out for a moment (`Plan.sweepFollows`). Over photos that are decoded it
+    /// is empty, but idle work for a file the sweep had queued goes on waiting for it.
+    func testIdleWorkForAFileOfTheSweepWaitsAcrossAStep() throws {
+        let files = makeFiles(60), sweepGoes = Gate()
+        defer { sweepGoes.open() }
+        let (pipeline, decoder) = pipelineInItsSweep(files, sweepGoes)
+        let started = LockedValue<UInt64?>(nil), url = files[30].url
+        pipeline.runWhenIdle(lane: .cpu, for: url) { started.value = Trace.now() }
+        spin(for: 0.05)  // room for idle work that would start
+        XCTAssertTrue(started.value == nil, "idle work beside the sweep that is to make its file")
+        let made = decoder.calls.count
+        for i in [13, 12, 11] {
+            pipeline.navigate(to: i, isRepeat: false)
+            spin(for: 0.05)
+            XCTAssertTrue(started.value == nil, "idle work for a file of the sweep started in the plan of a step")
+        }
+        XCTAssertEqual(decoder.calls.count, made, "the steps had something to decode: idle work waited for that")
+        sweepGoes.open()
+        XCTAssertTrue(spin(timeout: 10) { started.value != nil }, "idle work never started")
+        let preview = try XCTUnwrap(decoder.calls(.preview).first { $0.url == url }?.end, "the sweep did not make the file")
+        XCTAssertGreaterThan(ms(preview, try XCTUnwrap(started.value)), 0, "idle work started before the sweep made its file")
+    }
+
+    /// Idle work for a file that no sweep comes to starts soon after a step, without another step: a file the sweep has made,
+    /// and any file when there is no sweep.
+    func testIdleWorkForAFileStartsAfterAStepWithoutASweep() throws {
+        func startsSoon(_ pipeline: ImagePipeline, _ file: ImageFile, _ what: String) throws {
+            let started = LockedValue<UInt64?>(nil), stepped = Trace.now()
+            pipeline.navigate(to: 13, isRepeat: false)
+            pipeline.runWhenIdle(lane: .cpu, for: file.url) { started.value = Trace.now() }
+            XCTAssertTrue(spin(timeout: 10) { started.value != nil }, "idle work never started: \(what)")
+            XCTAssertLessThan(ms(stepped, try XCTUnwrap(started.value)), Self.promptMs, what)
+            pipeline.navigate(to: 12, isRepeat: false)
+            spin(for: 0.05)
+        }
+        let files = makeFiles(60), sweepGoes = Gate()
+        defer { sweepGoes.open() }
+        let (pipeline, _) = pipelineInItsSweep(files, sweepGoes)
+        try startsSoon(pipeline, files[12], "a file whose preview is made")
+        let config = pipeline.config
+        var off = config
+        off.tuning.sweepEnabled = false
+        pipeline.updateConfig(off)
+        try startsSoon(pipeline, files[30], "the sweep is off")
+        off = config
+        off.sweepLanes = 0
+        pipeline.updateConfig(off)
+        try startsSoon(pipeline, files[30], "the sweep has no lanes")
+        pipeline.updateConfig(config)
+        pipeline.handleMemoryPressure(critical: false)
+        try startsSoon(pipeline, files[30], "the sweep is paused")
+    }
+
     /// A decode that finishes holds idle work back until the pipeline has seen its outcome and planned again: once the
     /// image on screen is sharp the next plan queues its neighbours, and idle work must not slip in before it, even
     /// when the plan before had nothing to queue. A plan made before the pipeline saw an outcome does not count: two

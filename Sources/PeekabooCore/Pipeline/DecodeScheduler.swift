@@ -122,6 +122,8 @@ final class DecodeScheduler: @unchecked Sendable {
     /// second decode ended and before its outcome is handled). Nor is a plan made in a skim idle: the next key repeat is
     /// some 30 ms away.
     private var planIsIdle = false
+    /// The last plan left the sweep out, and the one that has it comes within `sweepAfterNavMs` by itself (`Plan.sweepFollows`).
+    private var sweepFollows = false
     /// No idle work starts, whatever the lanes (`holdIdle`: the viewer decodes the image on screen).
     private var idleHeld = false
     /// The idle-work thread was started (with the first job: a pipeline whose idle work is never used has none).
@@ -191,7 +193,9 @@ final class DecodeScheduler: @unchecked Sendable {
     /// `visible` names the visible image's tiers: while one of them runs, prefetch is gated. `partial` names the tiers
     /// whose decodes should hand over an early rendition (queued or already running). `skimming`: no idle work starts before
     /// the next plan, however little there is to decode (over photos decoded already the plans of a skim are empty).
-    func submit(_ jobs: [DecodeJob], visible: Set<JobKey>, partial: Set<JobKey> = [], skimming: Bool = false) {
+    /// `sweepFollows`: the sweep's jobs are left out of this plan alone (`Plan.sweepFollows`).
+    func submit(_ jobs: [DecodeJob], visible: Set<JobKey>, partial: Set<JobKey> = [], skimming: Bool = false,
+                sweepFollows: Bool = false) {
         condition.lock()
         var next: [JobKey: DecodeJob] = [:]
         next.reserveCapacity(jobs.count)
@@ -207,6 +211,7 @@ final class DecodeScheduler: @unchecked Sendable {
         queued = next
         visibleKeys = visible
         partialKeys = partial
+        self.sweepFollows = sweepFollows
         // A decode that ended without its outcome seen yet was not planned on: idle work waits for the plan after it.
         planIsIdle = !skimming && !next.values.contains { $0.kind != .sweep }
             && !active.values.contains { !$0.running && $0.job.kind != .sweep }
@@ -258,10 +263,12 @@ final class DecodeScheduler: @unchecked Sendable {
     /// Idle jobs that wait and are not deferred.
     private var idleWaiting: Int { idle.lazy.filter { !$0.deferred }.count }
 
-    /// The sweep has a preview of `job`'s file queued or in the making, which comes sooner and makes the job useless (whoever
-    /// handed it over drops it): the job waits, so that no file is read and decoded twice.
+    /// The sweep has a preview of `job`'s file queued or in the making, which makes the job useless (whoever handed it over
+    /// drops it): the job waits, so that the file is not read and decoded for both. For the moment that a step leaves the
+    /// sweep out of the plan (`sweepFollows`), every file may be one of its.
     private func sweepMakes(_ job: IdleJob) -> Bool {
         guard let file = job.file else { return false }
+        if sweepFollows { return true }
         let key = JobKey(url: file, tier: .preview)
         return (queued[key] ?? active[key]?.job)?.kind == .sweep
     }

@@ -299,12 +299,19 @@ final class SchedulerTests: XCTestCase {
         let tuning = PrefetchTuning()
         let atKey = planPrefetch(nav, now: now + ms, tuning: tuning, context: context(sweepSlots: 10))
         XCTAssertTrue(atKey.jobs.allSatisfy { $0.kind != .sweep }, "the key press waits for the sweep's ring scan")
-        XCTAssertFalse(atKey.sweepScanned)
+        XCTAssertTrue(atKey.sweepFollows)
         XCTAssertEqual(atKey.wakeAfterMs ?? .infinity, tuning.sweepAfterNavMs - 1, accuracy: 0.5)
         let later = planPrefetch(nav, now: now + UInt64(tuning.sweepAfterNavMs + 1) * ms, tuning: tuning,
                                  context: context(sweepSlots: 10))
         XCTAssertEqual(later.jobs.filter { $0.kind == .sweep }.count, 10)
-        XCTAssertTrue(later.sweepScanned)
+        XCTAssertFalse(later.sweepFollows)
+        // Where no sweep is to come, nothing is told to wait for it.
+        var paused = context(sweepSlots: 10), off = tuning
+        paused.sweepPaused = true
+        off.sweepEnabled = false
+        for (tuning, context) in [(tuning, paused), (tuning, context(sweepSlots: 0)), (off, context(sweepSlots: 10))] {
+            XCTAssertFalse(planPrefetch(nav, now: now + ms, tuning: tuning, context: context).sweepFollows)
+        }
     }
 
     func testSpeculativeFullAfterDwellWhenCheap() {

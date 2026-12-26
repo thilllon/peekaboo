@@ -792,7 +792,8 @@ viewers score 21–26 dB and alias 10–25× more.
   its own, once nothing is queued or decoding and the plan after the last decode has nothing more, never in a skim, never on
   the hardware engines beside a sweep job; a tier that lands meanwhile is used instead. The preview sweep and these
   decodes give way to each other (`DecodeScheduler.idleGoesFirst`, `sweepMakes`). A decode of a file the sweep has queued
-  waits for that preview, so that no file is read twice; while any other runs or is next, the sweep starts nothing. The
+  (its next 24) waits for that preview instead of reading the file too, and for the 20 ms after a step in which the sweep is
+  left out of the plan (`Plan.sweepFollows`) every decode does; while any other runs or is next, the sweep starts nothing. The
   kernel holds back the reads of a utility thread, one by one, as long as another reads, and beside the sweep QuickLook's
   processes always do: of 19 rows of 71 MB TIFFs the first had come after as much as 10 s, the last after 13. Asking the
   disk for the whole file ahead (`F_RDADVISE`), which is not held back, filled those rows in 1.5 s instead of 2.5, but the
