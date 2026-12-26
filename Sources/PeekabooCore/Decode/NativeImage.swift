@@ -113,7 +113,8 @@ enum NativeImage {
     }
 
     /// Last resort for layouts the renderer cannot sample (gray, CMYK, 16-bit big-endian, 32-bit floats, …):
-    /// a converting draw into premultiplied BGRA, in Display P3 for an extended-range space, which has no 8-bit context.
+    /// a converting draw into premultiplied BGRA, in Display P3 where its RGB space (`rgbSpace`) has an extended range, which
+    /// has no 8-bit context.
     static func convert(_ image: CGImage, pool: PixelBufferPool, opaque: Bool) -> PixelBuffer? {
         var space = rgbSpace(image)
         if CGColorSpaceUsesExtendedRange(space) { space = ImageIODecoder.displayP3 }
