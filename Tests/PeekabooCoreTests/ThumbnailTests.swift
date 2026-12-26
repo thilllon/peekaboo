@@ -152,6 +152,10 @@ final class ThumbnailTests: XCTestCase {
             XCTAssertEqual([made.width, made.height], [96, 64])
             assertLayout(made)
             XCTAssertEqual(quarter(made, 0.9, 0.1), "green")
+            // The item has too few pixels for a large box, and there is no other.
+            let large = PictureBox(width: 1000, height: 1000)
+            if embed { XCTAssertEqual(try XCTUnwrap(embedded(url, large)).isSharp, false) }
+            XCTAssertTrue(needsDecode(url, large, sharp: true))
         }
     }
 
@@ -360,13 +364,20 @@ final class ThumbnailTests: XCTestCase {
         XCTAssertGreaterThan(made, 100, "the mutations break every file: they test nothing")
     }
 
-    /// `reduced` decodes no more than the picture needs: a progressive JPEG's eighth where that is enough (its other scans
-    /// cost seven times as much), a TIFF at the size asked for; always SDR, also for files the viewer shows in HDR.
+    /// `reduced` decodes no more than the picture needs: a progressive JPEG's DC scan alone where an eighth is enough (the other
+    /// scans cost seven times as much), a TIFF at the size asked for.
     func testADecodeForAThumbnailIsAsSmallAsItMayBe() throws {
         let pool = try pool(), decoder = ImageIODecoder()
         let progressive = directory.appendingPathComponent("progressive.jpg")
         let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(progressive as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, quarters(3000, 2000), [
+        let context = CGContext(data: nil, width: 3000, height: 2000, bitsPerComponent: 8, bytesPerRow: 12000,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.draw(quarters(3000, 2000), in: CGRect(x: 0, y: 0, width: 3000, height: 2000))
+        // Noise, which is in the other scans.
+        var random = SplitMix(state: 1)
+        let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+        for i in stride(from: 0, to: 12000 * 2000, by: 4) { bytes[i + 1] = bytes[i + 1] / 2 + UInt8(random.next() & 63) }
+        CGImageDestinationAddImage(destination, context.makeImage()!, [
             kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: true],
         ] as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
@@ -377,6 +388,17 @@ final class ThumbnailTests: XCTestCase {
             XCTAssertEqual([decoded.fullWidth, decoded.fullHeight], [3000, 2000])
         }
         XCTAssertEqual(quarter(try XCTUnwrap(decode(progressive, cell)), 0.1, 0.9), "blue")
+        func cpu(_ body: () throws -> DecodedImage) rethrows -> Double {
+            try (0..<3).map { _ in
+                let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                _ = try body()
+                return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1e6
+            }.min()!
+        }
+        let all = try cpu { try decoder.decode(progressive, tier: .screen, targetLongSide: 96, pool: pool) }
+        let first = try cpu { try decoder.reduced(progressive, longSide: 96, pool: pool) }
+        print(String(format: "progressive JPEG at an eighth: %.1f ms CPU from every scan, %.1f ms from the first", all, first))
+        XCTAssertLessThan(first, all / 2, "every scan was decoded")
         let tiff = write(quarters(1200, 800), "large.tiff", type: .tiff)
         XCTAssertEqual(try decoder.reduced(tiff, longSide: 96, pool: pool).pixels.width, 96)
     }

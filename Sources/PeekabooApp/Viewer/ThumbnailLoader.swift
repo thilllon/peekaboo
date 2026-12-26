@@ -280,7 +280,8 @@ final class ThumbnailLoader {
         return entry.next
     }
 
-    /// Start `first` and `better` jobs while a thread is free.
+    /// Start `first` and `better` jobs while a thread is free: one is left for `better` only once every photo has had its
+    /// first step, or has it now.
     private func startCheap() {
         while running.count < Self.lanes, at.first < queue.count {
             let item = queue[at.first]
@@ -299,7 +300,6 @@ final class ThumbnailLoader {
                 }
             }
         }
-        guard at.first == queue.count else { return }
         while running.count < Self.lanes, at.better < queue.count {
             let item = queue[at.better]
             guard !running.contains(item.key) else { return }  // its first picture is on the way
