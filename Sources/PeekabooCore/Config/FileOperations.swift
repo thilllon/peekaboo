@@ -2158,8 +2158,9 @@ public final class FileOperations {
     /// now) keeps what is known of it while its size, modification time and inode are the same (writing a tag changes
     /// none of them). The others are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can
     /// drop the tags) and the `unknown` ones (a file moved out of the folder may come back), so a new listing of the
-    /// folder reads only what changed. One that cannot be found then keeps what is known too. `sidecars`: the camera RAWs' XMP sidecar ratings too (`[rating] xmp`, #108); `place`
-    /// as in `marks(of:star:sidecars:place:)`. Thread-safe; call it off the main thread.
+    /// folder reads only what changed. One that cannot be found then keeps what is known too. `sidecars`: the camera RAWs'
+    /// XMP sidecar ratings too (`[rating] xmp`, #108); `place` as in `marks(of:star:sidecars:place:)`. Thread-safe; call it
+    /// off the main thread.
     public static func readPicks(of listing: [ImageFile], previous: [ImageFile] = [], known: PickSet = PickSet(),
                                  unknown: Set<URL> = [], star: String = "★", sidecars: Bool = false,
                                  place: @Sendable (URL) -> URL = { $0 }) -> PicksRead {

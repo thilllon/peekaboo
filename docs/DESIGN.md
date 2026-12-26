@@ -633,16 +633,16 @@ viewers score 21–26 dB and alias 10–25× more.
   (marks, tags, pixels) by those. `FileActions.current` says where a listed file is: `RenamesInFlight` is told of each
   one as it gets its name, and marks, tag reads, thumbnails, the AF point, the metadata window, a share, a drag or an
   open look there (one lock; the folder-wide tag read only for a file it does not find). A photo that another app
-  deleted and whose name the rename gave to another (`FileActions.gone`) is neither marked nor handed out. What starts from the
-  listing is refused until it is there (`listsPresentNames`): another rename, a batch and a shuffled slideshow, as the
-  companions and the taken names are the listing's, and the Trash, a delete, a move or a copy of a photo whose name was
-  left or given to another (`FileActions.isListed`). An undo and a redo may put another photo back under a name that a
-  renamed one is still listed by: they are remembered (`waitingUndos`), and each runs once the listing after the one
-  before it is there. So the names on their way are always those of one rename, batch, undo or redo. The listing always
-  ends that: a folder that cannot be listed (it is gone, or may not be read) keeps its photos under the names they have
-  now (`ImageFile.following`), and the marks known of a photo that cannot be found stay. It takes the names in one turn
-  (`takeRenames`), and the renderer and the compare panes keep the zoom, the rotation and the frame they show under the
-  new key (`keepShown`).
+  deleted and whose name the rename gave to another (`FileActions.gone`) is neither marked nor handed out. What starts
+  from the listing is refused until it is there (`listsPresentNames`): another rename, a batch and a shuffled slideshow,
+  as the companions and the taken names are the listing's, and the Trash, a delete, a move or a copy of a photo whose
+  name was left or given to another (`FileActions.isListed`). An undo and a redo may put another photo back under a name
+  that a renamed one is still listed by: they are remembered (`waitingUndos`), and each runs once the listing after the
+  rename before it is there. So the names on their way are always those of one rename, batch, undo or redo. The listing
+  always ends that: a folder that cannot be listed (it is gone, or may not be read) keeps its photos under the names they
+  have now (`ImageFile.following`), and the marks known of a photo that cannot be found stay. It takes the names in one
+  turn (`takeRenames`), and the renderer and the compare panes keep the zoom, the rotation and the frame they show under
+  the new key (`keepShown`).
   It follows each photo by its old URL (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot whose name
   is gone or another file's, only when renames are pending), a set's own files by `BrowseSet.following`, and the
   capture times by an alias to the entry of the old URL until the sweep's thread has moved it (`CaptureIndex.follow`).
