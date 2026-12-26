@@ -456,6 +456,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var dragging = false
     private var dragVelocity = CGVector.zero
     private var lastDragEvent: UInt64 = 0
+    /// The time of a drag's events, which its fling is as fast as (internal for tests).
+    var dragClock = Trace.now
     /// How far a press that may still be a click has moved (`dragBy` `.mayBegin`), for the drag it may become to catch up;
     /// nil: there is no such press.
     private var pressMoved: CGVector?
@@ -6172,7 +6174,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     func viewer(_: ViewerView, dragBy delta: CGVector, phase: NSEvent.Phase) {
-        let now = Trace.now()
+        let now = dragClock()
         pendingZoom = nil
         switch phase {
         case .began, .mayBegin:

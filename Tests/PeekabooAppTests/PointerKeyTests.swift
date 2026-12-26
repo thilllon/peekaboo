@@ -347,14 +347,16 @@ final class PointerKeyTests: ViewerTestCase {
     /// went down, and flung as fast. ⇧ has no binding here, so a ⇧-drag is the drag as it is without one.
     func testADragGoesAsFarAndAsFastAsWithoutTheBinding() throws {
         let (viewer, view) = try openViewer()
-        func drag(_ steps: [CGFloat], every ms: UInt32, _ flags: NSEvent.ModifierFlags) throws -> (moved: Double, speed: Double, fling: Double) {
+        var now = Trace.now()
+        viewer.dragClock = { now }
+        func drag(_ steps: [CGFloat], every ms: UInt64, _ flags: NSEvent.ModifierFlags) throws -> (moved: Double, speed: Double, fling: Double) {
             viewer.perform(.zoomFit)
             viewer.perform(.zoomActual)
             let before = center(viewer).x
             view.mouseDown(with: mouse(view, .leftMouseDown, middle, flags))
             var x = middle.x
             for step in steps {
-                usleep(ms * 1000)
+                now += ms * 1_000_000
                 x += step
                 view.mouseDragged(with: dragged(view, CGPoint(x: x, y: middle.y), by: step, flags))
             }
@@ -364,17 +366,13 @@ final class PointerKeyTests: ViewerTestCase {
             defer { motion.stopMomentum() }
             return (before - center(viewer).x, speed.dx, motion.velocity.dx)
         }
-        for (steps, ms) in [([4], 20), ([1, 1, 1, 1], 20), ([2, -1, 2, 5], 20), ([10, 10], 20)] as [([CGFloat], UInt32)] {
-            // The speeds come from the clock, which other work on the Mac disturbs.
-            var speeds: [(Double, Double)] = []
-            for _ in 0..<10 where speeds.last.map({ abs($0.0 - $0.1) > 0.15 * abs($0.1) }) ?? true {
-                let bound = try drag(steps, every: ms, []), unbound = try drag(steps, every: ms, .shift)
-                XCTAssertGreaterThan(unbound.moved, 0)
-                XCTAssertEqual(bound.moved, unbound.moved, accuracy: 1e-6, "\(steps)")
-                speeds.append((bound.speed, unbound.speed))
-            }
-            let last = try XCTUnwrap(speeds.last)
-            XCTAssertEqual(last.0, last.1, accuracy: 0.15 * abs(last.1), "\(steps): \(speeds)")
+        for (steps, ms) in [([4], 20), ([1, 1, 1, 1], 20), ([2, -1, 2, 5], 20), ([10, 10], 20)] as [([CGFloat], UInt64)] {
+            let bound = try drag(steps, every: ms, []), unbound = try drag(steps, every: ms, .shift)
+            XCTAssertGreaterThan(unbound.moved, 0)
+            XCTAssertEqual(unbound.fling == 0, steps == [1, 1, 1, 1], "\(steps): only the slow one is not flung")
+            XCTAssertEqual(bound.moved, unbound.moved, accuracy: 1e-6, "\(steps)")
+            XCTAssertEqual(bound.speed, unbound.speed, accuracy: 1e-6, "\(steps)")
+            XCTAssertEqual(bound.fling, unbound.fling, accuracy: 1e-6, "\(steps)")
         }
         // Held still, then moved a little: not flung (it was, as if it had gone all the way since the last event).
         XCTAssertEqual(try drag([4], every: 300, []).fling, 0)
