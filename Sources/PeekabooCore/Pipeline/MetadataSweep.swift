@@ -341,7 +341,8 @@ final class MetadataSweep: @unchecked Sendable {
     }
 
     /// Read the next file of the pass (unless a decode probed it meanwhile), `stat`ed before and after: a file written
-    /// during its read gets no entry.
+    /// during its read gets no entry, nor one that is not there (a rename may be past it, #125: "no metadata" would follow it
+    /// to its new name).
     private func readNext() {
         let file = work[next]
         next += 1
@@ -352,7 +353,8 @@ final class MetadataSweep: @unchecked Sendable {
             let metadata = reader(file.url)
             let after = FileStamp.read(file.url)
             pass.read += 1
-            if let stamp = Self.stamp(before: before, after: after, listed: FileStamp(file)) {
+            if metadata != nil || before != nil,
+               let stamp = Self.stamp(before: before, after: after, listed: FileStamp(file)) {
                 noteRating(file.url, metadata ?? CaptureMetadata(), replacing: index.entries[file.url])
                 index.entries[file.url] = CaptureIndex.Entry(stamp: stamp, metadata: interned(metadata ?? CaptureMetadata()))
                 unpublished = true

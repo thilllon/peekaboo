@@ -14,6 +14,8 @@ final class MetadataReads: @unchecked Sendable {
     private let lock = NSLock()
     private var reads: [Read] = []
     var delayMs: Double
+    /// Files that are not there: read, they have no metadata. Set before the sweep begins.
+    var missing: Set<URL> = []
 
     init(delayMs: Double = 0.2) { self.delayMs = delayMs }
 
@@ -32,7 +34,7 @@ final class MetadataReads: @unchecked Sendable {
             let start = Trace.now()
             if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
             lock.withLock { reads.append(Read(url: url, start: start, end: Trace.now())) }
-            return Self.metadata(url)
+            return missing.contains(url) ? nil : Self.metadata(url)
         }
     }
 }
@@ -155,6 +157,26 @@ final class MetadataSweepTests: PipelineTestCase {
         XCTAssertNil(pipeline.captureIndex.metadata(of: set[0]))
         pipeline.sweepMetadata(of: [])
         XCTAssertTrue(spin(timeout: 30) { pipeline.captureIndex.count == 0 })
+    }
+
+    /// A file that is not there when its turn comes (a rename is past it, #125) gets no entry: "no metadata" would follow it to
+    /// its new name, and its capture time would never be read.
+    func testAFileThatIsNotThereGetsNoEntry() {
+        let reads = MetadataReads(delayMs: 0)
+        let pipeline = makePipeline(FakeDecoder(), reads: reads)
+        let shown = makeFiles(1), set = makeOthers(20)
+        reads.missing = [set[5].url]
+        pipeline.setFiles(shown, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, shown[0], .screen) })
+        pipeline.sweepMetadata(of: set)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+        XCTAssertEqual(pipeline.captureIndex.count, 19)
+        var next = set
+        next[5] = set[5].renamed(to: URL(fileURLWithPath: "/peekaboo-test/renamed05.jpg"))
+        pipeline.followRenames([next[5].url: set[5].url])
+        pipeline.sweepMetadata(of: next)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.captureIndex.count == 20 && pipeline.isMetadataComplete })
+        XCTAssertEqual(pipeline.captureIndex.metadata(of: next[5]), MetadataReads.metadata(next[5].url))
     }
 
     /// A decode of the folder left lands after the next folder's set was given: its probe is no entry of the new index.
