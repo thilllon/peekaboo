@@ -1148,6 +1148,9 @@ may start with `-`, so put `--` before them for commands that would read them as
 `{dir}` always start with `/`. Do not pass placeholders to `eval` or `sh -c`, which would parse the
 value as code again.
 
+A command gets the name its photo has when it starts. One that opens the file later goes by that name, which another
+photo may have by then: after an undo of a [rename](#rename), say.
+
 ### Batches
 
 `batch.picks:<action>` runs one action on every photo of the folder flagged Pick, `batch.filtered:<action>` on every photo
@@ -1234,7 +1237,8 @@ known yet.
   photo keeps its name too, and the toast says why; the rest of the batch goes on. Should a file that has the new name by
   then not get its old one back either, the toast says that the photo is split, and ⌘Z puts it together again.
 - **One step of undo**: ⌘Z puts back every name of the photo or the batch, with the sidecars each photo has by then,
-  those written or made since included, and also when the photo was edited in place. A sidecar made since stays behind
+  those written or made since included, and also when the photo was edited in place, or was moved to another volume and
+  brought back by ⌘Z. A sidecar made since stays behind
   when its old name is taken or too long, or when it would become another photo's: a JPEG renamed alone goes back beside
   its RAW, and `IMG_0042.xmp` would be the RAW's. The toast says so (`Wedding-001.xmp keeps its name`). When another file
   took one of the old names, the photo and its files all keep the new ones and the toast says so; ⌘Z tries again once the
@@ -1249,7 +1253,9 @@ known yet.
   renamed one (in another letter case too, where the volume ignores it): the toast says that it is no longer there.
 - **One rename at a time**: until it is done and the folder is listed with the new names, another one, a batch and sharing
   all picks are refused, and the toast says so. ⌘Z and ⇧⌘Z come after it instead (three presses undo the last three
-  changes, one after the other, renames or not), and what is refused stays so until they are done. One that fails ends
+  changes, one after the other, renames or not), and what is refused stays so until they are done. Pressed while an undo or
+  a redo runs that is no rename and takes its time (a photo comes back from another volume, say), they are refused, and the
+  toast says so. One that fails ends
   those after it, and so does another file command that goes ahead (the Trash, a rating, Share); one that does nothing (a
   slot that is not set, a question answered with Cancel) leaves them. That listing takes a few milliseconds, about 0.1 s
   in a folder of 12,000 photos, and longer on a slow network share or while the subfolders of a large tree are still being
