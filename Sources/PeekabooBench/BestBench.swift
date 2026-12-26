@@ -6,7 +6,7 @@ import PeekabooCore
 /// `peekaboo-bench best <folder> [--gap S] [--files N]`
 ///
 /// Would the best frame of each burst (#132, `BestFrames`) have been the one the photographer kept? On a folder that is
-/// culled already, opened as the app opens it (its subfolders too, but a photo that is in two folders counts once): the
+/// culled already, opened as the app opens it (its subfolders too, but a photo in two folders or formats counts once): the
 /// photos of its bursts (`--gap` seconds apart at most, `[cull] burst_gap`) are decoded and looked at one by one on a
 /// utility-QoS thread, and the frames that look alike are compared. Then, for the photos flagged Pick, for those with n
 /// stars or more (the Finder tag's, else the XMP sidecar's, else the file's own) and for those not flagged Reject: how
@@ -56,8 +56,8 @@ func bestBench(_ args: ArraySlice<String>, say: (String) -> Void) throws {
     let listed = files.count
     (files, photos) = withoutCopies(files, photos, in: Bursts(files, index: captured, gap: options.gap))
     if files.count < listed {
-        say("copies: \(listed - files.count) of them are in another folder too (the same name, taken in the same second) and left out, so that a "
-            + "burst counts once; a photo without marks takes its copy's")
+        say("copies: \(listed - files.count) of them are in another folder or format too (the same name, taken in the same second) and left "
+            + "out, so that a burst counts once; a photo without marks takes its copy's")
     }
     let all = Bursts(files, index: captured, gap: options.gap)
     let runs = (0..<all.count).map(all.range(of:)).filter { $0.count > 1 }
@@ -139,26 +139,30 @@ struct BestPhoto: Equatable {
 }
 
 /// `files` with each photo once. One that is in two folders of the tree (the exports of a shoot, its RAWs and its JPEGs, a
-/// backup, the selects of many shoots) would count its burst twice, as if somebody had chosen twice, and the odds with it.
+/// backup, the selects of many shoots) would count its burst twice, as if somebody had chosen twice, and the odds with it;
+/// one in two formats that the listing does not pair, a TIFF beside its JPEG, would be compared with itself.
 /// It is known by its name without the extension and the second it was taken in, not by its camera: an export may leave that
-/// out. The copy that stays is the one with the most of its burst (`bursts`, those of `files`) in its own folder, so that
-/// no kept frame leaves the ones it was chosen from; of two such the one in the larger folder, then the first. Without
+/// out. The copy that stays is the one with the most of its burst (`bursts`, those of `files`) in its own folder, since a
+/// kept frame belongs with the ones it was chosen from; of two such the one in the larger folder, then the first. Without
 /// marks it takes its copy's.
 func withoutCopies(_ files: [ImageFile], _ photos: [BestPhoto], in bursts: Bursts) -> (files: [ImageFile], photos: [BestPhoto]) {
     struct Shot: Hashable { let name: String, second: Double }
     /// A burst may run on into the next folder: only its photos in one folder.
     struct Run: Hashable { let folder: String, burst: Int }
     let runs = files.indices.map { Run(folder: files[$0].url.deletingLastPathComponent().path, burst: bursts.burst(containing: $0)) }
-    let lengths = Dictionary(runs.map { ($0, 1) }, uniquingKeysWith: +)
-    let folders = Dictionary(runs.map { ($0.folder, 1) }, uniquingKeysWith: +)
+    let names = files.map { ($0.name as NSString).deletingPathExtension.lowercased() }
+    /// How many photos each burst or folder has, counted by name: in files, a part of a burst in two formats may outnumber
+    /// the whole one.
+    func sizes<Place: Hashable>(_ place: (Run) -> Place) -> [Place: Int] {
+        Dictionary(grouping: files.indices) { place(runs[$0]) }.mapValues { Set($0.map { names[$0] }).count }
+    }
+    let lengths = sizes { $0 }, folders = sizes(\.folder)
     func rank(_ i: Int) -> (Int, Int, Int) { (-lengths[runs[i]]!, -folders[runs[i].folder]!, i) }
     var photos = photos, seen: [Shot: Int] = [:], copies: Set<Int> = []
     for i in files.indices.sorted(by: { rank($0) < rank($1) }) {
         guard let taken = photos[i].taken else { continue }
-        let shot = Shot(name: (files[i].name as NSString).deletingPathExtension.lowercased(), second: taken.rounded(.down))
+        let shot = Shot(name: names[i], second: taken.rounded(.down))
         guard let original = seen[shot] else { seen[shot] = i; continue }
-        // Two of one name in one folder that the listing does not pair, as a HEIC beside a JPEG: compared, as the app would.
-        guard runs[original].folder != runs[i].folder else { continue }
         copies.insert(i)
         let kept = photos[original]
         if !kept.pick, !kept.reject, kept.stars == 0 { photos[original] = photos[i] }

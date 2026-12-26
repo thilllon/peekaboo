@@ -108,7 +108,7 @@ final class BestBenchTests: XCTestCase {
         }
     }
 
-    func testAPhotoInTwoFoldersCountsOnce() {
+    func testAPhotoInTwoFoldersOrFormatsCountsOnce() {
         /// What stays of the photos at `paths`, of one camera, with these marks and times.
         func left(_ paths: [String], _ marks: [BestPhoto], line: UInt = #line) -> [String: BestPhoto] {
             let files = paths.enumerated().map { i, path in
@@ -136,19 +136,29 @@ final class BestBenchTests: XCTestCase {
         // Of two with as much of the burst, the one in the larger folder.
         XCTAssertEqual(left(["Few/A.jpg", "Few/B.jpg", "Many/A.jpg", "Many/B.jpg", "Many/C.jpg"], [1, 2, 1, 2, 50].map { BestPhoto(taken: $0) })
                        .keys.sorted(), ["Many/A.jpg", "Many/B.jpg", "Many/C.jpg"])
+        // Two formats of a frame are no more of the burst, nor of the folder.
+        for (third, second) in [("C", 3.0), ("X", 50)] {
+            let day = ["Day/A.jpg", "Day/B.jpg", "Day/\(third).jpg"]
+            XCTAssertEqual(left(day + ["Out/A.jpg", "Out/A.tif", "Out/B.jpg", "Out/B.tif"], [1, 2, second, 1, 1, 2, 2].map { BestPhoto(taken: $0) })
+                           .keys.sorted(), day)
+        }
+        // In one folder they are one photo too: beside a kept JPEG its TIFF without marks is no frame left out.
+        let formats = left(["A.jpg", "A.tif", "B.heic", "B.jpg"], [
+            BestPhoto(pick: true, taken: 1), BestPhoto(taken: 1), BestPhoto(taken: 2), BestPhoto(stars: 3, taken: 2)])
+        XCTAssertEqual(formats, ["A.jpg": BestPhoto(pick: true, taken: 1), "B.heic": BestPhoto(stars: 3, taken: 2)])
         // Marks of its own stay, whatever an older backup says. Of two folders as large, the first in the tree is taken.
         let backup = left(["Day/A.jpg", "Day/B.jpg", "Old/A.jpg", "Old/B.jpg"], [
             BestPhoto(reject: true, taken: 1), BestPhoto(taken: 2), BestPhoto(pick: true, taken: 1), BestPhoto(pick: true, taken: 2)])
         XCTAssertEqual(backup.keys.sorted(), ["Day/A.jpg", "Day/B.jpg"])
         XCTAssertEqual([backup["Day/A.jpg"]?.pick, backup["Day/A.jpg"]?.reject, backup["Day/B.jpg"]?.pick], [false, true, true])
-        // Not the same photo: another second, another name, no capture time to tell by, a HEIC beside a JPEG in one folder
-        // (a RAW beside its JPEG is one photo of the listing).
-        let others = ["A/1.jpg", "B/1.jpg", "B/2.jpg", "B/3.jpg", "A/3.jpg", "A/4.heic", "A/4.jpg"]
-        XCTAssertEqual(left(others, [1, 5, 1, nil, nil, 9, 9].map { BestPhoto(taken: $0) }).keys.sorted(), others.sorted())
+        // Not the same photo: another second, another name, no capture time to tell by.
+        let others = ["A/1.jpg", "B/1.jpg", "B/2.jpg", "B/3.jpg", "A/3.jpg"]
+        XCTAssertEqual(left(others, [1, 5, 1, nil, nil].map { BestPhoto(taken: $0) }).keys.sorted(), others.sorted())
     }
 
     /// The whole command on JPEGs made here: four shoots of one burst of three frames, of which the sharpest has four stars in
-    /// the file. A folder with the kept frames of all of them, larger than any shoot, and a backup change no count.
+    /// the file. A folder with the kept frames of all of them, larger than any shoot, and a backup of all, each frame there under
+    /// two extensions, change no count.
     func testCopiesInTheFolderChangeNoCount() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("peekaboo-bestbench-\(UUID().uuidString)", isDirectory: true)
@@ -179,11 +189,15 @@ final class BestBenchTests: XCTestCase {
                "photos: 12, 0 of them without", "marks: 0 picks, 4 with stars, 0 rejects", ": 4 with 12 photos, the longest 3",
                "★4 or more 4 4 100 % 100 % 0 % 0 % 33 % 1 in 81 no: 4 of 50 groups needed", never: "copies:")
         XCTAssertEqual(counts(once).count, 3 + 4)
-        for (name, copied) in [("Selects", shots.filter { $0.lastPathComponent.hasSuffix("1.jpg") }), ("Backup", shots)] {
+        for (name, copied, formats) in [("Selects", shots.filter { $0.lastPathComponent.hasSuffix("1.jpg") }, ["jpg"]),
+                                        ("Backup", shots, ["jpg", "jpeg"])] {
             let copies = try folder(name)
-            for shot in copied { try FileManager.default.copyItem(at: shot, to: copies.appendingPathComponent(shot.lastPathComponent)) }
-            let twice = try run()
-            assert(twice, says: "photos: \(12 + copied.count), 0 of them without", "copies: \(copied.count) of them are in another folder too")
+            for shot in copied {
+                let copy = copies.appendingPathComponent(shot.deletingPathExtension().lastPathComponent)
+                for format in formats { try FileManager.default.copyItem(at: shot, to: copy.appendingPathExtension(format)) }
+            }
+            let twice = try run(), count = copied.count * formats.count
+            assert(twice, says: "photos: \(12 + count), 0 of them without", "copies: \(count) of them are in another folder or format too")
             XCTAssertEqual(counts(twice), counts(once), name)
             for word in ["Day", "IMG_", name, root.lastPathComponent] { XCTAssertFalse(twice.contains(word)) }
             try FileManager.default.removeItem(at: copies)
