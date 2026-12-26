@@ -237,8 +237,8 @@ struct Plan: Sendable {
     /// Indices that entered the preview / screen windows (read-ahead hints).
     var previewWindow: [Int] = []
     var screenWindow: [Int] = []
-    /// The sweep's ring scan ran this pass.
-    var sweepScanned = false
+    /// The sweep was left out of this pass, which answers a navigation; the pass that has it follows (`wakeAfterMs`).
+    var sweepFollows = false
 
     mutating func wake(after ms: Double) {
         let ms = max(ms, 1)
@@ -414,9 +414,9 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
     // navigation: the key press would wait for the ring scan (a wake runs it a moment later).
     if t.sweepEnabled && !skim && !c.decodeBacklog && !c.sweepPaused && c.sweepSlots > 0 {
         if since < t.sweepAfterNavMs {
+            plan.sweepFollows = true
             plan.wake(after: t.sweepAfterNavMs - since)
         } else {
-            plan.sweepScanned = true
             let limit = min(t.sweepBatch, c.sweepSlots)
             var added = 0, r = 1
             let planned = Set(plan.jobs.lazy.filter { $0.tier == .preview }.map(\.index))

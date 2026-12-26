@@ -17,7 +17,7 @@ enum QuickLookPreview {
 
     /// Blocking: QuickLook's thumbnail of `url` at most `longSide` pixels on its long side (EXIF orientation applied), or
     /// nil on a miss or timeout.
-    static func image(_ url: URL, longSide: Int, timeout: TimeInterval) -> CGImage? {
+    private static func image(_ url: URL, longSide: Int, timeout: TimeInterval) -> CGImage? {
         let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: longSide, height: longSide),
                                                    scale: 1, representationTypes: .thumbnail)
         let box = Box()

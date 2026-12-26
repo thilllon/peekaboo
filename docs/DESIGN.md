@@ -121,6 +121,14 @@ take ImageIO's tone-mapped SDR rendition like PQ / HLG HEIF: the decoder would h
 | PNG (RGB, RGBA, palette; not interlaced) | own decoder, box filter /8 (24 MP 143 ms) | own decoder, box filter covering the screen (24 MP 143 ms) | own decoder (16-bit stays 16-bit; 24 MP 145–154 ms) |
 | WebP / TIFF / GIF / JXL / PSD / EXR, other PNG (grayscale, Adam7, APNG, PQ / HLG) | thumbnail ≤ 512 (TIFF 23, AVIF 48, WebP 350 ms) | IOSurface SPI /n (lazy draw as fallback) | IOSurface SPI (lazy draw as fallback) |
 
+An embedded MPF preview without an end-of-image marker (a length in the index that is too short, bytes never written) is not
+used: ImageIO makes a picture of it that is gray from there on. What ImageIO hands over in a layout the renderer cannot
+sample (CMYK, grayscale, 32-bit floats) is drawn into 8-bit BGRA (`NativeImage.convert`), in Display P3 where its RGB
+space has an extended range, which has no 8-bit bitmap; half floats stay as they are. A pooled buffer is cleared before a
+draw (24 MP: 0.5 ms, 0.8 of 650 ms in HDR): ImageIO draws nothing where a file is cut short, and the photo decoded before
+would show there. A grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing reads (24 MP:
+screen tier 33 instead of 52 ms).
+
 HDR (gain-map HEIC/JPEG, PQ / HLG HEIF and PNG) with `[decode] hdr` on (Settings › Performance; `PEEKABOO_HDR=1` forces it;
 off by default, 10–15× the SDR decode): `kCGImageSourceDecodeRequest = DecodeToHDR` (half-float, extended-linear Display P3),
 displayed through the EDR path of the renderer. SDR otherwise (PQ / HLG: ImageIO's SDR rendition). Switching it decodes those
@@ -754,31 +762,64 @@ viewers score 21–26 dB and alias 10–25× more.
   pass 0.13–0.17 ms and the commit 0.2–0.7 ms more. The table never takes the keyboard focus and
   handles a click itself (it navigates at mouse-down; no selection tracking, no type-select). Opening or closing it
   resizes the viewer view, and the image refits from the tier on screen (a toggle 2 ms; nothing is decoded again).
-  Thumbnails (`ThumbnailLoader`, `Thumbnail`, 96 px: twice the row height) come from the cheapest source, chosen when a
-  job starts: a tier the viewer holds (its smallest, if a thumbnail can be drawn from it: an HDR or half-float tier, as
-  OpenEXR, float TIFFs and `[decode] hdr`'s screen tiers are, counts as none; one more than four times the thumbnail is
-  first reduced by averaging up to 4×4 samples per block, 0.6–1.5 ms for a 15–24 MP screen tier where CoreGraphics'
-  filter over every pixel took 25–55 ms), else the file's embedded preview (JPEG EXIF thumbnail 0.3–3 ms, its letterbox
-  trimmed; HEIC thumbnail item 1–3 ms; RAW preview 11–33 ms; a CR3's container rendition 13 ms), two at a time on a
-  utility queue, for the rows the table holds only (those on screen and, once the image on screen is next to their
-  edge, the row on each side; a waiting job leaves with its row), none started while the image on screen
-  decodes or the window is closed. A file with neither is decoded, QuickLook's thumbnail cache first, else ImageIO from
-  the image (24 MP JPEG 34–69 ms, HEIC 48–77 ms on the HEVC engine, PNG 119–288 ms, WebP 327–386 ms), only as the
-  pipeline's idle work (`runWhenIdle`): one at a time on a thread of its own, once nothing is queued or decoding and the
-  plan after the last decode has nothing more, never on the hardware engines beside a sweep job; a tier that lands
-  meanwhile is used instead. While the image on screen decodes, that work is held where it is queued (`holdsIdleWork`:
-  a lock to hold, one to let go), and a submission wakes the threads only when the idle thread waits and may start it:
-  taking 17 waiting decodes back and handing them again, each with a wake-up of the ten decode and sweep threads, had
-  cost every click on an undecoded row 0.24 ms of main thread (up to 0.6 ms); now 0.01 ms. Decoded beside the
-  prefetch, they had made the next HEIC's screen tier 26 % later on the corpus (44 against 35 ms); now it is 36 against
-  34 ms. Cached by file version (`NSCache`, 32 MB); 8-bit BGRA Display P3, which Core Animation composites as it is.
+  Its thumbnails are described below.
+- Thumbnails (`Thumbnail` makes one, `ThumbnailLoader` decides which and when; the image list's, and the grid's to come,
+  #115): pictures of the photo's shape, as large as their box holds (`PictureBox`; the list's is 96×96 px, twice the row
+  height; a small photo's is scaled up), 8-bit BGRA in Display P3, which Core Animation composites and `TilePainter`
+  copies as it is. The loader asks: the view says which photos it wants, the most wanted first (`wanted`: the rows the
+  table holds, those on screen and, once the image on screen is next to their edge, the row on each side), and when that
+  may have changed (`refresh`: one look per run-loop turn, however many rows moved). Each photo has up to three steps,
+  and no photo has its second before every photo wanted has had its first:
+  1. *first*: a tier the viewer holds (the smallest that covers the box, if a thumbnail can be drawn from it: an HDR or
+     half-float tier, `[decode] hdr`'s or a half-float OpenEXR's or TIFF's, counts as none; one more than four
+     times the thumbnail is first reduced by averaging up to 4×4 samples per block: 0.6–0.9 ms for a 15–24 MP screen
+     tier at 96 px, 5–6 ms at 296 px, where CoreGraphics' filter over every pixel took 25–55 ms), else the smallest
+     rendition in the file: JPEG EXIF
+     thumbnail 0.3–4 ms, its letterbox trimmed, HEIC thumbnail item 1–3 ms, RAW preview 11–33 ms, a CR3's container
+     rendition 8–13 ms;
+  2. *better*, when that had under 0.7 of the pixels the box needs: a larger tier, else the smallest preview a camera
+     appended to its JPEG (MPF) that has them and the photo's shape, 4–5 ms for 1620×1080 at 500–700 KB;
+  3. *decode*, for a file with nothing (larger) in it: the image through the viewer's own decoder at the smallest size
+     that will do (`ImageDecoder.reduced`; CPU at 296 px: 24 MP baseline JPEG 7–12 ms, progressive 34 ms from its DC scan,
+     HEIC 5–9 ms beside the HEVC engine, PNG 74–200 ms, WebP 317–370 ms; 3.5 to 16 times less than ImageIO's own
+     thumbnail for a baseline JPEG, 6 times less for HEIC and AVIF, a third less for a colour PNG). ImageIO's thumbnail
+     makes the others: those the decoder's paths would decode twice, finding out that they cannot use the first (grayscale
+     and interlaced PNGs: 24 MP 116 instead of 239 ms), and JPEGs the hardware does not decode (CMYK, 12-bit, arithmetic
+     coding, unusual chroma), TIFF and the like.
+
+  The first two run on a utility queue, two at a time, none started while the image on screen decodes or the window is
+  closed. A decode is only the pipeline's idle work (`runWhenIdle`), at most two handed over: one at a time on a thread of
+  its own, once nothing is queued or decoding and the plan after the last decode has nothing more, never in a skim, never on
+  the hardware engines beside a sweep job; a tier that lands meanwhile is used instead. The preview sweep and these
+  decodes give way to each other (`DecodeScheduler.idleGoesFirst`, `sweepMakes`). A decode of a file the sweep has queued
+  (its next 24) waits for that preview instead of reading the file too, and for the 20 ms after a step in which the sweep
+  is left out of the plan (`Plan.sweepFollows`) every decode does; while any other runs or is next, the sweep starts nothing.
+  The kernel holds back the reads of a utility thread, one by one, as long as another reads, and beside the sweep QuickLook's
+  processes always do: of 19 rows of 71 MB TIFFs the first had come after as much as 10 s, the last after 13. Asking the
+  disk for the whole file ahead (`F_RDADVISE`), which is not held back, filled those rows in 1.5 s instead of 2.5, but the
+  next photo came 10 ms later for it; as it is, a decode that runs when the user moves on still gives way to the viewer's
+  reads. While the image on screen decodes, they are held where they are queued (`holdsIdleWork`: a lock to hold, one to
+  let go), and a submission wakes the
+  threads only when the idle thread waits and may start it: taking 17 waiting decodes back and handing them again, each
+  with a wake-up of the ten decode and sweep threads, had cost every click on an undecoded row 0.24 ms of main thread (up
+  to 0.6 ms); now 0.01 ms. Decoded beside the prefetch, they had made the next HEIC's screen tier 26 % later on the corpus
+  (44 against 35 ms); now it is 38 against 33 ms, and 21 rows of HEICs the viewer holds nothing of are filled 0.5–0.6 s
+  after a jump there. On the main thread a refresh costs 0.15 M instructions with 375 photos wanted, all held (0.20–0.23 M
+  with none), and a picture that lands some 5,000 whatever their number: each step's place in the list of what is wanted only
+  moves on. That is why `Wanted` is the browsing set and ranges of positions (375 `ImageFile`s copied into a list cost
+  0.14 M alone), the cache a dictionary by file identity, date and size (as many look-ups in an `NSCache` took 0.97 M), and
+  why a rename keeps a picture while a file written in place gets a new one. A file that cannot be read is tried once per
+  version; one that is not there is not remembered, and where the photo is wanted under another name by then (renamed while
+  the job waited or ran) it starts anew with that. The cache is bounded in bytes (the list's: 32 MB, some 1,300 rows), the
+  photos wanted longest ago let go first, those not wanted now under memory pressure and all when the list closes, freed
+  off the main thread.
 - Face zoom (#105, `zoom.face`, `[view] face_zoom`): Vision's face rectangles (`VNDetectFaceRectanglesRequest`) on the
   screen tiers the pipeline already holds of the photo on screen and ±2 (`FaceIndex`), each as the pipeline's deferred
   idle work (`runWhenIdle(deferred:)`: it never starts beside a decode, one that runs when the user moves on finishes
-  beside the next photo's decode, and it starts after the image list's thumbnails; while it waits it does not hold the
-  metadata sweep back), only while the photo on screen is sharp and the user does not skim (searches still waiting are
-  dropped then, and those of photos left behind, or of a file written again), once per file version (`FileStamp`, 512
-  files kept).
+  beside the next photo's decode, and it starts after the image list's thumbnails, unless these wait for the preview
+  sweep; while it waits it does not hold the metadata sweep back), only while the photo on screen is sharp and the user
+  does not skim (searches still waiting are dropped then, and those of photos left behind, or of a file written again),
+  once per file version (`FileStamp`, 512 files kept).
   The image is the tier's pixels in place (a `CGImage` over the buffer, an IOSurface locked read-only), with its EXIF
   orientation, so the rectangles are in the picture as shown; the renderer maps one through the user's turns and flips
   (`Renderer.zoom(toRegion:)`). 8–15 ms per 3456 px screen tier on the M4 Pro, median 12 ms (`peekaboo-bench faces`, 19

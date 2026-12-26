@@ -415,7 +415,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var imageList: ImageListPanel?
     private var imageListBuildScheduled = false
     /// Makes the list's thumbnails, off the main thread (tests pass their own).
-    nonisolated private let thumbnailMaker: ThumbnailLoader.Maker
+    nonisolated private let thumbnailMaker: ThumbnailLoader.Maker?
 
     // Resume (#100)
     /// Where each folder was left: the photo on screen is remembered once it has been on screen a moment, when the
@@ -488,7 +488,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `resumeStore`: where each folder's position is kept (nil: nowhere). `thumbnailMaker`: how the image list makes its
     /// thumbnails, and `decoder` the pipeline's decoder (tests pass their own).
     init(configStore: ConfigStore, presentation: Presentation = .interactive, uiState: ViewerUIState? = nil,
-         resumeStore: ResumeStore? = nil, thumbnailMaker: ThumbnailLoader.Maker = ThumbnailLoader.standard,
+         resumeStore: ResumeStore? = nil, thumbnailMaker: ThumbnailLoader.Maker? = nil,
          decoder: ImageDecoder = ImageIODecoder()) {
         self.configStore = configStore
         self.presentation = presentation
@@ -1372,7 +1372,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func decoded(_ image: DecodedImage, for file: ImageFile) {
         defer { findFaces() }
         // A row of the image list waiting to decode this file draws its thumbnail from the new tier instead.
-        if let imageList, !image.isApproximate, Thumbnail.canMake(from: image) { imageList.thumbnails.tierLanded(file) }
+        if !image.isApproximate { imageList?.thumbnails.tierLanded(file) }
         // Pixels arrived (another tier, or a new version of the file): it is no longer a failure.
         let hadFailed = failures.removeValue(forKey: file.url) != nil
         guard file == pipeline.currentFile else {
@@ -4534,6 +4534,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else {
             imageList?.closed()
             rootView.sidebarWidth = 0
+            holdThumbnails(false)
         }
         Trace.log(String(format: "image list %@ in %.2f ms", imageListOpen ? (building ? "built and opened" : "opened") : "closed",
                          Trace.ms(since: started)))
@@ -4541,13 +4542,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func buildImageList() {
         guard imageList == nil else { return }
-        let thumbnails = ThumbnailLoader(maxPixelSize: ImageListPanel.thumbnailPixels, maker: thumbnailMaker)
+        let decoder = pipeline.decoder
+        let thumbnails = ThumbnailLoader(maker: thumbnailMaker ?? ThumbnailLoader.standard(decoder: decoder, pool: pipeline.pool),
+                                         cacheBytes: ImageListPanel.thumbnailBytes)
         // A tier the pipeline holds (a preview of its sweep, the screen tiers of the image on screen and its neighbours)
         // makes a row's thumbnail without reading the file; a file that must be decoded waits until the pipeline is idle.
-        thumbnails.tier = { [weak self] file in self?.pipeline.smallestTier(for: file) }
-        thumbnails.whenIdle = { [weak self] lane, work in self?.pipeline.runWhenIdle(lane: lane, work) ?? 0 }
+        thumbnails.tier = { [weak self] file, longSide in self?.pipeline.tier(for: file, atLeast: longSide) }
+        thumbnails.whenIdle = { [weak self] url, work in
+            self?.pipeline.runWhenIdle(lane: decoder.lane(for: url, info: nil, tier: .screen), for: url, work) ?? 0
+        }
         thumbnails.cancelIdle = { [weak self] ticket in self?.pipeline.cancelWhenIdle(ticket) ?? false }
-        thumbnails.holdIdle = { [weak self] held in self?.pipeline.holdsIdleWork = held }
         let panel = ImageListPanel(thumbnails: thumbnails)
         // The rows are `pipeline.files`, read when the table needs them: a row is a position in the browsing set.
         panel.source = { [weak self] in self?.pipeline.files ?? [] }
@@ -4584,8 +4588,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             return
         }
-        imageList.update(revision: pipeline.filesRevision, index: pipeline.index,
-                         viewerBusy: isClosed || isDecodingCurrent, picks: picksRevision)
+        let busy = isClosed || isDecodingCurrent
+        imageList.update(revision: pipeline.filesRevision, index: pipeline.index, viewerBusy: busy, picks: picksRevision)
+        holdThumbnails(busy)
+    }
+
+    /// While the image list is open and the viewer `busy` (it decodes the image on screen, or its window is closed): no
+    /// thumbnail starts, and the pipeline holds the decodes handed to it, so that none starts in a gap between the viewer's
+    /// own. Everything stays queued: a pause and its end cost a lock, whatever the number of rows waiting. A closed list holds
+    /// nothing.
+    private func holdThumbnails(_ busy: Bool) {
+        guard let imageList else { return }
+        imageList.thumbnails.isPaused = busy && imageListOpen
+        pipeline.holdsIdleWork = busy && imageListOpen
     }
 
     /// The viewer is decoding the image on screen: no exact sharp tier is shown yet and one is still to come (its decode
@@ -4766,7 +4781,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // `handleMemoryPressure`, which would halve the budgets and pause the preview sweep of the next session.
         isClosed = true
         // Nothing is made for the image list while the window is closed (`syncImageList` resumes it).
-        imageList?.thumbnails.isPaused = true
+        holdThumbnails(true)
         // The renderer's too: the prepared neighbours with their pyramids and fit canvases (each canvas the drawable's
         // size: 155 MB at 6016×3384), the scratch textures. It frees them 20 ms from now, off the main thread, and some
         // hold their pixels last: the pool is drained after that.
@@ -6105,6 +6120,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             Trace.log("memory pressure: \(critical ? "critical" : "warning")")
             self.player?.trimToCurrent()
             self.pipeline.handleMemoryPressure(critical: critical)
+            self.imageList?.thumbnails.trim()
         }
         source.activate()
         memoryPressure = source

@@ -93,9 +93,9 @@ private final class VisionFaces: @unchecked Sendable {
 /// file (`FileStamp`: a file written again is searched again), for a few hundred files. Main thread.
 ///
 /// A search waits for the pipeline to be idle (`ImagePipeline.runWhenIdle`: after the image on screen, its neighbours and
-/// any full resolution, and after the image list's thumbnails, `deferred`), so it never starts beside a decode (one that
-/// runs when the user moves on finishes, beside the next photo's decode), unless a key asks for the faces of the photo on
-/// screen now.
+/// any full resolution, and after the image list's thumbnails unless these wait for the preview sweep, `deferred`), so it
+/// never starts beside a decode (one that runs when the user moves on finishes, beside the next photo's decode), unless a
+/// key asks for the faces of the photo on screen now.
 public final class FaceIndex {
     public typealias Detect = @Sendable (DecodedImage) -> [CGRect]
 

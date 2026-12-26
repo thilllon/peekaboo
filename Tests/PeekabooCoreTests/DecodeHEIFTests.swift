@@ -189,6 +189,7 @@ final class DecodeHEIFTests: XCTestCase {
                 XCTAssertEqual(image.pixels.layout, .rgba16f, "\(name) \(tier)")
             }
             XCTAssertFalse(try decoder.decode(url, tier: .preview, targetLongSide: 200, pool: pool).isHDR, "\(name) preview")
+            XCTAssertFalse(try decoder.reduced(url, longSide: 296, pool: pool).isHDR, "\(name) thumbnail")
             ImageIODecoder.decodeHDR = false
             XCTAssertFalse(try decoder.decode(url, tier: .screen, targetLongSide: 800, pool: pool).isHDR, name)
         }

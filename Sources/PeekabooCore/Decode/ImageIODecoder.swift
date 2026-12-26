@@ -115,14 +115,47 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
             let target = tier == .full ? 0 : max(16, targetLongSide)
             let early = tier == .preview ? nil : partial.map { EarlyRendition(sink: $0, url: url, tier: tier, start: start) }
             defer { early?.finish() }
-            let output = try decode(probe, url: url, tier: tier, target: target, pool: pool, early: early, fromRAW: fromRAW)
-            let nanos = Trace.now() - start
-            Trace.log("decode \(url.lastPathComponent) \(tier) via \(output.path): \(output.pixels.width)x\(output.pixels.height) "
-                      + "\(output.pixels.layout) \(String(format: "%.2f", Double(nanos) / 1e6)) ms")
-            return DecodedImage(pixels: output.pixels, tier: tier, fullWidth: probe.info.orientedWidth,
-                                fullHeight: probe.info.orientedHeight, orientation: output.orientation,
-                                isHDR: output.isHDR, decodeNanos: nanos, rawSource: output.rawSource)
+            var hdr: Output?
+            if Self.decodeHDR, probe.info.hasHDRRendition, tier != .preview {
+                hdr = hdrDecode(probe, target: target, pool: pool)
+            }
+            let output = try hdr ?? decode(probe, url: url, tier: tier, target: target, pool: pool, early: early, fromRAW: fromRAW)
+            return decoded(output, url: url, tier: tier, info: probe.info, since: start)
         }
+    }
+
+    /// As its screen tier for a screen of `longSide`, or ImageIO's own thumbnail where that takes less CPU time (24 MP at
+    /// 96 px): for a JPEG the hardware does not decode (progressive 34 instead of 250 ms, from its DC scan alone; CMYK 114
+    /// instead of 134) and a format only ImageIO reads (TIFF 27 instead of 34 ms, a gray PNG 116 instead of 239: the paths of
+    /// the screen tier find out that they cannot use what they decoded, and decode it again).
+    public func reduced(_ url: URL, longSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
+        let start = Trace.now()
+        return try autoreleasepool {
+            let probe = try DecodeProbe.make(url: url, cache: probes)
+            let target = max(16, longSide)
+            var output: Output?
+            var byImageIO = false
+            switch probe.kind {
+            case .jpeg(let scan):
+                // A progressive one with an eighth of its size too small for `target` is decoded whole, faster by libjpeg-turbo.
+                byImageIO = scan.coding == .progressive ? max(scan.width, scan.height) / 8 >= target : !Self.hasHardwareDecode(scan)
+            case .other:
+                if probe.isOwnPNG { output = try png(probe, url: url, target: target, pool: pool) }
+                byImageIO = output == nil
+            case .heif, .raw: break
+            }
+            if byImageIO { output = thumbnail(probe, maxPixel: target, always: true, pool: pool, path: "thumbnail") }
+            return decoded(try output ?? decode(probe, url: url, tier: .screen, target: target, pool: pool, early: nil, fromRAW: false),
+                           url: url, tier: .screen, info: probe.info, since: start)
+        }
+    }
+
+    private func decoded(_ output: Output, url: URL, tier: Tier, info: ImageInfo, since start: UInt64) -> DecodedImage {
+        let nanos = Trace.now() - start
+        Trace.log("decode \(url.lastPathComponent) \(tier) via \(output.path): \(output.pixels.width)x\(output.pixels.height) "
+                  + "\(output.pixels.layout) \(String(format: "%.2f", Double(nanos) / 1e6)) ms")
+        return DecodedImage(pixels: output.pixels, tier: tier, fullWidth: info.orientedWidth, fullHeight: info.orientedHeight,
+                            orientation: output.orientation, isHDR: output.isHDR, decodeNanos: nanos, rawSource: output.rawSource)
     }
 
     // MARK: - Routing
@@ -133,6 +166,13 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         if scan.isCMYK || scan.components == 2 || scan.coding == .lossless || scan.coding == .arithmetic { return .imageIO }
         if scan.coding == .progressive || scan.width * scan.height > hardwareJPEGMaxPixels { return .turbo }
         return .hardware
+    }
+
+    /// The hardware engines decode this JPEG: a baseline one of 8 bits per sample, gray or YCbCr with the usual chroma (4:4:4,
+    /// 4:2:2, 4:2:0). ImageIO decodes the others in software, on every path.
+    static func hasHardwareDecode(_ scan: JPEGScan) -> Bool {
+        jpegRoute(scan) == .hardware && scan.precision == 8
+            && (scan.components == 1 || (scan.adobeTransform != 0 && scan.lumaH <= 2 && scan.lumaV <= scan.lumaH))
     }
 
     static func jpegRoute(format: String, pixels: Int) -> JPEGRoute {
@@ -161,11 +201,6 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
 
     private func decode(_ probe: DecodeProbe, url: URL, tier: Tier, target: Int, pool: PixelBufferPool,
                         early: EarlyRendition?, fromRAW: Bool) throws -> Output {
-        let info = probe.info
-        if Self.decodeHDR, info.hasHDRRendition, tier != .preview,
-           let hdr = hdrDecode(probe, target: target, pool: pool) {
-            return hdr
-        }
         switch probe.kind {
         case .jpeg(let scan):
             return try decodeJPEG(probe, scan: scan, url: url, data: nil, tier: tier, target: target, pool: pool,
@@ -186,12 +221,7 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         case .raw(let cr3):
             return try decodeRAW(probe, cr3: cr3, url: url, tier: tier, target: target, pool: pool, fromRAW: fromRAW)
         case .other:
-            // PQ / HLG PNGs (16-bit, cICP or a BT.2100 profile) take ImageIO's tone-mapped SDR rendition below: the own
-            // decoder would hand over the PQ / HLG code values, shown far too dark.
-            if info.typeIdentifier == "public.png", !probe.hdrTransfer,
-               let output = try png(probe, url: url, target: target, pool: pool) {
-                return output
-            }
+            if probe.isOwnPNG, let output = try png(probe, url: url, target: target, pool: pool) { return output }
             if tier == .preview {
                 if let thumb = thumbnail(probe, maxPixel: target, always: true, pool: pool, path: "thumbnail") { return thumb }
             }
@@ -311,7 +341,7 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         guard let pick = scan.mpfPreviews
             .filter({ abs(aspect($0.width, $0.height) - want) <= Self.previewAspectTolerance * want })
             .max(by: { $0.width * $0.height < $1.width * $1.height }),
-            let bytes = Self.read(url: url, data: data, offset: pick.offset, length: pick.length),
+            let bytes = Self.preview(pick, url: url, data: data),
             let source = CGImageSourceCreateWithData(bytes as CFData, DecodeProbe.sourceOptions) else { return nil }
         let factor = Self.coveringSubsample(long: max(pick.width, pick.height), target: target,
                                             maxFactor: pick.coding == .baseline ? 4 : 8)
@@ -328,6 +358,12 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         guard let image = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary),
               let pixels = try? NativeImage.pixels(image, pool: pool, opaque: true) else { return nil }
         return Output(pixels: pixels, orientation: info.orientation, path: "\(path) cgimage /\(factor)")
+    }
+
+    /// The bytes of a camera's preview in `data`, or in the file at `url`; nil when they are not all there (`isWhole`). Where it
+    /// is and how long is what the file says.
+    static func preview(_ pick: JPEGScan.MPFImage, url: URL, data: Data? = nil) -> Data? {
+        read(url: url, data: data, offset: pick.offset, length: pick.length).flatMap { pick.isWhole($0) ? $0 : nil }
     }
 
     /// `length` bytes at `offset` of `data`, or of the file at `url` (bounds-checked against its size).
@@ -539,8 +575,9 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         ]
         if always { options[kCGImageSourceCreateThumbnailFromImageAlways] = true }
         if probe.hdrTransfer { options[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToSDR }
+        // One made from the image has the image's shape; a small one is a pixel off, which is more than the 1 % allowed.
         guard let image = CGImageSourceCreateThumbnailAtIndex(probe.source, probe.index, options as CFDictionary),
-              aspectMatches(image, probe.info),
+              always || aspectMatches(image, probe.info),
               let pixels = try? NativeImage.pixels(image, pool: pool, opaque: !probe.info.hasAlpha) else { return nil }
         return Output(pixels: pixels, orientation: .up, path: "\(path) \(image.width)x\(image.height)")
     }
@@ -619,7 +656,10 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
     }
 
     private func surfaceOrPublic(_ probe: DecodeProbe, subsample: Int, pool: PixelBufferPool) throws -> Output {
-        if let output = surface(probe, subsample: subsample, pool: pool) { return output }
+        // A gray JPEG's surface has one channel, a layout nothing here reads: not decoded for nothing.
+        var isGray = false
+        if case .jpeg(let scan) = probe.kind { isGray = scan.components == 1 }
+        if !isGray, let output = surface(probe, subsample: subsample, pool: pool) { return output }
         return try publicImage(probe, subsample: subsample, pool: pool,
                                extra: probe.hdrTransfer ? [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToSDR] : [:])
     }

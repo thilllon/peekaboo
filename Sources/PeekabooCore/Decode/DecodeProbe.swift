@@ -33,6 +33,10 @@ struct DecodeProbe {
     let hasThumbnailItem: Bool
     /// `ImageInfo.hdrTransfer`: shown through ImageIO's tone-mapped SDR rendition, or decoded to HDR with `decodeHDR`.
     var hdrTransfer: Bool { info.hdrTransfer }
+    /// A PNG for the own decoder, which still declines some (gray, interlaced, animated ones). Not PQ / HLG ones (16-bit, cICP
+    /// or a BT.2100 profile), which take ImageIO's tone-mapped SDR rendition: it would hand over the PQ / HLG code values,
+    /// shown far too dark.
+    var isOwnPNG: Bool { info.typeIdentifier == "public.png" && !hdrTransfer }
     /// Bits per component as stored (`kCGImagePropertyDepth`; 8 when absent).
     let bitDepth: Int
     /// HEIF / AVIF: the YCbCr matrix the file declares (`HEIFColour`), nil when it declares none.

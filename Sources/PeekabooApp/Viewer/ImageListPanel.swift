@@ -22,15 +22,17 @@ import PeekabooCore
 ///   never freed on the main thread here, and a step looks up no pick.
 /// - Rows are layers (thumbnail, name, flag): no controls and no view drawing; Core Animation draws a row's text in the
 ///   commit, on the main thread, and waits for no other thread there (#201).
-/// - Thumbnails come from `ThumbnailLoader`: for the rows the table holds only (those on screen, and the row on each
-///   side once the image on screen comes next to their edge), off the main thread, paused while the viewer decodes the
-///   image on screen, decoding a file only when the viewer's pipeline is idle.
+/// - Thumbnails come from `ThumbnailLoader`, which asks for the rows the table holds only (`wantedThumbnails`: those on
+///   screen, and the row on each side once the image on screen comes next to their edge): made off the main thread, none
+///   started while the viewer decodes the image on screen, a file decoded only when the viewer's pipeline is idle.
 /// - It never takes the keyboard focus: every key stays the viewer's.
 final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     static let width: CGFloat = 240
     static let rowHeight: CGFloat = 48
     /// Thumbnails are made at twice the row height in pixels: sharp on a Retina screen.
-    static let thumbnailPixels = Int(2 * rowHeight)
+    static let thumbnailBox = PictureBox(width: Int(2 * rowHeight), height: Int(2 * rowHeight))
+    /// The thumbnails kept, in bytes: some 1,300 rows of 3:2 photos.
+    static let thumbnailBytes = 32 << 20
     static let background = NSColor(white: 0.07, alpha: 1)
 
     let table = ImageListTable()
@@ -142,12 +144,14 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         addSubview(scrollView)
         table.sizeLastColumnToFit()
 
-        thumbnails.onLoaded = { [weak self] file, entry in self?.loaded(file, entry) }
+        thumbnails.box = Self.thumbnailBox
+        thumbnails.wanted = { [weak self] in self?.wantedThumbnails() ?? ThumbnailLoader.Wanted() }
+        thumbnails.onLoaded = { [weak self] file in self?.loaded(file) }
         let clip = scrollView.contentView
         clip.postsBoundsChangedNotifications = true
         observers.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip,
                                                                 queue: nil) { [weak self] _ in
-            self?.requestThumbnailsOnScreen()
+            self?.refreshThumbnails()
         })
         // The first layout makes the rows on screen; the row on each side follows once it is needed (`catchUp`).
         scheduleCatchUp()
@@ -177,15 +181,14 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     // MARK: Following the viewer
 
     /// Follow the viewer: the browsing set's `revision` (`ImagePipeline.filesRevision`), the image on screen at `index`,
-    /// whether the viewer is decoding that image (no thumbnail starts meanwhile, and a selected row out of view waits to
-    /// be scrolled to), and the revision of its picks (`picks`). The same set flags the rows' picks anew only when they
-    /// changed (P, X, U, an undo, a tag read), and another image selects its row (`select`). Another set reloads the rows
-    /// on screen; with the same image on screen (a rescan, the picks-only view) the rows the user scrolled to stay where
-    /// they are, and the selected row stays in view if it was. A set that replaced the browsing set while the viewer
-    /// decodes the image on screen (an open: `setReplaced`) is reloaded once that image is sharp, in a turn of its own. A
-    /// set that differs by one file (a file operation, an undo) moved its rows already (`setChanged`).
+    /// whether the viewer is decoding that image (a selected row out of view waits to be scrolled to meanwhile), and the
+    /// revision of its picks (`picks`). The same set flags the rows' picks anew only when they changed (P, X, U, an undo, a
+    /// tag read), and another image selects its row (`select`). Another set reloads the rows on screen; with the same image
+    /// on screen (a rescan, the picks-only view) the rows the user scrolled to stay where they are, and the selected row
+    /// stays in view if it was. A set that replaced the browsing set while the viewer decodes the image on screen (an open:
+    /// `setReplaced`) is reloaded once that image is sharp, in a turn of its own. A set that differs by one file (a file
+    /// operation, an undo) moved its rows already (`setChanged`).
     func update(revision: Int, index: Int, viewerBusy: Bool, picks: Int) {
-        thumbnails.isPaused = viewerBusy
         latest = (revision, index, viewerBusy, picks)
         let files = self.files
         let url = files.indices.contains(index) ? files[index].url : nil
@@ -264,8 +267,8 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     /// The list opens again: a set left waiting to be reloaded is reloaded and the selected row comes into view at once
-    /// (the rows are laid out anew anyway), the table selects it, and rows on screen whose thumbnail was cancelled when
-    /// it closed ask for it again.
+    /// (the rows are laid out anew anyway), the table selects it, and the rows on screen get their thumbnails, let go when
+    /// it closed, again (their layers show them all the while).
     func opened() {
         if reloadPending {
             reloadLatest()
@@ -275,13 +278,13 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             makingScreenful { table.scrollRowToVisible(selectedRow) }
         }
         syncTableSelection()
-        requestThumbnailsOnScreen()
+        refreshThumbnails()
     }
 
-    /// The list closed: nothing more is made for it.
+    /// The list closed: nothing more is made for it, and its thumbnails are let go.
     func closed() {
         settleShift()
-        thumbnails.cancelAll()
+        thumbnails.clear()
     }
 
     /// Select `row`, the image on screen: its row view shows the highlight, the one before hides it (two layers), and the
@@ -623,25 +626,26 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     // MARK: Thumbnails
 
-    /// Whether `row` is on screen or next to the rows that are (the table holds it for the screen: `ImageListTable`).
-    private func isOnScreen(_ row: Int) -> Bool { table.visibleRect.intersects(table.rect(ofRow: row)) }
-
-    /// Rows that came on screen or next to it (scrolling, a reload, the list opening) ask for their thumbnails: the row a
-    /// step brings into view asked for its own when it was made ahead, so it usually has it by then (none starts while
-    /// the viewer decodes the image on screen).
-    private func requestThumbnailsOnScreen() {
+    /// The rows the table holds changed, or may have (a scroll, a reload, a step's row made ahead, the list opening): a row
+    /// that a step brings into view was made ahead, so it usually has its thumbnail by then. Rows AppKit prepares beyond
+    /// those the table holds for the screen (`ImageListTable`) get theirs once they come on screen.
+    private func refreshThumbnails() {
         guard !isHiddenOrHasHiddenAncestor else { return }
-        for row in rowsOnScreen {
-            guard let cell = cell(at: row), cell.needsThumbnail, let file = cell.file, let key = cell.key else { continue }
-            thumbnails.request(file, key: key)
-        }
+        thumbnails.refresh()
     }
 
-    private func loaded(_ file: ImageFile, _ entry: ThumbnailLoader.Entry) {
-        let key = ThumbnailLoader.key(file)
+    private func wantedThumbnails() -> ThumbnailLoader.Wanted {
+        // A set that waits to be reloaded is not the one the rows show.
+        guard !reloadPending else { return ThumbnailLoader.Wanted() }
+        let files = self.files
+        return ThumbnailLoader.Wanted(files: files, ranges: [rowsOnScreen.clamped(to: files.indices)])
+    }
+
+    private func loaded(_ file: ImageFile) {
+        let key = ThumbnailLoader.Key(file)
         table.enumerateAvailableRowViews { rowView, _ in
             guard let cell = rowView.view(atColumn: 0) as? ImageListCell, cell.key == key else { return }
-            cell.setThumbnail(entry)
+            cell.setThumbnail(thumbnails.picture(of: file))
         }
     }
 
@@ -662,17 +666,9 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         guard files.indices.contains(row) else { return nil }
         let cell = tableView.makeView(withIdentifier: ImageListCell.identifier, owner: nil) as? ImageListCell ?? ImageListCell()
         let file = files[row]
-        let key = ThumbnailLoader.key(file)
-        let entry = thumbnails.cached(key)
-        cell.configure(file, name: displayName(file), key: key, pick: isPick(file), thumbnail: entry)
-        // Rows AppKit prepares beyond the ones the table holds for the screen ask once they come on screen.
-        if entry == nil, isOnScreen(row) { thumbnails.request(file, key: key) }
+        cell.configure(file, name: displayName(file), pick: isPick(file), thumbnail: thumbnails.picture(of: file))
+        refreshThumbnails()
         return cell
-    }
-
-    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
-        guard let cell = rowView.view(atColumn: 0) as? ImageListCell, cell.needsThumbnail, let key = cell.key else { return }
-        thumbnails.cancel(key)
     }
 }
 
@@ -776,10 +772,8 @@ final class ImageListCell: NSView {
     private static let placeholder = CGColor(gray: 1, alpha: 0.08)
 
     private(set) var file: ImageFile?
-    /// `ThumbnailLoader.key(file)`.
-    private(set) var key: NSString?
-    /// No thumbnail yet: it was asked for, or is once the row is on screen.
-    private(set) var needsThumbnail = true
+    /// The file and its version, whose thumbnail the row shows.
+    private(set) var key: ThumbnailLoader.Key?
     private(set) var isPick = false
     private let thumbnail = CALayer()
     private let name = CATextLayer()
@@ -827,15 +821,14 @@ final class ImageListCell: NSView {
     override func updateLayer() {}
 
     /// Show `file` under `shown` (its name, or its folder's and its own).
-    func configure(_ file: ImageFile, name shown: String, key: NSString, pick: Bool,
-                   thumbnail entry: ThumbnailLoader.Entry?) {
+    func configure(_ file: ImageFile, name shown: String, pick: Bool, thumbnail image: CGImage?) {
         self.file = file
-        self.key = key
+        key = ThumbnailLoader.Key(file)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         name.string = shown
         applyPick(pick)
-        applyThumbnail(entry)
+        applyThumbnail(image)
         CATransaction.commit()
         setAccessibilityLabel(shown)
     }
@@ -849,10 +842,10 @@ final class ImageListCell: NSView {
         setAccessibilityLabel(shown)
     }
 
-    func setThumbnail(_ entry: ThumbnailLoader.Entry?) {
+    func setThumbnail(_ image: CGImage?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        applyThumbnail(entry)
+        applyThumbnail(image)
         CATransaction.commit()
     }
 
@@ -870,9 +863,7 @@ final class ImageListCell: NSView {
         setAccessibilityValue(pick ? "Pick" : nil)
     }
 
-    private func applyThumbnail(_ entry: ThumbnailLoader.Entry?) {
-        needsThumbnail = entry == nil
-        let image = entry?.image
+    private func applyThumbnail(_ image: CGImage?) {
         thumbnail.contents = image
         thumbnail.backgroundColor = image == nil ? Self.placeholder : nil
         aspect = image.map { CGFloat($0.width) / CGFloat(max($0.height, 1)) }
