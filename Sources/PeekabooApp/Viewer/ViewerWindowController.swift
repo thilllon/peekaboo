@@ -4549,7 +4549,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // makes a row's thumbnail without reading the file; a file that must be decoded waits until the pipeline is idle.
         thumbnails.tier = { [weak self] file, longSide in self?.pipeline.tier(for: file, atLeast: longSide) }
         thumbnails.whenIdle = { [weak self] url, work in
-            self?.pipeline.runWhenIdle(lane: decoder.lane(for: url, info: nil, tier: .screen), work) ?? 0
+            self?.pipeline.runWhenIdle(lane: decoder.lane(for: url, info: nil, tier: .screen), for: url, work) ?? 0
         }
         thumbnails.cancelIdle = { [weak self] ticket in self?.pipeline.cancelWhenIdle(ticket) ?? false }
         let panel = ImageListPanel(thumbnails: thumbnails)

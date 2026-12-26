@@ -140,15 +140,15 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         plan.value = (scheduler, [prefetch])
         scheduler.submit([prefetch], visible: [])
         XCTAssertTrue(spin(timeout: 10) { decoder.calls(.screen).count == 1 }, "the prefetch decode did not start")
-        let onEngines = LockedValue<UInt64?>(nil), onCore = LockedValue<UInt64?>(nil)
-        _ = scheduler.submitIdle(lane: .hardware) { onEngines.value = Trace.now() }
-        _ = scheduler.submitIdle(lane: .cpu) { onCore.value = Trace.now() }
         // A sweep job takes the engines beside the prefetch decode: the sweep lanes are counted apart.
         let sweep = DecodeJob(key: JobKey(url: files[1].url, tier: .preview), file: files[1], prio: 1e6, kind: .sweep,
                               lane: .hardware, targetLongSide: 256, estimateMs: 150)
         plan.mutate { $0.jobs = [sweep] }
         scheduler.submit([sweep], visible: [])
         XCTAssertTrue(spin(timeout: 10) { decoder.calls(.preview).count == 1 }, "the sweep job did not start")
+        let onEngines = LockedValue<UInt64?>(nil), onCore = LockedValue<UInt64?>(nil)
+        _ = scheduler.submitIdle(lane: .hardware) { onEngines.value = Trace.now() }
+        _ = scheduler.submitIdle(lane: .cpu) { onCore.value = Trace.now() }
         spin(for: 0.05)  // room for idle work that would start beside the prefetch decode
         XCTAssertTrue(onCore.value == nil, "idle work beside a prefetch decode")
         XCTAssertTrue(onEngines.value == nil, "idle work beside a prefetch decode")
@@ -168,6 +168,141 @@ final class PipelineIdleWorkTests: PipelineTestCase {
                           "the idle job on a core started \(onCoreAfter) ms after the prefetch decode")
         XCTAssertLessThan(onEnginesAfter, Self.promptMs,
                           "the idle job on the engines started \(onEnginesAfter) ms after the sweep job")
+    }
+
+    /// The preview sweep starts no job while an idle one runs or may start, and goes on after the last of them: beside it the
+    /// reads of a thumbnail's decode starve. Not for a deferred job (a face search), nor for idle work that waits for the
+    /// viewer: in a skim, or while it is held. An idle job dropped while it waits lets the sweep go on at once.
+    func testTheSweepWaitsForIdleWork() throws {
+        let decoder = FakeDecoder(latencyMs: [.preview: 1], lanes: [.preview: .general, .screen: .hardware])
+        let files = makeFiles(12), engineGoes = Gate(), sweepGoes = Gate()
+        decoder.hold = { url, tier in
+            guard tier == .screen || url == files[0].url else { return false }
+            (tier == .screen ? engineGoes : sweepGoes).wait()
+            return true
+        }
+        var limits = LaneLimits()
+        limits.sweepLanes = 2
+        let scheduler = DecodeScheduler(decoder: decoder, pool: PixelBufferPool(device: device), limits: limits) { _ in }
+        defer {
+            sweepGoes.open()
+            engineGoes.open()
+            scheduler.stop()
+        }
+        func sweep(_ range: Range<Int>, tier: Tier = .preview, skimming: Bool = false) {
+            scheduler.submit(range.map { i in
+                DecodeJob(key: JobKey(url: files[i].url, tier: tier), file: files[i], prio: 1e6 + Double(i), kind: .sweep,
+                          lane: tier == .screen ? .hardware : .general, targetLongSide: 256, estimateMs: 50)
+            }, visible: [], skimming: skimming)
+        }
+        func swept(_ count: Int) -> Bool { decoder.calls.count == count }
+
+        // Two idle jobs beside a sweep job that runs already: the other lane takes none until both are done.
+        sweep(0..<1)
+        XCTAssertTrue(spin(timeout: 10) { swept(1) }, "the sweep did not start")
+        let goes = [Gate(), Gate()], started = LockedValue(0)
+        for gate in goes {
+            _ = scheduler.submitIdle(lane: .cpu) {
+                started.mutate { $0 += 1 }
+                gate.wait()
+            }
+        }
+        for (i, gate) in goes.enumerated() {
+            XCTAssertTrue(spin(timeout: 10) { started.value == i + 1 })
+            sweep(1..<4)
+            spin(for: 0.05)  // room for a sweep job that would start
+            XCTAssertTrue(swept(1), "a sweep job started beside idle work")
+            gate.open()
+        }
+        XCTAssertTrue(spin(timeout: 10) { swept(4) }, "the sweep did not go on after the idle work")
+
+        // Beside a deferred job that runs it goes on.
+        let deferredGoes = Gate()
+        _ = scheduler.submitIdle(lane: .cpu, deferred: true) {
+            started.mutate { $0 += 1 }
+            deferredGoes.wait()
+        }
+        XCTAssertTrue(spin(timeout: 10) { started.value == 3 })
+        sweep(4..<6)
+        XCTAssertTrue(spin(timeout: 10) { swept(6) }, "the sweep waits for a deferred job")
+        deferredGoes.open()
+
+        // Idle work that waits for the end of a skim, or is held, does not hold it back either.
+        sweep(6..<6, skimming: true)
+        let waiting = scheduler.submitIdle(lane: .cpu) { started.mutate { $0 += 1 } }
+        sweep(6..<8, skimming: true)
+        XCTAssertTrue(spin(timeout: 10) { swept(8) }, "the sweep waits in a skim")
+        scheduler.holdIdle(true)
+        sweep(8..<10)
+        XCTAssertTrue(spin(timeout: 10) { swept(10) }, "the sweep waits for idle work that is held")
+        XCTAssertTrue(scheduler.cancelIdle(waiting))
+        scheduler.holdIdle(false)
+        XCTAssertEqual(started.value, 3)
+
+        // A job that waits for the engines, which a sweep job holds: the sweep starts no other, until it is dropped.
+        sweepGoes.open()
+        sweep(10..<11, tier: .screen)
+        XCTAssertTrue(spin(timeout: 10) { swept(11) })
+        let onEngines = scheduler.submitIdle(lane: .hardware) {}
+        sweep(11..<12)
+        spin(for: 0.05)
+        XCTAssertTrue(swept(11), "a sweep job started before idle work that waits for the engines")
+        let dropped = Trace.now()
+        XCTAssertTrue(scheduler.cancelIdle(onEngines))
+        XCTAssertTrue(spin(timeout: 10) { swept(12) }, "the sweep never went on")
+        XCTAssertLessThan(ms(dropped, try XCTUnwrap(decoder.calls.last?.start)), Self.promptMs)
+    }
+
+    /// Idle work for a small picture of a file whose preview the sweep has queued, or makes, waits for it and does not hold the
+    /// sweep back: whoever wants the picture drops the work when the preview lands. It starts when the sweep is done with the file
+    /// and nobody did.
+    func testIdleWorkForAFileTheSweepIsAboutToMakeWaitsForIt() throws {
+        let decoder = FakeDecoder(lanes: [.preview: .general])
+        let files = makeFiles(4), goes = [Gate(), Gate()], farGoes = Gate()
+        decoder.hold = { url, _ in
+            goes[url == files[0].url ? 0 : 1].wait()
+            return true
+        }
+        var limits = LaneLimits()
+        limits.sweepLanes = 1
+        let plan = LockedValue<(scheduler: DecodeScheduler?, jobs: [DecodeJob])>((nil, []))
+        let scheduler = DecodeScheduler(decoder: decoder, pool: PixelBufferPool(device: device), limits: limits) { outcome in
+            plan.mutate { $0.jobs.removeAll { $0.key == outcome.job.key } }
+            let (scheduler, jobs) = plan.value
+            scheduler?.acknowledge(outcome.job.key)
+            scheduler?.submit(jobs, visible: [])
+        }
+        defer {
+            plan.value = (nil, [])
+            (goes + [farGoes]).forEach { $0.open() }
+            scheduler.stop()
+        }
+        let jobs = (0..<2).map { i in
+            DecodeJob(key: JobKey(url: files[i].url, tier: .preview), file: files[i], prio: 1e6 + Double(i), kind: .sweep,
+                      lane: .general, targetLongSide: 256, estimateMs: 50)
+        }
+        plan.value = (scheduler, jobs)
+        scheduler.submit(jobs, visible: [])
+        XCTAssertTrue(spin(timeout: 10) { decoder.calls.count == 1 }, "the sweep did not start")
+        // One for each file of the sweep, one for a file it does not come to: that one starts, though it was handed over last.
+        let started = LockedValue<[Int]>([])
+        for i in 0..<2 { _ = scheduler.submitIdle(lane: .cpu, for: files[i].url) { started.mutate { $0.append(i) } } }
+        _ = scheduler.submitIdle(lane: .cpu, for: files[3].url) {
+            started.mutate { $0.append(3) }
+            farGoes.wait()
+        }
+        XCTAssertTrue(spin(timeout: 10) { started.value == [3] }, "\(started.value)")
+        goes[0].open()
+        XCTAssertTrue(spin(timeout: 10) { decoder.calls.first?.end != nil })
+        spin(for: 0.05)
+        XCTAssertEqual(decoder.calls.count, 1, "a sweep job started beside idle work")
+        farGoes.open()
+        // The first file's preview is made: its idle job starts, and the sweep goes on with the second file after it.
+        XCTAssertTrue(spin(timeout: 10) { decoder.calls.count == 2 }, "the sweep waits for idle work that waits for it")
+        spin(for: 0.05)
+        XCTAssertEqual(started.value, [3, 0], "idle work decoded the file the sweep decodes")
+        goes[1].open()
+        XCTAssertTrue(spin(timeout: 10) { started.value == [3, 0, 1] }, "\(started.value)")
     }
 
     /// A decode that finishes holds idle work back until the pipeline has seen its outcome and planned again: once the

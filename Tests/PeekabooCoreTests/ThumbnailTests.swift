@@ -493,43 +493,6 @@ final class ThumbnailTests: XCTestCase {
         XCTAssertLessThan(first, all / 2, "every scan was decoded")
     }
 
-    /// The whole file is asked of the disk before it is decoded: read page by page, a file the thumbnail thread needs waits for
-    /// everything else that reads.
-    func testTheFileIsReadAheadOfItsDecode() throws {
-        /// Reads nothing of the file, and records whether it comes into the page cache all the same.
-        final class Waiting: ImageDecoder, @unchecked Sendable {
-            var resident = 0.0
-            func probe(_ url: URL) throws -> ImageInfo { throw DecodeError.unreadable("") }
-            func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane { .cpu }
-            func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
-                let end = Date().addingTimeInterval(5)
-                while resident < 1, Date() < end { resident = ThumbnailTests.resident(url) }
-                throw DecodeError.unreadable("")
-            }
-        }
-        var random = SplitMix(state: 3)
-        let bytes = Data((0..<(3 << 17)).flatMap { _ in withUnsafeBytes(of: random.next()) { Array($0) } })
-        let original = try write(bytes, "original.tiff"), url = directory.appendingPathComponent("photo.tiff")
-        // A clone is not in the page cache.
-        guard clonefile(original.path, url.path, 0) == 0, Self.resident(url) == 0 else { throw XCTSkip("no file that is not cached") }
-        let decoder = Waiting()
-        XCTAssertNil(Thumbnail.decode(url, in: list, decoder: decoder, pool: try pool()))
-        XCTAssertEqual(decoder.resident, 1, "the file was not read ahead")
-    }
-
-    /// The share of the file's pages in the page cache.
-    private static func resident(_ url: URL) -> Double {
-        let fd = open(url.path, O_RDONLY)
-        defer { close(fd) }
-        var info = stat()
-        guard fd >= 0, fstat(fd, &info) == 0, info.st_size > 0,
-              let map = mmap(nil, Int(info.st_size), PROT_READ, MAP_SHARED, fd, 0), map != MAP_FAILED else { return -1 }
-        defer { munmap(map, Int(info.st_size)) }
-        var pages = [CChar](repeating: 0, count: (Int(info.st_size) + Int(getpagesize()) - 1) / Int(getpagesize()))
-        guard mincore(map, Int(info.st_size), &pages) == 0 else { return -1 }
-        return Double(pages.filter { $0 & CChar(MINCORE_INCORE) != 0 }.count) / Double(pages.count)
-    }
-
     /// A file the viewer's paths would decode twice, the first time for nothing, or on the CPU at a larger size, is reduced by
     /// ImageIO to the size asked for: gray and interlaced PNGs, CMYK and gray progressive JPEGs, TIFFs. The own PNG decoder and
     /// the hardware's JPEG engines do the rest, at the power of two that covers it.

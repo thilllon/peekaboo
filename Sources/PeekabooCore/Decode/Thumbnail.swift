@@ -79,13 +79,8 @@ public enum Thumbnail {
 
     /// The picture of `url` from its image, decoded by the viewer's decoder at the smallest size that covers `box`
     /// (`ImageDecoder.reduced`); nil when it cannot be.
-    ///
-    /// The whole file is asked of the disk first. A utility thread's own reads are throttled, one by one, as long as anybody else
-    /// reads (the preview sweep, QuickLook's processes for it): a 71 MB TIFF took 12 s beside a sweep. An advice is not, and
-    /// it takes 80 ms.
     public static func decode(_ url: URL, in box: PictureBox, decoder: ImageDecoder, pool: PixelBufferPool) -> CGImage? {
-        ReadAhead.adviseNow(url, length: nil)
-        return (try? decoder.reduced(url, longSide: box.longSide, pool: pool)).flatMap { drawn($0, in: box) }
+        (try? decoder.reduced(url, longSide: box.longSide, pool: pool)).flatMap { drawn($0, in: box) }
     }
 
     /// The picture of a decoded tier of the file (the viewer's): no file read and no decode, its pixels drawn smaller.

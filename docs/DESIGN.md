@@ -121,6 +121,14 @@ take ImageIO's tone-mapped SDR rendition like PQ / HLG HEIF: the decoder would h
 | PNG (RGB, RGBA, palette; not interlaced) | own decoder, box filter /8 (24 MP 143 ms) | own decoder, box filter covering the screen (24 MP 143 ms) | own decoder (16-bit stays 16-bit; 24 MP 145–154 ms) |
 | WebP / TIFF / GIF / JXL / PSD / EXR, other PNG (grayscale, Adam7, APNG, PQ / HLG) | thumbnail ≤ 512 (TIFF 23, AVIF 48, WebP 350 ms) | IOSurface SPI /n (lazy draw as fallback) | IOSurface SPI (lazy draw as fallback) |
 
+An embedded MPF preview without an end-of-image marker (a length in the index that is too short, bytes never written) is not
+used: ImageIO makes a picture of it that is gray from there on. What ImageIO hands over in a layout the renderer cannot
+sample (CMYK, grayscale, 32-bit floats) is drawn into 8-bit BGRA (`NativeImage.convert`), in Display P3 where its colour
+space has an extended range, which has no 8-bit bitmap; half floats stay as they are. A pooled buffer is cleared before a
+draw (0.5 ms for 24 MP): ImageIO draws nothing where a file is cut short, and the photo decoded before would show there. A
+grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing reads (24 MP: screen tier 33
+instead of 52 ms).
+
 HDR (gain-map HEIC/JPEG, PQ / HLG HEIF and PNG) with `[decode] hdr` on (Settings › Performance; `PEEKABOO_HDR=1` forces it;
 off by default, 10–15× the SDR decode): `kCGImageSourceDecodeRequest = DecodeToHDR` (half-float, extended-linear Display P3),
 displayed through the EDR path of the renderer. SDR otherwise (PQ / HLG: ImageIO's SDR rendition). Switching it decodes those
@@ -763,7 +771,7 @@ viewers score 21–26 dB and alias 10–25× more.
   may have changed (`refresh`: one look per run-loop turn, however many rows moved). Each photo has up to three steps,
   and no photo has its second before every photo wanted has had its first:
   1. *first*: a tier the viewer holds (the smallest that covers the box, if a thumbnail can be drawn from it: an HDR or
-     half-float tier, as OpenEXR, float TIFFs and `[decode] hdr`'s screen tiers are, counts as none; one more than four
+     half-float tier, `[decode] hdr`'s or a half-float OpenEXR's or TIFF's, counts as none; one more than four
      times the thumbnail is first reduced by averaging up to 4×4 samples per block: 0.6–0.9 ms for a 15–24 MP screen
      tier at 96 px, 5–6 ms at 296 px, where CoreGraphics' filter over every pixel took 25–55 ms), else the smallest
      rendition in the file: JPEG EXIF
@@ -774,7 +782,13 @@ viewers score 21–26 dB and alias 10–25× more.
   3. *decode*, for a file with nothing (larger) in it: the image through the viewer's own decoder at the smallest size
      that will do (`ImageDecoder.reduced`; CPU at 296 px: 24 MP baseline JPEG 7–12 ms, progressive 34 ms from its DC scan,
      HEIC 5–9 ms beside the HEVC engine, PNG 74–200 ms, WebP 317–370 ms; 3.5 to 16 times less than ImageIO's own
-     thumbnail for a baseline JPEG, 6 times less for HEIC and AVIF, a third less for PNG, about the same for the rest).
+     thumbnail for a baseline JPEG, 6 times less for HEIC and AVIF, a third less for a colour PNG). ImageIO's thumbnail
+     makes the others: those the decoder's paths would decode twice, finding out that they cannot use the first (grayscale
+     and interlaced PNGs: 24 MP 116 instead of 239 ms), and JPEGs the hardware does not decode (CMYK, 12-bit, arithmetic
+     coding, unusual chroma), TIFF and the like.
+     The whole file is asked of the disk first (`F_RDADVISE`). The kernel holds back the reads of a utility thread, one by
+     one, as long as anybody else reads, and beside the preview sweep QuickLook's processes always do: the first of 19 rows
+     of 71 MB TIFFs took 12 s. An advice is not held back.
 
   The first two run on a utility queue, two at a time, none started while the image on screen decodes or the window is
   closed. A decode is only the pipeline's idle work (`runWhenIdle`), at most two handed over: one at a time on a thread of
@@ -790,7 +804,8 @@ viewers score 21–26 dB and alias 10–25× more.
   moves on. That is why `Wanted` is the browsing set and ranges of positions (375 `ImageFile`s copied into a list cost
   0.14 M alone), the cache a dictionary by file identity, date and size (as many look-ups in an `NSCache` took 0.97 M), and
   why a rename keeps a picture while a file written in place gets a new one. A file that cannot be read is tried once per
-  version; one that is not there is not remembered. The cache is bounded in bytes (the list's: 32 MB, some 1,300 rows), the
+  version; one that is not there is not remembered, and where the photo is wanted under another name by then (renamed while
+  the job waited or ran) it starts anew with that. The cache is bounded in bytes (the list's: 32 MB, some 1,300 rows), the
   photos wanted longest ago let go first, those not wanted now under memory pressure and all when the list closes, freed
   off the main thread.
 - Face zoom (#105, `zoom.face`, `[view] face_zoom`): Vision's face rectangles (`VNDetectFaceRectanglesRequest`) on the

@@ -83,7 +83,8 @@ struct LaneLimits: Sendable, Equatable {
 /// - prefetch waits while any visible decode is queued or running (foreground gate; QuickLook probes excluded),
 ///   never holds the reserved lane and respects the per-resource caps (hardware engines ≤ 2, general ImageIO ≤ 4,
 ///   CPU fills the rest);
-/// - sweep jobs run on their own utility lanes only while no decode-lane work is queued or gated;
+/// - sweep jobs run on their own utility lanes only while no decode-lane work is queued or gated, and start only while no
+///   idle job other than a deferred one runs or is next (`idleGoesFirst`);
 /// - idle work from outside the pipeline (`submitIdle`) runs on a thread of its own only while no decode-lane work is
 ///   queued or running, the plan after the last decode queued none, the user does not skim and it is not held
 ///   (`holdIdle`), one job at a time, deferred jobs last;
@@ -128,8 +129,8 @@ final class DecodeScheduler: @unchecked Sendable {
     /// The idle-work thread waits on the condition (it is not running a job, nor between two): only then can a
     /// broadcast on its behalf start anything.
     private var idleThreadWaits = false
-    /// An idle job runs.
-    private var idleRunning = false
+    /// The idle job that runs.
+    private var idleRunning: IdleJob?
     private let limits: LaneLimits
     private let decoder: ImageDecoder
     private let pool: PixelBufferPool
@@ -233,7 +234,7 @@ final class DecodeScheduler: @unchecked Sendable {
     /// before each file.
     var isIdle: Bool {
         condition.lock(); defer { condition.unlock() }
-        return !stopped && planIsIdle && runningTotal == 0 && queued.isEmpty && idleWaiting == 0 && !idleRunning
+        return !stopped && planIsIdle && runningTotal == 0 && queued.isEmpty && idleWaiting == 0 && idleRunning == nil
     }
 
     var debugState: String {
@@ -249,25 +250,47 @@ final class DecodeScheduler: @unchecked Sendable {
         let lane: DecodeLane
         /// Starts only once no other idle job may start, and does not keep the metadata sweep waiting while it waits.
         let deferred: Bool
+        /// The file it makes a small picture of, for which a preview does as well.
+        let file: URL?
         let work: @Sendable () -> Void
     }
 
     /// Idle jobs that wait and are not deferred.
     private var idleWaiting: Int { idle.lazy.filter { !$0.deferred }.count }
 
+    /// The sweep has a preview of `job`'s file queued or in the making, which comes sooner and makes the job useless (whoever
+    /// handed it over drops it): the job waits, so that no file is read and decoded twice.
+    private func sweepMakes(_ job: IdleJob) -> Bool {
+        guard let file = job.file else { return false }
+        let key = JobKey(url: file, tier: .preview)
+        return (queued[key] ?? active[key]?.job)?.kind == .sweep
+    }
+
+    /// An idle job that is neither deferred nor the sweep's to make runs, or is the next to start (now, or once the jobs that
+    /// run are done): the sweep starts no job. The kernel holds the reads of a utility thread back, each one, as long as another reads, and beside the sweep
+    /// QuickLook's processes always do: the first of 19 rows of 71 MB TIFFs had its thumbnail after 12 s. The idle thread
+    /// keeps that priority, so its reads do give way to the viewer's. Not in a skim, nor while idle work is held: it waits
+    /// for the viewer then.
+    private var idleGoesFirst: Bool {
+        if let job = idleRunning, !job.deferred { return true }
+        return planIsIdle && !idleHeld && idle.contains { !$0.deferred && !sweepMakes($0) }
+    }
+
     /// Run `work` on the idle-work thread (QoS utility) once no decode-lane work is queued or running and the plan after
     /// the last decode queued none (`planIsIdle`): after the visible image, its neighbours and any full resolution, as the
     /// image list's thumbnails that decode their file. One job at a time, oldest first; a `deferred` job (the face
-    /// searches, #105) only when no other may start. It counts with the sweep on `lane`, so it and a sweep job never take
+    /// searches, #105) only when no other may start, and one for a small picture of `file` not while the sweep is about to make
+    /// its preview (`sweepMakes`). It counts with the sweep on `lane`, so it and a sweep job never take
     /// the hardware engines together. A job already running when decode-lane work arrives finishes. Returns the job's id
     /// for `cancelIdle`.
     ///
     /// Wakes the threads only when that starts the job (`wakeIdleThreadLocked`).
-    func submitIdle(lane: DecodeLane, deferred: Bool = false, _ work: @escaping @Sendable () -> Void) -> Int {
+    func submitIdle(lane: DecodeLane, deferred: Bool = false, for file: URL? = nil,
+                    _ work: @escaping @Sendable () -> Void) -> Int {
         condition.lock()
         idleSequence += 1
         let id = idleSequence
-        idle.append(IdleJob(id: id, lane: lane, deferred: deferred, work: work))
+        idle.append(IdleJob(id: id, lane: lane, deferred: deferred, file: file, work: work))
         let startThread = !idleThreadStarted && !stopped
         idleThreadStarted = true
         wakeIdleThreadLocked()
@@ -286,12 +309,15 @@ final class DecodeScheduler: @unchecked Sendable {
     func cancelIdle(_ id: Int) -> Bool {
         condition.lock(); defer { condition.unlock() }
         guard let i = idle.firstIndex(where: { $0.id == id }) else { return false }
+        let wentFirst = idleGoesFirst
         idle.remove(at: i)
+        if wentFirst, !idleGoesFirst, !queued.isEmpty { condition.broadcast() }  // the sweep waited for it
         return true
     }
 
     /// Hold idle work (`held`: none starts, one running finishes) or let it go. The jobs stay queued, in their order: a
-    /// hold and its end take the lock once each, whatever the number of jobs.
+    /// hold and its end take the lock once each, whatever the number of jobs. The sweep, which may go on when idle work
+    /// is held, is not woken: the decode it is held for ends in a plan, which wakes all.
     func holdIdle(_ held: Bool) {
         condition.lock()
         defer { condition.unlock() }
@@ -322,25 +348,26 @@ final class DecodeScheduler: @unchecked Sendable {
             guard !stopped, let index = picked else { condition.unlock(); return }
             let job = idle.remove(at: index)
             sweepByLane[job.lane, default: 0] += 1
-            idleRunning = true
+            idleRunning = job
             condition.unlock()
             autoreleasepool { job.work() }
             condition.lock()
             sweepByLane[job.lane, default: 0] -= 1
-            idleRunning = false
-            condition.broadcast()  // a sweep job may take the engine it held
+            idleRunning = nil
+            condition.broadcast()  // the sweep may go on
             condition.unlock()
         }
     }
 
     /// The oldest idle job that may start now, deferred jobs last: none while held, while decode-lane work is queued or
-    /// running or a decode's outcome awaits its plan, and none on the hardware engines while a sweep job is on them.
+    /// running or a decode's outcome awaits its plan, none on the hardware engines while a sweep job is on them, and none
+    /// for a picture of a file whose preview the sweep makes.
     private func pickIdleLocked() -> Int? {
         guard !idleHeld, planIsIdle, !idle.isEmpty, runningTotal == runningSweep,
               !queued.values.contains(where: { $0.kind != .sweep }) else { return nil }
         let enginesBusy = sweepByLane[.hardware, default: 0] > 0
-        return idle.firstIndex { !$0.deferred && ($0.lane != .hardware || !enginesBusy) }
-            ?? idle.firstIndex { $0.lane != .hardware || !enginesBusy }
+        func mayStart(_ job: IdleJob) -> Bool { (job.lane != .hardware || !enginesBusy) && !sweepMakes(job) }
+        return idle.firstIndex { !$0.deferred && mayStart($0) } ?? idle.firstIndex(where: mayStart)
     }
 
     // MARK: Workers
@@ -507,7 +534,7 @@ final class DecodeScheduler: @unchecked Sendable {
     }
 
     private func pickSweepLocked() -> DecodeJob? {
-        guard runningSweep < limits.sweepLanes else { return nil }
+        guard runningSweep < limits.sweepLanes, !idleGoesFirst else { return nil }
         var best: DecodeJob?
         for job in queued.values {
             if job.kind != .sweep { return nil }  // decode-lane work first
