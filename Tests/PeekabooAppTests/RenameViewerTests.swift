@@ -409,7 +409,10 @@ final class RenameViewerTests: ViewerTestCase {
                 viewer.perform(.jump(i - viewer.pipeline.index))
                 XCTAssertNotNil(sharpPixels(viewer))
                 XCTAssertTrue(spin(10) { self.renderer(viewer).image.map { $0.tier >= .screen } ?? false })
-                let file = viewer.pipeline.files[i], time = viewer.pipeline.captureIndex.metadata(of: file)?.time?.local
+                let file = viewer.pipeline.files[i]
+                // Not known for a moment when the sweep reads the file again: what it knows is this file's all the same.
+                spin(10) { viewer.pipeline.captureIndex.metadata(of: file)?.time != nil }
+                let time = viewer.pipeline.captureIndex.metadata(of: file)?.time?.local
                 return "\(file.name) \(isLight(renderer(viewer).image) == true ? "light" : "dark") \(time.map { Int($0) % 60 } ?? -1)"
             }
         }
