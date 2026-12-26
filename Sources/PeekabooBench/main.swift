@@ -4,6 +4,7 @@ import Foundation
 // Each workstream owns one suite file in this directory and registers it here.
 let suites: [String: (ArraySlice<String>) throws -> Void] = [
     "anim": runAnimBench,
+    "best": runBestBench,
     "config": runConfigBench,
     "decode": runDecodeBench,
     "faces": runFacesBench,

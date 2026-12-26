@@ -628,6 +628,19 @@ viewers score 21–26 dB and alias 10–25× more.
   nothing left and no decode runs, and kept while hinted, so `opt+right` lands sharp from anywhere in a burst without
   delaying a step. Its neighbours' HUD lines are drawn again only when a landing changes the bursts (`Bursts.isSame`,
   compared off the main thread).
+- Best frame of a burst (#132, `FrameLook`, `BestFrames`): so far only `peekaboo-bench best` runs it, on a folder culled
+  already, to tell whether it agrees with a photographer before the app shows anything of it. A look at a photo decodes it
+  to 1,350 px or a little more (a 24 MP JPEG at a quarter: pictures reduced alike, or their sharpness does not compare) and
+  keeps ~500 bytes: the faces at least half as wide as the widest and how many of them have both eyes closed (Core
+  Image's `CIDetector` with blinks; Vision, which `FaceDetector` uses, tells no blink), the sharpness of those faces and
+  of the picture (the mean square of the Laplacian over the squared mean brightness), and the picture in 24 × 16 cells.
+  Frames of a burst whose cells correlate by 0.8 or more, moved by up to a twelfth, look alike; a bracket (1.2 times as
+  bright) and pictures of two sizes do not. Of the frames at least 0.7 times as sharp as the sharpest, the one with the
+  fewest closed faces is the best, then the sharper, then the earlier; faces count only when more than half of the frames
+  have one, else the whole picture's sharpness decides. Closed eyes only order the frames, and nothing is ever said of
+  them: the flag takes narrow, laughing or lowered eyes for closed now and then. On an M4 Pro one 24 MP JPEG takes 16 ms
+  of CPU with one face, 22 with four, 33 with nine and 6 when no faces are looked for, on one utility thread. Core Image
+  costs the launch nothing: QuartzCore re-exports it, so it is loaded already.
 - Slideshow (#123, `view.slideshow`): a main-queue work item every `[slideshow] interval` seconds runs an ordinary
   step to the next photo (`navigate`: the burst view's clamp, the filter's set and the prefetch as for →), so each step
   is a prefetch hit: at a step the rhythm the plan sees is at most 2 s (`NavModel` caps the interval it learns), within
