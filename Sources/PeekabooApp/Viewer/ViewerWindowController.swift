@@ -456,6 +456,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var dragging = false
     private var dragVelocity = CGVector.zero
     private var lastDragEvent: UInt64 = 0
+    /// How far a press that may still be a click has moved (`dragBy` `.mayBegin`), for the drag it may become to catch up;
+    /// nil: there is no such press.
+    private var pressMoved: CGVector?
 
     // Rendering
     private var renderScheduled = false
@@ -3234,6 +3237,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard config.keymap.resolve([chord], context: context) != .unbound
             || config.keymap.resolve(pendingChords + [chord], context: context) != .unbound else { return nil }
         return chord
+    }
+
+    /// Asked at a bound click's press only. A fling that holds the photo at its edge moves nothing.
+    func viewerGlides(_: ViewerView) -> Bool {
+        guard motion.velocity != .zero else { return false }
+        let view = renderer.viewState
+        renderer.pan(by: motion.velocity)
+        defer { renderer.restore(view) }
+        return renderer.viewState != view
     }
 
     /// Two fingers pan a photo larger than the view, to its edge and no further; a gesture that stops the slideshow (or
@@ -6160,11 +6172,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let now = Trace.now()
         pendingZoom = nil
         switch phase {
-        case .began:
+        case .began, .mayBegin:
             motion.stopMomentum()
-            if !dragging { dragging = true; gate.acquire() }
+            if phase == .began, !dragging { dragging = true; gate.acquire() }
+            pressMoved = phase == .began ? nil : .zero
             dragVelocity = .zero
             lastDragEvent = now
+        case .cancelled:
+            pressMoved = nil
         case .ended:
             guard dragging else { return }
             dragging = false
@@ -6176,6 +6191,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             lastDragEvent = now
             let v = CGVector(dx: delta.dx / dt, dy: delta.dy / dt)
             dragVelocity = CGVector(dx: 0.6 * v.dx + 0.4 * dragVelocity.dx, dy: 0.6 * v.dy + 0.4 * dragVelocity.dy)
+            var delta = delta
+            if let moved = pressMoved {
+                delta = CGVector(dx: moved.dx + delta.dx, dy: moved.dy + delta.dy)
+                pressMoved = phase == .stationary ? delta : nil
+                if phase == .stationary { return }
+                if !dragging { dragging = true; gate.acquire() }
+            }
             renderer.pan(by: delta)
             renderFrame()
         }

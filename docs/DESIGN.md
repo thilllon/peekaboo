@@ -510,16 +510,19 @@ viewers score 21–26 dB and alias 10–25× more.
   then restores the zoom mode and pan centre it saved (`Renderer.viewState`). A still ⌘-click presents as the key does:
   only a drag begins the drag's display-synced interaction, and its release ends that and the hold in one geometry pass.
   Navigation pays one optional check (a hold the action turned on ends with its photo).
-- Swipes, clicks and mouse buttons (#129) are chords of the same keymap (`KeyChord.pointerEvents`: `swipe_left`, `click`,
-  `mouse4`, …), resolved and run by the code a key press runs (`ViewerWindowController.press`), so there is no second
-  event system and a step costs the same. None is bound by default: the set of those the keymap uses is read from it at
-  the first pointer event, and an event that is not in it (an empty set) goes on as before. A two-finger swipe is told
-  from the scroll events (`ViewerView.scrollWheel`): a gesture that begins while the photo fits and a swipe is bound sums
-  the fingers' movement, runs one binding once that passes 30 pt clearly along one axis, and ignores the rest of the
-  gesture and its momentum. A bound click runs on the button's way up, since a press may still become a drag; it waits
-  for no second click. Told apart by time: AppKit makes a window key before it delivers the press that did it (and asks
-  `acceptsFirstMouse` of a key window too), so a press older than the window's key status is the one that brought it
-  forward, and no click.
+- Swipes, clicks and mouse buttons (#129) are chords of the same keymap (`KeyChord.pointerEvents`: `swipe_left`,
+  `click`, `mouse4`, …), resolved and run by the code a key press runs (`ViewerWindowController.press`), so there is no
+  second event system and a step costs the same. None is bound by default: the set of those the keymap uses is read from
+  it at the first pointer event, and an event that is not in it (an empty set) goes on as before. A two-finger swipe is
+  told from the scroll events (`ViewerView.scrollWheel`): a gesture that begins while the photo fits and a swipe is
+  bound sums the fingers' movement, runs one binding once that passes 30 pt clearly along one axis, and ignores the rest
+  of the gesture and its momentum. Until then each event asks again whether it may be one: a photo zoomed in meanwhile
+  pans, and ⌘ zooms. A bound click runs on the button's way up, since a press may still become a drag; it waits for no
+  second click. Until the press has moved 3 pt it draws nothing and begins no display-synced interaction, so a click
+  costs what a key does, but the pan counts from the button going down (`dragBy`'s `.mayBegin` and `.stationary`): the
+  photo then goes as far and is flung as fast as without the binding. The press that brings the window forward is no
+  click, and is told apart by time: AppKit makes the window key before it delivers that press (and asks
+  `acceptsFirstMouse` of a key window too), so the press is older than the window's key status.
 - Navigation never shows a blank frame or spinner: the HUD's info line switches to the target in the same frame (drawn
   ahead for the neighbours, below); the previous image stays until the target's first tier is ready; swaps are instant
   and geometry-identical. The window's title follows at a pause.

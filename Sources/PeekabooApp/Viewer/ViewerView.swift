@@ -8,6 +8,9 @@ protocol ViewerViewDelegate: AnyObject {
     func viewerViewDidResize(_ view: ViewerView)
     func viewer(_: ViewerView, magnifyBy factor: Double, at point: CGPoint, phase: NSEvent.Phase)
     func viewer(_: ViewerView, scrollBy delta: CGVector, at point: CGPoint, precise: Bool, modifiers: NSEvent.ModifierFlags, phase: NSEvent.Phase)
+    /// A drag pans, from `.began` to `.ended`. A press that may still be a click the keymap has begins with `.mayBegin`
+    /// and moves with `.stationary`: that counts, but draws nothing until a `.changed` makes it a drag; `.cancelled`: it
+    /// was the click.
     func viewer(_: ViewerView, dragBy delta: CGVector, phase: NSEvent.Phase)
     /// Whether a drag that starts at `point` moves the window instead of panning the image.
     func viewer(_: ViewerView, dragMovesWindowAt point: CGPoint) -> Bool
@@ -27,7 +30,9 @@ protocol ViewerViewDelegate: AnyObject {
     /// The button went down at `point`: the click it may become, when the keymap has one there; nil: the press is the
     /// viewer's own, as it is by default.
     func viewer(_: ViewerView, clickOf event: NSEvent, at point: CGPoint) -> KeyChord?
-    /// Two fingers begin to scroll: whether that may be a swipe (one is bound, and there is nothing to pan).
+    /// Whether a fling still moves the photo, which a press then stops.
+    func viewerGlides(_: ViewerView) -> Bool
+    /// Two fingers scroll: whether that may be a swipe (one is bound, and there is nothing to pan).
     func viewerSwipes(_: ViewerView) -> Bool
     /// Files or folders were dropped on the window. Return false to reject the drop.
     func viewer(_: NSView, didDrop urls: [URL]) -> Bool
@@ -264,23 +269,24 @@ final class ViewerView: NSView, NSDraggingSource {
     static let swipeDistance: CGFloat = 30
 
     override func scrollWheel(with event: NSEvent) {
-        if event.phase.contains(.began) {
-            // ⌘ zooms, whatever is bound.
-            let swipes = !event.modifierFlags.contains(.command) && delegate?.viewerSwipes(self) == true
-            swipe = swipes ? .moving(.zero) : .none
-        }
+        if event.phase.contains(.began) { swipe = .moving(.zero) }
         // A wheel (no phase at all) turning meanwhile is no part of it.
         if case .none = swipe {} else if !event.phase.isEmpty || !event.momentumPhase.isEmpty {
             guard case .moving(var movement) = swipe else { return }
-            let fingers = event.fingerMovement
-            movement.dx += fingers.dx
-            movement.dy += fingers.dy
-            swipe = .moving(movement)
-            if max(abs(movement.dx), abs(movement.dy)) >= Self.swipeDistance, let key = KeyChord.swipe(movement) {
-                swipe = .over
-                _ = delegate?.viewer(self, pointer: KeyChord(key: key, modifiers: KeyModifiers(event.modifierFlags)))
+            // Asked again at each event until it is a swipe: ⌘ zooms, whatever is bound, and a photo zoomed in meanwhile
+            // (by a key, a pinch) pans.
+            if !event.modifierFlags.contains(.command), delegate?.viewerSwipes(self) == true {
+                let fingers = event.fingerMovement
+                movement.dx += fingers.dx
+                movement.dy += fingers.dy
+                swipe = .moving(movement)
+                if max(abs(movement.dx), abs(movement.dy)) >= Self.swipeDistance, let key = KeyChord.swipe(movement) {
+                    swipe = .over
+                    _ = delegate?.viewer(self, pointer: KeyChord(key: key, modifiers: KeyModifiers(event.modifierFlags)))
+                }
+                return
             }
-            return
+            swipe = .none
         }
         let phase = event.phase.isEmpty ? event.momentumPhase : event.phase
         delegate?.viewer(self, scrollBy: CGVector(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY), at: point(event),
@@ -329,22 +335,40 @@ final class ViewerView: NSView, NSDraggingSource {
 
     /// The press of a click the keymap has (`clickOf`): the button coming up runs it, and a move of more than
     /// `clickSlop` makes it the press it is without the binding (a drag, a window move, a hold), from where it went down.
-    private var click: (down: NSEvent, chord: KeyChord)?
+    private struct Click {
+        let down: NSEvent
+        let chord: KeyChord
+        /// It pans when it moves: the delegate counts it from the button going down (`dragBy` `.mayBegin`), so the photo
+        /// goes as far and is flung as fast as without the binding.
+        let pans: Bool
+        var moved = CGVector.zero
+    }
+    private var click: Click?
     private static let clickSlop: CGFloat = 3
+    /// A click of this run of clicks (a double click) ran its binding: one that has none after it, since the first
+    /// changed the zoom or ended a sequence, is a press of its own, and zooms nothing.
+    private var clickRan = false
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount > 1, swallowingPress { return }
         swallowingPress = false
+        click = nil
+        if event.clickCount == 1 { clickRan = false }
         let chord = delegate?.viewer(self, clickOf: event, at: point(event))
         // A bound click waits for no second one: a double click is two clicks.
-        if event.clickCount == 2, chord == nil { delegate?.viewer(self, doubleClickAt: point(event)); return }
+        if event.clickCount == 2, chord == nil, !clickRan { delegate?.viewer(self, doubleClickAt: point(event)); return }
         dragOut = .none
         if event.clickCount == 1, delegate?.viewer(self, mouseDownAt: point(event)) == true {
             swallowingPress = true
             return
         }
-        click = chord.map { (event, $0) }
-        if chord == nil { beginPress(event) }
+        guard let chord else { return beginPress(event) }
+        let pans = event.modifierFlags.isDisjoint(with: [.command, .option])
+            && delegate?.viewer(self, dragMovesWindowAt: point(event)) == false
+        // A press that stops a gliding photo did what it was for: it is no click.
+        if pans, delegate?.viewerGlides(self) == true { return beginPress(event) }
+        click = Click(down: event, chord: chord, pans: pans)
+        if pans { delegate?.viewer(self, dragBy: .zero, phase: .mayBegin) }
     }
 
     private func beginPress(_ event: NSEvent) {
@@ -369,11 +393,20 @@ final class ViewerView: NSView, NSDraggingSource {
 
     override func mouseDragged(with event: NSEvent) {
         if swallowingPress { return }
-        if let down = click?.down {
-            let start = down.locationInWindow, now = event.locationInWindow
-            if hypot(now.x - start.x, now.y - start.y) <= Self.clickSlop { return }
+        var delta = CGVector(dx: event.deltaX, dy: event.deltaY)
+        if var press = click {
+            press.moved.dx += delta.dx
+            press.moved.dy += delta.dy
+            if hypot(press.moved.dx, press.moved.dy) <= Self.clickSlop {
+                click = press
+                if press.pans { delegate?.viewer(self, dragBy: delta, phase: .stationary) }
+                return
+            }
             click = nil
-            beginPress(down)
+            if !press.pans {
+                beginPress(press.down)
+                delta = press.moved
+            }
         }
         switch dragOut {
         case .none: break
@@ -387,14 +420,16 @@ final class ViewerView: NSView, NSDraggingSource {
             holdPanning = true
             delegate?.viewer(self, dragBy: .zero, phase: .began)
         }
-        delegate?.viewer(self, dragBy: CGVector(dx: event.deltaX, dy: event.deltaY), phase: .changed)
+        delegate?.viewer(self, dragBy: delta, phase: .changed)
     }
 
     override func mouseUp(with event: NSEvent) {
         if swallowingPress { return }
-        if let chord = click?.chord {
+        if let press = click {
             click = nil
-            _ = delegate?.viewer(self, pointer: chord)
+            clickRan = true
+            if press.pans { delegate?.viewer(self, dragBy: .zero, phase: .cancelled) }
+            _ = delegate?.viewer(self, pointer: press.chord)
             return
         }
         if case .none = dragOut {} else {

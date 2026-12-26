@@ -47,8 +47,8 @@ final class PointerKeyTests: ViewerTestCase {
         }
     }
 
-    /// A three-finger swipe: `direction` 1 up, 2 down, 4 left, 8 right, as the window server says it (the content's way
-    /// under natural scrolling).
+    /// A three-finger swipe: `direction` 1 up, 2 down, 4 left, 8 right, as the window server says it: the way the fingers
+    /// go without natural scrolling, the opposite with it.
     private func swipe(_ direction: Int64, natural: Bool, flags: CGEventFlags = []) throws -> NSEvent {
         let event = try XCTUnwrap(CGEvent(source: nil))
         event.type = try XCTUnwrap(CGEventType(rawValue: 29))
@@ -80,7 +80,17 @@ final class PointerKeyTests: ViewerTestCase {
         view.mouseUp(with: mouse(view, .leftMouseUp, point, clicks: clicks, flags))
     }
 
+    private func dragged(_ view: ViewerView, _ point: CGPoint, by dx: CGFloat, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+        let event = mouse(view, .leftMouseDragged, point, flags).cgEvent!
+        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
+        return NSEvent(cgEvent: event)!
+    }
+
     private func center(_ viewer: ViewerWindowController) -> SIMD2<Double> { property(renderer(viewer), "center")! }
+    /// The driver of pans and flings, made at the first use.
+    private func motion(_ viewer: ViewerWindowController) throws -> MotionDriver {
+        try XCTUnwrap(property(viewer, "$__lazy_storage_$_motion"))
+    }
     private let middle = CGPoint(x: 400, y: 400)
 
     // MARK: Two fingers
@@ -147,10 +157,70 @@ final class PointerKeyTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.index, 2)
     }
 
+    /// Until it is a swipe, a gesture turns into the pan or the zoom it is without the binding when the photo is zoomed
+    /// in meanwhile (by a key here), its momentum too, or ⌘ goes down.
+    func testAGestureIsNoSwipeOnceThePhotoIsZoomedInOrCommandIsDown() throws {
+        let (viewer, view) = try openViewer("""
+            [keys]
+            "nav.next" = ["swipe_left", "cmd+swipe_left", "cmd+swipe_up"]
+            "zoom.toggle" = "z"
+
+            """)
+        let z = keyDown(viewer, keyCode: kVK_ANSI_Z, characters: "z")
+        view.scrollWheel(with: scroll(-20, 0, .began))
+        XCTAssertTrue(viewer.handleKey(z))
+        var before = center(viewer).x
+        for _ in 0..<5 { view.scrollWheel(with: scroll(-20)) }
+        XCTAssertEqual(viewer.pipeline.index, 2, "the fingers stepped a photo zoomed in under them")
+        XCTAssertGreaterThan(center(viewer).x, before, "did not pan")
+        // At fit again, what is left of that gesture is no swipe either.
+        viewer.perform(.zoomFit)
+        for _ in 0..<5 { view.scrollWheel(with: scroll(-20)) }
+        XCTAssertEqual(viewer.pipeline.index, 2, "a pan became a swipe")
+
+        gesture(view, -5, steps: 4)
+        XCTAssertTrue(viewer.handleKey(z))
+        before = center(viewer).x
+        for _ in 0..<10 { view.scrollWheel(with: scroll(-5, 0, nil, momentum: .continuous)) }
+        XCTAssertEqual(viewer.pipeline.index, 2, "the momentum stepped a photo zoomed in")
+        XCTAssertGreaterThan(center(viewer).x, before, "the momentum did not pan")
+
+        viewer.perform(.zoomFit)
+        view.scrollWheel(with: scroll(0, 10, .began))
+        for _ in 0..<5 { view.scrollWheel(with: scroll(0, 20, flags: .maskCommand)) }
+        XCTAssertEqual(viewer.pipeline.index, 2, "two fingers ran a ⌘ swipe")
+        XCTAssertTrue(renderer(viewer).isZoomedBeyondFit, "⌘ and two fingers did not zoom")
+    }
+
     // MARK: Three fingers and buttons
 
-    /// A three-finger swipe is a key press of its own, zoomed in or not, named for the way the fingers go: the window
-    /// server says the content's way under natural scrolling.
+    /// Each of the four directions runs its own binding, from two fingers and from three, with natural scrolling and
+    /// without.
+    func testEachDirectionHasItsOwnBinding() throws {
+        let (viewer, view) = try openViewer("""
+            [keys]
+            "nav.first" = "swipe_up"
+            "nav.last" = "swipe_down"
+            "nav.jump:+2" = "swipe_left"
+            "nav.jump:-1" = "swipe_right"
+
+            """)
+        let directions: [(name: String, dx: Int32, dy: Int32, fingers: Int64, opposite: Int64, index: Int)] = [
+            ("up", 0, -40, 1, 2, 0), ("left", -40, 0, 4, 8, 2), ("right", 40, 0, 8, 4, 1), ("down", 0, 40, 2, 1, 7),
+        ]
+        for natural in [true, false] {
+            for direction in directions {
+                gesture(view, direction.dx, direction.dy, natural: natural)
+                XCTAssertEqual(viewer.pipeline.index, direction.index, "two fingers \(direction.name), natural \(natural)")
+            }
+            for direction in directions {
+                view.swipe(with: try swipe(natural ? direction.opposite : direction.fingers, natural: natural))
+                XCTAssertEqual(viewer.pipeline.index, direction.index, "three fingers \(direction.name), natural \(natural)")
+            }
+        }
+    }
+
+    /// A three-finger swipe is a key press of its own, zoomed in or not, named for the way the fingers go.
     func testThreeFingerSwipes() throws {
         let (viewer, view) = try openViewer()
         view.swipe(with: try swipe(4, natural: false))
@@ -215,10 +285,7 @@ final class PointerKeyTests: ViewerTestCase {
             view.mouseDown(with: mouse(view, .leftMouseDown, middle, flags))
             held()
             let to = CGPoint(x: middle.x + dx, y: middle.y)
-            let event = mouse(view, .leftMouseDragged, to, flags).cgEvent!
-            event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
-            let dragged = NSEvent(cgEvent: event)!
-            view.mouseDragged(with: dragged)
+            view.mouseDragged(with: dragged(view, to, by: dx, flags))
             view.mouseUp(with: mouse(view, .leftMouseUp, to, flags))
         }
         viewer.perform(.zoomActual)
@@ -236,19 +303,125 @@ final class PointerKeyTests: ViewerTestCase {
         drag(by: 40)
         XCTAssertEqual(viewer.pipeline.index, 2, "at fit (it moves the window)")
 
-        var dragged = 0
-        view.beginDragOut = { _, _ in dragged += 1 }
+        var draggedOut = 0
+        view.beginDragOut = { _, _ in draggedOut += 1 }
         drag(by: 40, .option)
-        XCTAssertEqual(dragged, 1, "⌥-drag did not drag the photo out")
+        XCTAssertEqual(draggedOut, 1, "⌥-drag did not drag the photo out")
         XCTAssertEqual(viewer.pipeline.index, 2)
         click(view, middle, .option)
         XCTAssertEqual(viewer.pipeline.index, 3, "opt+click")
-        XCTAssertEqual(dragged, 1)
+        XCTAssertEqual(draggedOut, 1)
         // ⌘ has no binding here: it holds 100 % as the button goes down.
         XCTAssertTrue(spin(10) { viewer.displayedFile?.name == "img03.jpg" })
         drag(by: 40, .command) { XCTAssertEqual(renderer(viewer).zoomMode, .scale(1), "⌘-click did not hold 100 %") }
         XCTAssertEqual(renderer(viewer).zoomMode, .fit)
         XCTAssertEqual(viewer.pipeline.index, 3)
+    }
+
+    /// A second click that has no binding, since the first one's changed the zoom or ended a sequence, zooms nothing; a
+    /// double click whose first one had none zooms as ever.
+    func testADoubleClickOfWhichOnlyTheFirstHasABindingDoesNotZoom() throws {
+        let (viewer, view) = try openViewer("""
+            [keys]
+            "nav.last" = "g click"
+            [keys.zoomed]
+            "zoom.fit" = "click"
+
+            """)
+        viewer.perform(.zoomActual)
+        click(view, middle)
+        XCTAssertEqual(renderer(viewer).zoomMode, .fit)
+        click(view, middle, clicks: 2)
+        XCTAssertEqual(renderer(viewer).zoomMode, .fit, "the second click zoomed in again")
+        XCTAssertTrue(viewer.handleKey(keyDown(viewer, keyCode: kVK_ANSI_G, characters: "g")))
+        click(view, middle)
+        click(view, middle, clicks: 2)
+        XCTAssertEqual(viewer.pipeline.index, 7, "g click")
+        XCTAssertEqual(renderer(viewer).zoomMode, .fit, "the click after g click zoomed")
+        click(view, middle)
+        click(view, middle, clicks: 2)
+        XCTAssertTrue(renderer(viewer).isZoomedBeyondFit, "a double click without a binding")
+    }
+
+    /// The drag of a photo zoomed in is the same with `click` bound: as far as the pointer went from where the button
+    /// went down, and flung as fast. ⇧ has no binding here, so a ⇧-drag is the drag as it is without one.
+    func testADragGoesAsFarAndAsFastAsWithoutTheBinding() throws {
+        let (viewer, view) = try openViewer()
+        func drag(_ steps: [CGFloat], every ms: UInt32, _ flags: NSEvent.ModifierFlags) throws -> (moved: Double, speed: Double, fling: Double) {
+            viewer.perform(.zoomFit)
+            viewer.perform(.zoomActual)
+            let before = center(viewer).x
+            view.mouseDown(with: mouse(view, .leftMouseDown, middle, flags))
+            var x = middle.x
+            for step in steps {
+                usleep(ms * 1000)
+                x += step
+                view.mouseDragged(with: dragged(view, CGPoint(x: x, y: middle.y), by: step, flags))
+            }
+            view.mouseUp(with: mouse(view, .leftMouseUp, CGPoint(x: x, y: middle.y), flags))
+            let speed: CGVector = try XCTUnwrap(property(viewer, "dragVelocity"))
+            let motion = try motion(viewer)
+            defer { motion.stopMomentum() }
+            return (before - center(viewer).x, speed.dx, motion.velocity.dx)
+        }
+        for (steps, ms) in [([4], 20), ([1, 1, 1, 1], 20), ([2, -1, 2, 5], 20), ([10, 10], 20)] as [([CGFloat], UInt32)] {
+            // The speeds come from the clock, which other work on the Mac disturbs.
+            var speeds: [(Double, Double)] = []
+            for _ in 0..<10 where speeds.last.map({ abs($0.0 - $0.1) > 0.15 * abs($0.1) }) ?? true {
+                let bound = try drag(steps, every: ms, []), unbound = try drag(steps, every: ms, .shift)
+                XCTAssertGreaterThan(unbound.moved, 0)
+                XCTAssertEqual(bound.moved, unbound.moved, accuracy: 1e-6, "\(steps)")
+                speeds.append((bound.speed, unbound.speed))
+            }
+            let last = try XCTUnwrap(speeds.last)
+            XCTAssertEqual(last.0, last.1, accuracy: 0.15 * abs(last.1), "\(steps): \(speeds)")
+        }
+        // Held still, then moved a little: not flung (it was, as if it had gone all the way since the last event).
+        XCTAssertEqual(try drag([4], every: 300, []).fling, 0)
+        XCTAssertEqual(viewer.pipeline.index, 2)
+        // A click that trembled draws nothing, and leaves its movement to no later drag (of a double click here, which
+        // zooms and begins no drag of its own).
+        let ten = try drag([10], every: 1, .shift).moved
+        XCTAssertEqual(try drag([2], every: 1, []).moved, 0)
+        XCTAssertEqual(viewer.pipeline.index, 3)
+        XCTAssertFalse(renderer(viewer).isInteracting)
+        viewer.perform(.zoomFit)
+        click(view, middle, .shift)
+        view.mouseDown(with: mouse(view, .leftMouseDown, middle, clicks: 2, .shift))
+        let before = center(viewer).x
+        view.mouseDragged(with: dragged(view, middle, by: 10, .shift))
+        XCTAssertEqual(before - center(viewer).x, ten, accuracy: 1e-6)
+        view.mouseUp(with: mouse(view, .leftMouseUp, middle, clicks: 2, .shift))
+    }
+
+    /// The press that stops a photo gliding after a drag does only that, and drags it on; a photo that stands still at
+    /// its edge glides no more, whatever is left of the fling.
+    func testAPressThatStopsAGlidingPhotoIsNoClick() throws {
+        let (viewer, view) = try openViewer()
+        viewer.perform(.zoomActual)
+        view.mouseDown(with: mouse(view, .leftMouseDown, middle, .shift))
+        view.mouseUp(with: mouse(view, .leftMouseUp, middle, .shift))
+        let motion = try motion(viewer)
+        motion.fling(CGVector(dx: 900, dy: 0))
+        let before = center(viewer)
+        view.mouseDown(with: mouse(view, .leftMouseDown, middle))
+        XCTAssertEqual(motion.velocity, .zero, "the press did not stop it")
+        XCTAssertEqual(center(viewer), before)
+        view.mouseUp(with: mouse(view, .leftMouseUp, middle))
+        XCTAssertEqual(viewer.pipeline.index, 2, "the press that stopped it stepped")
+        motion.fling(CGVector(dx: 900, dy: 0))
+        view.mouseDown(with: mouse(view, .leftMouseDown, middle))
+        view.mouseDragged(with: dragged(view, middle, by: 2))
+        XCTAssertLessThan(center(viewer).x, before.x, "caught, it did not follow the pointer")
+        usleep(60_000)
+        view.mouseUp(with: mouse(view, .leftMouseUp, middle))
+
+        renderer(viewer).pan(by: CGVector(dx: 100_000, dy: 0))
+        motion.fling(CGVector(dx: 900, dy: 0))
+        view.mouseDown(with: mouse(view, .leftMouseDown, middle))
+        XCTAssertEqual(motion.velocity, .zero)
+        view.mouseUp(with: mouse(view, .leftMouseUp, middle))
+        XCTAssertEqual(viewer.pipeline.index, 3, "a click on a photo at its edge")
     }
 
     /// The title-bar strip stays the window's, compare mode's clicks the panes', and the click that brings the window
@@ -311,7 +484,7 @@ final class PointerKeyTests: ViewerTestCase {
         XCTAssertTrue(renderer(viewer).isZoomedBeyondFit)
         // A pan is one step (nothing is held): the display link, which a headless window has none of, moves it.
         view.otherMouseDown(with: button(4))
-        let motion: MotionDriver = try XCTUnwrap(property(viewer, "$__lazy_storage_$_motion"))
+        let motion = try motion(viewer)
         let owed: [Action.Direction: CGFloat] = try XCTUnwrap(property(motion, "owed"))
         XCTAssertGreaterThan(owed[.left] ?? 0, 0, "pan.left")
         let held: [UInt16: Action.Direction] = try XCTUnwrap(property(motion, "held"))
@@ -321,6 +494,21 @@ final class PointerKeyTests: ViewerTestCase {
         XCTAssertTrue(viewer.handleKey(keyDown(viewer, keyCode: kVK_ANSI_G, characters: "g")))
         click(view, middle)
         XCTAssertEqual(viewer.pipeline.index, 7, "g click")
+    }
+
+    /// Nothing is held with a button: `zoom.hold` goes on until it is run again.
+    func testZoomHoldStaysUntilItIsRunAgain() throws {
+        let (viewer, view) = try openViewer("[keys]\n\"zoom.hold\" = \"middle_click\"\n")
+        view.otherMouseDown(with: button(2))
+        XCTAssertEqual(renderer(viewer).zoomMode, .scale(1))
+        let release = try XCTUnwrap(NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0,
+                                                     windowNumber: 0, context: nil, characters: "a",
+                                                     charactersIgnoringModifiers: "a", isARepeat: false,
+                                                     keyCode: UInt16(kVK_ANSI_A)))
+        XCTAssertFalse(viewer.handleKeyUp(release), "a key's release ended it")
+        XCTAssertEqual(renderer(viewer).zoomMode, .scale(1))
+        view.otherMouseDown(with: button(2))
+        XCTAssertEqual(renderer(viewer).zoomMode, .fit)
     }
 
     /// During the slideshow a bound button or swipe stops it and does nothing else, as any key; so do two fingers, with
@@ -365,7 +553,7 @@ final class PointerKeyTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.index, 3)
     }
 
-    /// The menus and the toasts name keys, never a pointer event; the help overlay names both.
+    /// The menus and the toasts name keys, never a pointer event.
     func testLabels() {
         var keymap = Keymap.default
         for spec in ["cmd+click", "mouse5"] { keymap.bind([KeyChord(spec: spec)!], to: [.fullscreen]) }
@@ -373,7 +561,24 @@ final class PointerKeyTests: ViewerTestCase {
         XCTAssertEqual(KeyLabels.menuChord(for: .fullscreen, in: keymap)?.spec, "cmd+ctrl+f")
         XCTAssertNil(KeyLabels.menuChord(for: .copyName, in: keymap))
         XCTAssertEqual(KeyLabels.label(KeyChord(spec: "shift+swipe_left")!), "⇧Swipe ←")
-        let lines = KeyLabels.helpSections(keymap).flatMap(\.lines)
-        XCTAssertEqual(lines.first { $0.title == "Copy Name" }?.keys, "Swipe ↑")
+    }
+
+    /// The help overlay names both: the pointer events after the keys, which make room for them in its column.
+    func testTheHelpOverlayListsPointerEventsBesideTheKeys() throws {
+        func keys(_ title: String, _ specs: [Action: [String]]) throws -> String {
+            var keymap = Keymap.default
+            for (action, specs) in specs { for spec in specs { keymap.bind(try KeyChord.parseSequence(spec), to: [action]) } }
+            return try XCTUnwrap(KeyLabels.helpSections(keymap).flatMap(\.lines).first { $0.title == title }).keys
+        }
+        // The example of docs/CONFIG.md, over the default keymap.
+        XCTAssertEqual(try keys("Next Image", [.next: ["swipe_left", "mouse5"]]), "→  ↓  Mouse 5  Swipe ←")
+        XCTAssertEqual(try keys("Previous Image", [.previous: ["swipe_right", "mouse4"]]), "←  ↑  Mouse 4  Swipe →")
+        XCTAssertEqual(try keys("Toggle Fit / 100 %", [.zoomToggle: ["middle_click"]]), "Z  Middle Click")
+        XCTAssertLessThanOrEqual("→  ↓  Mouse 5  Swipe ←".count, KeyLabels.helpKeyWidth, "the overlay cuts longer ones")
+        XCTAssertEqual(try keys("Next Image", [.next: ["swipe_left"]]), "→  ↓  PgDn  Swipe ←")
+        // One key stays, whatever is bound; alone, a pointer event is the line; without one, the four shortest keys.
+        XCTAssertEqual(try keys("Next Image", [.next: ["swipe_left", "mouse5", "g click"]]), "→  G Click  Mouse 5  Swipe ←")
+        XCTAssertEqual(try keys("Copy Name", [.copyName: ["swipe_up"]]), "Swipe ↑")
+        XCTAssertEqual(try keys("Next Image", [:]), "→  ↓  PgDn  Space")
     }
 }

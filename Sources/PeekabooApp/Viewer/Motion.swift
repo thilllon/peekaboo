@@ -77,7 +77,7 @@ final class MotionDriver: NSObject {
     /// Distance still owed to each direction so that a tap moves at least 10 % of the viewport.
     private var owed: [Action.Direction: CGFloat] = [:]
     /// Momentum velocity in points per second.
-    private var velocity = CGVector.zero
+    private(set) var velocity = CGVector.zero
 
     /// Fraction of the viewport per second while a pan key is held.
     var keySpeed: CGFloat = 1.4

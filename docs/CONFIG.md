@@ -145,12 +145,13 @@ written, and while the file has an error (from an edit in your editor) the windo
 until it is fixed; a file that is not UTF-8 text is never rewritten. Saving the file in an editor
 updates the window.
 
-**Keyboard.** Every action is listed with its keys, for the normal and the zoomed-in context. Click **+**
-and press the new keys or another mouse button (Esc cancels); recording matches the physical key like the
-viewer, so it works under any input method. A key another action uses is named (`F is used by “Full Screen”`); press it again
-(or click Move) to move it. A key that starts a sequence, or a sequence it starts, is freed the same way.
-A key's menu changes or removes it, ↺ resets an action to its built-in keys, and Reset All resets them
-all. How the file changes depends on its [form](#key-bindings):
+**Keyboard.** Every action is listed with its keys, for the normal and the zoomed-in context. Click **+** and
+press the new keys or another mouse button (Esc cancels); recording matches the physical key like the viewer,
+so it works under any input method. A key another action uses is named (`F is used by “Full Screen”`); press
+it again (or click Move) to move it. A key that starts a sequence, or a sequence it starts, is freed the same
+way. A key's menu changes or removes it (keys a row has no room for are in the menu of its **…**), ↺ resets an
+action to its built-in keys, and Reset All resets them all. How the file changes depends on its
+[form](#key-bindings):
 
 - In the file Peekaboo writes, which lists the keymap: a new key joins its action's line
   (`"view.fullscreen" = ["f", "return", "ctrl+cmd+f", "g"]`, or a new line for an action that has none),
@@ -579,19 +580,22 @@ None is bound by default. Name them wherever a key goes, with modifiers, in `[ke
 "zoom.toggle" = ["z", "middle_click"]
 ```
 
-- **`swipe_left` … `swipe_down`** are named for the way the fingers go, with natural scrolling or without. A **two-finger**
-  swipe (one finger on a Magic Mouse) runs its action once, as soon as the fingers have clearly gone one way (30 pt),
-  however far or fast they go on and whatever momentum follows; the next swipe is the next step. It is one only while the
-  photo fits the window: zoomed in, two fingers pan, to the photo's edge and no further, and with ⌘ they zoom, so
-  `cmd+swipe_left` takes three fingers. Over the image list they scroll the list. A **three-finger** swipe works zoomed
-  in and over the list too, if macOS sends it (System Settings › Trackpad › More Gestures › Swipe between pages, set to
-  three fingers, or two or three).
+- **`swipe_left` … `swipe_down`** are named for the way the fingers go, with natural scrolling or without. A
+  **two-finger** swipe (one finger on a Magic Mouse) runs its action once, as soon as the fingers have clearly gone
+  one way (30 pt), however far or fast they go on and whatever momentum follows; the next swipe is the next step. It
+  is one only while the photo fits the window: zoomed in (before the swipe, or by a key during it), two fingers pan,
+  to the photo's edge and no further, and with ⌘ they zoom, so `cmd+swipe_left` takes three fingers. Over the image
+  list they scroll the list. A **three-finger** swipe works zoomed in and over the list too, if macOS sends it (System
+  Settings › Trackpad › More Gestures › Swipe between pages, set to three fingers, or two or three).
 - **`click`** runs as the button comes up, at once: it never waits to see whether a second click follows, so a double
-  click runs it twice, and zooms no more (use `z`, or bind `zoom.toggle` to another button); a double click with
-  modifiers that have no binding still zooms. A press that moves is no click: it pans, moves the window, or drags the photo out
-  (⌥), as without the binding. ⌘-click holds 100 % unless `cmd+click` is bound, and `ctrl+click` takes the place of the
-  context menu there (a right-click still opens it). Clicks in the title-bar strip, in [compare](#compare) (they select a
-  pane), in the image list, and the one that brings the window forward run nothing.
+  click runs it twice, and zooms no more (use `z`, or bind `zoom.toggle` to another button). Its second click runs
+  only what is bound then: after `"zoom.fit" = "click"` in `[keys.zoomed]`, or `"g click"`, that is nothing. A double
+  click without a binding for its first click (other modifiers, or a context without one) still zooms. A press that
+  moves more than 3 pt is no click: it pans, moves the window, or drags the photo out (⌥), as without the binding. A
+  press that stops a photo gliding after a drag does only that. ⌘-click holds 100 % unless `cmd+click` is bound, and
+  `ctrl+click` takes the place of the context menu there (a right-click still opens it). Clicks in the title-bar
+  strip, in [compare](#compare) (they select a pane), in the image list, and the one that brings the window forward
+  run nothing.
 - **`middle_click`, `mouse4`, `mouse5`** (the side buttons, back and forward) run as the button goes down, wherever the
   pointer is in the window.
 
