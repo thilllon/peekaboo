@@ -285,8 +285,8 @@ why; an undo or a redo says so too. Pairs are matched by name at listing time, o
 entry per pair, and a folder of pairs lists half as many photos.
 
 Only folder listings pair files. Files opened on their own (several selected in Finder, or dropped together) are each a
-photo of their own, without companions: the Trash or a move takes only that file. Open the folder, or one photo of it,
-to browse its pairs.
+photo of their own, without companions: the Trash, a move or a [rename](#rename) takes only that file (a renamed JPEG's
+RAW keeps its name, and the toast says so). Open the folder, or one photo of it, to browse its pairs.
 
 With `pair_raw_jpeg = false`, the RAW and the JPEG are two photos again (the set is listed again at once), and a move
 takes only the file on screen (and its sidecars).
@@ -1186,13 +1186,14 @@ action is one of these, written as on its own:
 
 ### Rename
 
-`file.rename` (`f2`, File › Rename…) asks for the photo on screen's new name in a sheet, prefilled with its name without
-the extension, which it keeps. Its RAW (a [RAW+JPEG pair](#raw-jpeg-pairs)'s) and its `.xmp` sidecars take the new name
-along: `IMG_0042.JPG` → `Wedding-001.JPG` renames `IMG_0042.CR3` to `Wedding-001.CR3` and `IMG_0042.xmp` to
-`Wedding-001.xmp`. The photo stays on screen under its new name, decoded as it was. `batch.picks:file.rename` (`shift+f2`,
-File › All Picks: Rename…) and `batch.filtered:file.rename` rename every pick, or every photo the
-[filter](#filters) keeps, with one template, in the folder's order, in the background (see [batches](#batches)); the
-sheet starts from the template used last. `file.rename:<template>` renames without asking.
+`file.rename` (`f2`, File › Rename…) asks for the photo on screen's new name in a sheet, prefilled with its name
+without the extension, which it keeps. Its RAW (a [RAW+JPEG pair](#raw-jpeg-pairs)'s) and its `.xmp` sidecars take the
+new name along: `IMG_0042.JPG` → `Wedding-001.JPG` renames `IMG_0042.CR3` to `Wedding-001.CR3` and `IMG_0042.xmp` to
+`Wedding-001.xmp`. A RAW that another app added since the folder was listed keeps its name, and the toast says so. The
+photo stays on screen under its new name, decoded as it was. `batch.picks:file.rename` (`shift+f2`, File › All Picks:
+Rename…) and `batch.filtered:file.rename` rename every pick, or every photo the [filter](#filters) keeps, with one
+template, in the folder's order, in the background (see [batches](#batches)); the sheet starts from the template used
+last. `file.rename:<template>` renames without asking.
 
 The name is a template of text and placeholders:
 
@@ -1215,28 +1216,38 @@ The name is a template of text and placeholders:
 The capture time is the camera's clock, as the photo's EXIF says (`DateTimeOriginal`), read by the
 [metadata sweep](#capture-time-order) (a photo it has not reached yet is read when renamed); a photo without one takes
 its modification time, in this Mac's time zone. A `/` or `:` in the result becomes `-` and white space around it goes; a
-name that would be empty, hidden (starting with `.`) or longer than 255 bytes is refused, and so is an unknown
-placeholder.
+name that would be empty, hidden (starting with `.`) or longer than a file name may be (255 characters, of which `é`
+takes two and `한` three) is refused, and so is an unknown placeholder. While the folder is still being listed (right after
+it opens, or another rename ends) nothing is renamed and the toast says to try again: the photo's RAW and sidecars are not
+known yet.
 
 - **Never over another file, nor into another shot's pair**: when a name is taken (by any file, a photo of the same
   batch too), or two photos would get the same name (`{date}` alone for a burst), nothing is renamed, and the toast says
   why (`Nothing renamed: IMG_0042.jpg and IMG_0043.jpg would both be 2024-08-20.jpg · {index} numbers them`). The name
-  without its extension is what counts: `IMG_0042.jpg` is not renamed to `Wedding-001.jpg` while a `Wedding-001.CR3` or
-  `Wedding-001.xmp` of another photo is there, which would become its RAW or its sidecar. A name that differs only in
-  letter case from the photo's own is its own. On a volume that cannot rename exclusively (some network shares) the name
-  is looked up right before each rename; a file made there in that instant could be replaced.
+  without its extension is what counts, in any letter case: `IMG_0042.jpg` is not renamed to `Wedding-001.jpg` while a
+  `Wedding-001.CR3` or `Wedding-001.xmp` of another photo is there, which would become its RAW or its sidecar. What
+  another app puts there while a batch runs is told (`Wedding-001.CR3 came meanwhile, beside Wedding-001.jpg`). A name
+  that differs only in letter case from the photo's own is its own. On a volume that cannot rename exclusively (some
+  network shares) the name is looked up right before each rename; a file made there in that instant could be replaced.
 - **All or none of a photo**: when its RAW or a sidecar cannot be renamed (it is locked, its name would be too long), the
-  photo keeps its name too, and the toast says why; the rest of the batch goes on.
-- **One step of undo**: ⌘Z puts back every name of the photo or the batch, with the sidecars each photo has by then, those
-  written or made since included, and whether or not the photo was edited. When another file took one of the old names, the
-  photo and its files all keep the new ones and the toast says so; ⌘Z tries again once the name is free.
+  photo keeps its name too, and the toast says why; the rest of the batch goes on. Should a file that has the new name by
+  then not get its old one back either, the toast says that the photo is split, and ⌘Z puts it together again.
+- **One step of undo**: ⌘Z puts back every name of the photo or the batch, with the sidecars each photo has by then,
+  those written or made since included, and also when the photo was edited in place. Only a sidecar made since that
+  would become another photo's there, or cannot have its name, stays, and the toast says so (`Wedding-001.xmp keeps its
+  name`: a JPEG renamed alone goes back beside its RAW, whose `IMG_0042.xmp` is). When another file took one of the old
+  names, or another shot's RAW or sidecar there would become the photo's, the photo and its files all keep the new ones
+  and the toast says so; ⌘Z tries again once the name is free. An app that saves a photo as a new file puts another one
+  in its place: that one keeps the new name, and the toast says so.
 - **Meanwhile you can go on browsing and marking**: a rating or a flag reaches its photo (and its sidecar) whether the
-  batch has come to it or not, and its undo comes before the batch's. A photo already renamed that was not decoded yet
-  cannot be opened until the batch ends and the folder is listed. Quitting stops the batch like Esc, after the photo it
-  is at.
-- The picks stay picks, the [filter](#filters) keeps what it kept, a [capture-time order](#capture-time-order) its places,
-  and the folder is listed once at the end. A photo opened on its own together with other files or folders stays in the
-  set, at its place.
+  batch has come to it or not, and its undo comes before the batch's. What you share, drag out, open with another app or
+  hand to a command goes by the name the file has by then. A photo already renamed that was not decoded yet cannot be
+  opened until the batch ends and the folder is listed. One rename at a time: until it is done, another one, a batch and
+  ⌘Z are refused, and the toast says so. Quitting stops the batch like Esc, after the photo it is at.
+- The photo on screen stays as it is, zoomed, turned and at its frame, and so do the panes of [compare](#compare). The
+  picks stay picks, the [filter](#filters) keeps what it kept, a [capture-time order](#capture-time-order) its places, and
+  the folder is listed once at the end. A photo opened on its own together with other files or folders stays in the set, at
+  its place.
 
 ### Open with
 

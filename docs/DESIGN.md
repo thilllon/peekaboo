@@ -619,12 +619,22 @@ viewers score 21–26 dB and alias 10–25× more.
   file it has not reached), checked before any is made (`FileOperations.renameConflict`: each folder listed once into its name
   stems, as the stem is what the listing pairs a RAW and a sidecar by, and a few `lstat`s a photo), then each photo and its
   companions are renamed with `renamex_np(RENAME_EXCL)`, never over another item, all of them or none (`renameGroup` gives
-  the names back when one fails), as one change of the undo stack (`.renamed`). Each photo's renames run on the queue of
-  the XMP sidecar writes (`RenameGuard`), so that no write falls between a RAW's rename and its sidecar's: a write queued
-  before has made its sidecar, which goes along (those on disk at that moment do), and one queued after follows the names in flight
-  (`RenamesInFlight`), as marks and tag reads do until the main thread takes the result; the marks set meanwhile stay above
-  the batch on the undo stack, under the new names. A quit answers `terminateLater` until the photo at hand is whole. The
-  listing at its end follows each photo by its old URL
+  the names back when one fails; what does not go back is a change of its own, which the next undo puts together), as one
+  change of the undo stack (`.renamed`). The stem is asked again right before each photo, for its undo and its redo too
+  (`stranger`): a new name must be free of any other image or sidecar in any letter case, while on the way back only what the
+  listing would give the photo is in the way, and never what it left there (a sidecar made since that would become such a
+  neighbour's, or cannot have its name, stays). What the listing had with a photo and stays behind is told (`left`).
+  Each photo's renames run on the queue of the XMP sidecar writes (`RenameGuard`), so that no write falls between a
+  RAW's rename and its sidecar's: a write queued before has made its sidecar, which goes along (those on disk at that
+  moment do), and one queued after follows its RAW. The marks set meanwhile stay above the batch on the undo stack,
+  under the new names. A quit answers `terminateLater` until the photo at hand is whole.
+  Until the listing after a rename, the viewer lists the files by their old names, and keeps all it knows of them (marks,
+  tags, pixels) by those. `FileActions.current` says where a listed file is: `RenamesInFlight` is told of each one as it gets
+  its name, and marks, tag reads, thumbnails, the AF point, the metadata window, a share, a drag or an open look there (one
+  lock; the folder-wide tag read only for a file it does not find). What starts from the listing, another rename or a batch,
+  waits for it (`listsPresentNames`): the companions and the taken names are the listing's. That listing then takes the names
+  in one turn (`takeRenames`), and the renderer and the compare panes keep the zoom, the rotation and the frame they show
+  under the new key (`keepShown`). It follows each photo by its old URL
   (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot that left only when renames are pending; pixels and
   metadata only, never a failure, which may be of the old name), a set's own files by `BrowseSet.following`, and the
   capture times by an alias to the entry of the old URL until the sweep's thread has moved it (`CaptureIndex.follow`). A
@@ -632,7 +642,7 @@ viewers score 21–26 dB and alias 10–25× more.
   by another app is followed by file ID, and decoded again: 24 MP, → sharp 147 ms after the rename, where the app's own rename is sharp at its listing, 1.8 ms after the answer; medians of
   10, release build, headless). The marks move by name (`PickSet.rename`), so the picks-only view keeps its picks
   through that listing; the names and URLs come made from the job's queue (`Renames`): 1,000 picks renamed cost the main
-  thread 1.1–1.5 ms in the turn that ends the batch. Nothing of it is built or run at launch or on the navigation path:
+  thread 1.1–1.5 ms at the end of the batch. Nothing of it is built or run at launch or on the navigation path:
   the sheet (an `NSAlert` with a text field) is made when asked for.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
