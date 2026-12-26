@@ -773,8 +773,8 @@ viewers score 21–26 dB and alias 10–25× more.
      appended to its JPEG (MPF) that has them and the photo's shape, 4–5 ms for 1620×1080 at 500–700 KB;
   3. *decode*, for a file with nothing (larger) in it: the image through the viewer's own decoder at the smallest size
      that will do (`ImageDecoder.reduced`; CPU at 296 px: 24 MP baseline JPEG 7–12 ms, progressive 34 ms from its DC scan,
-     HEIC 5–9 ms beside the HEVC engine, PNG 74–200 ms, WebP 317–370 ms; 3.5 to 15 times less than ImageIO's own
-     thumbnail for a baseline JPEG or a HEIC, and no more for any other format).
+     HEIC 5–9 ms beside the HEVC engine, PNG 74–200 ms, WebP 317–370 ms; 3.5 to 16 times less than ImageIO's own
+     thumbnail for a baseline JPEG, 6 times less for HEIC and AVIF, a third less for PNG, about the same for the rest).
 
   The first two run on a utility queue, two at a time, none started while the image on screen decodes or the window is
   closed. A decode is only the pipeline's idle work (`runWhenIdle`), at most two handed over: one at a time on a thread of
