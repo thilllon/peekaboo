@@ -174,7 +174,7 @@ private func report(_ photos: [Photo], _ groups: [Group]) {
     rows = rows.filter { row in photos.contains(where: row.kept) && !photos.allSatisfy(row.kept) }
     for i in rows.indices { groups.forEach { rows[i].add($0) } }
     guard !rows.isEmpty else {
-        return print("\nNo picks, stars or rejects in this folder, so nothing to compare with. The rule to go on is NOT MET by it: it says nothing.")
+        return print("\nNo picks, stars or rejects in this folder, so nothing to compare with. The rule to go on is NOT MET by this folder: it says nothing.")
     }
 
     print("\nWas the best frame one that was kept?\n")
@@ -216,9 +216,10 @@ private func report(_ photos: [Photo], _ groups: [Group]) {
     print("\nThe rule to go on: a row of picks or stars with \(Row.enough) groups or more, where luck is as good less than once in "
           + "\(Int(1 / Row.odds)) tries\nand the best frame was kept more often than the first and than the last.")
     guard !passed.isEmpty else {
-        print("It is NOT MET by this folder."
-              + (rows.contains { $0.counts && $0.groups >= Row.enough } ? "" : " It has too few groups to tell: try a folder with more culled bursts "
-                 + "(its subfolders count)."))
+        let judged = rows.filter(\.counts)
+        print("It is NOT MET by this folder." + (judged.isEmpty ? " It has no picks and no stars to judge by."
+              : judged.contains { $0.groups >= Row.enough } ? ""
+              : " It has too few groups to tell: try a folder with more culled bursts (its subfolders count)."))
         return
     }
     print("It is MET by this folder: " + passed.map(\.name).joined(separator: ", ") + ".")

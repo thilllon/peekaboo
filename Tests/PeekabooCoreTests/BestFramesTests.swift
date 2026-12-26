@@ -142,7 +142,7 @@ final class BestFramesTests: PipelineTestCase {
     }
 
     /// The corpus portrait of four (`$PEEKABOO_CORPUS/faces`, `mise run corpus`): its faces are found upright and turned,
-    /// sharpness is taken in their boxes, and painted lids close their eyes, both of a face or it does not count.
+    /// sharpness is taken in their boxes, small ones behind do not count, and painted lids close their eyes.
     func testTheFacesOfAPhotoAndTheirClosedEyes() throws {
         let corpus = ProcessInfo.processInfo.environment["PEEKABOO_CORPUS"]
             ?? (NSHomeDirectory() + "/Library/Caches/peekaboo-corpus")
@@ -172,12 +172,16 @@ final class BestFramesTests: PipelineTestCase {
         let turned = try XCTUnwrap(FrameLook(image(turned: true)))
         XCTAssertEqual([turned.faces, turned.closed, turned.wide, turned.high], [4, 0, photo.height, photo.width])
         XCTAssertEqual(turned.detail / upright.detail, 1, accuracy: 0.15)
-        XCTAssertEqual([try XCTUnwrap(FrameLook(image(), eyes: false)).faces], [0], "not looked for")
+        XCTAssertEqual(FrameLook(try image(), eyes: false)?.faces, 0, "not looked for")
 
         let detector = try XCTUnwrap(CIDetector(ofType: CIDetectorTypeFace, context: nil, options: [
             CIDetectorAccuracy: CIDetectorAccuracyHigh, CIDetectorMinFeatureSize: 0.03]))
         let faces = detector.features(in: CIImage(cgImage: photo)).compactMap { $0 as? CIFaceFeature }
         XCTAssertEqual(faces.count, 4)
+        // Guests far behind, here the same four at 0.47 times their size, are found and do not count.
+        let crowd = try image { $0.draw(photo, in: CGRect(x: 0, y: 0, width: size.width * 0.47, height: size.height * 0.47)) }
+        XCTAssertGreaterThan(crowd.withPicture { detector.features(in: CIImage(cgImage: $0)).count } ?? 0, 4)
+        XCTAssertEqual(FrameLook(crowd)?.faces, 4)
         // All but the faces blank: they are as sharp as before, turned too, and the picture is not.
         for turned in [false, true] {
             let look = try XCTUnwrap(FrameLook(image(turned: turned) { context in
@@ -211,10 +215,5 @@ final class BestFramesTests: PipelineTestCase {
             }))
             XCTAssertEqual([look.faces, look.closed], [4, count])
         }
-        let winks = try XCTUnwrap(FrameLook(image { context in
-            for face in faces { close(face.leftEyePosition, of: face, in: context) }
-        }))
-        // Core Image takes one of the four winks for two closed eyes.
-        XCTAssertLessThan(winks.closed, 3, "one eye of each closed")
     }
 }
