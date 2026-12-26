@@ -5,9 +5,9 @@ import PeekabooCore
 ///
 /// + (or a key's menu › Change…) records the next key press, matched by physical key like the viewer does
 /// (`KeyChord(event:)`), so recording works with any input method, or the next press of another mouse button (swipes
-/// and clicks work this window: they are written in the file, like sequences). Keys another action uses are named, and pressing
-/// them again moves them (so does Move); keys that start a sequence, or a sequence that starts with them, are freed
-/// the same way. Every change is a minimal edit of config.toml (`ConfigEditor`): in the file Peekaboo writes, which
+/// and clicks work this window: they are written in the file, like sequences). Keys another action uses are named, and
+/// pressing them again moves them (so does Move); keys that start a sequence, or a sequence that starts with them, are
+/// freed the same way. Every change is a minimal edit of config.toml (`ConfigEditor`): in the file Peekaboo writes, which
 /// lists the keymap, a key goes into its action's line, removing it deletes it there, and Change… replaces it in place;
 /// in an older file of overrides, removing a built-in key writes `"chord" = "none"`. The rows come from
 /// `Action.simpleIDs` and from what the keymaps bind (parameterized actions, action lists), so new actions appear here

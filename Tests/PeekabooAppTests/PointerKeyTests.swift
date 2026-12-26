@@ -314,6 +314,8 @@ final class PointerKeyTests: ViewerTestCase {
         let motion: MotionDriver = try XCTUnwrap(property(viewer, "$__lazy_storage_$_motion"))
         let owed: [Action.Direction: CGFloat] = try XCTUnwrap(property(motion, "owed"))
         XCTAssertGreaterThan(owed[.left] ?? 0, 0, "pan.left")
+        let held: [UInt16: Action.Direction] = try XCTUnwrap(property(motion, "held"))
+        XCTAssertEqual(held, [:], "no key-up ends it")
         click(view, middle)
         XCTAssertEqual(renderer(viewer).zoomMode, .fit)
         XCTAssertTrue(viewer.handleKey(keyDown(viewer, keyCode: kVK_ANSI_G, characters: "g")))
@@ -322,7 +324,7 @@ final class PointerKeyTests: ViewerTestCase {
     }
 
     /// During the slideshow a bound button or swipe stops it and does nothing else, as any key; so do two fingers, with
-    /// the rest of their gesture.
+    /// the rest of their gesture, whichever way they go.
     func testTheyStopTheSlideshowAndDoNothingElse() throws {
         let (viewer, view) = try openViewer(PointerKeyTests.toml + "[slideshow]\ninterval = 60\n")
         viewer.perform(.slideshow)
@@ -331,6 +333,9 @@ final class PointerKeyTests: ViewerTestCase {
         viewer.perform(.slideshow)
         gesture(view, -40, momentum: 10)
         XCTAssertFalse(viewer.isSlideshowPlaying)
+        viewer.perform(.slideshow)
+        gesture(view, 0, 5, steps: 2)
+        XCTAssertFalse(viewer.isSlideshowPlaying, "a scroll that is no swipe")
         viewer.perform(.slideshow)
         click(view, middle)
         XCTAssertFalse(viewer.isSlideshowPlaying)
