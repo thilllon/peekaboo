@@ -23,6 +23,7 @@ public struct TileLayout: Equatable, Sendable {
 
     /// Square cells of `side` points, as many side by side as `width` holds, at least one. What is left of the width is
     /// margin on both sides: a page made wider or narrower with as many columns moves its tiles and paints none anew.
+    /// `side` is a whole number, as every size of the grid is: else neighbours would share pixels.
     public static func grid(count: Int, side: CGFloat, width: CGFloat) -> TileLayout {
         // NaN is 0 here (`max(0, .nan)`), and no page is wider than a million points.
         let side = max(1, side), width = min(max(0, width), 1_000_000)

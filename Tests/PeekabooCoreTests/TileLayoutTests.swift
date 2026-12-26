@@ -43,8 +43,12 @@ final class TileLayoutTests: XCTestCase {
 
     func testEveryPhotoIsOnOneTileAndInsideIt() {
         for count in [0, 1, 11, 12, 13, 24, 100_000] {
+            let grid = TileLayout.grid(count: count, side: 160, width: 2000)
             let strip = TileLayout.strip(count: count, cell: TileStyle.strip.cell)
-            for page in [TileLayout.grid(count: count, side: 160, width: 2000), strip] {
+            // The page ends with the last row, a strip's with the last photo: scrolling stops there.
+            XCTAssertEqual(grid.size, CGSize(width: 2000, height: (count + 11) / 12 * 160))
+            XCTAssertEqual(strip.size, CGSize(width: count * 96, height: count > 0 ? 84 : 0))
+            for page in [grid, strip] {
                 XCTAssertEqual(page.tiles, (count + 11) / 12)
                 var next = 0
                 for tile in 0..<page.tiles {
@@ -132,6 +136,7 @@ final class TileLayoutTests: XCTestCase {
         XCTAssertEqual(grid.moved(from: 17, rows: 1), 22, "the last row has three photos")
         XCTAssertEqual(grid.moved(from: 7, rows: 2), 22)
         XCTAssertEqual(grid.moved(from: 22, rows: -1), 12)
+        XCTAssertEqual(grid.moved(from: 22, rows: -2), 2, "up to the first row")
         XCTAssertEqual(grid.moved(from: 22, rows: 0), 22)
         XCTAssertNil(grid.moved(from: 5, rows: -1), "nothing is above the first row")
         XCTAssertNil(grid.moved(from: 21, rows: 1), "or below the last")
@@ -150,7 +155,7 @@ final class TileLayoutTests: XCTestCase {
         }
         XCTAssertEqual(TileLayout.side(fitting: 40, in: screen), 208)
         XCTAssertFalse(fits(40, 209, screen))
-        for (width, height) in [(1728, 1040), (900, 1400), (512, 512), (1000.5, 777.25)] {
+        for (width, height) in [(1728, 1040), (900, 1400), (512, 512), (1000.5, 777.25), (300.5, 1000), (130, 2000)] {
             let size = CGSize(width: width, height: height)
             for count in [1, 2, 3, 7, 60, 150, 180] {
                 let side = TileLayout.side(fitting: count, in: size)
@@ -160,6 +165,7 @@ final class TileLayoutTests: XCTestCase {
             }
         }
         XCTAssertEqual(TileLayout.side(fitting: 1, in: screen), 512)
+        XCTAssertEqual(TileLayout.side(fitting: 1, in: CGSize(width: 300.5, height: 1000)), 300, "no wider than the window")
         XCTAssertEqual(TileLayout.side(fitting: 100_000, in: screen), 96, "too many to be in view")
         XCTAssertEqual(TileLayout.side(fitting: 5, in: .zero), 96)
     }
@@ -211,9 +217,17 @@ final class TileLayoutTests: XCTestCase {
             XCTAssertEqual(page.size, CGSize(width: 160, height: 480))
             XCTAssertEqual(page.frame(of: 2), CGRect(x: 0, y: 320, width: 160, height: 160))
         }
-        // Everything is touched by everything.
+        for page in [TileLayout.grid(count: -1, side: 160, width: 1000), .strip(count: -3, cell: grid.cell)] {
+            XCTAssertEqual(page.count, 0)
+        }
+        // Everything is touched by everything, and nothing by a rectangle that is nowhere.
         XCTAssertEqual(grid.ranges(in: .infinite).flatMap { Array($0) }, Array(0..<23))
         XCTAssertEqual(strip.tiles(in: .infinite), 0..<2)
+        for (y, height) in [(CGFloat.nan, 5), (10, .nan)] as [(CGFloat, CGFloat)] {
+            XCTAssertTrue(grid.ranges(in: CGRect(x: 30, y: y, width: 5, height: height)).isEmpty)
+            XCTAssertTrue(grid.tiles(in: CGRect(x: 30, y: y, width: 5, height: height)).isEmpty)
+        }
+        XCTAssertTrue(grid.ranges(in: CGRect(x: CGFloat.nan, y: 10, width: 5, height: 5)).isEmpty)
         XCTAssertTrue(grid.ranges(in: .null).isEmpty)
     }
 }

@@ -160,13 +160,13 @@ public enum FolderScanner {
     }
 
     /// `name` without its extension (its UTF-8 bytes searched for the last dot: no grapheme breaking).
-    private static func stem(_ name: String) -> Substring {
+    static func stem(_ name: String) -> Substring {
         guard let dot = name.utf8.lastIndex(of: UInt8(ascii: ".")), dot != name.startIndex else { return name[...] }
         return name[..<dot]
     }
 
     /// The extension of `name`, lower-cased; nil when it has none (or is a dot file's name).
-    private static func lowercasedExtension(_ name: String) -> String? {
+    static func lowercasedExtension(_ name: String) -> String? {
         let utf8 = name.utf8
         guard let dot = utf8.lastIndex(of: UInt8(ascii: ".")), dot != utf8.startIndex else { return nil }
         return name[utf8.index(after: dot)...].lowercased()

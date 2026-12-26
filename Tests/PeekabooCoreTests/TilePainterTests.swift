@@ -1,3 +1,4 @@
+import CoreText
 import IOSurface
 import Metal
 import QuartzCore
@@ -71,6 +72,9 @@ final class TilePainterTests: XCTestCase {
             XCTAssertTrue(corners.allSatisfy { scaled[$0.0, $0.1] == color }, "\(width)x\(height)")
             XCTAssertTrue(CGRect(x: 12, y: 41, width: 296, height: 197).contains(scaled.changes(from: exact)))
         }
+        // Its colours run into each other, instead of standing beside each other in blocks.
+        let small = picture(6, 4, Color(0, 0, 0), topLeft: Color(255, 255, 255))
+        XCTAssertGreaterThan(Set(try paint([TileCell(name: "", picture: small)]).part(12, 60, 296, 1)).count, 4)
     }
 
     /// A picture in another colour space keeps its colours, not its numbers.
@@ -89,6 +93,15 @@ final class TilePainterTests: XCTestCase {
             let down = (Double(x) - 11.5) * 197 / 296
             XCTAssertGreaterThan(unreadable[x, Int(41 + down)].red, 60, "at \(x)")
             XCTAssertGreaterThan(unreadable[x, Int(238 - down)].red, 60, "at \(x)")
+        }
+        XCTAssertEqual(try paint([TileCell(name: "", isSelected: true)])[160, 140], Color(94, 94, 94))
+        // The lines end in the box's corners and leave nothing beside it.
+        for (side, scale) in [(96, 1), (160, 2), (512, 2)] {
+            func tile(_ cells: [TileCell]) throws -> Pixels {
+                try paint(cells, style: .grid(side: CGFloat(side)), scale: scale, columns: 1)
+            }
+            let waiting = try tile([TileCell(name: "")]), box = waiting.changes(from: try tile([]))
+            XCTAssertEqual(try tile([TileCell(name: "", isUnreadable: true)]).changes(from: waiting), box, "\(side) pt")
         }
     }
 
@@ -142,6 +155,23 @@ final class TilePainterTests: XCTestCase {
         }
     }
 
+    /// Each mark shows, and none for another. A photo that carries both tags, which another app can give it, has the flag
+    /// and the cross, as in the HUD.
+    func testEveryMarkIsDrawnAsItself() throws {
+        func tile(_ marks: CullMarks) throws -> Pixels { try paint([TileCell(name: "", marks: marks)]) }
+        let none = try tile(CullMarks()), pick = try tile(CullMarks(pick: true)), reject = try tile(CullMarks(reject: true))
+        let flag = pick.changes(from: none), cross = reject.changes(from: none)
+        XCTAssertEqual(flag.size, CGSize(width: 14, height: 18))
+        XCTAssertEqual(cross.size, CGSize(width: 16, height: 16))
+        XCTAssertNotEqual(pick, reject)
+        let both = try tile(CullMarks(pick: true, reject: true)), second = both.changes(from: reject)
+        XCTAssertEqual(second.size, flag.size, "the flag beside the cross")
+        XCTAssertLessThan(second.maxX, cross.minX)
+        let stars = try tile(CullMarks(rating: 3))
+        XCTAssertEqual(stars.changes(from: none).width, 58, accuracy: 1)
+        XCTAssertEqual(try tile(CullMarks(fileRating: 3)), stars, "the rating the file itself carries")
+    }
+
     /// The flag or the cross, the stars and the labels stand in the caption from the right, clear of each other. What has
     /// no room is left out: nothing touches the picture or another cell.
     func testMarksKeepToTheCaption() throws {
@@ -188,7 +218,8 @@ final class TilePainterTests: XCTestCase {
                 let y = Int(right.midY), row = none.part(0, y, none.width, 1), painted = both.part(0, y, none.width, 1)
                 let touched = zip(row, painted).map { $0 != $1 }
                 XCTAssertEqual(zip([false] + touched, touched).filter { !$0 && $1 }.count, 2, "\(width)x\(height)")
-                XCTAssertNotEqual(try tile(.rawAndJPEG, nil), try tile(.raw, nil))
+                let pair = try tile(.rawAndJPEG, nil).changes(from: none)
+                XCTAssertGreaterThan(right.width, pair.width, "RAW is wider than R+J")
                 if (width, height) == (300, 200) {
                     let place = style.picture(CGSize(width: 300, height: 200), in: .zero)
                     let corner = pixels(place.insetBy(dx: 4, dy: 4), scale)
@@ -196,6 +227,25 @@ final class TilePainterTests: XCTestCase {
                     XCTAssertEqual(left.minX, corner.minX, accuracy: 1)
                     XCTAssertEqual(right.minY, corner.minY, accuracy: 1)
                 }
+            }
+        }
+    }
+
+    /// Letters of this size need 4.5 to 1 (WCAG). No picture is lighter behind them than a white one.
+    func testBadgeAndBurstReadOnAWhitePicture() throws {
+        func luminance(_ level: UInt32) -> Double {
+            let value = Double(level) / 255
+            return value > 0.04045 ? pow((value + 0.055) / 1.055, 2.4) : value / 12.92
+        }
+        for scale in [1, 2] {
+            var cell = TileCell(name: "", picture: picture(148 * scale, 99 * scale, Color(255, 255, 255)))
+            let white = try paint([cell], scale: scale)
+            for (badge, burst) in [(.raw, nil), (.rawAndJPEG, nil), (.none, .init(number: 3, count: 7))]
+                as [(TileCell.Badge, TileCell.Burst?)] {
+                (cell.badge, cell.burst) = (badge, burst)
+                let tag = zip(try paint([cell], scale: scale).values, white.values).filter { $0 != $1 }.map { $0.0 & 255 }
+                let box = luminance(try XCTUnwrap(tag.min())), letters = luminance(try XCTUnwrap(tag.max()))
+                XCTAssertGreaterThan((letters + 0.05) / (box + 0.05), 4.5, "\(badge) at \(scale)x")
             }
         }
     }
@@ -240,12 +290,42 @@ final class TilePainterTests: XCTestCase {
                        try paint([TileCell(name: "")], style: .strip), "the strip shows none")
     }
 
-    /// Both ends of a name that is too long show: here they are dark with letters, and what was between them is not.
+    /// Both ends of a name that is too long show: here they are dark with letters, and what was between them is not. The
+    /// capitals are level with the marks.
     func testALongNameIsCutInTheMiddle() throws {
         let tile = try paint([TileCell(name: "MMMM" + String(repeating: ".", count: 200) + "MMMM")])
         func letters(_ x: Int) -> Int { tile.part(x, 268, 40, 40).filter { $0 & 255 > 110 }.count }
         XCTAssertGreaterThan(letters(12), 5 * letters(140))
         XCTAssertGreaterThan(letters(262), 5 * letters(140))
+        XCTAssertEqual(tile.changes(from: try paint([TileCell(name: "")])).midY, 288, accuracy: 1)
+    }
+
+    /// What tells the photos of a shoot apart is the number, and in a camera's names it is in the middle: photos in a row
+    /// all have captions of their own in the 71, 73 and 84 points there are here, wherever their names have it.
+    func testANameThatIsCutKeepsThePhotosNumber() throws {
+        let shoots: [(Int) -> String] = [
+            { "DSC_\(8100 + $0).NEF" }, { "_DSC\(4200 + $0).ARW" }, { "IMG_\(4200 + $0)-2.jpg" }, { "4H2A\(1000 + $0).CR3" },
+            { "결혼식_본식_\(1000 + $0).JPG" }, { "2026-10-17 \(1000 + $0).JPG" }, { "\(1000 + $0) Smith wedding.CR3" },
+            { "IMG_\(4200 + $0)-Edit.tif" }, { "DSC_\(8100 + $0)_Smith_wedding.jpg" },
+        ]
+        for (side, marks) in [(96, CullMarks(rating: 1)), (96, CullMarks(pick: true)), (160, CullMarks(pick: true, rating: 5))] {
+            for name in shoots {
+                let tile = try paint((0..<50).map { TileCell(name: name($0), marks: marks) }, style: .grid(side: CGFloat(side)),
+                                     scale: 1)
+                let captions = Set((0..<50).map { tile.part($0 * side, side - 26, side, 20) })
+                XCTAssertEqual(captions.count, 50, "\(name(0)) at \(side) pt")
+            }
+        }
+    }
+
+    /// Letters are as thin as the font has them, and an I is a rectangle: smoothing, which Core Graphics does unless told
+    /// otherwise, makes it 40 % bolder.
+    func testLettersAreNotSmoothed() throws {
+        let tile = try paint([TileCell(name: "IIIIIIII")]), font = CTFontCreateUIFontForLanguage(.system, 11, nil)!
+        let ink = tile.part(12, 268, 296, 40).reduce(0) { $0 + Double($1 & 255) - 18 } / (0.8 * 237)
+        var letter = CTFontGetGlyphWithName(font, "I" as CFString)
+        let stem = CTFontGetBoundingRectsForGlyphs(font, .horizontal, &letter, nil, 1)
+        XCTAssertEqual(ink / (8 * 4 * stem.width * stem.height), 1, accuracy: 0.1)
     }
 
     // MARK: The surface, equality, threads
@@ -256,6 +336,23 @@ final class TilePainterTests: XCTestCase {
         XCTAssertEqual(surface.height, 17)
         XCTAssertEqual(surface.attachment(forKey: kIOSurfaceColorSpace as String) as? String, CGColorSpace.displayP3 as String)
         for (width, height) in [(0, 10), (10, 0), (-1, 10)] { XCTAssertNil(TilePainter.surface(width: width, height: height)) }
+    }
+
+    /// The last row has fewer cells than its surface has room for, and the surface has shown other photos: none of them
+    /// are left. Each painting moves the surface's seed, which says that it was written to.
+    func testASurfaceIsPaintedAgainForFewerCells() throws {
+        let style = TileStyle.grid(side: 96), painter = TilePainter(style: style, scale: 1)
+        let surface = try XCTUnwrap(TilePainter.surface(width: 192, height: 96))
+        let cells = (0..<2).map { TileCell(name: "IMG_\($0).JPG", picture: noise(84, 56), isSelected: true) }
+        for count in [2, 1, 0] {
+            let seed = surface.seed
+            painter.paint(Array(cells.prefix(count)), into: surface)
+            XCTAssertNotEqual(surface.seed, seed)
+            XCTAssertEqual(Pixels(surface), try paint(Array(cells.prefix(count)), style: style, scale: 1, columns: 2))
+        }
+        // A scale no screen has is taken for 1.
+        TilePainter(style: style, scale: 0).paint(cells, into: surface)
+        XCTAssertEqual(Pixels(surface), try paint(cells, style: style, scale: 1))
     }
 
     /// Equal cells are not painted again, so a cell differs from another in whatever it shows; pictures by identity.
@@ -400,9 +497,10 @@ final class TilePainterTests: XCTestCase {
 
     // MARK: Helpers
 
-    /// `cells` in a tile that is as wide as they are; every pixel of it opaque.
-    private func paint(_ cells: [TileCell], style: TileStyle = .grid(side: 160), scale: Int = 2) throws -> Pixels {
-        let surface = try XCTUnwrap(TilePainter.surface(width: Int(style.cell.width) * cells.count * scale,
+    /// `cells` in a tile that is as wide as they are, or has room for `columns`; every pixel of it opaque.
+    private func paint(_ cells: [TileCell], style: TileStyle = .grid(side: 160), scale: Int = 2,
+                       columns: Int? = nil) throws -> Pixels {
+        let surface = try XCTUnwrap(TilePainter.surface(width: Int(style.cell.width) * (columns ?? cells.count) * scale,
                                                         height: Int(style.cell.height) * scale))
         TilePainter(style: style, scale: CGFloat(scale)).paint(cells, into: surface)
         let pixels = Pixels(surface)
@@ -473,7 +571,7 @@ private struct Color: Equatable, CustomStringConvertible {
 /// A surface's pixels from the top left one on.
 private struct Pixels: Equatable {
     let width: Int, height: Int
-    private let values: [UInt32]
+    let values: [UInt32]
 
     init(_ surface: IOSurface) {
         surface.lock(options: .readOnly, seed: nil)

@@ -50,8 +50,9 @@ public struct TileCell: Equatable, Sendable {
     }
 
     public var name: String
-    /// Copied when it has the size of its place in pixels (`TileStyle.picture`), else scaled, which costs ten times as
-    /// much. nil: none yet, or none at all (`isUnreadable`).
+    /// Copied if it is as its place is: of its size in pixels (`TileStyle.picture` times the scale, rounded), Display P3 and
+    /// BGRA. The whole cell takes four times as long with another size or byte order, and ten times in sRGB.
+    /// nil: none yet, or none at all (`isUnreadable`).
     public var picture: CGImage?
     public var isUnreadable: Bool
     public var badge: Badge
@@ -197,12 +198,15 @@ public final class TilePainter: Sendable {
             context.setFillColor(ground.box)
             context.fill(place)
             if cell.isUnreadable {
+                context.saveGState()
+                context.clip(to: place)  // the lines' ends stick out at the corners
                 context.setStrokeColor(ground.line)
                 context.setLineWidth(scale)
                 context.strokeLineSegments(between: [
                     CGPoint(x: place.minX, y: place.minY), CGPoint(x: place.maxX, y: place.maxY),
                     CGPoint(x: place.minX, y: place.maxY), CGPoint(x: place.maxX, y: place.minY),
                 ])
+                context.restoreGState()
             }
         }
         paintTags(of: cell, on: place, in: context)
@@ -225,10 +229,10 @@ public final class TilePainter: Sendable {
         if let badge { paint(badge, at: CGPoint(x: left + width - badgeWidth * scale, y: bottom), in: context) }
     }
 
-    /// Light letters on a dark box, which read on any picture.
+    /// Light letters on a dark box: a contrast of 4.7 to 1 on white, and more on any other picture.
     private func paint(_ tag: Tag, at corner: CGPoint, in context: CGContext) {
         blend(CGRect(x: corner.x, y: corner.y, width: tag.width * scale, height: Tag.height * scale), into: 0,
-              keeping: 102, radius: 2.5 * scale, in: context)
+              keeping: 96, radius: 2.5 * scale, in: context)
         context.saveGState()
         context.translateBy(x: corner.x, y: corner.y)
         context.scaleBy(x: scale, y: scale)
@@ -238,8 +242,8 @@ public final class TilePainter: Sendable {
         context.restoreGState()
     }
 
-    /// The flag or the cross, the stars and the labels, from the caption's right end. Labels overlap where there is
-    /// little room, and what has none is left out. Returns where the room for the name ends.
+    /// The cross or the flag (both, if the file has both tags), the stars and the labels, from the caption's right end.
+    /// Labels overlap where there is little room, and what has none is left out. Returns where the room for the name ends.
     private func paintMarks(_ marks: CullMarks, at left: CGFloat, in context: CGContext) -> CGFloat {
         let start = left + style.caption.minX * scale, middle = CGFloat(context.height) - style.caption.midY * scale
         var right = left + style.caption.maxX * scale
@@ -251,7 +255,8 @@ public final class TilePainter: Sendable {
             context.draw(image, in: CGRect(origin: corner, size: size))
             right -= step ?? size.width + 4 * scale
         }
-        if marks.pick { mark(flag) } else if marks.reject { mark(cross) }
+        if marks.reject { mark(cross) }
+        if marks.pick { mark(flag) }
         if marks.stars > 0 { mark(stars[min(marks.stars, stars.count) - 1]) }
         if !marks.labels.isEmpty {
             let shown = dots.filter { marks.labels.contains($0.label) }, width = 8 * scale
@@ -271,7 +276,7 @@ public final class TilePainter: Sendable {
         if CTLineGetTypographicBounds(line, nil, nil, nil) > room {
             let token = ellipsis ?? Self.line("…")
             ellipsis = token
-            guard let cut = CTLineCreateTruncatedLine(line, room, .middle, token) else { return }
+            guard let cut = CTLineCreateTruncatedLine(line, room, Self.cut(name), token) else { return }
             line = cut
         }
         let top = CGFloat(context.height), baseline = style.caption.midY + CTFontGetCapHeight(Self.nameFont) / 2
@@ -368,6 +373,14 @@ public final class TilePainter: Sendable {
             self.glyphs = glyphs
             width = (x + 3.25).rounded(.up)
         }
+    }
+
+    /// Where a name that is too long is cut: at the end that its last number is farther from, or in the middle without one.
+    /// The number tells the photos of a shoot apart, and in `DSC_8124.NEF` it is the middle.
+    private static func cut(_ name: String) -> CTLineTruncationType {
+        let digits = UInt8(ascii: "0")...UInt8(ascii: "9")
+        guard let number = FolderScanner.stem(name).utf8.lastIndex(where: digits.contains) else { return .middle }
+        return name.utf8[number...].count > name.utf8.count / 2 ? .end : .start
     }
 
     private static let nameFont = CTFontCreateUIFontForLanguage(.system, 11, nil)!

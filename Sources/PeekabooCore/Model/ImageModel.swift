@@ -55,8 +55,7 @@ public struct ImageFile: Hashable, Sendable {
     /// The same for a name, for a fifth of what it takes with `NSString.pathExtension`: the grid (#115) asks for every
     /// cell it makes.
     static func isRAW(_ name: String) -> Bool {
-        guard let dot = name.utf8.lastIndex(of: UInt8(ascii: ".")) else { return false }
-        return CostModel.rawExtensions.contains(name[name.utf8.index(after: dot)...].lowercased())
+        FolderScanner.lowercasedExtension(name).map(CostModel.rawExtensions.contains) ?? false
     }
 
     /// Changes whenever the file's contents may have changed (size or modification time).
