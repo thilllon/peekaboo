@@ -147,10 +147,12 @@ final class BestBenchTests: XCTestCase {
             BestPhoto(pick: true, taken: 1), BestPhoto(taken: 1), BestPhoto(taken: 2), BestPhoto(stars: 3, taken: 2)])
         XCTAssertEqual(formats, ["A.jpg": BestPhoto(pick: true, taken: 1), "B.heic": BestPhoto(stars: 3, taken: 2)])
         // Marks of its own stay, whatever an older backup says. Of two folders as large, the first in the tree is taken.
-        let backup = left(["Day/A.jpg", "Day/B.jpg", "Old/A.jpg", "Old/B.jpg"], [
-            BestPhoto(reject: true, taken: 1), BestPhoto(taken: 2), BestPhoto(pick: true, taken: 1), BestPhoto(pick: true, taken: 2)])
-        XCTAssertEqual(backup.keys.sorted(), ["Day/A.jpg", "Day/B.jpg"])
+        let backup = left(["Day/A.jpg", "Day/B.jpg", "Day/C.jpg", "Old/A.jpg", "Old/B.jpg", "Old/C.jpg"], [
+            BestPhoto(reject: true, taken: 1), BestPhoto(taken: 2), BestPhoto(stars: 2, taken: 3),
+            BestPhoto(pick: true, taken: 1), BestPhoto(pick: true, taken: 2), BestPhoto(stars: 5, taken: 3)])
+        XCTAssertEqual(backup.keys.sorted(), ["Day/A.jpg", "Day/B.jpg", "Day/C.jpg"])
         XCTAssertEqual([backup["Day/A.jpg"]?.pick, backup["Day/A.jpg"]?.reject, backup["Day/B.jpg"]?.pick], [false, true, true])
+        XCTAssertEqual(backup["Day/C.jpg"]?.stars, 2)
         // Not the same photo: another second, another name, no capture time to tell by.
         let others = ["A/1.jpg", "B/1.jpg", "B/2.jpg", "B/3.jpg", "A/3.jpg"]
         XCTAssertEqual(left(others, [1, 5, 1, nil, nil].map { BestPhoto(taken: $0) }).keys.sorted(), others.sorted())
