@@ -25,6 +25,10 @@ jobs:
       - uses: jdx/mise-action@v5
       - run: gitleaks git --config .gitleaks.toml --redact --no-banner -v
       - run: gitleaks dir --config .gitleaks.toml --redact --no-banner -v .
+      # GitHub makes a squash commit itself, past the hooks of lefthook.yml (AGENTS.md: gh pr merge --author-email).
+      - name: The author of the commit on main is a GitHub noreply address
+        if: github.event_name == 'push'
+        run: git log -1 --format=%ae | grep -q '@users\.noreply\.github\.com$'
 
   release:
     name: Release build

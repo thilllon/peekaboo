@@ -26,6 +26,9 @@ first by launch-to-first-pixel, next/previous latency, time to sharp and zoom/pa
   any env file: they stay in the login keychain and the `AuthKey_*.p8` file (mode 600, outside the repo).
 - Commit messages: imperative subject line. The lefthook hooks reject a commit whose author is not the GitHub noreply
   address or whose message carries AI attribution.
+- Merge with `gh pr merge <N> --squash --delete-branch --author-email "$(git config user.email)"`. GitHub makes the squash
+  commit itself, past the hooks, and without that option its author is whatever address the account uses. CI on `main`
+  fails when it is not the noreply one.
 - **No AI attribution anywhere**: no `Co-Authored-By` trailers, no "Generated with …" lines, no agent session
   URLs or IDs in commits, PR titles/descriptions, issues, comments or release notes.
 - One GitHub issue per workstream; PR descriptions say `Closes #N`. Merge only when
