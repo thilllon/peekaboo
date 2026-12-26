@@ -369,11 +369,11 @@ final class RenameTests: XCTestCase {
         ops.record(try FileOperations.rename(FileOperations.Rename(url: jpeg, name: "W-1.JPG")))
         let raw = try make("IMG_1.CR3", "another shot")
         var done = try undoOnce(ops)
-        XCTAssertEqual(done.failures + done.notes, ["IMG_1.CR3 came meanwhile, beside IMG_1.JPG"])
+        XCTAssertEqual(done.failures + done.notes, ["IMG_1.CR3 is beside IMG_1.JPG now"])
         XCTAssertEqual(listing(), ["IMG_1.CR3", "IMG_1.JPG", "IMG_2.JPG"])
         let xmp = try make("W-1.xmp", "another shot's")
         done = try redoOnce()
-        XCTAssertEqual(done.failures + done.notes, ["IMG_1.CR3 keeps its name", "W-1.xmp came meanwhile, beside W-1.JPG"])
+        XCTAssertEqual(done.failures + done.notes, ["IMG_1.CR3 keeps its name", "W-1.xmp is beside W-1.JPG now"])
         done = try undoOnce(ops)
         XCTAssertEqual(done.failures + done.notes, ["W-1.xmp keeps its name"], "the RAW was beside it when it left")
         for file in [raw, xmp] { try fm.removeItem(at: file) }
@@ -381,7 +381,7 @@ final class RenameTests: XCTestCase {
                                              FileOperations.Rename(url: other, name: "W-2.JPG")]))
         try make("IMG_2.CR3", "another shot")
         done = try undoOnce(ops)
-        XCTAssertEqual(done.failures + done.notes, ["IMG_2.CR3 came meanwhile, beside IMG_2.JPG"])
+        XCTAssertEqual(done.failures + done.notes, ["IMG_2.CR3 is beside IMG_2.JPG now"])
         XCTAssertEqual(listing(), ["IMG_1.JPG", "IMG_2.CR3", "IMG_2.JPG"])
     }
 
@@ -396,7 +396,7 @@ final class RenameTests: XCTestCase {
               FileOperations.Rename(url: try make("b.JPG"), name: "2.JPG", companions: [try make("b.CR3")]))
         let jpeg = try make("b.JPG", "another shot")
         var undone = try undoOnce(ops)
-        XCTAssertEqual(undone.failures + undone.notes, ["Cannot rename 2.JPG: b.JPG is taken", "b.JPG came meanwhile, beside b.DNG"])
+        XCTAssertEqual(undone.failures + undone.notes, ["Cannot rename 2.JPG: b.JPG is taken", "b.JPG is beside b.DNG now"])
         XCTAssertEqual(listing(), ["2.CR3", "2.JPG", "b.DNG", "b.JPG"])
         try fm.removeItem(at: jpeg)
         undone = try undoOnce(ops)
@@ -408,7 +408,7 @@ final class RenameTests: XCTestCase {
         let sidecar = try make("a.xmp", "another shot's")
         undone = try undoOnce(ops)
         XCTAssertEqual(undone.failures + undone.notes, ["Cannot rename 3.xmp: a.xmp is taken (3.nef left as it is)",
-                                                        "a.xmp came meanwhile, beside a.jpg"])
+                                                        "a.xmp is beside a.jpg now"])
         try fm.removeItem(at: sidecar)
         undone = try undoOnce(ops)
         XCTAssertEqual(undone.failures + undone.notes, [])
@@ -427,7 +427,7 @@ final class RenameTests: XCTestCase {
         var undone = try undoOnce(ops)
         XCTAssertEqual(undone.failures + undone.notes, [])
         XCTAssertEqual(listing(), ["IMG_1.CR3", "img_1.JPG", "img_1.xmp"])
-        for (raws, told) in [(["IMG_2.NEF"], []), ([], ["IMG_2.xmp came meanwhile, beside IMG_2.JPG"])] {
+        for (raws, told) in [(["IMG_2.NEF"], []), ([], ["IMG_2.xmp is beside IMG_2.JPG now"])] {
             let raw = try make("IMG_2.NEF")
             ops.record(try FileOperations.rename(FileOperations.Rename(url: try make("IMG_2.JPG"), name: "W-2.JPG")))
             try make("IMG_2.xmp", "the RAW's")
@@ -456,7 +456,7 @@ final class RenameTests: XCTestCase {
         try make("IMG_1.CR3", "another shot")
         let undone = try undoOnce(ops)
         XCTAssertEqual(undone.failures, [])
-        XCTAssertEqual(undone.notes, ["IMG_1.CR3 came meanwhile, beside IMG_1.JPG"])
+        XCTAssertEqual(undone.notes, ["IMG_1.CR3 is beside IMG_1.JPG now"])
         // The same of a batch: the JPEG that came is told beside the RAW the listing gives it.
         ops.record(FileOperations.renameAll(try ["b.DNG", "b.CR3"].enumerated().map {
             FileOperations.Rename(url: try make($1), name: "\($0).\($1.suffix(3))")
@@ -464,7 +464,7 @@ final class RenameTests: XCTestCase {
         try make("b.JPG", "another shot")
         let batch = try undoOnce(ops)
         XCTAssertEqual(batch.failures, [])
-        XCTAssertEqual(batch.notes, ["b.JPG came meanwhile, beside b.CR3"])
+        XCTAssertEqual(batch.notes, ["b.JPG is beside b.CR3 now"])
     }
 
     /// A sidecar that the listing gives to a photo that goes back though it was another's, or no one's, is told.
@@ -474,7 +474,7 @@ final class RenameTests: XCTestCase {
         ops.record(try FileOperations.rename(FileOperations.Rename(url: try make("IMG_2.CR3"), name: "W.CR3")))
         try make("IMG_2.xmp", "the NEF's")
         var undone = try undoOnce(ops)
-        XCTAssertEqual(undone.failures + undone.notes, ["IMG_2.xmp came meanwhile, beside IMG_2.CR3"])
+        XCTAssertEqual(undone.failures + undone.notes, ["IMG_2.xmp is beside IMG_2.CR3 now"])
         // No one's while two images shared it: one of them was saved as a new file, and does not go back.
         try make("a.xmp")
         let batch = FileOperations.renameAll(try ["a.HEIC", "a.JPG"].map {
@@ -486,7 +486,7 @@ final class RenameTests: XCTestCase {
         try make("1a.HEIC", "saved")
         undone = try undoOnce(ops)
         XCTAssertEqual(undone.failures, ["1a.HEIC was replaced since it was renamed: left as it is"])
-        XCTAssertEqual(undone.notes, ["a.xmp came meanwhile, beside a.JPG"])
+        XCTAssertEqual(undone.notes, ["a.xmp is beside a.JPG now"])
     }
 
     /// An image that takes a photo's sidecar from it, as neither of two that share a stem has it, is told: one that came to
@@ -501,12 +501,18 @@ final class RenameTests: XCTestCase {
             FileOperations.Rename(url: try make("b.jpg"), name: "W-2.jpg"),
         ])
         FileOperations.beforeRenaming = nil
-        XCTAssertEqual(batch.failures + batch.notes, ["W-1.png came meanwhile, beside W-1.jpg"])
+        XCTAssertEqual(batch.failures + batch.notes, ["W-1.png is beside W-1.jpg now"])
         ops.record(batch)
         try make("a.heic", "another shot")
         let undone = try undoOnce(ops)
-        XCTAssertEqual(undone.failures + undone.notes, ["a.heic came meanwhile, beside a.jpg"])
+        XCTAssertEqual(undone.failures + undone.notes, ["a.heic is beside a.jpg now"])
         XCTAssertEqual(listing(), ["W-1.png", "a.heic", "a.jpg", "a.xmp", "b.jpg"])
+        // One that was there all along, and nobody's as long as the photo had its RAW.
+        try make("c.png")
+        ops.record(try FileOperations.rename(FileOperations.Rename(url: try make("c.jpg"), name: "V.jpg",
+                                                                   companions: [try make("c.cr3"), try make("c.xmp")])))
+        try fm.removeItem(at: root.appendingPathComponent("V.cr3"))
+        XCTAssertEqual(try undoOnce(ops).notes, ["c.png is beside c.jpg now"])
     }
 
     /// A batch that changes nothing but the letter case leaves nothing behind.
@@ -597,8 +603,8 @@ final class RenameTests: XCTestCase {
             FileOperations.Rename(url: photos[1], name: "W-2.JPG"),
         ])
         XCTAssertEqual(batch.failures, [])
-        XCTAssertEqual(batch.notes, ["IMG_1.CR3 is no longer there", "W-1.CR3 came meanwhile, beside W-1.JPG",
-                                     "W-1.JPG.ARW came meanwhile, beside W-1.JPG", "IMG_2.CR3 keeps its name"])
+        XCTAssertEqual(batch.notes, ["IMG_1.CR3 is no longer there", "W-1.CR3 is beside W-1.JPG now",
+                                     "W-1.JPG.ARW is beside W-1.JPG now", "IMG_2.CR3 keeps its name"])
     }
 
     /// A folder named like an image is in no listing, so in nobody's way; in a folder that cannot be listed no name is known
@@ -633,19 +639,23 @@ final class RenameTests: XCTestCase {
     }
 
     /// The undo of a rename knows its file by volume and inode. A card put in again may come back under another device number:
-    /// there it is the file with the size and time it had, too.
+    /// there it is the file with the size and time it had, too. Another card may get the number of the one before, and has a
+    /// photo of that inode: it is the same one only with the size or the birth it had.
     func testAFileOfACardPutInAgainIsStillThatFile() throws {
         var st = stat()
         XCTAssertEqual(lstat(try make("a.jpg").path, &st), 0)
         let renamed = FileOperations.Stamp(st)
-        st.st_size += 1
-        XCTAssertTrue(FileOperations.Stamp(st).isSameFile(as: renamed), "edited since")
-        st.st_dev += 1
-        XCTAssertFalse(FileOperations.Stamp(st).isSameFile(as: renamed), "another card's")
-        st.st_size -= 1
-        XCTAssertTrue(FileOperations.Stamp(st).isSameFile(as: renamed), "put in again")
-        st.st_ino += 1
-        XCTAssertFalse(FileOperations.Stamp(st).isSameFile(as: renamed), "another file")
+        func isSame(_ change: (inout stat) -> Void) -> Bool {
+            var now = st
+            change(&now)
+            return FileOperations.Stamp(now).isSameFile(as: renamed)
+        }
+        XCTAssertTrue(isSame { ($0.st_size, $0.st_mtimespec.tv_sec) = ($0.st_size + 1, $0.st_mtimespec.tv_sec + 9) }, "edited in place")
+        XCTAssertTrue(isSame { ($0.st_birthtimespec.tv_sec, $0.st_mtimespec.tv_sec) = (9, 9) }, "given an older date, on APFS")
+        XCTAssertTrue(isSame { $0.st_dev += 1 }, "put in again")
+        XCTAssertFalse(isSame { ($0.st_dev, $0.st_size) = ($0.st_dev + 1, $0.st_size + 1) }, "another card's")
+        XCTAssertFalse(isSame { ($0.st_size, $0.st_birthtimespec.tv_sec) = ($0.st_size + 1, 9) }, "another card's, under the same number")
+        XCTAssertFalse(isSame { $0.st_ino += 1 }, "another file")
     }
 
     // MARK: A photo and its companions, all or none
@@ -861,8 +871,17 @@ final class RenameTests: XCTestCase {
         try fm.removeItem(at: root.appendingPathComponent("a.nef"))
         XCTAssertEqual(try redoOnce().notes, ["a.xmp keeps its name"])
         XCTAssertEqual(listing(), ["W.jpg", "W.xmp", "a.xmp"])
+        // It goes away before the undo: the sidecar goes back with the JPEG.
+        try fm.removeItem(at: root.appendingPathComponent("a.xmp"))
+        try make("a.nef")
+        XCTAssertEqual(try undoOnce(ops).notes, ["W.xmp keeps its name"])
+        XCTAssertEqual(try redoOnce().notes, [])
+        try fm.removeItem(at: root.appendingPathComponent("a.nef"))
+        XCTAssertEqual(try undoOnce(ops).notes, [])
+        XCTAssertEqual(listing(), ["a.jpg", "a.xmp"])
+        XCTAssertEqual(try redoOnce().notes, [])
         // On the way to the new name: a RAW that came beside the photo there.
-        for name in ["W.xmp", "a.xmp"] { try fm.removeItem(at: root.appendingPathComponent(name)) }
+        try fm.removeItem(at: root.appendingPathComponent("W.xmp"))
         try make("W.nef")
         XCTAssertEqual(try undoOnce(ops).notes, [])
         try make("a.xmp", "the JPEG's")
@@ -875,6 +894,10 @@ final class RenameTests: XCTestCase {
         try make("2.xmp", "the JPEG's")
         XCTAssertEqual(try undoOnce(ops).notes, ["2.xmp keeps its name"])
         XCTAssertEqual(listing(), ["2.xmp", "W.jpg", "W.nef", "a.xmp", "b.jpg", "b.nef"])
+        XCTAssertEqual(try redoOnce().notes, [])
+        try fm.removeItem(at: root.appendingPathComponent("1.nef"))  // which no undo puts back then
+        XCTAssertEqual(try undoOnce(ops).notes, [])
+        XCTAssertEqual(listing(), ["W.jpg", "W.nef", "a.xmp", "b.jpg", "b.xmp"])
         // A new name so long that the sidecar cannot have it.
         let long = String(repeating: "n", count: 250) + ".png"
         ops.record(try FileOperations.rename(FileOperations.Rename(url: try make("c.png"), name: long)))

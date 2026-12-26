@@ -145,9 +145,12 @@ final class FileActions {
         private var writes: [ObjectIdentifier: URL] = [:]
 
         func current(_ url: URL) -> URL { lock.withLock { renames.isEmpty ? url : renames[url] ?? url } }
-        func listed(_ url: URL) -> URL { lock.withLock { names.isEmpty ? url : names[url] ?? url } }
 
-        /// The file at `from` is `to` now.
+        /// The file listed at `url` has that name, and no other file got it.
+        func isListed(_ url: URL) -> Bool { lock.withLock { renames[url] == nil && names[url] == nil } }
+
+        /// The file at `from` is `to` now, or again (a rename taken back). All are of one rename or batch, or of its undo or
+        /// redo: the next one waits for the listing (`ViewerWindowController.listsPresentNames`).
         func add(_ from: URL, _ to: URL) {
             lock.withLock {
                 let listed = names.removeValue(forKey: from) ?? from
@@ -177,6 +180,11 @@ final class FileActions {
     /// The files renamed that the viewer does not list by their new names yet, companions included: the URL listed to the one
     /// the file has.
     static var renamesInFlight: [URL: URL] { renaming.all }
+
+    /// Whether the viewer lists `file`, its RAW and its sidecars by the names they have, none of which another file got.
+    static func isListed(_ file: ImageFile) -> Bool {
+        renaming.isListed(file.url) && file.companionURLs.allSatisfy(renaming.isListed)
+    }
 
     /// Where the file the viewer lists at `url` is now, a rename that runs counted. Any thread: one lock.
     static func current(_ url: URL) -> URL { renaming.current(url) }
@@ -224,7 +232,9 @@ final class FileActions {
         return taken.renames
     }
 
-    /// Main thread: renames begin (their undo and redo too): a folder listing under way may see some of them.
+    /// A rename runs (#125), of one photo or of a batch, its undo and its redo included.
+    private var isRenaming = false { didSet { if isRenaming { onRenameBegins?() } } }
+    /// Main thread: renames begin: a folder listing under way may see some of them.
     var onRenameBegins: (() -> Void)?
 
     /// Work that changes a photo and its companions one file after another (a rename, a trash or a move with companions, a
@@ -335,8 +345,6 @@ final class FileActions {
     /// Trashes, moves and copies of a photo with its companions running in the background (#107, `inBackground`): the
     /// folder's rescans wait for them, so that none lists a pair's RAW alone halfway, and undo and redo wait too.
     private var groupsInFlight = 0
-    /// One of them is a rename (#125).
-    private var renamesOne = false
 
     private func began() { running += 1 }
 
@@ -427,7 +435,7 @@ final class FileActions {
             leaving = nil
             started = FileActionResult()
         }
-        if case .renamed = slow.change { onRenameBegins?() }
+        if case .renamed = slow.change { isRenaming = true }
         let owner = WeakFileActions(self)
         let since = operations.recordedChanges
         let work = work
@@ -438,6 +446,7 @@ final class FileActions {
             DispatchQueue.main.async {
                 guard let actions = owner.value else { return }
                 actions.slowInFlight = nil
+                actions.isRenaming = false
                 defer { actions.ended() }
                 actions.renamesLanded(result.renames, since: since)
                 do {
@@ -483,7 +492,7 @@ final class FileActions {
         }
         progress.setTotal(total)
         startToasts(progress)
-        if Self.isRenames(changes) { onRenameBegins?() }
+        if Self.isRenames(changes) { isRenaming = true }
         let since = operations.recordedChanges
         let work = work
         work.begin()
@@ -513,6 +522,7 @@ final class FileActions {
                 progress.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.slowInFlight = nil
+                actions.isRenaming = false
                 defer { actions.ended() }
                 actions.renamesLanded(result.renames, since: since)
                 // A batch never throws: what it did is the change returned, and why each other file failed is listed.
@@ -674,9 +684,8 @@ final class FileActions {
             // The sidecar the action wrote goes back to what it held (or gets the action's values again): its rating
             // reaches the marks once written (`onSidecarWritten`).
             if !sidecarUndo.isEmpty || !sidecarRedo.isEmpty { sidecarFollows(url, before: before, after: after, undo: undo) }
-            // As the viewer lists it (#125).
-            let file = FileOperations.imageFile(at: url).renamed(to: Self.renaming.listed(url))
-            return FileActionResult(outcome: .changed(file, marks: marks(of: undo ? before : after)), toast: "\(verb): Tags")
+            return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks(of: undo ? before : after)),
+                                    toast: "\(verb): Tags")
         case .renamed(let from, let to):
             return FileActionResult(outcome: .renamed(Renames([undo ? (from: to, to: from) : (from: from, to: to)])),
                                     toast: "\(verb): Rename to \(to.lastPathComponent)")
@@ -693,8 +702,7 @@ final class FileActions {
     /// there before a question was answered, during which the listing may have come: a name that was not the photo's then is
     /// not the photo's either.
     private func renamedSinceListed(_ file: ImageFile, asked: UInt64? = nil) -> FileActionResult? {
-        let isListed = Self.current(file.url) == file.url && file.companionURLs.allSatisfy { Self.current($0) == $0 }
-        if isListed, asked == nil || asked == FileOperations.imageFile(at: file.url).fileID { return nil }
+        if Self.isListed(file), asked == nil || asked == FileOperations.imageFile(at: file.url).fileID { return nil }
         return FileActionResult(toast: busyBatch ?? "Still reading the folder: try again in a moment")
     }
 
@@ -892,10 +900,7 @@ final class FileActions {
                               finished: @escaping (FileOperations.Grouped) -> FileActionResult? = { _ in nil }) {
         groupsInFlight += 1
         began()
-        if renames {
-            renamesOne = true
-            onRenameBegins?()
-        }
+        if renames { isRenaming = true }
         let owner = WeakFileActions(self)
         let started = Trace.now()
         let since = operations.recordedChanges
@@ -907,7 +912,7 @@ final class FileActions {
             DispatchQueue.main.async {
                 guard let actions = owner.value else { return }
                 actions.groupsInFlight -= 1
-                if renames { actions.renamesOne = false }
+                if renames { actions.isRenaming = false }
                 defer { actions.ended() }
                 Trace.log(String(format: "photo with companions: done in %.1f ms", Trace.ms(since: started)))
                 switch result {
@@ -1076,12 +1081,12 @@ final class FileActions {
     /// A batch runs (copying the picks, trashing or moving the rejects), or a batch's undo or redo, or a rename (#125), whose
     /// files a batch would look for where they are not: why another batch cannot start now.
     var busyBatch: String? {
-        switch slowInFlight?.change {
-        case .batch?, .renamed?: return busyResult()?.toast
-        default: break
-        }
-        return job != nil || renamesOne ? busyResult()?.toast : nil
+        if case .batch? = slowInFlight?.change { return busyResult()?.toast }
+        return job != nil || isRenaming ? busyResult()?.toast : nil
     }
+
+    /// While a rename runs (`busyBatch`): why the picks are not handed out, some under names they lose a moment later.
+    var busyRename: String? { isRenaming ? busyBatch : nil }
 
     /// `file.copy_picks:<target>` / `file.copy_filtered:<target>`: the folder to copy the browsing set's `count` picks
     /// (or `photos`) to (`ask`: the picker, headed "Copy 37 Picks to…"), or why there is none.
@@ -1455,16 +1460,14 @@ final class FileActions {
     private func sidecarFollows(_ url: URL, before: FileOperations.Tags, after: FileOperations.Tags, undo: Bool) {
         let from = undo ? sidecarUndo[url] : sidecarRedo[url]
         guard let step = from?.last, step.before == before, step.after == after else { return }
-        // Both as the viewer lists them (#125).
-        let raw = Self.renaming.listed(step.raw), file = Self.renaming.listed(url)
         if undo {
             sidecarUndo[url]?.removeLast()
             sidecarRedo[url, default: []].append(step)
-            write(step, for: raw, edit: { step.replaced }, of: file)
+            write(step, for: step.raw, edit: { step.replaced }, of: url)
         } else {
             sidecarRedo[url]?.removeLast()
             sidecarUndo[url, default: []].append(step)
-            write(step, for: raw, edit: { step.edit }, of: file)
+            write(step, for: step.raw, edit: { step.edit }, of: url)
         }
     }
 
@@ -1797,7 +1800,7 @@ final class FileActions {
         let started = Trace.now()
         // The changes recorded while it runs (a photo flagged meanwhile) stay above its own: they came after it.
         let since = operations.recordedChanges
-        onRenameBegins?()
+        isRenaming = true
         let work = work
         work.begin()
         DispatchQueue.global(qos: .utility).async {
@@ -1826,6 +1829,7 @@ final class FileActions {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.job = nil
+                actions.isRenaming = false
                 defer { actions.ended() }
                 if let refusal {
                     Trace.log("rename \(photos.many): refused, \(refusal)")

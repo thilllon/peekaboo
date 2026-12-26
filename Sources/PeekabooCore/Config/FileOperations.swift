@@ -508,6 +508,11 @@ public final class FileOperations {
     public static func perform(_ slow: SlowChange, stop: () -> Bool = { false }, guarding: RenameGuard = { $0 { _, _ in } },
                                progress: (Int) -> Void = { _ in }) -> SlowResult {
         let folders = StemIndex()
+        folders.makeComing = {
+            var renames: [URL: URL] = [:]
+            slow.entry.addRenames(back: slow.isUndo, to: &renames)
+            return Dictionary(renames.map { ($0.value.path, $0.key) }, uniquingKeysWith: { first, _ in first })
+        }
         func work(_ entry: Entry, _ failures: inout [String]) -> Result<Entry, Error> {
             var why: [String] = []
             defer { failures += why }
@@ -834,6 +839,10 @@ public final class FileOperations {
         fileprivate var given: Set<String> = []
         /// By the path a photo goes back to: the files (IDs) that the listing had with it there (`company`).
         fileprivate var company: [String: Set<UInt64>] = [:]
+        /// An undo's or a redo's: the path that each file it renames gets, and where the file is until then. Made when first
+        /// asked for.
+        fileprivate lazy var coming = makeComing()
+        fileprivate var makeComing: () -> [String: URL] = { [:] }
 
         public init() {}
 
@@ -1136,10 +1145,14 @@ public final class FileOperations {
         let known = Set(own.map { folded($0.from.lastPathComponent) })
         let since = files.filter { !known.contains(folded($0.url.lastPathComponent)) }  // sidecars
         if !since.isEmpty {
-            // Whose they would be there, beside the files that the photo left, those that have yet to go back included.
-            let names = Set(files.map(\.name))
-            let there = Set(try folders.files(around: names, in: photo.to.deletingLastPathComponent()).map(\.name))
-                .subtracting(files.map(\.url.lastPathComponent)).union(names).union(entry.beside.keys)
+            // Whose they would be there, beside the files that the photo left: those there now, and those yet to go back.
+            let names = Set(files.map(\.name)), folder = photo.to.deletingLastPathComponent()
+            let beside = entry.beside.keys.filter { name in
+                let url = folder.appendingPathComponent(name, isDirectory: false)
+                return nameOnDisk(url) == name || folders.coming[url.path].map(itemExists) == true
+            }
+            let there = Set(try folders.files(around: names, in: folder).map(\.name))
+                .subtracting(files.map(\.url.lastPathComponent)).union(names).union(beside)
             let mine = listed(with: names.filter { !isSidecar($0) }, among: there, pairs: false)
             for (url, name) in since where !mine.contains(name) || isTooLong(name) || isTaken(name, for: url, of: files) {
                 files.removeAll { $0.url == url }
@@ -1219,7 +1232,7 @@ public final class FileOperations {
     /// What else there is to say of the renames `done` (`back`: undone), once they are all made, going by what the listing
     /// makes of their files where they were and where they are now, each file told once. A file that stayed though it was one
     /// photo with them, or a sidecar of their stem that is no one's, keeps its name. One that is one photo with them now and
-    /// was not before, here or there (another shot's RAW, a RAW that an import brought), came meanwhile. `folders`: as the
+    /// was not before, here or there (another shot's RAW, a RAW that an import brought), is beside it now. `folders`: as the
     /// operation found them; `listing`: list them once more, for what came while it ran (a batch). Not told is a sidecar
     /// that came beside a photo while it ran: Peekaboo writes one for a rating.
     private static func notes(on done: [Entry], back: Bool, in folders: StemIndex, listing: Bool) -> [String] {
@@ -1253,7 +1266,7 @@ public final class FileOperations {
             let before = Set(((try? folders.files(around: new, in: folder)) ?? []).map(\.name))
             tell(Set(there.filter {
                 with.contains($0.name) && !known.contains($0.fileID) && (!isSidecar($0.name) || before.contains($0.name))
-            }.map(\.name)), " came meanwhile, beside \(photo.to.lastPathComponent)")
+            }.map(\.name)), " is beside \(photo.to.lastPathComponent) now")
         }
         return notes
     }
@@ -1339,8 +1352,8 @@ public final class FileOperations {
         public var photos: [(from: URL, to: URL)] { (parts + stuck).compactMap { $0.renamed(back: false) } }
         /// Of each photo split (`Split`), the files that kept the new name.
         fileprivate var stuck: [Entry] = []
-        /// What else there is to say of renames that were made, e.g. `IMG_0042.CR3 keeps its name`, `W-1.CR3 came meanwhile,
-        /// beside W-1.JPG`, `IMG_0042.xmp is no longer there`.
+        /// What else there is to say of renames that were made, e.g. `IMG_0042.CR3 keeps its name`, `W-1.CR3 is beside W-1.JPG
+        /// now`, `IMG_0042.xmp is no longer there`.
         public fileprivate(set) var notes: [String] = []
 
         fileprivate mutating func finish() {
@@ -1765,13 +1778,14 @@ public final class FileOperations {
 
     /// Identity and version of the item at a path (not following a symbolic link): another file, or the
     /// same file after an edit, has a different stamp. Renames and tag changes keep it.
-    // Every field is read by the synthesized ==, which is all a stamp is for (periphery reports them as assign-only).
     struct Stamp: Equatable {
         let device: Int64
         let inode: UInt64
         let size: Int64
         let seconds: Int
         let nanoseconds: Int
+        /// When the file was made (`isSameFile`).
+        private let born: timespec
 
         init?(_ url: URL) {
             var st = stat()
@@ -1785,16 +1799,23 @@ public final class FileOperations {
             size = Int64(st.st_size)
             seconds = st.st_mtimespec.tv_sec
             nanoseconds = st.st_mtimespec.tv_nsec
+            born = st.st_birthtimespec
         }
+
+        static func == (a: Stamp, b: Stamp) -> Bool { a.isSameItem(as: b) && a.size == b.size && a.isSameAge(as: b) }
 
         /// The same file (volume and inode), edited since or not.
         func isSameItem(as other: Stamp) -> Bool { device == other.device && inode == other.inode }
 
-        /// The same file for the undo of its rename (#125). A card put in again may come back under another device number:
-        /// what has the inode, the size and the time it had is still that file.
+        private func isSameAge(as other: Stamp) -> Bool { seconds == other.seconds && nanoseconds == other.nanoseconds }
+
+        /// The same file for the undo of its rename (#125), edited since or not. A card put in again may come back under
+        /// another device number: what has the inode, the size and the time it had is still that file. Another card in its
+        /// place may have its number, and a photo with that inode: made at another instant, and of another size (the size counts
+        /// too, as APFS moves the birth back when the file is given a date before it).
         func isSameFile(as other: Stamp) -> Bool {
-            isSameItem(as: other) || (inode == other.inode && size == other.size && seconds == other.seconds
-                                      && nanoseconds == other.nanoseconds)
+            guard isSameItem(as: other) else { return inode == other.inode && size == other.size && isSameAge(as: other) }
+            return size == other.size || (born.tv_sec == other.born.tv_sec && born.tv_nsec == other.born.tv_nsec)
         }
     }
 

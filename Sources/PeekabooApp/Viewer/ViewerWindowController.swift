@@ -2963,6 +2963,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return false
     }
 
+    /// Whether `action` waits for the listing after a rename (`listsPresentNames`): what takes the photo on screen, when the
+    /// rename touched its names, and an undo or a redo, which may put another photo back under a name this one is listed by.
+    private func needsPresentNames(_ action: Action) -> Bool {
+        switch action {
+        case .undo, .redo: return true
+        case .trash, .delete, .move, .copy: return pipeline.currentFile.map { !FileActions.isListed($0) } ?? false
+        default: return false
+        }
+    }
+
     /// The browsing set's photos flagged Reject, in its order.
     private func browsingRejects() -> [ImageFile] { browsing(flagged: .rejects) }
 
@@ -3007,12 +3017,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard listsPresentNames() else { return }
+        if let busy = fileActions.busyRename {
+            hud.showToast(busy)
+            return
+        }
         let shared = browsing(flagged: .picks)
         guard !shared.isEmpty else {
             hud.showToast("No picks: P picks the photo on screen")
             return
         }
-        presentSharePicker(shared.map { FileActions.current($0.url) }, at: nil)
+        presentSharePicker(shared.map(\.url), at: nil)
     }
 
     private func presentSharePicker(_ urls: [URL], at point: CGPoint?) {
@@ -3499,6 +3513,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if slideshow != nil, action != .slideshow { stopSlideshow(toast: nil) }
         if action != pendingZoom?.action { pendingZoom = nil }  // another key: the zoom waiting for its photo's data is dropped
         if fileActions.handles(action) {
+            if !landedRenames.isEmpty, needsPresentNames(action), !listsPresentNames() { return }
             if let file = pipeline.currentFile {
                 handle(fileActions.perform(action, context: FileActionContext(
                     file: file, index: pipeline.index, count: pipeline.files.count, window: window)))
@@ -3714,7 +3729,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             listingEndsBatch = renames.count > 1
             if renames.count == 1, case .set(let set) = browseSource,
                let folder = set.folderItem(atPath: renames.files[0].from.deletingLastPathComponent().path) {
-                rescanSet([folder])  // one photo's: its folder alone, not every folder of a tree
+                setRescans.insert(folder)  // one photo's: its folder alone, listed below (`resumeHeldRescans`)
             } else {
                 rescanQueued = false
                 rescanFolder()

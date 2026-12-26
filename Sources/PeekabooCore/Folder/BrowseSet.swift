@@ -200,20 +200,27 @@ public struct BrowseSet: Sendable {
     public var hasFileItems: Bool { !fileItems.isEmpty }
 
     /// This set after some files were renamed (#125; old URL to new): its file items among them keep their places under
-    /// their new names. `renamed`: those items. Linear in the renames: off the main thread.
+    /// their new names. A name left goes back to the item that had it before, if any: a photo in the Trash, whose undo finds
+    /// its place by it. `renamed`: those items. Linear in the set: off the main thread.
     public func following(_ renames: [URL: URL]) -> (set: BrowseSet, renamed: [Int]) {
         guard hasFileItems else { return (self, []) }
         let moved = renames.compactMap { from, to in fileItems[from.path].map { (item: $0, from: from, to: to) } }
+        guard !moved.isEmpty else { return (self, []) }
         var set = self
-        for (_, from, _) in moved { set.fileItems[from.path] = nil }
+        func give(_ url: URL, to k: Int?) {
+            set.fileItems[url.path] = k
+            guard let folder = folderItems[Self.parent(url.path)] else { return }
+            if k == nil { set.ownFiles[folder]?.remove(url.lastPathComponent) } else { set.ownFiles[folder]?.insert(url.lastPathComponent) }
+        }
         for (k, from, to) in moved {
             set.items[k] = .file(to)
-            set.fileItems[to.path] = k
-            if let folder = folderItems[Self.parent(from.path)] {
-                set.ownFiles[folder]?.remove(from.lastPathComponent)
-                set.ownFiles[folder]?.insert(to.lastPathComponent)
-            }
+            give(from, to: nil)
         }
+        let left = Set(moved.map(\.from))
+        for (k, item) in set.items.enumerated() {
+            if case .file(let url) = item, left.contains(url) { give(url, to: k) }
+        }
+        for (k, _, to) in moved { give(to, to: k) }
         return (set, moved.map(\.item))
     }
 

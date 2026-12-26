@@ -633,10 +633,12 @@ viewers score 21–26 dB and alias 10–25× more.
   (marks, tags, pixels) by those. `FileActions.current` says where a listed file is: `RenamesInFlight` is told of each
   one as it gets its name, and marks, tag reads, thumbnails, the AF point, the metadata window, a share, a drag or an
   open look there (one lock; the folder-wide tag read only for a file it does not find). What starts from the listing
-  waits for it: another rename, a batch and a shuffled slideshow (`listsPresentNames`), as the companions and the taken
-  names are the listing's, and the Trash, a delete, a move or a copy of a photo renamed (`renamedSinceListed`), whose
-  old name may be another photo's by now. That listing then takes the names in one turn (`takeRenames`), and the
-  renderer and the compare panes keep the zoom, the rotation and the frame they show under the new key (`keepShown`).
+  waits for it (`listsPresentNames`): another rename, a batch and a shuffled slideshow, as the companions and the taken
+  names are the listing's, an undo and a redo, which may put another photo back under a name that a renamed one is still
+  listed by, and the Trash, a delete, a move or a copy of a photo whose name was left or given to another
+  (`FileActions.isListed`). So the names on their way are always those of one rename, batch, undo or redo. What waits
+  asks for the listing again when the last one failed. That listing then takes the names in one turn (`takeRenames`), and
+  the renderer and the compare panes keep the zoom, the rotation and the frame they show under the new key (`keepShown`).
   It follows each photo by its old URL (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot whose name
   is gone or another file's, only when renames are pending), a set's own files by `BrowseSet.following`, and the
   capture times by an alias to the entry of the old URL until the sweep's thread has moved it (`CaptureIndex.follow`).

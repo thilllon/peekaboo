@@ -1226,8 +1226,8 @@ known yet.
   why (`Nothing renamed: IMG_0042.jpg and IMG_0043.jpg would both be named 2024-08-20 · {index} numbers them`). The name
   without its extension is what counts, in any letter case: `IMG_0042.jpg` is not renamed to `Wedding-001.jpg` while a
   `Wedding-001.CR3` or `Wedding-001.xmp` of another photo is there, which would become its RAW or its sidecar (`the name
-  Wedding-001 is taken by Wedding-001.CR3`). What another app puts there while a batch runs is told (`Wedding-001.CR3 came
-  meanwhile, beside Wedding-001.jpg`). A name that differs only in letter case from the photo's own is its own. On a volume
+  Wedding-001 is taken by Wedding-001.CR3`). What another app puts there while a batch runs is told (`Wedding-001.CR3 is
+  beside Wedding-001.jpg now`). A name that differs only in letter case from the photo's own is its own. On a volume
   that cannot rename exclusively (an exFAT card, some network shares) the name is looked up right before each rename; a file
   made there in that instant could be replaced.
 - **All or none of a photo**: when its RAW or a sidecar cannot be renamed (it is locked, its name would be too long), the
@@ -1239,14 +1239,16 @@ known yet.
   its RAW, and `IMG_0042.xmp` would be the RAW's. The toast says so (`Wedding-001.xmp keeps its name`). When another file
   took one of the old names, the photo and its files all keep the new ones and the toast says so; ⌘Z tries again once the
   name is free. Another shot's file that has come beside the old name keeps nothing from going back: the photo is listed
-  with it then, and the toast says so (`IMG_0042.CR3 came meanwhile, beside IMG_0042.jpg`). An app that saves a photo as a
+  with it then, and the toast says so (`IMG_0042.CR3 is beside IMG_0042.jpg now`). An app that saves a photo as a
   new file puts another one in its place: that one keeps the new name, and the toast says so.
 - **Meanwhile you can go on browsing and marking**: a rating or a flag reaches its photo (and its sidecar) whether the
   batch has come to it or not, and its undo comes before the batch's. What you share, drag out, open with another app or
   hand to a command goes by the name the file has by then. A renamed photo is not trashed, deleted, moved or copied until
   the folder is listed with its new name (at the end of a batch), and the toast says so; one that was not decoded yet
   cannot be opened until then.
-- **One rename at a time**: until it is done, another one, a batch and ⌘Z are refused, and the toast says so.
+- **One rename at a time**: until it is done and the folder is listed with the new names, another one, a batch, sharing all
+  picks, ⌘Z and ⇧⌘Z are refused, and the toast says so. That listing takes a few milliseconds, about 0.1 s in a folder
+  of 12,000 photos, and longer on a slow network share or while the subfolders of a large tree are still being listed.
 - **Quitting stops the batch** after the photo it is at, as Esc does. The photos it has not reached keep their names; the
   others keep the new ones, as ⌘Z reaches back only to when Peekaboo was opened.
 - The photo on screen stays as it is, zoomed, turned and at its frame, and so do the panes of [compare](#compare). The
