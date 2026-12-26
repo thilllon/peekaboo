@@ -27,7 +27,7 @@ final class MetadataWindowController: NSWindowController, NSWindowDelegate {
     let presentation: Presentation
     private let uiState: ViewerUIState
     /// Reads a file's metadata and its sidecars' (tests pass their own); called on `queue`.
-    var read: (ImageFile) -> MetadataReport? = { MetadataReport.read($0) }
+    var read: (ImageFile) -> MetadataReport? = { MetadataReport.read($0, place: FileActions.current) }
     /// Makes the map (tests pass their own); nil: no map.
     var makeMap: (NSRect) -> MapPane? = MapPane.make
     /// Called when the window closes (its close button, ⌘I, the viewer's close).

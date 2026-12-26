@@ -140,29 +140,34 @@ public struct RenameTemplate: Equatable, Sendable {
 
     /// The renames of `files` (in their order: `{index}` counts among them) with their companions. The capture metadata
     /// comes from `captures` (the metadata sweep's, #168), else from the file (`CaptureMetadata.read`: ~1–3 ms), and only
-    /// when the template reads it. Throws `Invalid` naming the first file whose name it refuses. Off the main thread.
-    public func renames(of files: [ImageFile], captures: CaptureIndex) throws -> [FileOperations.Rename] {
+    /// when the template reads it. Throws `Invalid` naming the first file whose name it refuses. `stop` is asked before each
+    /// file: nil once it says so. Off the main thread.
+    public func renames(of files: [ImageFile], captures: CaptureIndex, stop: () -> Bool = { false }) throws -> [FileOperations.Rename]? {
         let reads = readsCapture
-        return try files.enumerated().map { i, file in
+        var renames: [FileOperations.Rename] = []
+        renames.reserveCapacity(files.count)
+        for (i, file) in files.enumerated() {
+            if stop() { return nil }
             let capture = reads ? captures.metadata(of: file) ?? CaptureMetadata.read(file.url) : nil
             do {
                 let name = try name(for: file.url, index: i, count: files.count, capture: capture, modified: file.modified)
-                return FileOperations.Rename(url: file.url, name: name, companions: file.companionURLs)
+                renames.append(FileOperations.Rename(url: file.url, name: name, companions: file.companionURLs))
             } catch let invalid as Invalid {
                 throw Invalid(reason: "\(file.name): \(invalid.reason)")
             }
         }
+        return renames
     }
 
     /// `stem` with `ext` as a file name: `/` and `:` (which Finder shows as `/`) become `-`, white space around the stem
-    /// goes. Throws when that is empty, hidden (starts with `.`) or longer than 255 bytes.
+    /// goes. Throws when that is empty, hidden (starts with `.`) or longer than a name may be (`FileOperations.isTooLong`).
     public static func fileName(stem: String, ext: String) throws -> String {
         let cleaned = stem.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { throw Invalid(reason: "the new name is empty") }
         guard !cleaned.hasPrefix(".") else { throw Invalid(reason: "a name that starts with . would hide the photo") }
         let name = ext.isEmpty ? cleaned : cleaned + "." + ext
-        guard name.utf8.count <= 255, !name.contains("\0") else {
+        guard !FileOperations.isTooLong(name), !name.contains("\0") else {
             throw Invalid(reason: "\(String(name.prefix(32)))… is longer than a file name may be")
         }
         return name

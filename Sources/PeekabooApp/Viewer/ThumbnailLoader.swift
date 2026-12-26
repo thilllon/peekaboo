@@ -201,17 +201,19 @@ final class ThumbnailLoader {
             // The tier is let go on the queue, after the draw: a screen tier the cache dropped meanwhile is freed there.
             queue.async { [weak self] in
                 let started = Trace.now()
-                let made = Delivery(cheap(url, tier, size))
+                let made = Delivery(url) { cheap($0, tier, size) }
                 let ms = Trace.ms(since: started)
-                DispatchQueue.main.async { self?.finishCheap(job, made.cheap, fromTier: fromTier, ms: ms) }
+                DispatchQueue.main.async { self?.finishCheap(job, made, fromTier: fromTier, ms: ms) }
             }
         }
     }
 
-    private func finishCheap(_ job: Job, _ made: Cheap, fromTier: Bool, ms: Double) {
+    private func finishCheap(_ job: Job, _ made: Delivery, fromTier: Bool, ms: Double) {
         running.remove(job.key)
         let left = abandoned.remove(job.key) != nil
-        switch made {
+        switch made.cheap {
+        case .made where made.isMissing:
+            break
         case .made(let image):
             store(job.file, key: job.key, image: image, ms: ms, source: fromTier ? "the viewer's tier" : "the file")
             if fromTier { madeFromTiers += 1 }
@@ -234,9 +236,9 @@ final class ThumbnailLoader {
         let loader = WeakLoader(self)
         let ticket = whenIdle(Thumbnail.decodeLane(for: url)) {
             let started = Trace.now()
-            let image = Delivery(.made(decode(url, size)))
+            let made = Delivery(url) { .made(decode($0, size)) }
             let ms = Trace.ms(since: started)
-            DispatchQueue.main.async { loader.loader?.finishDecode(job, image.cheap, ms: ms) }
+            DispatchQueue.main.async { loader.loader?.finishDecode(job, made, ms: ms) }
         }
         decoding[job.key] = (job, ticket)
     }
@@ -247,11 +249,12 @@ final class ThumbnailLoader {
         init(_ loader: ThumbnailLoader) { self.loader = loader }
     }
 
-    private func finishDecode(_ job: Job, _ made: Cheap, ms: Double) {
+    private func finishDecode(_ job: Job, _ made: Delivery, ms: Double) {
         decoding[job.key] = nil
-        guard case .made(let image) = made else { return }
-        madeByDecoding += 1
-        store(job.file, key: job.key, image: image, ms: ms, source: "the file decoded")
+        if case .made(let image) = made.cheap, !made.isMissing {
+            madeByDecoding += 1
+            store(job.file, key: job.key, image: image, ms: ms, source: "the file decoded")
+        }
         startJobs()
     }
 
@@ -269,7 +272,19 @@ final class ThumbnailLoader {
     /// Carries a result from the queue to the main thread (a `CGImage` is immutable).
     private struct Delivery: @unchecked Sendable {
         let cheap: Cheap
-        init(_ cheap: Cheap) { self.cheap = cheap }
+        /// Nothing was made, and no file is there to make it from: not to be remembered.
+        let isMissing: Bool
+
+        /// What `make` makes of the file listed at `url`, where a rename has it now (`FileActions.reading`, #125).
+        init(_ url: URL, _ make: (URL) -> Cheap) {
+            let (made, place) = FileActions.reading(url) { place -> Cheap? in
+                let made = make(place)
+                if case .made(nil) = made { return nil }
+                return made
+            }
+            cheap = made ?? .made(nil)
+            isMissing = made == nil && !FileManager.default.fileExists(atPath: place.path)
+        }
     }
 
     /// Counts the cache's evictions, which it reports from any thread.

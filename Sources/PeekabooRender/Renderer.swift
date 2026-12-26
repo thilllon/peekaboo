@@ -780,6 +780,12 @@ public final class Renderer {
         clampCenter()
     }
 
+    /// The file shown was renamed: `key` is its key from now on, and all of what is on screen stays as it is.
+    public func rename(key: AnyHashable) {
+        imageKey = key
+        canvas?.key = key
+    }
+
     /// Show a frame of the animation on screen: same file, same geometry (zoom, pan, rotation and flips stay). Frames
     /// bypass the prepared-neighbour cache, so playback never evicts the next image's prepared textures.
     ///

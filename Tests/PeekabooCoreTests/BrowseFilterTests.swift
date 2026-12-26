@@ -212,8 +212,8 @@ final class BrowseFilterTests: XCTestCase {
         for (i, entry) in all.enumerated() {
             XCTAssertEqual(read.marks.marks(of: files[i]), entry.marks, entry.url.lastPathComponent)
         }
-        XCTAssertTrue(FileOperations.tagAttributes(atPath: entries[4].url.path) == (nil, 0))
-        XCTAssertTrue(FileOperations.tagAttributes(atPath: folder.appendingPathComponent("gone.jpg").path) == (nil, 0))
+        XCTAssertTrue(try XCTUnwrap(FileOperations.tagAttributes(atPath: entries[4].url.path)) == (nil, 0))
+        XCTAssertNil(FileOperations.tagAttributes(atPath: folder.appendingPathComponent("gone.jpg").path))
         // `meta.label` over a label number alone writes the tag and the number: both reads follow.
         let ops = FileOperations()
         try ops.setTags(FileOperations.label("green", in: FileOperations.tags(of: entries[0].url)), of: entries[0].url)

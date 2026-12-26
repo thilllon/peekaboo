@@ -25,7 +25,7 @@ enum FileActionOutcome: Equatable {
     case renamed(Renames)
 }
 
-/// Files renamed (#125), as they now stand on disk, made where the renames ran (a batch's off the main thread): the main
+/// Photos renamed (#125), as they now stand on disk, made where the renames ran (a batch's off the main thread): the main
 /// thread's turn that takes them hashes no name it could be handed.
 struct Renames: Equatable, Sendable {
     struct File: Equatable, Sendable {
@@ -39,16 +39,13 @@ struct Renames: Equatable, Sendable {
     /// New URL to old, for the capture times (`ImagePipeline.followRenames`).
     let old: [URL: URL]
 
-    /// The renames among `changes`: an undone rename (`undo`) took its file from the new name back to the old one, a done
-    /// or redone one the other way.
-    init(_ changes: [FileOperations.Change], undo: Bool) {
+    /// `photos`: the URL each left and the one it has now (its companions are not told).
+    init(_ photos: [(from: URL, to: URL)]) {
         var files: [File] = [], map: [URL: URL] = [:], old: [URL: URL] = [:]
-        files.reserveCapacity(changes.count)
-        map.reserveCapacity(changes.count)
-        old.reserveCapacity(changes.count)
-        for change in changes {
-            guard case .renamed(let a, let b) = change else { continue }
-            let (from, to) = undo ? (b, a) : (a, b)
+        files.reserveCapacity(photos.count)
+        map.reserveCapacity(photos.count)
+        old.reserveCapacity(photos.count)
+        for (from, to) in photos {
             var fromName = from.lastPathComponent, toName = to.lastPathComponent
             fromName.makeContiguousUTF8()
             toName.makeContiguousUTF8()
@@ -122,60 +119,108 @@ final class FileActions {
     /// Main thread: an XMP sidecar write ended (#108), done or failed.
     var onSidecarWritten: ((SidecarWrite) -> Void)?
     /// XMP sidecar writes of every window, in the order the marks were set (the last one wins); the quit waits for them
-    /// (`finishSidecarWrites`).
-    private static let sidecarQueue = DispatchQueue(label: "peekaboo.xmp-sidecars", qos: .utility)
+    /// (`finishSidecarWrites`). Internal for tests, which hold it.
+    static let sidecarQueue = DispatchQueue(label: "peekaboo.xmp-sidecars", qos: .utility)
     /// The sidecar writes of the marks set on each file (by the URL its tags are on), for their undo, and those undone,
     /// for their redo (#108). Main thread.
     private var sidecarUndo: [URL: [SidecarStep]] = [:]
     private var sidecarRedo: [URL: [SidecarStep]] = [:]
-    /// The sidecar writes queued or running, each with the file it reports (renamed meanwhile, its new URL). Main thread.
+    /// The sidecar writes queued or running, each with the file it reports, as the viewer lists it. Main thread.
     private var sidecarWrites: [SidecarReport] = []
     private final class SidecarReport: @unchecked Sendable {
         var file: URL
         init(file: URL) { self.file = file }
     }
 
-    /// Files renamed (#125) by work the main thread has not taken the result of yet, old URL to new: a mark set, or tags
-    /// read, by the name the viewer still lists go to the file.
+    /// Files renamed (#125) that the viewer still lists by the names they had: from the moment each has its new name until a
+    /// listing shows it (`renamesTaken`). A mark set, tags read and a file handed out by the listed name go to the file.
     private static let renaming = RenamesInFlight()
 
     private final class RenamesInFlight: @unchecked Sendable {
         private let lock = NSLock()
+        /// The URL the viewer lists to the one the file has, and back.
         private var renames: [URL: URL] = [:]
+        private var names: [URL: URL] = [:]
+        /// Where the RAWs of the sidecar writes queued are.
+        private var writes: [ObjectIdentifier: URL] = [:]
 
         func current(_ url: URL) -> URL { lock.withLock { renames.isEmpty ? url : renames[url] ?? url } }
-        func add(_ done: [URL: URL]) { lock.withLock { renames.merge(done) { $1 } } }
-        func remove(_ done: [URL: URL]) { lock.withLock { for (from, to) in done where renames[from] == to { renames[from] = nil } } }
+        func listed(_ url: URL) -> URL { lock.withLock { names.isEmpty ? url : names[url] ?? url } }
+
+        /// The file at `from` is `to` now.
+        func add(_ from: URL, _ to: URL) {
+            lock.withLock {
+                let listed = names.removeValue(forKey: from) ?? from
+                renames[listed] = listed == to ? nil : to
+                if listed != to { names[to] = listed }
+                for (write, url) in writes where url == from { writes[write] = to }
+            }
+        }
+
+        /// The RAW listed at `raw` is followed for `write` until its turn (`place(for:)`), listings in between or not.
+        func follow(_ raw: URL, for write: SidecarReport) {
+            lock.withLock { writes[ObjectIdentifier(write)] = renames[raw] ?? raw }
+        }
+        func place(for write: SidecarReport) -> URL? { lock.withLock { writes.removeValue(forKey: ObjectIdentifier(write)) } }
+
+        /// The viewer lists every file by the name it has now. Returns the names let go.
+        func clear() -> [[URL: URL]] {
+            lock.withLock {
+                defer { (renames, names) = ([:], [:]) }
+                return renames.isEmpty ? [] : [renames, names]
+            }
+        }
     }
 
     /// Where the file the viewer lists at `url` is now, a rename that runs counted. Any thread: one lock.
     static func current(_ url: URL) -> URL { renaming.current(url) }
 
-    /// The renames of one photo and its companions run on the sidecar queue: a write queued before them has made its
-    /// sidecar, which goes along, and one queued after them finds the RAW under its new name.
-    private static let guarding: FileOperations.RenameGuard = { work in sidecarQueue.sync { renaming.add(work()) } }
-
-    /// The main thread takes the result of renames that began as `since` changes were recorded, `newer` when some were
-    /// since: the sidecar writes of those changes and the writes on their way follow the files.
-    private func renamesLanded(_ renames: [URL: URL], since: Int, newer: Bool) {
-        guard !renames.isEmpty else { return }
-        for write in sidecarWrites { write.file = renames[write.file] ?? write.file }
-        if newer {
-            for (url, steps) in sidecarUndo {
-                guard let to = renames[url], steps.contains(where: { $0.serial > since }) else { continue }
-                let moving = steps.filter { $0.serial > since }
-                for step in moving { step.raw = renames[step.raw] ?? step.raw }
-                sidecarUndo[url] = steps.filter { $0.serial <= since }
-                sidecarUndo[to, default: []] += moving
-            }
+    /// What `read` finds (nil: nothing) of the file the viewer lists at `url`, by the name it has then, `place`: looked for
+    /// again when a rename took that away meanwhile. Off the main thread. Nothing found at a `place` where no file is says
+    /// nothing of the file: who remembers what is read asks (`url` names none once the renames are listed, but does again
+    /// when they are undone).
+    static func reading<T>(_ url: URL, _ read: (URL) -> T?) -> (result: T?, place: URL) {
+        while true {
+            let place = current(url), result = read(place)
+            if result != nil || place == current(url) { return (result, place) }
         }
     }
 
-    /// The main thread has these renames' result: nothing asks by the old names any more, once the writes queued with them
-    /// are made.
-    private static func forgetRenames(_ renames: [URL: URL]) {
+    /// The renames of one photo and its companions run on the sidecar queue: a write queued before them has made its
+    /// sidecar, which goes along, and one queued after them finds the RAW under its new name.
+    private static let guarding: FileOperations.RenameGuard = { work in
+        sidecarQueue.sync { work { from, to in renaming.add(from, to) } }
+    }
+
+    /// The renames whose result the viewer has, but no listing yet (old URL to new, companions included), in order.
+    private var landed: [[URL: URL]] = []
+
+    /// The main thread takes the result of renames that began as `since` changes were recorded, before it is recorded: the
+    /// sidecar writes of the marks set since, for their undo, follow the files as the undo stack does.
+    private func renamesLanded(_ renames: [URL: URL], since: Int) {
         guard !renames.isEmpty else { return }
-        sidecarQueue.async { renaming.remove(renames) }
+        landed.append(renames)
+        guard operations.recordedChanges > since else { return }
+        for (url, steps) in sidecarUndo {
+            let moving = steps.filter { $0.serial > since }
+            for step in moving { step.raw = renames[step.raw] ?? step.raw }
+            guard !moving.isEmpty, let to = renames[url] else { continue }
+            sidecarUndo[url] = steps.filter { $0.serial <= since }
+            sidecarUndo[to, default: []] += moving
+        }
+    }
+
+    /// The viewer lists files by the names they have now: its listing took the renames whose results it has, or another set
+    /// opens, listed from now on (one that renames files still runs then, say). Nothing asks by the old names any more.
+    func renamesTaken() {
+        for write in sidecarWrites {
+            for renames in landed { write.file = renames[write.file] ?? write.file }
+        }
+        let gone = landed + Self.renaming.clear()
+        landed = []
+        guard !gone.isEmpty else { return }
+        // Thousands of names, say: freed off the main thread, once it has let them go.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.1) { withExtendedLifetime(gone) {} }
     }
 
     /// Main thread: renames begin (their undo and redo too): a folder listing under way may see some of them.
@@ -244,7 +289,7 @@ final class FileActions {
     /// The sidecar write of a mark set on one file, its undo and its redo (#108). `replaced` is filled and read on the
     /// sidecar queue only: what the last write of `edit` replaced, which its undo writes back.
     private final class SidecarStep: @unchecked Sendable {
-        /// Main thread: the RAW, renamed (#125) with the mark's change (`renamesLanded`).
+        /// Main thread: the RAW, under the name the mark's change has its file by (`renamesLanded`, #125).
         var raw: URL
         /// `FileOperations.recordedChanges` with the mark's change.
         let serial: Int
@@ -348,7 +393,7 @@ final class FileActions {
             return FileActionResult(toast: "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish")
         }
         if let job { return FileActionResult(toast: "Still \(job.busy): wait for it to finish") }
-        if groupsInFlight > 0 { return FileActionResult(toast: "Still moving the last photo: wait for it to finish") }
+        if groupsInFlight > 0 { return FileActionResult(toast: "Still busy with the last photo: wait for it to finish") }
         return nil
     }
 
@@ -388,11 +433,10 @@ final class FileActions {
             let result = FileOperations.perform(slow, guarding: Self.guarding)
             work.end()
             DispatchQueue.main.async {
-                Self.forgetRenames(result.renames)
                 guard let actions = owner.value else { return }
                 actions.slowInFlight = nil
                 defer { actions.ended() }
-                actions.renamesLanded(result.renames, since: since, newer: actions.operations.recordedChanges > since)
+                actions.renamesLanded(result.renames, since: since)
                 do {
                     let change = try actions.operations.finish(slow, with: result)
                     var finished = actions.describe(change, undo: slow.isUndo)
@@ -405,15 +449,16 @@ final class FileActions {
                     if slow.isUndo, case .restored(let file) = finished.outcome, !result.companionsBack.isEmpty {
                         finished.outcome = .restored(file.with(companions: result.companionsBack))
                     }
-                    if let first = result.failures.first {
-                        let failed = result.failures.count == 1 ? first : "\(first) (+\(result.failures.count - 1) more)"
-                        finished.toast = finished.toast.map { $0 + " · " + failed } ?? failed
+                    if let more = Self.first(of: result.failures + result.notes) {
+                        finished.toast = finished.toast.map { $0 + " · " + more } ?? more
                         finished.toastSeconds = 6
                     }
                     actions.onLateResult?(finished)
                 } catch {
                     var outcome = FileActionOutcome.unchanged
                     if let leaving, FileManager.default.fileExists(atPath: leaving.url.path) { outcome = .restored(leaving) }
+                    // A rename that could not be taken back whole (#125): some of its files have other names now.
+                    if !result.photos.isEmpty { outcome = .renamed(Renames(result.photos)) }
                     actions.onLateResult?(FileActionResult(outcome: outcome, toast: "\(verb) failed: \(error)"))
                 }
             }
@@ -460,14 +505,13 @@ final class FileActions {
             let result = FileOperations.perform(slow, stop: { work.isStopping }, guarding: Self.guarding) { progress.setDone($0) }
             work.end()
             // A rename's (#125): the photos follow their names, made here (thousands of names).
-            let renames = Renames(result.done, undo: isUndo)
+            let renames = Renames(result.photos)
             DispatchQueue.main.async {
                 progress.timer?.invalidate()
-                Self.forgetRenames(result.renames)
                 guard let actions = owner.value else { return }
                 actions.slowInFlight = nil
                 defer { actions.ended() }
-                actions.renamesLanded(result.renames, since: since, newer: actions.operations.recordedChanges > since)
+                actions.renamesLanded(result.renames, since: since)
                 // A batch never throws: what it did is the change returned, and why each other file failed is listed.
                 let change = (try? actions.operations.finish(slow, with: result)) ?? .batch([])
                 guard case .batch(let done) = change else { return }
@@ -478,11 +522,18 @@ final class FileActions {
                     text += done.isEmpty ? ": \(first)" : " · \(result.failures.count) failed: \(first)"
                     if result.failures.count > 1 { text += " (+\(result.failures.count - 1) more)" }
                 }
+                if let note = Self.first(of: result.notes) { text += " · " + note }
                 actions.onLateResult?(FileActionResult(outcome: renames.isEmpty ? .batchEnded(result.inPlace) : .renamed(renames),
-                                                       toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6))
+                                                       toast: text,
+                                                       toastSeconds: result.failures.isEmpty && result.notes.isEmpty ? 2.5 : 6))
             }
         }
         return FileActionResult(toast: "\(verb): " + Self.batchText(running: changes, undo: isUndo), progress: .start)
+    }
+
+    /// The first of `texts` and how many more there are, as a toast tells them; nil when there is none.
+    private static func first(of texts: [String]) -> String? {
+        texts.first.map { texts.count == 1 ? $0 : "\($0) (+\(texts.count - 1) more)" }
     }
 
     /// What a batch does, as its undo and redo say it: `Move 4000 photos to the Trash`, `Move 12 photos to _rejects`, `Copy
@@ -545,6 +596,8 @@ final class FileActions {
 
     private func run(_ action: Action, context: FileActionContext) -> FileActionResult {
         let url = context.file.url
+        // What is handed out goes by the name the file has now (#125: a rename the viewer does not list yet).
+        let place = Self.current(url)
         switch action {
         case .undo: return undo()
         case .redo: return redo()
@@ -561,19 +614,19 @@ final class FileActions {
         case .move(let target): return transfer(target, copy: false, context: context)
         case .copy(let target): return transfer(target, copy: true, context: context)
         case .reveal:
-            NSWorkspace.shared.activateFileViewerSelecting([url])
+            NSWorkspace.shared.activateFileViewerSelecting([place])
             return FileActionResult(toast: "Shown in Finder")
         case .copyPath:
-            copyString(url.path)
+            copyString(place.path)
             return FileActionResult(toast: "Copied path")
         case .copyName:
-            copyString(url.lastPathComponent)
+            copyString(place.lastPathComponent)
             return FileActionResult(toast: "Copied name")
         case .copyImage:
-            copyImage(url)
+            copyImage(place)
             return FileActionResult(toast: "Copied image")
-        case .openWith(let app): return openWith(app, context: context)
-        case .openWithChooser: return chooseApp(context)
+        case .openWith(let app): return openWith(app, [url])
+        case .openWithChooser: return chooseApp(for: place, in: context.window)
         case .rate(let stars):
             return tag(context, sets: .rating, done: stars > 0 ? String(repeating: config().starCharacter, count: stars) : "Rating cleared") {
                 FileOperations.rating(stars, star: self.config().starCharacter, in: $0)
@@ -585,7 +638,7 @@ final class FileActions {
         case .flag(let flag):
             let done = ["pick": "Pick", "reject": "Reject"][flag] ?? "Flag cleared"
             return tag(context, sets: .pick, done: done) { FileOperations.flag(flag, in: $0) }
-        case .exec(let template): return exec(template, context: context)
+        case .exec(let template): return exec(template, on: place, context: context)
         case .configFile:
             Self.openConfigFile { [weak self] in self?.onLateResult?(FileActionResult(toast: $0)) }
             return FileActionResult()
@@ -613,10 +666,11 @@ final class FileActions {
             // The sidecar the action wrote goes back to what it held (or gets the action's values again): its rating
             // reaches the marks once written (`onSidecarWritten`).
             if !sidecarUndo.isEmpty || !sidecarRedo.isEmpty { sidecarFollows(url, before: before, after: after, undo: undo) }
-            return FileActionResult(outcome: .changed(FileOperations.imageFile(at: url), marks: marks(of: undo ? before : after)),
-                                    toast: "\(verb): Tags")
-        case .renamed(_, let to):
-            return FileActionResult(outcome: .renamed(Renames([change], undo: undo)),
+            // As the viewer lists it (#125).
+            let file = FileOperations.imageFile(at: url).renamed(to: Self.renaming.listed(url))
+            return FileActionResult(outcome: .changed(file, marks: marks(of: undo ? before : after)), toast: "\(verb): Tags")
+        case .renamed(let from, let to):
+            return FileActionResult(outcome: .renamed(Renames([undo ? (from: to, to: from) : (from: from, to: to)])),
                                     toast: "\(verb): Rename to \(to.lastPathComponent)")
         case .batch(let changes):
             // Batches run in the background (`takeSlowUndo`, `takeSlowRedo`): not expected here.
@@ -826,19 +880,16 @@ final class FileActions {
             let result = Result { try work() }
             running.end()
             DispatchQueue.main.async {
-                if renames, case .success(let grouped) = result { Self.forgetRenames(grouped.renames) }
                 guard let actions = owner.value else { return }
                 actions.groupsInFlight -= 1
                 defer { actions.ended() }
                 Trace.log(String(format: "photo with companions: done in %.1f ms", Trace.ms(since: started)))
                 switch result {
                 case .success(let grouped):
-                    let newer = actions.operations.recordedChanges > since
+                    if renames { actions.renamesLanded(grouped.renames, since: since) }
                     actions.operations.record(grouped, since: renames ? since : nil)
-                    if renames { actions.renamesLanded(grouped.renames, since: since, newer: newer) }
                     var late = finished(grouped) ?? FileActionResult()
-                    if let first = grouped.failures.first {
-                        let failed = grouped.failures.count == 1 ? first : "\(first) (+\(grouped.failures.count - 1) more)"
+                    if let failed = Self.first(of: grouped.failures) {
                         late.toast = late.toast.map { $0 + " · " + failed } ?? failed
                         late.toastSeconds = 6
                     }
@@ -1340,13 +1391,13 @@ final class FileActions {
         guard config().ratingStorage == .finderTags else {
             return FileActionResult(toast: "Ratings are off ([rating] storage = \"none\")")
         }
-        let url = Self.current(context.file.url)  // a batch that renames the photo may have been past it
+        let url = Self.current(context.file.url)  // a rename the viewer does not list yet may have been past it (#125)
         do {
             let before = FileOperations.tags(of: url)
             let tags = change(before)
             try operations.setTags(tags, of: url)
             var marks = marks(of: tags)
-            if let edit = writeSidecar(of: context.file, before: before, after: tags, setting: property) {
+            if let edit = writeSidecar(of: context.file, at: url, before: before, after: tags, setting: property) {
                 marks = marks.sidecarSays(edit)
             }
             return FileActionResult(outcome: .changed(context.file, marks: marks), toast: done)
@@ -1355,19 +1406,20 @@ final class FileActions {
         }
     }
 
-    /// With `[rating] xmp` (#108): the marks set on `file` (Finder tags `before` → `after`) also go to the XMP sidecar of
-    /// its camera RAW (a RAW+JPEG pair's RAW), in the background, recorded for undo. Returns the edit, nil when no
-    /// sidecar is written (the setting is off, the file takes none, nothing changed): without the setting, one flag read.
-    private func writeSidecar(of file: ImageFile, before: FileOperations.Tags, after: FileOperations.Tags,
+    /// With `[rating] xmp` (#108): the marks set on `file`, which is at `url` now (Finder tags `before` → `after`), also go to
+    /// the XMP sidecar of its camera RAW (a RAW+JPEG pair's RAW), in the background, recorded for undo. Returns the edit, nil
+    /// when no sidecar is written (the setting is off, the file takes none, nothing changed): without the setting, one flag
+    /// read.
+    private func writeSidecar(of file: ImageFile, at url: URL, before: FileOperations.Tags, after: FileOperations.Tags,
                               setting property: XMPSidecar.Edit.Property) -> XMPSidecar.Edit? {
         let config = config()
         guard config.ratingXMP, config.ratingStorage == .finderTags, let raw = XMPSidecar.subject(of: file) else { return nil }
         let edit = XMPSidecar.Edit(from: before, to: after, star: config.starCharacter, setting: property)
         guard !edit.isEmpty else { return nil }
-        let step = SidecarStep(raw: raw, serial: operations.recordedChanges, before: before, after: after, edit: edit)
-        sidecarUndo[file.url, default: []].append(step)
-        sidecarRedo[file.url] = nil
-        write(step, edit: { edit }, for: file.url)
+        let step = SidecarStep(raw: Self.current(raw), serial: operations.recordedChanges, before: before, after: after, edit: edit)
+        sidecarUndo[url, default: []].append(step)
+        sidecarRedo[url] = nil
+        write(step, for: raw, edit: { edit }, of: file.url)
         return edit
     }
 
@@ -1376,30 +1428,32 @@ final class FileActions {
     private func sidecarFollows(_ url: URL, before: FileOperations.Tags, after: FileOperations.Tags, undo: Bool) {
         let from = undo ? sidecarUndo[url] : sidecarRedo[url]
         guard let step = from?.last, step.before == before, step.after == after else { return }
+        // Both as the viewer lists them (#125).
+        let raw = Self.renaming.listed(step.raw), file = Self.renaming.listed(url)
         if undo {
             sidecarUndo[url]?.removeLast()
             sidecarRedo[url, default: []].append(step)
-            write(step, edit: { step.replaced }, for: url)
+            write(step, for: raw, edit: { step.replaced }, of: file)
         } else {
             sidecarRedo[url]?.removeLast()
             sidecarUndo[url, default: []].append(step)
-            write(step, edit: { step.edit }, for: url)
+            write(step, for: raw, edit: { step.edit }, of: file)
         }
     }
 
-    /// Write the edit `edit` gives on the sidecar queue (nil: nothing to write) to `step`'s sidecar, noting what it
-    /// replaced, and report it to the folder's watcher (`onSidecarWriteBegins`, `onSidecarWritten`); a failure is a
-    /// late toast. A RAW renamed before the write's turn (#125) is followed.
-    private func write(_ step: SidecarStep, edit: @escaping @Sendable () -> XMPSidecar.Edit?, for url: URL) {
-        let listed = step.raw
-        let folder = listed.deletingLastPathComponent()
-        let report = SidecarReport(file: url)
+    /// Write the edit `edit` gives on the sidecar queue (nil: nothing to write) to the sidecar of `raw`, noting in `step` what
+    /// it replaced, and report it, for `file`, to the folder's watcher (`onSidecarWriteBegins`, `onSidecarWritten`); a failure
+    /// is a late toast. Both as the viewer lists them: a RAW renamed before the write's turn (#125) is followed.
+    private func write(_ step: SidecarStep, for raw: URL, edit: @escaping @Sendable () -> XMPSidecar.Edit?, of file: URL) {
+        let folder = raw.deletingLastPathComponent()
+        let report = SidecarReport(file: file)
+        Self.renaming.follow(raw, for: report)
         sidecarWrites.append(report)
         began()
         onSidecarWriteBegins?(folder)
         Self.sidecarQueue.async { [weak self] in
             let started = Trace.now()
-            let raw = Self.current(listed)
+            let raw = Self.renaming.place(for: report) ?? raw
             let before = FolderWatcher.modificationTime(of: folder)
             var result: Result<XMPSidecar.Written, Error>?
             if let edit = edit() {
@@ -1481,18 +1535,15 @@ final class FileActions {
         return nil
     }
 
-    private func openWith(_ spec: String, context: FileActionContext) -> FileActionResult {
-        openWith(spec, [context.file.url])
-    }
-
-    /// `file.open_with:<app>` on `urls`: one request, so that the app gets every file at once (a batch, #124).
+    /// `file.open_with:<app>` on the files listed at `urls`: one request, so that the app gets every file at once (a batch,
+    /// #124).
     func openWith(_ spec: String, _ urls: [URL], photos: Noun? = nil) -> FileActionResult {
         guard let app = appURL(for: spec) else {
             return FileActionResult(toast: config().apps[spec] == nil
                 ? "No app “\(spec)”: set it under [apps] in config.toml"
                 : "App not found: \(config().apps[spec]!)")
         }
-        return open(urls, with: app, photos: photos)
+        return open(urls.map(Self.current), with: app, photos: photos)
     }
 
     /// Opens `urls` in `app`; the error, if any, on an arbitrary queue. Tests stand in for it: they never open an app.
@@ -1514,9 +1565,8 @@ final class FileActions {
         return FileActionResult(toast: photos.map { "Opening \($0.counted(urls.count)) in \(name)" } ?? "Opening in \(name)")
     }
 
-    /// "Open With" menu of the apps that can open the file, plus "Other…".
-    private func chooseApp(_ context: FileActionContext) -> FileActionResult {
-        let url = context.file.url
+    /// "Open With" menu of the apps that can open the file at `url`, plus "Other…".
+    private func chooseApp(for url: URL, in window: NSWindow?) -> FileActionResult {
         let apps = NSWorkspace.shared.urlsForApplications(toOpen: url).filter { $0 != Bundle.main.bundleURL }
         let picker = MenuPicker()
         let menu = NSMenu(title: "Open With")
@@ -1534,7 +1584,7 @@ final class FileActions {
         let other = menu.addItem(withTitle: "Other…", action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
         other.target = picker
         other.tag = -1
-        let chosen = context.window?.contentView.map { picker.run(menu, in: $0) } ?? -1
+        let chosen = window?.contentView.map { picker.run(menu, in: $0) } ?? -1
         guard let tag = chosen else { return FileActionResult() }
         if tag >= 0 { return open([url], with: apps[tag]) }
         let panel = NSOpenPanel()
@@ -1549,9 +1599,9 @@ final class FileActions {
 
     /// The placeholders become quoted references to `PEEKABOO_*` variables and the file's values travel in
     /// the child's environment, so no file name is ever parsed as shell code.
-    private func exec(_ template: String, context: FileActionContext) -> FileActionResult {
+    private func exec(_ template: String, on url: URL, context: FileActionContext) -> FileActionResult {
         let owner = WeakFileActions(self)
-        let command = FileOperations.runExec(template, file: context.file.url, index: context.index,
+        let command = FileOperations.runExec(template, file: url, index: context.index,
                                              count: context.count) { status, stderr in
             guard status != 0 else { return }
             DispatchQueue.main.async {
@@ -1655,9 +1705,10 @@ final class FileActions {
     /// one ⌘Z puts back. Never over another item: a name that is taken (the photo's or a companion's) renames nothing and
     /// says so, and so does one that cannot be renamed (a locked RAW). `capture`: what the viewer knows of the photo's
     /// capture metadata (#168), else read from the file when the template asks for it. The folder's rescans wait for it; its
-    /// end lists the folder once (`.renamed`).
+    /// end lists the folder once (`.renamed`). One at a time, after whatever else changes files: the names it checks are
+    /// those the last change left, and the undos go in that order.
     func rename(_ file: ImageFile, as text: String, capture: CaptureMetadata?) -> FileActionResult {
-        if let busyBatch { return FileActionResult(toast: busyBatch) }
+        if let busy = busyResult() { return busy }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
@@ -1675,17 +1726,19 @@ final class FileActions {
             }
             guard name != file.name else { throw FileOperations.Failure("\(file.name) has that name already") }
             var done: Result<FileOperations.Grouped, Error> = .failure(FileOperations.Failure("Not renamed"))
-            Self.guarding {
-                done = Result { try FileOperations.rename(FileOperations.Rename(url: file.url, name: name, companions: companions)) }
-                return (try? done.get())?.renames ?? [:]
+            Self.guarding { report in
+                done = Result {
+                    try FileOperations.rename(FileOperations.Rename(url: file.url, name: name, companions: companions), report: report)
+                }
             }
             return try done.get()
         }, finished: { done in
             guard case .renamed(let from, let to) = done.change else { return nil }
+            let outcome = FileActionOutcome.renamed(Renames([(from: from, to: to)]))
+            if done.isSplit { return FileActionResult(outcome: outcome) }  // its failure is what there is to say
             let companions = done.renamedCompanions
             let with = companions.isEmpty ? "" : " with \(Self.names(companions))"
-            return FileActionResult(outcome: .renamed(Renames([.renamed(from: from, to: to)], undo: false)),
-                                    toast: "Renamed to \(to.lastPathComponent)\(with) · ⌘Z")
+            return FileActionResult(outcome: outcome, toast: "Renamed to \(to.lastPathComponent)\(with) · ⌘Z")
         })
         return FileActionResult()
     }
@@ -1697,6 +1750,8 @@ final class FileActions {
     /// renamed and the toast says why. Then progress toasts, and a summary; Esc stops it before its next photo. One change
     /// on the undo stack: ⌘Z puts back every name. The folder's rescans wait for its end, which lists it once.
     func renameAll(_ files: [ImageFile], as text: String, captures: CaptureIndex, photos: Noun) -> FileActionResult {
+        // A photo that still gets its name, say: the names are checked once.
+        if let busy = busyResult() { return busy }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
@@ -1720,26 +1775,28 @@ final class FileActions {
         let work = work
         work.begin()
         DispatchQueue.global(qos: .utility).async {
+            let stop = { job.isCancelled || work.isStopping }
             var refusal: String?
-            var batch = FileOperations.Batch()
+            var batch = FileOperations.Batch(stopped: total)  // unless the names are made before a stop
             do {
-                let renames = try template.renames(of: files, captures: captures)
-                if let conflict = FileOperations.renameConflict(renames) {
-                    refusal = conflict.message + (conflict.count > 1 ? " (+\(conflict.count - 1) more)" : "")
-                        + (template.numbers ? "" : " · {index} numbers them")
-                } else {
-                    batch = FileOperations.renameAll(renames, stop: { job.isCancelled || work.isStopping },
-                                                     guarding: Self.guarding) { job.setDone($0) }
+                if let renames = try template.renames(of: files, captures: captures, stop: stop) {
+                    if let conflict = try FileOperations.renameConflict(renames) {
+                        refusal = conflict.message + (conflict.count > 1 ? " (+\(conflict.count - 1) more)" : "")
+                            + (template.numbers ? "" : " · {index} numbers them")
+                    } else {
+                        batch = FileOperations.renameAll(renames, stop: stop, guarding: Self.guarding) { job.setDone($0) }
+                    }
                 }
             } catch {
                 refusal = "\(error)"
             }
             work.end()
             let result = batch
-            let renames = Renames(batch.changes, undo: false)  // thousands of names: made here
+            // Thousands of names: made here, and traced.
+            let renames = Renames(result.photos)
+            for text in result.failures + result.notes { Trace.log("rename \(photos.many): \(text)") }
             DispatchQueue.main.async {
                 job.timer?.invalidate()
-                Self.forgetRenames(result.renames)
                 guard let actions = owner.value else { return }
                 actions.job = nil
                 defer { actions.ended() }
@@ -1748,13 +1805,11 @@ final class FileActions {
                     actions.onLateResult?(FileActionResult(toast: "Nothing renamed: \(refusal)", toastSeconds: 6))
                     return
                 }
-                let newer = actions.operations.recordedChanges > since
+                actions.renamesLanded(result.renames, since: since)
                 actions.operations.record(result, since: since)
-                actions.renamesLanded(result.renames, since: since, newer: newer)
                 Trace.log(String(format: "rename %@: %d of %d in %.1f ms, %d unchanged, %d stopped, %d failed", photos.many,
                                  result.count, total, Trace.ms(since: started), result.skipped, result.stopped,
                                  result.failures.count))
-                for failure in result.failures { Trace.log("rename \(photos.many): \(failure)") }
                 actions.onLateResult?(Self.summary(ofRenames: result, total: total, photos: photos, renames: renames))
             }
         }
@@ -1773,9 +1828,10 @@ final class FileActions {
             text += " · \(batch.failures.count) failed: \(first)"
                 + (batch.failures.count > 1 ? " (+\(batch.failures.count - 1) more)" : "")
         }
+        if let note = first(of: batch.notes) { text += " · " + note }
         if renamed > 0 { text += " · ⌘Z" }
         return FileActionResult(outcome: .renamed(renames), toast: text,
-                                toastSeconds: batch.failures.isEmpty && batch.stopped == 0 ? 2.5 : 6)
+                                toastSeconds: batch.failures.isEmpty && batch.notes.isEmpty && batch.stopped == 0 ? 2.5 : 6)
     }
 
     // MARK: App

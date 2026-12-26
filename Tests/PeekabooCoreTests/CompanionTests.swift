@@ -250,6 +250,20 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(listing(trash), [])
     }
 
+    /// A companion listed that is gone by the time of a copy or a move (a rename is past it, say, #125) is told: the photo
+    /// went without it. For the Trash it is where it was going.
+    func testACompanionThatIsGoneIsTold() throws {
+        try make("A.CR3", "A.JPG", "A.xmp")
+        let file = try XCTUnwrap(try FolderScanner.scan(shoot).first)
+        try fm.removeItem(at: shoot.appendingPathComponent("A.CR3"))
+        let selects = root.appendingPathComponent("Selects", isDirectory: true)
+        let copied = try FileOperations.transfer(file.url, companions: file.companionURLs, toFolder: selects, copy: true)
+        XCTAssertEqual(copied.failures, ["A.CR3 is no longer there"])
+        XCTAssertEqual(listing(selects), ["A.JPG", "A.xmp"])
+        XCTAssertEqual(try FileOperations.trash(file.url, companions: file.companionURLs).failures, [])
+        XCTAssertEqual(listing(shoot), [])
+    }
+
     /// Every reject at once (#109) and copying the picks take each photo's companions along; one undo of the batch puts
     /// them all back.
     func testBatchesTakeTheCompanionsAlong() throws {

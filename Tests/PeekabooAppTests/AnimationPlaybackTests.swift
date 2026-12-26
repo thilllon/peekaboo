@@ -91,6 +91,26 @@ final class AnimationPlaybackTests: ViewerTestCase {
         XCTAssertEqual(toastText(viewer), "Not an animation")
     }
 
+    /// Renamed (#125), an animation stays at its frame, and goes on from there.
+    func testARenamedAnimationStaysAtItsFrame() throws {
+        let gif = try writeGIF(folder.appendingPathComponent("a.gif"))
+        let viewer = try makeViewer()
+        openAndWait(viewer, [gif])
+        viewer.perform(.frameNext)
+        let p = try XCTUnwrap(player(viewer))
+        XCTAssertEqual(p.frameCount, 4)
+        while p.index != 2 { viewer.perform(.frameNext) }
+        XCTAssertTrue(spin(5) { self.shownFrame(viewer) == 2 })
+        viewer.perform(.rename("W"))
+        XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.name == "W.gif" })
+        XCTAssertTrue(player(viewer) === p, "played from its start again")
+        XCTAssertEqual(shownFrame(viewer), 2)
+        XCTAssertEqual(colour(viewer), "blue")
+        viewer.perform(.frameNext)
+        XCTAssertTrue(spin(5) { self.shownFrame(viewer) == 3 })
+        XCTAssertEqual(colour(viewer), "white")
+    }
+
     /// `view.play_pause` on an animation whose player has not started (hidden window, a skim just ended on it) plays it.
     func testPlayStartsAnAnimationThatHasNotStarted() throws {
         let gif = try writeGIF(folder.appendingPathComponent("a.gif"))

@@ -55,9 +55,10 @@ public struct MetadataReport: Sendable, Equatable {
     /// The title of the section of an XMP sidecar (`IMG_0001.xmp`); a second sidecar's adds its file name.
     public static let sidecarSection = "XMP Sidecar"
 
-    /// The metadata of `file`: `read(_:sidecars:)` with its XMP sidecars (`sidecars(of:)`).
-    public static func read(_ file: ImageFile) -> MetadataReport? {
-        read(file.url, sidecars: sidecars(of: file))
+    /// The metadata of `file`: `read(_:sidecars:)` with its XMP sidecars (`sidecars(of:)`). `place`: where a listed file is
+    /// now, when a rename may have taken it elsewhere since (#125).
+    public static func read(_ file: ImageFile, place: (URL) -> URL = { $0 }) -> MetadataReport? {
+        read(place(file.url), sidecars: sidecars(of: file).map(place))
     }
 
     /// The metadata of the file at `url`: the properties of its first image (the primary one of a HEIF), as
