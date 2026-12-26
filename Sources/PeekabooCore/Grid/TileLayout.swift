@@ -4,9 +4,9 @@ import CoreGraphics
 /// `TilePainter` paints a tile at a time. A tile is a row of the grid; the strip is one row, a tile a dozen photos of it.
 /// Points, y down, from the page's top left corner.
 ///
-/// Pure arithmetic, the same for 10 photos and 100,000 (`ranges(in:)`: one answer per row it is asked about), and total:
-/// a view without a size yet, a scroll beyond the ends or a width that is no number gets the nearest answer that makes
-/// sense, or none.
+/// Pure arithmetic, the same for 10 photos and 100,000 (`ranges(in:)`: one answer per row it is asked about;
+/// `side(fitting:in:)` tries up to 417 sizes), and total: a view without a size yet, a scroll beyond the ends or a width
+/// that is no number gets the nearest answer that makes sense, or none.
 public struct TileLayout: Equatable, Sendable {
     /// The way the page scrolls.
     public enum Axis: Sendable { case vertical, horizontal }

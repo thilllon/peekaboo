@@ -167,9 +167,13 @@ final class TilePainterTests: XCTestCase {
         let both = try tile(CullMarks(pick: true, reject: true)), second = both.changes(from: reject)
         XCTAssertEqual(second.size, flag.size, "the flag beside the cross")
         XCTAssertLessThan(second.maxX, cross.minX)
-        let stars = try tile(CullMarks(rating: 3))
-        XCTAssertEqual(stars.changes(from: none).width, 58, accuracy: 1)
-        XCTAssertEqual(try tile(CullMarks(fileRating: 3)), stars, "the rating the file itself carries")
+        for count in 1...5 {
+            let stars = try tile(CullMarks(rating: count))
+            XCTAssertEqual(stars.changes(from: none).width, CGFloat(20 * count - 2), accuracy: 1, "\(count) stars")
+            XCTAssertEqual(try tile(CullMarks(fileRating: Int8(count))), stars, "the rating the file itself carries")
+        }
+        let label = try tile(CullMarks(labels: ColorLabels(number: 4)))
+        XCTAssertEqual(label.changes(from: none).size, CGSize(width: 16, height: 16))
     }
 
     /// The flag or the cross, the stars and the labels stand in the caption from the right, clear of each other. What has
@@ -316,6 +320,12 @@ final class TilePainterTests: XCTestCase {
                 XCTAssertEqual(captions.count, 50, "\(name(0)) at \(side) pt")
             }
         }
+        // The end that goes changes with the middle of the name: with its number there the start stays, and goes with the
+        // number one character further on.
+        func start(_ name: String) throws -> [UInt32] { try paint([TileCell(name: name)]).part(12, 268, 60, 40) }
+        func letters(_ count: Int) -> String { String(repeating: "M", count: count) }
+        XCTAssertEqual(try start(letters(20) + "1" + letters(16) + ".JPG"), try start(letters(5)))
+        XCTAssertNotEqual(try start(letters(21) + "1" + letters(15) + ".JPG"), try start(letters(5)))
     }
 
     /// Letters are as thin as the font has them, and an I is a rectangle: smoothing, which Core Graphics does unless told
@@ -415,15 +425,28 @@ final class TilePainterTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(freed.min()), 50_000)
     }
 
-    /// Cells the surface has no room for leave no trace, above all not where the rows go on in memory.
+    /// Cells the surface has no room for leave no trace, neither where the rows go on in memory nor after the last one. A
+    /// cell at its edge is cut there: the first surface ends in the picture and the second in the cross.
     func testCellsBeyondTheSurfaceAreNotPainted() throws {
         let cell = TileCell(name: "IMG_1.JPG", picture: picture(296, 197, Color(200, 100, 50)), badge: .raw,
                             marks: CullMarks(reject: true, rating: 5), burst: .init(number: 2, count: 3))
-        let surface = try XCTUnwrap(TilePainter.surface(width: 330, height: 200))
-        TilePainter(style: .grid(side: 160), scale: 2).paint([cell, cell, cell], into: surface)
-        let cut = Pixels(surface), whole = try paint([cell])
-        XCTAssertEqual(cut.part(0, 0, 320, 200), whole.part(0, 0, 320, 200))
-        XCTAssertTrue(cut.part(320, 0, 10, 200).allSatisfy { $0 == ground.value }, "the second cell's empty edge")
+        let whole = try paint([cell, cell])
+        for (width, height) in [(330, 200), (620, 290)] {
+            let surface = try XCTUnwrap(TilePainter.surface(width: width, height: height))
+            /// The surface's memory that holds no pixels.
+            func rest() -> [UInt8] {
+                surface.lock(options: .readOnly, seed: nil)
+                defer { surface.unlock(options: .readOnly, seed: nil) }
+                let memory = UnsafeRawBufferPointer(start: surface.baseAddress, count: surface.allocationSize)
+                let stride = surface.bytesPerRow
+                let ends = (0..<height).flatMap { memory[$0 * stride + 4 * width ..< ($0 + 1) * stride] }
+                return ends + memory[height * stride ..< memory.count]
+            }
+            let before = rest()
+            TilePainter(style: .grid(side: 160), scale: 2).paint([cell, cell, cell], into: surface)
+            XCTAssertEqual(Pixels(surface).values, whole.part(0, 0, width, height), "\(width) by \(height)")
+            XCTAssertEqual(rest(), before, "\(width) by \(height)")
+        }
     }
 
     /// Core Animation shows a surface's first row on top in the layers of a flipped view, as the grid's will be, and takes

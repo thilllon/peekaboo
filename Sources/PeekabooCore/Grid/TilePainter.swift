@@ -81,19 +81,19 @@ public struct TileCell: Equatable, Sendable {
 
 /// Paints the cells of a tile, one row of them, into the surface a layer shows (#115).
 ///
-/// One painter serves every tile, on as many threads at a time as there are. What the paintings share never changes:
-/// colours, colour space and bitmaps, which Core Graphics declares `Sendable`, and fonts, which Core Text allows on
+/// One painter serves every tile, on as many threads at a time as there are. What the paintings share never changes: the
+/// marks' pixels, colours and their space, which Core Graphics declares `Sendable`, and fonts, which Core Text allows on
 /// several threads at a time. It does not allow that for a line of text, so each painting makes its own lines, as it
 /// makes its own context.
 public final class TilePainter: Sendable {
     private let style: TileStyle
     private let scale: CGFloat
-    /// The marks, drawn once and placed on whole pixels: a microsecond each.
-    private let flag: CGImage, cross: CGImage
+    /// The marks, drawn once.
+    private let flag: Mark, cross: Mark
     /// One star to five.
-    private let stars: [CGImage]
+    private let stars: [Mark]
     /// In the Finder's order.
-    private let dots: [(label: ColorLabels, image: CGImage)]
+    private let dots: [(label: ColorLabels, mark: Mark)]
 
     /// `scale`: pixels a point, the screen's.
     public init(style: TileStyle, scale: CGFloat) {
@@ -102,30 +102,34 @@ public final class TilePainter: Sendable {
         self.scale = scale
 
         /// A mark of so many points.
-        func bitmap(_ width: CGFloat, _ height: CGFloat, _ color: CGColor, _ draw: (CGContext) -> Void) -> CGImage {
-            let context = CGContext(
-                data: nil, width: Int((width * scale).rounded(.up)), height: Int((height * scale).rounded(.up)),
-                bitsPerComponent: 8, bytesPerRow: 0, space: Self.displayP3,
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
-            context.scaleBy(x: scale, y: scale)
-            context.setFillColor(color)
-            context.setStrokeColor(color)
-            draw(context)
-            return context.makeImage()!
+        func mark(_ width: CGFloat, _ height: CGFloat, _ color: CGColor, _ draw: (CGContext) -> Void) -> Mark {
+            let columns = Int((width * scale).rounded(.up)), rows = Int((height * scale).rounded(.up))
+            var pixels = [UInt32](repeating: 0, count: columns * rows)
+            pixels.withUnsafeMutableBytes { bytes in
+                let context = CGContext(
+                    data: bytes.baseAddress, width: columns, height: rows, bitsPerComponent: 8, bytesPerRow: columns * 4,
+                    space: Self.displayP3,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
+                context.scaleBy(x: scale, y: scale)
+                context.setFillColor(color)
+                context.setStrokeColor(color)
+                draw(context)
+            }
+            return Mark(width: columns, height: rows, pixels: pixels)
         }
         // The ⚑, ✗ and ★ of the image list and the HUD, as shapes: to find a font with the first takes Core Text 6 ms.
-        flag = bitmap(7, 9, CGColor(red: 1, green: 0.84, blue: 0.45, alpha: 1)) { context in
+        flag = mark(7, 9, CGColor(red: 1, green: 0.84, blue: 0.45, alpha: 1)) { context in
             context.addRect(CGRect(x: 0, y: 0, width: 1, height: 9))
             context.addLines(between: [(1, 9), (7, 9), (5.5, 6.5), (7, 4), (1, 4)].map { CGPoint(x: $0.0, y: $0.1) })
             context.fillPath()
         }
-        cross = bitmap(8, 8, Self.text) { context in
+        cross = mark(8, 8, Self.text) { context in
             context.setLineWidth(1.75)
             context.setLineCap(.round)
             context.strokeLineSegments(between: [(1, 1), (7, 7), (1, 7), (7, 1)].map { CGPoint(x: $0.0, y: $0.1) })
         }
         stars = (1...5).map { count in
-            bitmap(CGFloat(count) * 10 - 1, 9, Self.text) { context in
+            mark(CGFloat(count) * 10 - 1, 9, Self.text) { context in
                 for star in 0..<count {
                     context.addLines(between: (0..<10).map { corner in
                         let angle = CGFloat(corner) * .pi / 5, radius: CGFloat = corner % 2 == 0 ? 4.7 : 2.2
@@ -136,7 +140,7 @@ public final class TilePainter: Sendable {
             }
         }
         dots = Self.labels.map { label, color in
-            (label, bitmap(8, 8, color) { $0.fillEllipse(in: CGRect(x: 0, y: 0, width: 8, height: 8)) })
+            (label, mark(8, 8, color) { $0.fillEllipse(in: CGRect(x: 0, y: 0, width: 8, height: 8)) })
         }
     }
 
@@ -248,21 +252,20 @@ public final class TilePainter: Sendable {
         let start = left + style.caption.minX * scale, middle = CGFloat(context.height) - style.caption.midY * scale
         var right = left + style.caption.maxX * scale
         /// The next mark's right end is `step` further left, or clear of this one.
-        func mark(_ image: CGImage, step: CGFloat? = nil) {
-            let size = CGSize(width: image.width, height: image.height)
-            guard right - size.width >= start else { return }
-            let corner = CGPoint(x: right - size.width, y: (middle - size.height / 2).rounded())
-            context.draw(image, in: CGRect(origin: corner, size: size))
-            right -= step ?? size.width + 4 * scale
+        func add(_ mark: Mark, step: CGFloat? = nil) {
+            let width = CGFloat(mark.width)
+            guard right - width >= start else { return }
+            paint(mark, at: CGPoint(x: right - width, y: (middle - CGFloat(mark.height) / 2).rounded()), in: context)
+            right -= step ?? width + 4 * scale
         }
-        if marks.reject { mark(cross) }
-        if marks.pick { mark(flag) }
-        if marks.stars > 0 { mark(stars[min(marks.stars, stars.count) - 1]) }
+        if marks.reject { add(cross) }
+        if marks.pick { add(flag) }
+        if marks.stars > 0 { add(stars[min(marks.stars, stars.count) - 1]) }
         if !marks.labels.isEmpty {
             let shown = dots.filter { marks.labels.contains($0.label) }, width = 8 * scale
             let room = ((right - start - width) / CGFloat(max(1, shown.count - 1))).rounded(.down)
             for (n, dot) in shown.enumerated().reversed() {
-                mark(dot.image, step: n > 0 ? max(0, min(room, width + scale)) : nil)
+                add(dot.mark, step: n > 0 ? max(0, min(room, width + scale)) : nil)
             }
         }
         return right
@@ -291,28 +294,54 @@ public final class TilePainter: Sendable {
         context.restoreGState()
     }
 
+    /// The mark over what is there, its lower left corner at `corner`. Core Graphics makes the same pixels of an image, but
+    /// there paintings on several threads wait for each other: a page with many marks took four times as long.
+    private func paint(_ mark: Mark, at corner: CGPoint, in context: CGContext) {
+        let place = CGRect(origin: corner, size: CGSize(width: mark.width, height: mark.height))
+        guard let (columns, rows) = pixels(in: place, of: context), let data = context.data else { return }
+        let left = Int(corner.x), top = context.height - Int(corner.y) - mark.height
+        mark.pixels.withUnsafeBufferPointer { pixels in
+            for y in rows {
+                let row = (data + y * context.bytesPerRow).assumingMemoryBound(to: UInt32.self)
+                for x in columns {
+                    let pixel = pixels[(y - top) * mark.width + x - left], under = row[x], kept = 255 - (pixel >> 24)
+                    // Two channels at a time, divided by 255 and rounded.
+                    let redBlue = (under & 0xFF_00FF) &* kept &+ 0x80_0080
+                    let alphaGreen = ((under >> 8) & 0xFF_00FF) &* kept &+ 0x80_0080
+                    row[x] = pixel &+ (((redBlue &+ ((redBlue >> 8) & 0xFF_00FF)) >> 8) & 0xFF_00FF)
+                        &+ ((alphaGreen &+ ((alphaGreen >> 8) & 0xFF_00FF)) & 0xFF00_FF00)
+                }
+            }
+        }
+    }
+
     /// Keeps `kept` 256ths of the colour of the pixels in `rect` and makes the rest the grey `level`: what a fill or a
     /// picture with an opacity does, for a tenth of what Core Graphics takes or less. Corners are round in whole pixels.
     private func blend(_ rect: CGRect, into level: UInt32, keeping kept: UInt32, radius: CGFloat = 0,
                        in context: CGContext) {
-        // Written directly, so never beyond the surface, whatever the cells and the style.
-        let rect = rect.intersection(CGRect(x: 0, y: 0, width: context.width, height: context.height))
-        guard !rect.isEmpty, let data = context.data else { return }
+        guard let (columns, rows) = pixels(in: rect, of: context), let data = context.data else { return }
         // Two channels at a time, rounded; the fourth stays 255.
         let redBlue = (level << 16 | level) * (256 - kept) + 0x80_0080
         let alphaGreen = (255 << 16 | level) * (256 - kept) + 0x80_0080
-        let rows = context.height - Int(rect.maxY) ..< context.height - Int(rect.minY)
         for y in rows {
             let up = radius - 0.5 - CGFloat(min(y - rows.lowerBound, rows.upperBound - 1 - y))
             let cut = up > 0 ? Int((radius - (radius * radius - up * up).squareRoot()).rounded()) : 0
-            guard Int(rect.minX) + cut < Int(rect.maxX) - cut else { continue }
+            guard columns.lowerBound + cut < columns.upperBound - cut else { continue }
             let row = (data + y * context.bytesPerRow).assumingMemoryBound(to: UInt32.self)
-            for x in Int(rect.minX) + cut ..< Int(rect.maxX) - cut {
+            for x in columns.lowerBound + cut ..< columns.upperBound - cut {
                 let pixel = row[x]
                 row[x] = (((pixel & 0xFF_00FF) &* kept &+ redBlue) >> 8) & 0xFF_00FF
                     | (((pixel >> 8) & 0xFF_00FF) &* kept &+ alphaGreen) & 0xFF00_FF00
             }
         }
+    }
+
+    /// The surface's pixels in `rect`, rows from the top. What is written directly is never beyond them, whatever the cells
+    /// and the style.
+    private func pixels(in rect: CGRect, of context: CGContext) -> (columns: Range<Int>, rows: Range<Int>)? {
+        let rect = rect.intersection(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        guard !rect.isEmpty else { return nil }
+        return (Int(rect.minX) ..< Int(rect.maxX), context.height - Int(rect.maxY) ..< context.height - Int(rect.minY))
     }
 
     // MARK: - Colours and text
@@ -350,6 +379,12 @@ public final class TilePainter: Sendable {
         }
 
         static let plain = Ground(level: 18), selected = Ground(level: 80)
+    }
+
+    /// Pixels from the top left one on, as the surface has them but premultiplied.
+    private struct Mark {
+        let width: Int, height: Int
+        let pixels: [UInt32]
     }
 
     /// `RAW`, `3/7`: glyphs and where they are in a box of `width` by `height` points.
