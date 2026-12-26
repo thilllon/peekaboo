@@ -267,10 +267,10 @@ final class DecodeScheduler: @unchecked Sendable {
     }
 
     /// An idle job that is neither deferred nor the sweep's to make runs, or is the next to start (now, or once the jobs that
-    /// run are done): the sweep starts no job. The kernel holds the reads of a utility thread back, each one, as long as another reads, and beside the sweep
-    /// QuickLook's processes always do: the first of 19 rows of 71 MB TIFFs had its thumbnail after 12 s. The idle thread
-    /// keeps that priority, so its reads do give way to the viewer's. Not in a skim, nor while idle work is held: it waits
-    /// for the viewer then.
+    /// run are done): the sweep starts no job. The kernel holds back the reads of a utility thread, each one, as long as
+    /// another reads, and beside the sweep QuickLook's processes always do: of 19 rows of 71 MB TIFFs the first had its
+    /// thumbnail after up to 10 s. The idle thread keeps that priority, so that its reads do give way to the viewer's. Not
+    /// in a skim, nor while idle work is held: it waits for the viewer then.
     private var idleGoesFirst: Bool {
         if let job = idleRunning, !job.deferred { return true }
         return planIsIdle && !idleHeld && idle.contains { !$0.deferred && !sweepMakes($0) }
@@ -279,10 +279,10 @@ final class DecodeScheduler: @unchecked Sendable {
     /// Run `work` on the idle-work thread (QoS utility) once no decode-lane work is queued or running and the plan after
     /// the last decode queued none (`planIsIdle`): after the visible image, its neighbours and any full resolution, as the
     /// image list's thumbnails that decode their file. One job at a time, oldest first; a `deferred` job (the face
-    /// searches, #105) only when no other may start, and one for a small picture of `file` not while the sweep is about to make
-    /// its preview (`sweepMakes`). It counts with the sweep on `lane`, so it and a sweep job never take
-    /// the hardware engines together. A job already running when decode-lane work arrives finishes. Returns the job's id
-    /// for `cancelIdle`.
+    /// searches, #105) only when no other may start, and one for a small picture of `file` not while the sweep is about to
+    /// make its preview (`sweepMakes`). It counts with the sweep on `lane`, so it and a sweep job never take the hardware
+    /// engines together. A job already running when decode-lane work arrives finishes. Returns the job's id for
+    /// `cancelIdle`.
     ///
     /// Wakes the threads only when that starts the job (`wakeIdleThreadLocked`).
     func submitIdle(lane: DecodeLane, deferred: Bool = false, for file: URL? = nil,
