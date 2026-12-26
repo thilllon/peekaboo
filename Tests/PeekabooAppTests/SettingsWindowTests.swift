@@ -475,7 +475,7 @@ final class SettingsWindowTests: ViewerTestCase {
     /// The keys a row has no room for are under its … cap, each with its own menu; a row that has room has none.
     func testKeysWithoutRoomAreUnderOneCap() throws {
         let line = "\"nav.prev\" = [\"left\", \"up\", \"shift+space\", \"backspace\", \"pageup\""
-        let toml = ConfigFile.defaultText.replacingOccurrences(of: line + "]", with: line + ", \"swipe_right\", \"mouse4\"]")
+        let toml = ConfigFile.defaultText.replacingOccurrences(of: line + "]", with: line + ", \"swipe_right\", \"g p\", \"mouse4\"]")
         XCTAssertNotEqual(toml, ConfigFile.defaultText)
         let controller = try makeController(toml: toml)
         let pane = shortcuts(controller)
@@ -494,15 +494,29 @@ final class SettingsWindowTests: ViewerTestCase {
         }
         let (cell, caps) = try labels("nav.prev")
         let sequences = try XCTUnwrap(pane.rows().first { $0.id == "nav.prev" }).sequences
-        XCTAssertEqual(sequences.count, 7)
+        XCTAssertEqual(sequences.count, 8)
         let shown = caps.filter { $0.hasPrefix("Previous Image: ") }.count
         XCTAssertGreaterThan(shown, 3)
-        XCTAssertLessThan(shown, 7, "the test needs a row that is too narrow")
+        XCTAssertLessThan(shown, 7, "the test needs a row too narrow for the last two")
         let rest = sequences.dropFirst(shown)
         XCTAssertTrue(caps.contains("More keys for Previous Image: " + rest.map { KeyChord.spec(of: $0) }.joined(separator: ", ")), "\(caps)")
         XCTAssertEqual(caps.last, "Add keys for Previous Image")
         let menu = cell.moreMenu(from: shown)
         XCTAssertEqual(menu.items.map(\.title), rest.map(ShortcutsPane.label))
+        // Each has the menu it has as a cap: a sequence cannot be changed here, whatever the row's other keys are.
+        XCTAssertTrue(rest.contains { $0.count == 2 })
+        XCTAssertEqual(menu.items.map { $0.submenu?.items.first?.title },
+                       rest.map { $0.count == 1 ? "Change…" : "Sequences are changed in config.toml" })
+        // However wide the row is, … and + stay clear of ↺.
+        for width in stride(from: 340, through: 900, by: 4) {
+            cell.frame.size.width = CGFloat(width)
+            cell.layout()
+            let caps = (cell.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityElement }
+            let reset = try XCTUnwrap(caps.first { $0.accessibilityLabel()?.hasPrefix("Reset ") == true })
+            let add = try XCTUnwrap(caps.last)
+            XCTAssertEqual(add.accessibilityLabel(), "Add keys for Previous Image")
+            XCTAssertLessThan(add.accessibilityFrameInParentSpace().maxX, reset.accessibilityFrameInParentSpace().minX, "\(width) pt")
+        }
         // Remove takes the key the item names.
         let remove = try XCTUnwrap(menu.items.last?.submenu?.items.last)
         XCTAssertEqual(remove.title, "Remove")
