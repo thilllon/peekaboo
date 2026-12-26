@@ -67,7 +67,7 @@ func bestBench(_ args: ArraySlice<String>, say: (String) -> Void) throws {
         + "\(photos.filter(\.reject).count) rejects")
     say("bursts, photos taken at most \(options.gap.formatted()) s apart: \(bursts.count) with \(members) photos, the longest \(bursts.map(\.count).max() ?? 0)"
         + (runs.count > bursts.count ? "; \(runs.count - bursts.count) of more than \(BestFrames.sizes.upperBound) photos left out" : ""))
-    guard members > 0 else { return say("\nNo bursts here, so nothing to compare. " + notMet) }
+    guard members > 0 else { return say("\nNo bursts here, so nothing to compare.\n" + notMet) }
 
     // A look at each photo of a burst.
     let started = Trace.now()
@@ -238,8 +238,8 @@ func bestReport(_ photos: [BestPhoto], _ groups: [BestGroup]) -> String {
     for i in rows.indices { groups.forEach { rows[i].add($0) } }
     guard !rows.isEmpty else {
         return (photos.contains { $0.pick || $0.reject || $0.stars > 0 }
-                ? "\nAll photos of this folder carry the same marks: none was left out, so nothing to compare with. "
-                : "\nNo picks, stars or rejects in this folder, so nothing to compare with. ") + notMet
+                ? "\nAll photos of this folder carry the same marks: none was left out, so nothing to compare with.\n"
+                : "\nNo picks, stars or rejects in this folder, so nothing to compare with.\n") + notMet
     }
 
     var lines = ["\nWas the best frame one that was kept?\n",
@@ -292,7 +292,7 @@ func bestReport(_ photos: [BestPhoto], _ groups: [BestGroup]) -> String {
                 ? " All its photos carry the same pick and stars: none was left out to judge by."
                 : " It has no picks and no stars to judge by."
         } else if !judged.contains(where: { $0.groups >= Row.enough }) {
-            why = " It has too few groups to tell: try a folder with more culled bursts (its subfolders count; a photo that is in two of "
+            why = " It has too few groups to tell: try a folder with more culled bursts (its subfolders\ncount; a photo that is in two of "
                 + "them counts once)."
         }
         lines.append("It is NOT MET by this folder." + why)
@@ -312,7 +312,7 @@ func bestReport(_ photos: [BestPhoto], _ groups: [BestGroup]) -> String {
     } else if helped.isEmpty {
         lines.append("- The faces can be left out: in these rows the sharpest frame was kept at most 3 points less often than the best.")
     } else {
-        lines.append("- The faces are worth their time: the best frame was kept over 3 points more often than the sharpest for \(names(helped)).")
+        lines.append("- The faces are worth their time: the best frame was kept over 3 points more often than the sharpest for\n  \(names(helped)).")
     }
     let hiding = passed.filter { $0.best * 2 < $0.groups }
     if hiding.isEmpty {
