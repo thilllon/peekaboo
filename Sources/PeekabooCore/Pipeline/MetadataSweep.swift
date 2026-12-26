@@ -28,15 +28,9 @@ public struct CaptureIndex: Sendable {
     public var count: Int { entries.count }
 
     /// What `file`'s properties say: nil until the sweep or a decode has read them, and for a version of the file other
-    /// than the one listed (written since). One hash of its URL (two for one renamed since).
+    /// than the one listed (written since). One hash of its URL (two while files renamed since are not in the entries).
     public func metadata(of file: ImageFile) -> CaptureMetadata? {
-        if let known = metadata(of: file, at: file.url) { return known }
-        guard !renamed.isEmpty, let old = renamed[file.url] else { return nil }
-        return metadata(of: file, at: old)
-    }
-
-    private func metadata(of file: ImageFile, at url: URL) -> CaptureMetadata? {
-        guard let entry = entries[url] else { return nil }
+        guard let entry = entries[(renamed.isEmpty ? nil : renamed[file.url]) ?? file.url] else { return nil }
         if let listed = FileStamp(file), listed != entry.stamp { return nil }
         return entry.metadata
     }

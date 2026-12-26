@@ -171,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// What the disk-image update asks of the app: the file shown, a file operation in flight, a toast.
     private func connect(_ update: DiskImageUpdate) {
-        update.shownFile = { [weak self] in self?.viewer?.pipeline.currentFile?.url }
+        update.shownFile = { [weak self] in (self?.viewer?.pipeline.currentFile?.url).map(FileActions.current) }
         update.isRunningFileOperation = { [weak self] in self?.viewer?.isRunningFileOperation ?? false }
         update.toast = { [weak self] text in self?.viewer?.toast(text, seconds: 6) }
         viewer?.onFileOperationsEnded = { [weak self] in self?.diskImageUpdate?.fileOperationsEnded() }

@@ -37,7 +37,8 @@ public struct Rescan: Sendable {
     /// One folder's new `listing` (in `FolderScanner.scan`'s order) against `browsing`, the set as it was when the
     /// listing began. `unlisted`: the file of the set the listing may leave out (a hidden one, a type the scan skips),
     /// sorted in (`FolderScanner.order`) while it stays; `shown`: the photo on screen then. `always`: a new set even
-    /// when nothing changed (a folder that may be read now).
+    /// when nothing changed (a folder that may be read now; the app renamed files, #125, and two photos of one size and date
+    /// may have each other's names).
     public init(folder listing: [ImageFile], browsing: [ImageFile], unlisted: ImageFile?, shown: ImageFile?,
                 always: Bool = false) {
         comparedOnMainThread = Thread.isMainThread
@@ -65,9 +66,9 @@ public struct Rescan: Sendable {
     /// unlisted file is a file of its folder only once that folder's listing has it: until then it stays among its
     /// folder's files (a listing of that folder is compared with it there), whichever folders this batch lists.
     /// `renamed`: files `set` opened on their own were renamed since the viewer's set (`BrowseSet.following`), and
-    /// `browsing` names them as `set` does: a new set, whatever the listings say.
+    /// `browsing` names them as `set` does: a new set, whatever the listings say. `always`: as for one folder.
     public init(set listed: [(item: Int, result: Result<[ImageFile], Error>)], browsing: [ImageFile], in set: BrowseSet,
-                unlisted: ImageFile?, shown: ImageFile?, renamed: Bool = false) {
+                unlisted: ImageFile?, shown: ImageFile?, renamed: Bool = false, always: Bool = false) {
         comparedOnMainThread = Thread.isMainThread
         let own = unlisted.flatMap { set.item(of: $0.url) }
         var files = browsing
@@ -93,7 +94,7 @@ public struct Rescan: Sendable {
         self.readable = readable
         self.listsUnlisted = listsUnlisted
         self.set = renamed ? set : nil
-        let changed = renamed || !replaced.isEmpty || readable.contains(where: set.refused.contains)
+        let changed = renamed || always || !replaced.isEmpty || readable.contains(where: set.refused.contains)
         outcome = changed ? .changed(files: files, shown: Self.place(of: shown, in: files)) : .unchanged
         // Taking it out is a new set even when nothing else changed, as for one folder.
         guard !listsUnlisted, let unlisted, let i = set.index(of: unlisted.url, in: files) else {

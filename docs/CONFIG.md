@@ -207,7 +207,7 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`24` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`25` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -757,7 +757,7 @@ pin.
 
 | Id | Does |
 |---|---|
-| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rating, label, flag; every reject trashed or moved, or the picks copied, is one step) |
+| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rename, rating, label, flag; every reject trashed or moved, or the picks copied or renamed, is one step) |
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
@@ -815,7 +815,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `file.copy_image` / `file.copy_path` | `cmd+c` / `opt+cmd+c` |
 | `file.open_with:editor` / `file.open_with_chooser` | `e` / `shift+e` |
 | `file.share` | `cmd+shift+s` |
-| `file.rename` | `f2` |
+| `file.rename` | `f2` (`fn` + F2, unless the F keys are set to be standard function keys) |
 | `meta.rate:0`…`5` | `0`…`5` |
 | `meta.label:red` `yellow` `green` `blue` | `6` `7` `8` `9` |
 | `meta.flag:pick` `reject` `none` | `p` `x` `u` |
@@ -886,9 +886,9 @@ trashed by apps, so use ⌘Z. A volume without a Trash reports an error; nothing
 If the Trash was emptied meanwhile, undo says so (`IMG_0042.jpg is no longer in the Trash`), and
 the next ⌘Z goes on to the change before it; so it does after undoing a copy on a volume without a Trash, which
 leaves the copy as it is (`Cannot move the copy IMG_0042.jpg to the Trash (its volume has none): left as it is`). An
-action on many files ([every reject](#picks), copying the picks, a [batch](#batches)'s trash, move or copy) is one step of undo: ⌘Z puts all of its files back in
-the background, each with these checks, and names the ones it could not put back; those that may still come back (a
-read-only folder, say) stay for the next ⌘Z.
+action on many files ([every reject](#picks), copying the picks, a [batch](#batches)'s trash, move, copy or rename) is
+one step of undo: ⌘Z puts all of its files back in the background, each with these checks, and names the ones it could
+not put back; those that may still come back (a read-only folder, say) stay for the next ⌘Z.
 
 ### Move and copy
 
@@ -1187,9 +1187,9 @@ action is one of these, written as on its own:
 ### Rename
 
 `file.rename` (`f2`, File › Rename…) asks for the photo on screen's new name in a sheet, prefilled with its name
-without the extension, which it keeps. Its RAW (a [RAW+JPEG pair](#raw-jpeg-pairs)'s) and its `.xmp` sidecars take the
-new name along: `IMG_0042.JPG` → `Wedding-001.JPG` renames `IMG_0042.CR3` to `Wedding-001.CR3` and `IMG_0042.xmp` to
-`Wedding-001.xmp`. A RAW that another app added since the folder was listed keeps its name, and the toast says so. The
+without the extension, which it keeps. Its RAW (a [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars)'s) and its `.xmp`
+sidecars take the new name along: `IMG_0042.JPG` → `Wedding-001.JPG` renames `IMG_0042.CR3` to `Wedding-001.CR3` and
+`IMG_0042.xmp` to `Wedding-001.xmp`. A RAW that another app added since the folder was listed keeps its name, and the toast says so. The
 photo stays on screen under its new name, decoded as it was. `batch.picks:file.rename` (`shift+f2`, File › All Picks:
 Rename…) and `batch.filtered:file.rename` rename every pick, or every photo the [filter](#filters) keeps, with one
 template, in the folder's order, in the background (see [batches](#batches)); the sheet starts from the template used
@@ -1223,27 +1223,32 @@ known yet.
 
 - **Never over another file, nor into another shot's pair**: when a name is taken (by any file, a photo of the same
   batch too), or two photos would get the same name (`{date}` alone for a burst), nothing is renamed, and the toast says
-  why (`Nothing renamed: IMG_0042.jpg and IMG_0043.jpg would both be 2024-08-20.jpg · {index} numbers them`). The name
+  why (`Nothing renamed: IMG_0042.jpg and IMG_0043.jpg would both be named 2024-08-20 · {index} numbers them`). The name
   without its extension is what counts, in any letter case: `IMG_0042.jpg` is not renamed to `Wedding-001.jpg` while a
-  `Wedding-001.CR3` or `Wedding-001.xmp` of another photo is there, which would become its RAW or its sidecar. What
-  another app puts there while a batch runs is told (`Wedding-001.CR3 came meanwhile, beside Wedding-001.jpg`). A name
-  that differs only in letter case from the photo's own is its own. On a volume that cannot rename exclusively (some
-  network shares) the name is looked up right before each rename; a file made there in that instant could be replaced.
+  `Wedding-001.CR3` or `Wedding-001.xmp` of another photo is there, which would become its RAW or its sidecar (`the name
+  Wedding-001 is taken by Wedding-001.CR3`). What another app puts there while a batch runs is told (`Wedding-001.CR3 came
+  meanwhile, beside Wedding-001.jpg`). A name that differs only in letter case from the photo's own is its own. On a volume
+  that cannot rename exclusively (an exFAT card, some network shares) the name is looked up right before each rename; a file
+  made there in that instant could be replaced.
 - **All or none of a photo**: when its RAW or a sidecar cannot be renamed (it is locked, its name would be too long), the
   photo keeps its name too, and the toast says why; the rest of the batch goes on. Should a file that has the new name by
   then not get its old one back either, the toast says that the photo is split, and ⌘Z puts it together again.
 - **One step of undo**: ⌘Z puts back every name of the photo or the batch, with the sidecars each photo has by then,
-  those written or made since included, and also when the photo was edited in place. Only a sidecar made since that
-  would become another photo's there, or cannot have its name, stays, and the toast says so (`Wedding-001.xmp keeps its
-  name`: a JPEG renamed alone goes back beside its RAW, whose `IMG_0042.xmp` is). When another file took one of the old
-  names, or another shot's RAW or sidecar there would become the photo's, the photo and its files all keep the new ones
-  and the toast says so; ⌘Z tries again once the name is free. An app that saves a photo as a new file puts another one
-  in its place: that one keeps the new name, and the toast says so.
+  those written or made since included, and also when the photo was edited in place. A sidecar made since stays behind
+  when its old name is taken or too long, or when it would become another photo's: a JPEG renamed alone goes back beside
+  its RAW, and `IMG_0042.xmp` would be the RAW's. The toast says so (`Wedding-001.xmp keeps its name`). When another file
+  took one of the old names, the photo and its files all keep the new ones and the toast says so; ⌘Z tries again once the
+  name is free. Another shot's file that has come beside the old name keeps nothing from going back: the photo is listed
+  with it then, and the toast says so (`IMG_0042.CR3 came meanwhile, beside IMG_0042.jpg`). An app that saves a photo as a
+  new file puts another one in its place: that one keeps the new name, and the toast says so.
 - **Meanwhile you can go on browsing and marking**: a rating or a flag reaches its photo (and its sidecar) whether the
   batch has come to it or not, and its undo comes before the batch's. What you share, drag out, open with another app or
-  hand to a command goes by the name the file has by then. A photo already renamed that was not decoded yet cannot be
-  opened until the batch ends and the folder is listed. One rename at a time: until it is done, another one, a batch and
-  ⌘Z are refused, and the toast says so. Quitting stops the batch like Esc, after the photo it is at.
+  hand to a command goes by the name the file has by then. A renamed photo is not trashed, deleted, moved or copied until
+  the folder is listed with its new name (at the end of a batch), and the toast says so; one that was not decoded yet
+  cannot be opened until then.
+- **One rename at a time**: until it is done, another one, a batch and ⌘Z are refused, and the toast says so.
+- **Quitting stops the batch** after the photo it is at, as Esc does. The photos it has not reached keep their names; the
+  others keep the new ones, as ⌘Z reaches back only to when Peekaboo was opened.
 - The photo on screen stays as it is, zoomed, turned and at its frame, and so do the panes of [compare](#compare). The
   picks stay picks, the [filter](#filters) keeps what it kept, a [capture-time order](#capture-time-order) its places, and
   the folder is listed once at the end. A photo opened on its own together with other files or folders stays in the set, at

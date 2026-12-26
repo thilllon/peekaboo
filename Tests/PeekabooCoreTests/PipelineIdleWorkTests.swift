@@ -318,6 +318,7 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         let listedRevision = pipeline.filesRevision
         XCTAssertNotEqual(listedRevision, before, "a new set kept the revision")
         XCTAssertTrue(spin(timeout: 10) { pipeline.files[0].byteSize == 1000 }, "not restamped")
+        XCTAssertEqual(pipeline.files[0].fileID, stamp.fileID, "which file it is stayed unknown")
         let restamped = pipeline.filesRevision
         XCTAssertNotEqual(restamped, listedRevision, "the restamp kept the revision")
         pipeline.navigate(to: 2, isRepeat: false)

@@ -111,6 +111,7 @@ final class FolderTests: XCTestCase {
         let bulk = try XCTUnwrap(FolderScanner.listBulk(directory))
         for file in bulk + (try FolderScanner.listWithFileManager(directory)) {
             XCTAssertEqual(FileStamp.read(file.url), FileStamp(file), file.name)
+            XCTAssertEqual(FileStamp.read(file.url)?.fileID, file.fileID, file.name)
         }
         XCTAssertEqual(bulk.count, 3)
     }

@@ -265,7 +265,13 @@ private struct ConfigReader {
                     guard let actions = actions(entry) else { continue }
                     bind(sequence, actions, entry, context)
                 } catch {
-                    fail(entry, "\"\(spec)\": \(error)"); continue
+                    // Letters with a dot, before an argument perhaps, are a mistyped action, not a key.
+                    let name = spec.prefix { $0 != ":" }
+                    if name.contains("."), name.allSatisfy({ $0.isLetter || $0 == "." || $0 == "_" }) {
+                        fail(entry, "unknown action \"\(spec)\"\(Self.suggestion(for: spec))")
+                    } else {
+                        fail(entry, "\"\(spec)\": \(error)")
+                    }
                 }
             }
         }
@@ -385,6 +391,8 @@ private struct ConfigReader {
     private static func suggestion(for id: String) -> String {
         let name = id.split(separator: ":").first.map(String.init) ?? id
         if name == "batch.picks" || name == "batch.filtered" {
+            let action = String(id.dropFirst(name.count + 1))
+            if action.hasPrefix("file.rename:") { return suggestion(for: action) }
             return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename or "
                 + "exec:<command>)"
         }

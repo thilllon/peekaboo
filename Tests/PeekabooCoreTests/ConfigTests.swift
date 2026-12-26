@@ -212,6 +212,15 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(errors("[keys]\n\"1\" = \"file.rename:{foo}\"\n"),
                        ["config.toml:2: unknown action \"file.rename:{foo}\" (unknown placeholder {foo} ("
                         + RenameTemplate.placeholderList + "; {{ and }} for braces))"])
+        // Of a batch too, and in the spelling of the file Peekaboo writes (the action first), as any mistyped action there.
+        for line in ["\"1\" = \"batch.filtered:file.rename:W-{indx:3}\"", "\"batch.filtered:file.rename:W-{indx:3}\" = \"1\""] {
+            XCTAssertEqual(errors("[keys]\n\(line)\n"),
+                           ["config.toml:2: unknown action \"batch.filtered:file.rename:W-{indx:3}\" (unknown placeholder {indx:3} ("
+                            + RenameTemplate.placeholderList + "; {{ and }} for braces))"])
+        }
+        XCTAssertEqual(errors("[keys]\n\"nav.nxt\" = \"right\"\n"),
+                       ["config.toml:2: unknown action \"nav.nxt\" (did you mean \"nav.next\"?)"])
+        XCTAssertEqual(errors("[keys]\n\"rihgt\" = \"nav.next\"\n"), ["config.toml:2: \"rihgt\": unknown key \"rihgt\""])
         XCTAssertEqual(errors("[keys]\n\"1\" = \"batch.pick:file.trash\"\n"),
                        ["config.toml:2: unknown action \"batch.pick:file.trash\" (did you mean \"batch.picks\"?)"])
         XCTAssertEqual(errors("[keys]\n\"1\" = [\"none\", \"nav.next\"]\n"), ["config.toml:2: \"none\" cannot be part of an action list"])

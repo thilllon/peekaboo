@@ -214,13 +214,6 @@ public final class ImagePipeline {
         /// Something was decoded from the file (that a change on disk makes stale).
         var hasDecoded: Bool { hasPixels || failed != 0 || deferred != 0 }
         var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 || raw != nil || pairRAW != nil }
-
-        /// Every tier may be tried again: the file was renamed (#125), and a failure may be of its old name.
-        mutating func forgetFailures() {
-            failed = 0
-            deferred = 0
-            quickLookMissed = false
-        }
     }
 
     private var slots: [Slot] = []
@@ -389,8 +382,7 @@ public final class ImagePipeline {
     /// `heading`: the way browsing goes on from such a jump (`NavModel.navigate`), where the set alone would not tell:
     /// the first images of a tree whose subfolders are still listing go on forwards from their last one, which is no end
     /// of the set. `renamed`: files the app renamed (#125), old URL to new: each keeps the pixels and the metadata it holds
-    /// under its new name, as long as it is the same version of the file, but no failure: a decode that began after its
-    /// rename and before this set found nothing under the old name.
+    /// under its new name, as long as it is the same version of the file.
     public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil,
                          settingAside: Bool = true, renamed: [URL: URL] = [:]) {
         let previous = currentFile
@@ -409,14 +401,15 @@ public final class ImagePipeline {
         // `oldSlots` until they are set aside below, in that order).
         var leaving: [(distance: Int, i: Int)] = []
         for i in oldSlots.indices where oldSlots[i].hasState {
-            if let j = position(of: oldFiles[i].url, name: oldFiles[i].name) {
+            var j = position(of: oldFiles[i].url, name: oldFiles[i].name)
+            // Renamed: nothing has its old name now, or another file has.
+            if !renamed.isEmpty, j.map({ files[$0].fileID != oldFiles[i].fileID }) ?? true, let to = renamed[oldFiles[i].url] {
+                j = position(of: to, name: to.lastPathComponent)
+                // Its recheck asks for the old name.
+                if let j, oldSlots[i].unsettled || oldSlots[i].deferred != 0 { scheduleRecheck(files[j].url, afterMs: 0) }
+            }
+            if let j, !slots[j].hasState {
                 take(&oldSlots[i], at: j)
-            } else if !renamed.isEmpty, let to = renamed[oldFiles[i].url],
-                      let j = position(of: to, name: to.lastPathComponent), !slots[j].hasState,
-                      oldSlots[i].hasPixels || oldSlots[i].info != nil {
-                oldSlots[i].forgetFailures()
-                take(&oldSlots[i], at: j)
-                if slots[j].unsettled { scheduleRecheck(files[j].url, afterMs: 0) }  // its recheck asks for the old name
             } else if settingAside, oldSlots[i].hasPixels {
                 leaving.append((distance(i, previousIndex, count: oldFiles.count), i))
             } else {
@@ -428,7 +421,6 @@ public final class ImagePipeline {
             for k in setAside.indices {
                 guard let to = renamed[setAside[k].file.url] else { continue }
                 setAside[k].file = setAside[k].file.renamed(to: to)
-                setAside[k].slot.forgetFailures()
             }
             if let url = fullRequested, let to = renamed[url] { fullRequested = to }
         }
@@ -1015,6 +1007,19 @@ public final class ImagePipeline {
             flushReleases()
         }
         updateMetadataGate()
+    }
+
+    /// Every tier that failed is tried again, once the next set is given: the app renamed files (#125), and a decode that began
+    /// meanwhile found nothing under a name that a file had left, for good or until an undo.
+    public func forgetFailures() {
+        for i in slots.indices where slots[i].failed != 0 || slots[i].quickLookMissed {
+            slots[i].failed = 0
+            slots[i].quickLookMissed = false
+        }
+        for k in setAside.indices {
+            setAside[k].slot.failed = 0
+            setAside[k].slot.quickLookMissed = false
+        }
     }
 
     /// The app renamed files (#125; `old`: new URL to old): what is known of their metadata counts under their new names at

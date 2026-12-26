@@ -16,8 +16,8 @@ public struct ImageFile: Hashable, Sendable {
     /// File identity (inode); stays stable across renames.
     public let fileID: UInt64
     /// The files of the same folder that go with this one (#107), by name: the RAW of a RAW+JPEG pair this JPEG
-    /// stands for, and the `.xmp` sidecars of either. The listing finds them (`FolderScanner.scan`); a move, a copy or
-    /// the Trash takes them along. Empty for nearly every file (no allocation).
+    /// stands for, and the `.xmp` sidecars of either. The listing finds them (`FolderScanner.scan`); a move, a copy, a
+    /// rename (#125) or the Trash takes them along. Empty for nearly every file (no allocation).
     public let companions: [String]
 
     public init(url: URL, name: String, byteSize: Int64, modified: Double, fileID: UInt64, companions: [String] = []) {
@@ -64,8 +64,8 @@ public struct ImageFile: Hashable, Sendable {
         FolderScanner.lowercasedExtension(name).map(CostModel.rawExtensions.contains) ?? false
     }
 
-    /// Changes whenever the file's contents may have changed (size or modification time).
-    public var version: String { "\(byteSize)-\(modified)" }
+    /// Changes whenever the file's contents may have changed (size or modification time), and when another file got its name.
+    public var version: String { "\(byteSize)-\(modified)-\(fileID)" }
 
     public static func == (a: ImageFile, b: ImageFile) -> Bool { a.url == b.url }
     public func hash(into hasher: inout Hasher) { hasher.combine(url) }

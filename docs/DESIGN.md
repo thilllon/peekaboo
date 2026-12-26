@@ -616,34 +616,36 @@ viewers score 21–26 dB and alias 10–25× more.
   nothing else of the batch is on the navigation path.
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
-  file it has not reached), checked before any is made (`FileOperations.renameConflict`: each folder listed once into its name
-  stems, as the stem is what the listing pairs a RAW and a sidecar by, and a few `lstat`s a photo), then each photo and its
-  companions are renamed with `renamex_np(RENAME_EXCL)`, never over another item, all of them or none (`renameGroup` gives
-  the names back when one fails; what does not go back is a change of its own, which the next undo puts together), as one
-  change of the undo stack (`.renamed`). The stem is asked again right before each photo, for its undo and its redo too
-  (`stranger`): a new name must be free of any other image or sidecar in any letter case, while on the way back only what the
-  listing would give the photo is in the way, and never what it left there (a sidecar made since that would become such a
-  neighbour's, or cannot have its name, stays). What the listing had with a photo and stays behind is told (`left`).
-  Each photo's renames run on the queue of the XMP sidecar writes (`RenameGuard`), so that no write falls between a
-  RAW's rename and its sidecar's: a write queued before has made its sidecar, which goes along (those on disk at that
-  moment do), and one queued after follows its RAW. The marks set meanwhile stay above the batch on the undo stack,
-  under the new names. A quit answers `terminateLater` until the photo at hand is whole.
-  Until the listing after a rename, the viewer lists the files by their old names, and keeps all it knows of them (marks,
-  tags, pixels) by those. `FileActions.current` says where a listed file is: `RenamesInFlight` is told of each one as it gets
-  its name, and marks, tag reads, thumbnails, the AF point, the metadata window, a share, a drag or an open look there (one
-  lock; the folder-wide tag read only for a file it does not find). What starts from the listing, another rename or a batch,
-  waits for it (`listsPresentNames`): the companions and the taken names are the listing's. That listing then takes the names
-  in one turn (`takeRenames`), and the renderer and the compare panes keep the zoom, the rotation and the frame they show
-  under the new key (`keepShown`). It follows each photo by its old URL
-  (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot that left only when renames are pending; pixels and
-  metadata only, never a failure, which may be of the old name), a set's own files by `BrowseSet.following`, and the
-  capture times by an alias to the entry of the old URL until the sweep's thread has moved it (`CaptureIndex.follow`). A
-  listing under way when the rename began is stale and made again. So the photo on screen keeps the pixels it had (a rename
-  by another app is followed by file ID, and decoded again: 24 MP, → sharp 147 ms after the rename, where the app's own rename is sharp at its listing, 1.8 ms after the answer; medians of
-  10, release build, headless). The marks move by name (`PickSet.rename`), so the picks-only view keeps its picks
-  through that listing; the names and URLs come made from the job's queue (`Renames`): 1,000 picks renamed cost the main
-  thread 1.1–1.5 ms at the end of the batch. Nothing of it is built or run at launch or on the navigation path:
-  the sheet (an `NSAlert` with a text field) is made when asked for.
+  file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the
+  listing pairs a RAW and a sidecar by: the check and the batch share one listing of each folder, `StemIndex`, plus a
+  few `lstat`s a photo), then each photo and its companions are renamed with `renamex_np(RENAME_EXCL)`, never over
+  another item, all of them or none (`renameGroup` gives the names back when one fails; what does not go back is a
+  change of its own, which the next undo puts together), as one change of the undo stack (`.renamed`). A new stem must
+  be free of any other image or sidecar in any letter case (`stranger`). On the way back only a taken name is in the
+  way; a sidecar made since stays when it would become another photo's or cannot have its name. Whose a sidecar is,
+  what stayed behind and what came beside a photo is asked of the listing's own rule in one place
+  (`FileOperations.listed`, by `FolderScanner.images`), and told once the operation is done (`notes`); a batch lists
+  its folders once more for it. Each photo's renames run on the queue of the XMP sidecar writes (`RenameGuard`), so
+  that no write falls between a RAW's rename and its sidecar's: a write queued before has made its sidecar, which goes
+  along (those on disk at that moment do), and one queued after follows its RAW. The marks set meanwhile stay above the
+  batch on the undo stack, under the new names. A quit answers `terminateLater` until the photo at hand is whole.
+  Until the listing after a rename, the viewer lists the files by their old names, and keeps all it knows of them
+  (marks, tags, pixels) by those. `FileActions.current` says where a listed file is: `RenamesInFlight` is told of each
+  one as it gets its name, and marks, tag reads, thumbnails, the AF point, the metadata window, a share, a drag or an
+  open look there (one lock; the folder-wide tag read only for a file it does not find). What starts from the listing
+  waits for it: another rename, a batch and a shuffled slideshow (`listsPresentNames`), as the companions and the taken
+  names are the listing's, and the Trash, a delete, a move or a copy of a photo renamed (`renamedSinceListed`), whose
+  old name may be another photo's by now. That listing then takes the names in one turn (`takeRenames`), and the
+  renderer and the compare panes keep the zoom, the rotation and the frame they show under the new key (`keepShown`).
+  It follows each photo by its old URL (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot whose name
+  is gone or another file's, only when renames are pending), a set's own files by `BrowseSet.following`, and the
+  capture times by an alias to the entry of the old URL until the sweep's thread has moved it (`CaptureIndex.follow`).
+  All that failed to decode meanwhile is tried again (`forgetFailures`): it may have been asked for by a name that was
+  not its file's. A listing under way when the rename began is stale and made again. So the photo on screen keeps the
+  pixels it had (a rename by another app is followed by file ID, and decoded again). The marks move by name
+  (`PickSet.rename`), so the picks-only view keeps its picks through that listing; the names and URLs come made from
+  the job's queue (`Renames`). Nothing of it is built or run at launch or on the navigation path: the sheet (an
+  `NSAlert` with a text field) is made when asked for.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
   rating, so the read builds every marked file's marks and the counts (rejects, one per star level) off the main

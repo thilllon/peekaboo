@@ -11,7 +11,6 @@ import Foundation
 /// The result is one file name: a `/` or a `:` becomes `-`, white space around it goes, and a name that would be empty,
 /// hidden (a leading `.`, which the folder listing skips) or longer than a file name may be is refused.
 public struct RenameTemplate: Equatable, Sendable {
-    public let text: String
     private let parts: [Part]
 
     enum Part: Equatable, Sendable {
@@ -54,7 +53,6 @@ public struct RenameTemplate: Equatable, Sendable {
     /// Parse `text`. Throws `Invalid` for an unknown placeholder (`{foo}`), an `{index:N}` whose N is not 1–9, or an
     /// unclosed `{`. `{{` is a `{` and `}}` a `}`; a lone `}` is itself.
     public init(_ text: String) throws {
-        self.text = text
         var parts: [Part] = []
         var literal = ""
         var rest = Substring(text)

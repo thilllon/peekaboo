@@ -90,7 +90,7 @@ private final class VisionFaces: @unchecked Sendable {
 }
 
 /// The faces of the photos around the one on screen (#105), found on their screen tiers in the background and kept by
-/// file (`FileStamp`: a file written again is searched again), for a few hundred files. Main thread.
+/// file (`Version`: a file written again is searched again), for a few hundred files. Main thread.
 ///
 /// A search waits for the pipeline to be idle (`ImagePipeline.runWhenIdle`: after the image on screen, its neighbours and
 /// any full resolution, and after the image list's thumbnails, `deferred`), so it never starts beside a decode (one that
@@ -102,8 +102,16 @@ public final class FaceIndex {
     /// Files whose faces are kept; the oldest are forgotten beyond it.
     static let capacity = 512
 
-    private struct Entry {
+    /// The file as listed; `id`: a rename (#125) may give its name to another one of the same size and date.
+    private struct Version: Equatable {
         let stamp: FileStamp?
+        let id: UInt64
+
+        init(_ file: ImageFile) { (stamp, id) = (FileStamp(file), file.fileID) }
+    }
+
+    private struct Entry {
+        let version: Version
         /// Nil while the search runs or waits.
         var faces: [CGRect]?
     }
@@ -124,7 +132,7 @@ public final class FaceIndex {
 
     /// The faces of `file` as listed, as `FaceDetector` gives them; nil until they are found.
     public func faces(of file: ImageFile) -> [CGRect]? {
-        guard let entry = entries[file.url], entry.stamp == FileStamp(file) else { return nil }
+        guard let entry = entries[file.url], entry.version == Version(file) else { return nil }
         return entry.faces
     }
 
@@ -132,8 +140,8 @@ public final class FaceIndex {
     /// unless they are known or looked for already. `now`: at once, on a thread of its own (a key asks for them), also
     /// instead of a search that waits.
     public func find(_ file: ImageFile, in image: DecodedImage, pipeline: ImagePipeline, now: Bool = false) {
-        let stamp = FileStamp(file)
-        if let entry = entries[file.url], entry.stamp == stamp {
+        let version = Version(file)
+        if let entry = entries[file.url], entry.version == version {
             guard now, let ticket = waiting[file.url], pipeline.cancelWhenIdle(ticket) else { return }
             waiting[file.url] = nil
         } else if entries[file.url] == nil {
@@ -147,9 +155,9 @@ public final class FaceIndex {
             let start = Trace.now()
             let faces = detect(image)
             let ms = Trace.ms(since: start)
-            DispatchQueue.main.async { weak.index?.found(faces, of: file, stamp: stamp, ms: ms) }
+            DispatchQueue.main.async { weak.index?.found(faces, of: file, version: version, ms: ms) }
         }
-        entries[file.url] = Entry(stamp: stamp)
+        entries[file.url] = Entry(version: version)
         if now {
             DispatchQueue.global(qos: .userInitiated).async(execute: search)
         } else {
@@ -173,8 +181,8 @@ public final class FaceIndex {
     /// Searches waiting for the pipeline (tests).
     var waitingSearches: Int { waiting.count }
 
-    private func found(_ faces: [CGRect], of file: ImageFile, stamp: FileStamp?, ms: Double) {
-        guard var entry = entries[file.url], entry.stamp == stamp, entry.faces == nil else { return }
+    private func found(_ faces: [CGRect], of file: ImageFile, version: Version, ms: Double) {
+        guard var entry = entries[file.url], entry.version == version, entry.faces == nil else { return }
         waiting[file.url] = nil
         entry.faces = faces
         entries[file.url] = entry
