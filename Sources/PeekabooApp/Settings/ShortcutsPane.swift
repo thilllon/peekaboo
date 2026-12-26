@@ -248,7 +248,7 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
         stopRecording()
         recording = (actions, replacing)
         let title = actions.map(KeyLabels.title).joined(separator: " + ")
-        showStatus("Press the new keys for “\(title)” · Esc cancels", cancel: true)
+        showStatus("Press the new keys or a mouse button for “\(title)” · Esc cancels", cancel: true)
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown]) { [weak self] event in
             guard let self, self.recording != nil, event.window === self.view.window else { return event }
             self.recorded(event)
@@ -400,7 +400,7 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
 }
 
 /// One action of the shortcut editor, drawn in one view: its name and id, a key cap per key (click: Change…, Remove),
-/// a + cap to add keys, and ↺ when its keys differ from the built-in ones.
+/// a … cap for the keys without room, a + cap to add keys, and ↺ when its keys differ from the built-in ones.
 ///
 /// Drawn rather than built from buttons: an `NSButton` costs ~1 ms to create and size, and the dozen rows the pane
 /// first shows had five each (~65 ms before the first frame); text and rounded rectangles draw in microseconds. Each
@@ -408,6 +408,8 @@ final class ShortcutsPane: SettingsForm, SettingsPane, NSTableViewDataSource, NS
 final class ShortcutCell: NSTableCellView, NSViewToolTipOwner {
     private enum Cap: Equatable {
         case key(Int)
+        /// The keys from this one on, which have no room: its menu has them.
+        case more(Int)
         case add
         case reset
     }
@@ -453,6 +455,7 @@ final class ShortcutCell: NSTableCellView, NSViewToolTipOwner {
         case .key(let index):
             guard let row, row.sequences.indices.contains(index) else { return "" }
             return replacing == row.sequences[index] ? "Press keys…" : ShortcutsPane.label(row.sequences[index])
+        case .more: return "…"
         case .add: return recording ? "Press keys…" : "+"
         case .reset: return "↺"
         }
@@ -461,13 +464,13 @@ final class ShortcutCell: NSTableCellView, NSViewToolTipOwner {
     private func isActive(_ cap: Cap) -> Bool {
         switch cap {
         case .key(let index): return row.map { $0.sequences.indices.contains(index) && replacing == $0.sequences[index] } ?? false
+        case .more(let first): return replacing.map { row?.sequences.dropFirst(first).contains($0) == true } ?? false
         case .add: return recording
         case .reset: return false
         }
     }
 
-    /// Cap positions for the current width: keys, then +, left to right until ↺; keys that do not fit are left out
-    /// (they stay in config.toml and in the search).
+    /// Cap positions for the current width: keys, then +, left to right until ↺; keys that do not fit are under one … cap.
     private func layoutCaps() {
         guard laidOutWidth != bounds.width, let row else { return }
         laidOutWidth = bounds.width
@@ -479,10 +482,15 @@ final class ShortcutCell: NSTableCellView, NSViewToolTipOwner {
         if row.modified { caps.append((NSRect(x: resetX, y: y, width: 22, height: height), .reset)) }
         let limit = resetX - 6
         var x = 8 + Self.titleWidth + 8
-        let addWidth = width(of: .add)
+        let addWidth = width(of: .add), moreWidth = width(of: .more(0))
         for index in row.sequences.indices {
             let w = width(of: .key(index))
-            guard x + w + 4 + addWidth <= limit else { break }
+            // Every key but the last leaves room for a …, in case the next one does not fit.
+            guard x + w + 4 + (index == row.sequences.count - 1 ? 0 : moreWidth + 4) + addWidth <= limit else {
+                caps.append((NSRect(x: x, y: y, width: moreWidth, height: height), .more(index)))
+                x += moreWidth + 4
+                break
+            }
             caps.append((NSRect(x: x, y: y, width: w, height: height), .key(index)))
             x += w + 4
         }
@@ -510,9 +518,14 @@ final class ShortcutCell: NSTableCellView, NSViewToolTipOwner {
         guard let row else { return "" }
         switch cap {
         case .key(let index): return "\(row.title): \(KeyChord.spec(of: row.sequences[index]))"
+        case .more(let first): return "More keys for \(row.title): \(specs(from: first))"
         case .add: return "Add keys for \(row.title)"
         case .reset: return "Reset \(row.title) to its built-in keys"
         }
+    }
+
+    private func specs(from first: Int) -> String {
+        (row?.sequences.dropFirst(first) ?? []).map { KeyChord.spec(of: $0) }.joined(separator: ", ")
     }
 
     override func layout() {
@@ -562,24 +575,39 @@ final class ShortcutCell: NSTableCellView, NSViewToolTipOwner {
         switch cap {
         case .add: pane.record(row.actions)
         case .reset: pane.reset(row)
-        case .key(let index):
+        case .key(let index), .more(let index):
             guard row.sequences.indices.contains(index) else { return }  // a VoiceOver element of the previous row
-            let menu = NSMenu()
-            if row.sequences[index].count == 1 {
-                menu.addItem(withTitle: "Change…", action: #selector(change(_:)), keyEquivalent: "").target = self
-            } else {
-                menu.addItem(withTitle: "Sequences are changed in config.toml", action: nil, keyEquivalent: "").isEnabled = false
-            }
-            menu.addItem(withTitle: "Remove", action: #selector(removeKeys(_:)), keyEquivalent: "").target = self
-            for item in menu.items { item.tag = index }
+            let menu = cap == .key(index) ? keyMenu(index) : moreMenu(from: index)
             menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.maxY + 2), in: self)
         }
+    }
+
+    private func keyMenu(_ index: Int) -> NSMenu {
+        let menu = NSMenu()
+        if row?.sequences[index].count == 1 {
+            menu.addItem(withTitle: "Change…", action: #selector(change(_:)), keyEquivalent: "").target = self
+        } else {
+            menu.addItem(withTitle: "Sequences are changed in config.toml", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        menu.addItem(withTitle: "Remove", action: #selector(removeKeys(_:)), keyEquivalent: "").target = self
+        for item in menu.items { item.tag = index }
+        return menu
+    }
+
+    /// The menu of the … cap: the keys without room, from `first` on, each with its own menu (internal for tests).
+    func moreMenu(from first: Int) -> NSMenu {
+        let menu = NSMenu()
+        for (index, sequence) in (row?.sequences ?? []).enumerated().dropFirst(first) {
+            menu.addItem(withTitle: ShortcutsPane.label(sequence), action: nil, keyEquivalent: "").submenu = keyMenu(index)
+        }
+        return menu
     }
 
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
         guard let row, let cap = caps.first(where: { $0.rect.contains(point) })?.cap else { return "" }
         switch cap {
         case .key(let index): return KeyChord.spec(of: row.sequences[index])
+        case .more(let first): return specs(from: first)
         case .add: return "Add keys for this action"
         case .reset: return "Reset to the built-in keys"
         }

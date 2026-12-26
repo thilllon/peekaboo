@@ -438,17 +438,24 @@ final class SettingsWindowTests: ViewerTestCase {
         XCTAssertEqual(ShortcutsPane.label(exec.sequences[0]), "⌃X O")
     }
 
-    /// Another mouse button is recorded like a key (#129): it joins its action's line, and is named when it is taken. A
-    /// swipe written in the file is listed, and removed like a key.
+    /// Another mouse button is recorded like a key (#129), from the press as the app gets it: it joins its action's line,
+    /// and is named when it is taken. A swipe written in the file is listed, and removed like a key.
     func testMouseButtonsAreRecordedAndSwipesListed() throws {
         let line = "\"nav.next\" = [\"right\", \"down\", \"space\", \"pagedown\""
         let controller = try makeController(toml: ConfigFile.defaultText.replacingOccurrences(of: line + "]", with: line + ", \"swipe_left\"]"))
         let pane = shortcuts(controller)
-        let press = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero,
-                                          mouseButton: try XCTUnwrap(CGMouseButton(rawValue: 3))).flatMap(NSEvent.init(cgEvent:)))
+        controller.show()
+        let made = NSEvent.mouseEvent(with: .otherMouseDown, location: NSPoint(x: 5, y: 5), modifierFlags: [], timestamp: 0,
+                                      windowNumber: try XCTUnwrap(controller.window).windowNumber, context: nil,
+                                      eventNumber: 0, clickCount: 1, pressure: 1)
+        let event = try XCTUnwrap(made?.cgEvent)
+        event.setIntegerValueField(.mouseEventButtonNumber, value: 3)
+        let press = try XCTUnwrap(NSEvent(cgEvent: event))
+        XCTAssertTrue(press.window === controller.window)
         let mouse4 = [KeyChord(key: "mouse4")]
         pane.record([.next])
-        pane.recorded(press)
+        XCTAssertTrue(pane.status.stringValue.hasPrefix("Press the new keys or a mouse button for"), pane.status.stringValue)
+        NSApp.sendEvent(press)
         XCTAssertNil(pane.recording)
         XCTAssertTrue(spin(3) { self.store.config.keymap.resolve(mouse4, context: .normal) == .actions([.next]) })
         XCTAssertTrue(fileText().contains(line + ", \"swipe_left\", \"mouse4\"]\n"), fileText())
@@ -463,6 +470,46 @@ final class SettingsWindowTests: ViewerTestCase {
         pane.remove(swipe, from: row)
         XCTAssertTrue(spin(3) { self.store.config.keymap.resolve(swipe, context: .normal) == .unbound })
         XCTAssertTrue(fileText().contains(line + ", \"mouse4\"]\n"), fileText())
+    }
+
+    /// The keys a row has no room for are under its … cap, each with its own menu; a row that has room has none.
+    func testKeysWithoutRoomAreUnderOneCap() throws {
+        let line = "\"nav.prev\" = [\"left\", \"up\", \"shift+space\", \"backspace\", \"pageup\""
+        let toml = ConfigFile.defaultText.replacingOccurrences(of: line + "]", with: line + ", \"swipe_right\", \"mouse4\"]")
+        XCTAssertNotEqual(toml, ConfigFile.defaultText)
+        let controller = try makeController(toml: toml)
+        let pane = shortcuts(controller)
+        controller.window?.layoutIfNeeded()
+        func labels(_ id: String) throws -> (cell: ShortcutCell, caps: [String]) {
+            let title = try XCTUnwrap(pane.rows().first { $0.id == id }).title
+            var found: ShortcutCell?
+            for row in 0..<pane.table.numberOfRows {
+                guard let cell = pane.table.view(atColumn: 0, row: row, makeIfNecessary: true) as? ShortcutCell else { continue }
+                cell.frame.size = pane.table.rect(ofRow: row).size
+                cell.layout()
+                if cell.accessibilityLabel() == title { found = cell; break }
+            }
+            let cell = try XCTUnwrap(found, "no row \(id)")
+            return (cell, (cell.accessibilityChildren() ?? []).compactMap { ($0 as? NSAccessibilityElement)?.accessibilityLabel() })
+        }
+        let (cell, caps) = try labels("nav.prev")
+        let sequences = try XCTUnwrap(pane.rows().first { $0.id == "nav.prev" }).sequences
+        XCTAssertEqual(sequences.count, 7)
+        let shown = caps.filter { $0.hasPrefix("Previous Image: ") }.count
+        XCTAssertGreaterThan(shown, 3)
+        XCTAssertLessThan(shown, 7, "the test needs a row that is too narrow")
+        let rest = sequences.dropFirst(shown)
+        XCTAssertTrue(caps.contains("More keys for Previous Image: " + rest.map { KeyChord.spec(of: $0) }.joined(separator: ", ")), "\(caps)")
+        XCTAssertEqual(caps.last, "Add keys for Previous Image")
+        let menu = cell.moreMenu(from: shown)
+        XCTAssertEqual(menu.items.map(\.title), rest.map(ShortcutsPane.label))
+        // Remove takes the key the item names.
+        let remove = try XCTUnwrap(menu.items.last?.submenu?.items.last)
+        XCTAssertEqual(remove.title, "Remove")
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(remove.action), to: remove.target, from: remove))
+        let removed = try XCTUnwrap(rest.last)
+        XCTAssertTrue(spin(3) { self.store.config.keymap.resolve(removed, context: .normal) == .unbound })
+        XCTAssertFalse(try labels("nav.next").caps.contains { $0.hasPrefix("More keys") })
     }
 
     /// The animation actions are listed under View with their built-in keys, and a key they use is named when it is
