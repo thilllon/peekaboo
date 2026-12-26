@@ -79,8 +79,13 @@ public enum Thumbnail {
 
     /// The picture of `url` from its image, decoded by the viewer's decoder at the smallest size that covers `box`
     /// (`ImageDecoder.reduced`); nil when it cannot be.
+    ///
+    /// The whole file is asked of the disk first. A utility thread's own reads are throttled, one by one, as long as anybody else
+    /// reads (the preview sweep, QuickLook's processes for it): a 71 MB TIFF took 12 s beside a sweep. An advice is not, and
+    /// it takes 80 ms.
     public static func decode(_ url: URL, in box: PictureBox, decoder: ImageDecoder, pool: PixelBufferPool) -> CGImage? {
-        (try? decoder.reduced(url, longSide: box.longSide, pool: pool)).flatMap { drawn($0, in: box) }
+        ReadAhead.adviseNow(url, length: nil)
+        return (try? decoder.reduced(url, longSide: box.longSide, pool: pool)).flatMap { drawn($0, in: box) }
     }
 
     /// The picture of a decoded tier of the file (the viewer's): no file read and no decode, its pixels drawn smaller.
@@ -302,9 +307,8 @@ public enum Thumbnail {
             abs(Double($0.width) / Double($0.height) - shape) <= ImageIODecoder.previewAspectTolerance * shape
                 && (!sharp || isSharp(max($0.width, $0.height), of: max(scan.width, scan.height), for: size))
         }
-        // Its place in the file is what the file says: read within the file's bounds.
         guard let pick = previews.min(by: { $0.width * $0.height < $1.width * $1.height }), let photo = Photo(source, index),
-              let bytes = ImageIODecoder.read(url: url, data: nil, offset: pick.offset, length: pick.length),
+              let bytes = ImageIODecoder.preview(pick, url: url),
               let image = reduced(bytes, in: box) else { return .needsDecode }
         // It is stored like the photo: the photo's orientation and colours apply.
         let space = CGImageSourceCreateImageAtIndex(source, index, DecodeProbe.sourceOptions)?.colorSpace

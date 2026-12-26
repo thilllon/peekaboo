@@ -197,6 +197,80 @@ final class ThumbnailTests: XCTestCase {
         }
     }
 
+    /// A picture in 32-bit floats (float TIFF, OpenEXR) has no layout the renderer reads and an extended-range colour space, which
+    /// has no 8-bit bitmap: it is converted, for the thumbnail and for the viewer's tiers.
+    func testA32BitFloatImageGivesAPicture() throws {
+        let spaces = [CGColorSpace.sRGB, CGColorSpace.extendedLinearSRGB, CGColorSpace.linearDisplayP3, CGColorSpace.extendedLinearITUR_2020]
+        for (type, name) in [("public.tiff", "tiff"), ("com.ilm.openexr-image", "exr")] {
+            guard (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []).contains(type) else { continue }
+            for (i, space) in spaces.enumerated() {
+                let context = try XCTUnwrap(CGContext(data: nil, width: 1200, height: 800, bitsPerComponent: 32, bytesPerRow: 0,
+                                                      space: CGColorSpace(name: space)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                                                        | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue))
+                context.draw(quarters(1200, 800), in: CGRect(x: 0, y: 0, width: 1200, height: 800))
+                let url = write(try XCTUnwrap(context.makeImage()), "float\(i).\(name)", type: try XCTUnwrap(UTType(type)))
+                XCTAssertTrue(needsDecode(url, list))
+                let made = try XCTUnwrap(decode(url, list), "\(name) in \(space)")
+                XCTAssertEqual([made.width, made.height], [96, 64])
+                assertLayout(made)
+                for (x, y, expected) in [(0.2, 0.2, [255, 0, 0]), (0.8, 0.2, [0, 255, 0]), (0.2, 0.8, [0, 0, 255]), (0.8, 0.8, [255, 255, 255])] {
+                    for (channel, value) in zip(colour(made, x, y), expected) {
+                        XCTAssertLessThanOrEqual(abs(channel - value), 6, "\(name) in \(space) at \(x), \(y)")
+                    }
+                }
+                for tier in [Tier.preview, .screen] {
+                    let decoded = try ImageIODecoder().decode(url, tier: tier, targetLongSide: 512, pool: pool())
+                    XCTAssertEqual(quarter(try XCTUnwrap(Thumbnail.make(from: decoded, in: list)), 0.8, 0.2), "green", "\(name) \(tier)")
+                }
+            }
+        }
+    }
+
+    /// The pixels a file cut short (one that is still being copied) does not have are black, in its thumbnail and in the viewer's
+    /// tiers: never those of the photo decoded before it, whose buffer it takes from the pool.
+    func testAFileCutShortShowsNothingOfAnotherPhoto() throws {
+        func plain(_ gray: Bool, _ rgb: [CGFloat]) -> CGImage {
+            let space = gray ? CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)! : CGColorSpace(name: CGColorSpace.sRGB)!
+            let context = CGContext(data: nil, width: 1800, height: 1200, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                    bitmapInfo: gray ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue)!
+            // Noise, so that the bytes are spread over the picture's rows.
+            var random = SplitMix(state: 7)
+            let bytes = context.data!.assumingMemoryBound(to: UInt8.self), pixel = gray ? 1 : 4
+            for y in 0..<1200 {
+                for x in 0..<1800 {
+                    for c in 0..<min(pixel, 3) {
+                        bytes[y * context.bytesPerRow + x * pixel + c] = UInt8(rgb[c] * 200) + UInt8(random.next() & 31)
+                    }
+                }
+            }
+            return context.makeImage()!
+        }
+        var types: [(name: String, type: UTType, gray: Bool)] = [("colour.png", .png, false), ("gray.png", .png, true)]
+        if (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []).contains(UTType.heic.identifier) { types.append(("photo.heic", .heic, false)) }
+        for (name, type, gray) in types {
+            let whole = write(plain(gray, [1, 0, 0]), "whole-" + name, type: type)  // red, or white
+            let other = write(plain(gray, [0, 0, 1]), "other-" + name, type: type)  // blue, or black
+            let bytes = try Data(contentsOf: other)
+            let cut = try write(bytes.prefix(bytes.count * 6 / 10), "cut-" + name)
+            let pool = try pool(), decoder = ImageIODecoder()
+            func brightest(_ image: CGImage) -> Int {
+                (0..<20).map { y in (0..<20).map { x in colour(image, Double(x) / 20 + 0.02, Double(y) / 20 + 0.02)[0] }.max()! }.max()!
+            }
+            for box in [list, PictureBox(width: 600, height: 600)] {
+                let first = try XCTUnwrap(Thumbnail.decode(whole, in: box, decoder: decoder, pool: pool))
+                XCTAssertGreaterThan(brightest(first), 180, name)
+                guard let picture = Thumbnail.decode(cut, in: box, decoder: decoder, pool: pool) else { continue }
+                XCTAssertLessThan(brightest(picture), 60, "\(name) in \(box): the photo before it shows")
+            }
+            for tier in [Tier.preview, .screen, .full] {
+                _ = try decoder.decode(whole, tier: tier, targetLongSide: 1000, pool: pool)
+                guard let decoded = try? decoder.decode(cut, tier: tier, targetLongSide: 1000, pool: pool),
+                      let picture = Thumbnail.make(from: decoded, in: cell) else { continue }
+                XCTAssertLessThan(brightest(picture), 60, "\(name), \(tier): the photo before it shows")
+            }
+        }
+    }
+
     /// Turned like the photo (EXIF orientation 6: shown rotated a quarter turn clockwise, and 7: that mirrored), from the
     /// embedded thumbnail and from the image alike.
     func testTheThumbnailIsTurnedLikeThePhoto() throws {
@@ -334,13 +408,30 @@ final class ThumbnailTests: XCTestCase {
             if let offset { put(offset, at: entry + 8) }
             return try write(Data(bytes.prefix(keep ?? bytes.count)), name)
         }
-        for (name, url) in [("past the end", try lying("a.jpg", offset: UInt32(good.count))), ("far past the end", try lying("b.jpg", offset: .max)),
+        // One with a thumbnail in its own metadata, whose end-of-image marker is not the preview's.
+        let nested = try flat(960, 640, [0, 1, 0], embedThumbnail: true)
+        func appended(_ bytes: Data, _ name: String) throws -> URL {
+            try write(DecodePreviewTests.mpfFile(primary: flat(1200, 800, [1, 0, 0]), secondaries: [(0x010001, bytes)]), name)
+        }
+        func zeroed(_ bytes: Data, from start: Int) -> Data { bytes.prefix(start) + Data(count: bytes.count - start) }
+        let scans = try XCTUnwrap(nested.withUnsafeBytes { JPEGScan.scan(bytes: $0) }).headerLength
+        XCTAssertNotNil(nested.prefix(scans).range(of: Data([0xFF, 0xD9])), "no thumbnail in the preview's metadata")
+        for (name, whole) in [("padded with zeros", nested + Data(count: 5000)), ("padded with ones", nested + Data(repeating: 0xFF, count: 7))] {
+            XCTAssertNotNil(embedded(try appended(whole, "padded.jpg"), cell, sharp: true), name)
+        }
+        for (name, url) in [("too short", try lying("j.jpg", size: UInt32(preview.count - 3))),
+                            ("half as long", try appended(nested.prefix((scans + nested.count) / 2), "k.jpg")),
+                            ("not written to its end", try appended(zeroed(nested, from: (3 * scans + nested.count) / 4), "l.jpg")),
+                            ("past the end", try lying("a.jpg", offset: UInt32(good.count))), ("far past the end", try lying("b.jpg", offset: .max)),
                             ("nothing", try lying("c.jpg", size: 0)), ("too long", try lying("d.jpg", size: .max)),
                             ("longer than the file", try lying("e.jpg", size: UInt32(good.count))),
                             ("into the photo", try lying("f.jpg", offset: 700)), ("overflowing", try lying("g.jpg", size: .max, offset: .max)),
                             ("cut inside the preview", try lying("h.jpg", keep: good.count - preview.count / 2)),
                             ("cut at the preview", try lying("i.jpg", keep: good.count - preview.count))] {
             XCTAssertTrue(needsDecode(url, cell, sharp: true), "\(name): a preview was made")
+            // Nor is it the viewer's: its first tier is then made of the photo.
+            let tier = try ImageIODecoder().decode(url, tier: .preview, targetLongSide: 1024, pool: pool())
+            XCTAssertEqual(quarter(try XCTUnwrap(Thumbnail.make(from: tier, in: cell)), 0.5, 0.9), "red", "\(name): the viewer shows the preview")
         }
 
         var random = SplitMix(state: 115)
@@ -382,7 +473,8 @@ final class ThumbnailTests: XCTestCase {
         ] as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         XCTAssertEqual(try XCTUnwrap(JPEGScan.scan(url: progressive)).coding, .progressive)
-        for (longSide, expected) in [(96, 375), (375, 375), (376, 750)] {
+        // Reduced by ImageIO, whose thumbnail reads that scan alone too; larger, by the viewer's decoder.
+        for (longSide, expected) in [(96, 96), (375, 375), (376, 750)] {
             let decoded = try decoder.reduced(progressive, longSide: longSide, pool: pool)
             XCTAssertEqual(decoded.pixels.width, expected, "for \(longSide) px")
             XCTAssertEqual([decoded.fullWidth, decoded.fullHeight], [3000, 2000])
@@ -399,10 +491,90 @@ final class ThumbnailTests: XCTestCase {
         let first = try cpu { try decoder.reduced(progressive, longSide: 96, pool: pool) }
         print(String(format: "progressive JPEG at an eighth: %.1f ms CPU from every scan, %.1f ms from the first", all, first))
         XCTAssertLessThan(first, all / 2, "every scan was decoded")
-        let tiff = write(quarters(1200, 800), "large.tiff", type: .tiff)
-        XCTAssertEqual(try decoder.reduced(tiff, longSide: 96, pool: pool).pixels.width, 96)
     }
 
+    /// The whole file is asked of the disk before it is decoded: read page by page, a file the thumbnail thread needs waits for
+    /// everything else that reads.
+    func testTheFileIsReadAheadOfItsDecode() throws {
+        /// Reads nothing of the file, and records whether it comes into the page cache all the same.
+        final class Waiting: ImageDecoder, @unchecked Sendable {
+            var resident = 0.0
+            func probe(_ url: URL) throws -> ImageInfo { throw DecodeError.unreadable("") }
+            func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane { .cpu }
+            func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
+                let end = Date().addingTimeInterval(5)
+                while resident < 1, Date() < end { resident = ThumbnailTests.resident(url) }
+                throw DecodeError.unreadable("")
+            }
+        }
+        var random = SplitMix(state: 3)
+        let bytes = Data((0..<(3 << 17)).flatMap { _ in withUnsafeBytes(of: random.next()) { Array($0) } })
+        let original = try write(bytes, "original.tiff"), url = directory.appendingPathComponent("photo.tiff")
+        // A clone is not in the page cache.
+        guard clonefile(original.path, url.path, 0) == 0, Self.resident(url) == 0 else { throw XCTSkip("no file that is not cached") }
+        let decoder = Waiting()
+        XCTAssertNil(Thumbnail.decode(url, in: list, decoder: decoder, pool: try pool()))
+        XCTAssertEqual(decoder.resident, 1, "the file was not read ahead")
+    }
+
+    /// The share of the file's pages in the page cache.
+    private static func resident(_ url: URL) -> Double {
+        let fd = open(url.path, O_RDONLY)
+        defer { close(fd) }
+        var info = stat()
+        guard fd >= 0, fstat(fd, &info) == 0, info.st_size > 0,
+              let map = mmap(nil, Int(info.st_size), PROT_READ, MAP_SHARED, fd, 0), map != MAP_FAILED else { return -1 }
+        defer { munmap(map, Int(info.st_size)) }
+        var pages = [CChar](repeating: 0, count: (Int(info.st_size) + Int(getpagesize()) - 1) / Int(getpagesize()))
+        guard mincore(map, Int(info.st_size), &pages) == 0 else { return -1 }
+        return Double(pages.filter { $0 & CChar(MINCORE_INCORE) != 0 }.count) / Double(pages.count)
+    }
+
+    /// A file the viewer's paths would decode twice, the first time for nothing, or on the CPU at a larger size, is reduced by
+    /// ImageIO to the size asked for: gray and interlaced PNGs, CMYK and gray progressive JPEGs, TIFFs. The own PNG decoder and
+    /// the hardware's JPEG engines do the rest, at the power of two that covers it.
+    func testOnlyWhatTheViewersDecoderReadsAtOnceGoesThroughIt() throws {
+        let pool = try pool(), decoder = ImageIODecoder()
+        func drawn(_ space: CFString, _ info: UInt32, bits: Int = 8) -> CGImage {
+            let context = CGContext(data: nil, width: 1200, height: 800, bitsPerComponent: bits, bytesPerRow: 0,
+                                    space: CGColorSpace(name: space)!, bitmapInfo: info)!
+            context.draw(quarters(1200, 800), in: CGRect(x: 0, y: 0, width: 1200, height: 800))
+            return context.makeImage()!
+        }
+        let gray = drawn(CGColorSpace.genericGrayGamma2_2, CGImageAlphaInfo.none.rawValue)
+        let deep = drawn(CGColorSpace.genericGrayGamma2_2, CGImageAlphaInfo.none.rawValue | CGBitmapInfo.byteOrder16Little.rawValue, bits: 16)
+        let cmyk = drawn(CGColorSpace.genericCMYK, CGImageAlphaInfo.none.rawValue)
+        func file(_ image: CGImage, _ name: String, _ type: UTType, _ properties: [CFString: Any]) -> URL {
+            let url = directory.appendingPathComponent(name)
+            let destination = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(destination))
+            return url
+        }
+        let progressive = [kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: true]]
+        let interlaced = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGInterlaceType: 1]]
+        for (url, expected) in [(file(gray, "gray.png", .png, [:]), 96), (file(deep, "deep.png", .png, [:]), 96),
+                                (file(quarters(1200, 800), "interlaced.png", .png, interlaced), 96),
+                                (file(cmyk, "cmyk.jpg", .jpeg, [:]), 96), (file(gray, "progressive.jpg", .jpeg, progressive), 96),
+                                (file(quarters(1200, 800), "photo.tiff", .tiff, [:]), 96),
+                                (file(quarters(1200, 800), "photo.png", .png, [:]), 150), (file(gray, "gray.jpg", .jpeg, [:]), 300),
+                                (file(quarters(1200, 800), "photo.jpg", .jpeg, [:]), 300)] {
+            XCTAssertEqual(try decoder.reduced(url, longSide: 96, pool: pool).pixels.width, expected, url.lastPathComponent)
+            XCTAssertNotNil(Thumbnail.decode(url, in: list, decoder: decoder, pool: pool), url.lastPathComponent)
+        }
+        func scan(_ components: Int = 3, _ lumaH: Int = 2, _ lumaV: Int = 2, precision: Int = 8, adobe: Int? = nil,
+                  coding: JPEGScan.Coding = .baseline) -> JPEGScan {
+            JPEGScan(coding: coding, width: 6000, height: 4000, components: components, precision: precision, lumaH: lumaH, lumaV: lumaV,
+                     adobeTransform: adobe)
+        }
+        for scan in [scan(), scan(3, 2, 1), scan(3, 1, 1), scan(3, 1, 1, adobe: 1), scan(1, 1, 1)] {
+            XCTAssertTrue(ImageIODecoder.hasHardwareDecode(scan), scan.formatName)
+        }
+        for scan in [scan(3, 1, 2), scan(3, 4, 1), scan(3, 1, 1, adobe: 0), scan(3, 2, 2, precision: 12), scan(4, 1, 1),
+                     scan(coding: .progressive), scan(coding: .arithmetic)] {
+            XCTAssertFalse(ImageIODecoder.hasHardwareDecode(scan), scan.formatName)
+        }
+    }
 
     /// The viewer's preview of a file (a `PixelBuffer`, in each 8- and 16-bit layout the decoders hand over) makes the
     /// thumbnail without the file, turned by its orientation; the padding byte of an opaque buffer is ignored. HDR

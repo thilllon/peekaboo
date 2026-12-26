@@ -485,6 +485,50 @@ final class ThumbnailLoaderTests: XCTestCase {
         XCTAssertEqual(recorder.jobs.filter { $0.box.width == 300 }.count, 6)
     }
 
+    /// The box changes and changes back while pictures for the one in between are being made: a photo that is done keeps its
+    /// picture of the right size, and what was made for one that is not is drawn smaller.
+    func testABoxThatComesBackIsNotLeftWithPicturesOfTheOneBetween() {
+        let small = PictureBox(width: 160, height: 160), large = PictureBox(width: 296, height: 296)
+        let recorder = ThumbnailRecorder()
+        let loader = loader(recorder.maker), files = files(10)
+        loader.box = small
+        want(loader, files, 0..<6)
+        XCTAssertTrue(spin(5) { loader.pendingCount == 0 && loader.made == 6 })
+        for (wanted, started) in [(0..<8, 2), (8..<10, 4)] {
+            recorder.hold()
+            want(loader, files, wanted)
+            loader.box = large
+            XCTAssertTrue(spin(5) { recorder.jobs.filter { $0.box == large }.count == started })
+            loader.box = small
+            spin(0.02)
+            recorder.release()
+            XCTAssertTrue(spin(5) { loader.pendingCount == 0 })
+        }
+        XCTAssertEqual(files.map { loader.picture(of: $0)?.width ?? 0 }, files.map { _ in 160 })
+        XCTAssertEqual(recorder.jobs.filter { $0.box == small }.map(\.name).sorted(), files[0..<8].map(\.name), "made again from the file")
+
+        // A decode for the box between that lands once the photo is done for this one: here its small picture needs none.
+        let goes = DispatchSemaphore(value: 0), idle = IdleWork()
+        let decoding = self.loader(ThumbnailLoader.Maker(cheap: { _, _, box, sharp in
+            sharp ? .needsDecode : .picture(ThumbnailRecorder.image(box.width, box.height), isSharp: box == small)
+        }, decode: { _, box in
+            goes.wait()
+            return ThumbnailRecorder.image(box.width, box.height)
+        }))
+        idle.attach(to: decoding)
+        decoding.box = large
+        want(decoding, [files[0]])
+        XCTAssertTrue(spin(5) { idle.waiting.count == 1 })
+        idle.runOne()
+        decoding.box = small
+        XCTAssertTrue(spin(5) { decoding.picture(of: files[0])?.width == 160 })
+        decoding.refresh()  // done: in no queue
+        spin(0.02)
+        goes.signal()
+        XCTAssertTrue(spin(5) { decoding.madeByDecoding == 1 && decoding.pendingCount == 0 })
+        XCTAssertEqual(decoding.picture(of: files[0])?.width, 160)
+    }
+
     // MARK: Files
 
     /// A file that cannot be read is tried once per version; one that is not there says nothing of the photo, which may
@@ -545,6 +589,63 @@ final class ThumbnailLoaderTests: XCTestCase {
         XCTAssertTrue(spin(5) { loader.pendingCount == 0 })
         XCTAssertEqual(Set(recorder.jobs.suffix(2).map(\.name)), ["a.jpg", "b.jpg"])
         XCTAssertFalse(loader.picture(of: nameless[0]) === loader.picture(of: nameless[1]))
+    }
+
+    /// A photo that gets another name while the job that is to read it waits, for a thread or for the pipeline, or runs is not
+    /// found by that job: it is made under its new name, without another `refresh`.
+    func testAPhotoRenamedBeforeItsFileIsReadIsMadeUnderItsNewName() throws {
+        for decodes in [false, true] {
+            let opened = Locked<[String]>([])
+            let read: @Sendable (URL) -> CGImage? = { url in
+                opened.mutate { $0.append(url.lastPathComponent) }
+                return FileManager.default.fileExists(atPath: url.path) ? ThumbnailRecorder.image(96, 64) : nil
+            }
+            let goes = DispatchSemaphore(value: 0)
+            let loader = loader(ThumbnailLoader.Maker(cheap: { url, _, _, _ in
+                if decodes { return .needsDecode }
+                goes.wait()
+                return read(url).map { .picture($0, isSharp: true) } ?? .unreadable
+            }, decode: { url, _ in read(url) }))
+            let idle = IdleWork()
+            idle.attach(to: loader)
+            let before = file("before-\(decodes).png", id: 5), after = file("after-\(decodes).png", id: 5)
+            try Data("a photo".utf8).write(to: before.url)
+            want(loader, [before])
+            XCTAssertTrue(decodes ? spin(5) { idle.waiting.count == 1 } : !spin(0.05) { loader.pendingCount == 0 })
+            try FileManager.default.moveItem(at: before.url, to: after.url)
+            want(loader, [after])
+            spin(0.03)
+            if decodes {
+                idle.runOne()
+                XCTAssertTrue(spin(5) { !idle.waiting.isEmpty }, "the photo is not read under its new name")
+                idle.runOne()
+            } else {
+                goes.signal()
+                goes.signal()
+            }
+            XCTAssertTrue(spin(5) { loader.picture(of: after) != nil }, "no picture, opened \(opened.value)")
+            XCTAssertEqual(opened.value, [before.name, after.name])
+            XCTAssertFalse(loader.isUnreadable(after))
+        }
+    }
+
+    /// Two names of one file (hard links), one of them gone and still listed: the other gives the picture, and the loader does not
+    /// go round between them.
+    func testTwoNamesOfAFileOneOfThemGone() throws {
+        let tries = Locked<[String: Int]>([:])
+        let loader = loader(ThumbnailLoader.Maker(cheap: { url, _, _, _ in
+            tries.mutate { $0[url.lastPathComponent, default: 0] += 1 }
+            return FileManager.default.fileExists(atPath: url.path) ? .picture(ThumbnailRecorder.image(96, 64), isSharp: true) : .unreadable
+        }, decode: { _, _ in nil }))
+        let gone = file("gone.jpg", id: 9), here = file("here.jpg", id: 9)
+        want(loader, [gone, here])
+        XCTAssertTrue(spin(5) { loader.pendingCount == 0 })
+        XCTAssertEqual(tries.value, ["gone.jpg": 1, "here.jpg": 1])
+        XCTAssertNil(loader.picture(of: here), "neither is there")
+        try Data("a photo".utf8).write(to: here.url)
+        want(loader, [gone, here])
+        XCTAssertTrue(spin(5) { loader.picture(of: here) != nil })
+        XCTAssertEqual(tries.value, ["gone.jpg": 2, "here.jpg": 2])
     }
 
     // MARK: Memory

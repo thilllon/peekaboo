@@ -94,6 +94,9 @@ enum NativeImage {
 
     /// Draw `image` into `pixels` through a context of the image's own bitmap format (no conversion
     /// when format and colour space match; this is also what forces lazy RAW decodes).
+    ///
+    /// The buffer is cleared first, here and in `convert`: a draw leaves out what a file that is cut short (one still being
+    /// copied) does not have, and a reused buffer shows another photo there. 0.5 ms for 24 MP, 2.4 ms for a 61 MP RAW's.
     static func draw(_ image: CGImage, into pixels: PixelBuffer) -> Bool {
         var info = image.bitmapInfo.rawValue
         // Bitmap contexts cannot hold straight alpha; such images are drawn premultiplied.
@@ -103,19 +106,22 @@ enum NativeImage {
         guard let context = CGContext(data: pixels.baseAddress, width: pixels.width, height: pixels.height,
                                       bitsPerComponent: image.bitsPerComponent, bytesPerRow: pixels.bytesPerRow,
                                       space: pixels.colorSpace, bitmapInfo: info) else { return false }
+        memset(pixels.baseAddress, 0, pixels.byteCount)
         context.setBlendMode(.copy)
         context.interpolationQuality = .none
         context.draw(image, in: CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height))
         return true
     }
 
-    /// Last resort for layouts the renderer cannot sample (gray, CMYK, 16-bit big-endian, …):
-    /// a converting draw into premultiplied BGRA.
+    /// Last resort for layouts the renderer cannot sample (gray, CMYK, 16-bit big-endian, 32-bit floats, …):
+    /// a converting draw into premultiplied BGRA, in Display P3 for an extended-range space, which has no 8-bit context.
     static func convert(_ image: CGImage, pool: PixelBufferPool, opaque: Bool) -> PixelBuffer? {
-        let space = rgbSpace(image)
+        var space = rgbSpace(image)
+        if CGColorSpaceUsesExtendedRange(space) { space = ImageIODecoder.displayP3 }
         guard let pixels = pool.make(width: image.width, height: image.height, layout: .bgra8,
                                      alpha: opaque ? .opaque : .premultiplied, colorSpace: space),
               let context = pixels.makeContext() else { return nil }
+        memset(pixels.baseAddress, 0, pixels.byteCount)
         context.setBlendMode(.copy)
         context.interpolationQuality = .none
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))

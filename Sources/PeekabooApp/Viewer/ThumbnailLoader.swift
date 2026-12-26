@@ -357,12 +357,13 @@ final class ThumbnailLoader {
         }
     }
 
-    /// The one place a photo's file is opened: `make` gets the name it is opened by.
+    /// The one place a photo's file is opened: `make` gets the name it is opened by (`place`), which is also the one it is
+    /// missing under.
     private static func timed(_ url: URL, _ make: (URL) -> Thumbnail.Embedded) -> Delivery {
         let started = Trace.now()
-        var delivery = Delivery(made: make(url))
-        delivery.ms = Trace.ms(since: started)
-        if case .unreadable = delivery.made { delivery.isMissing = access(url.path, F_OK) != 0 }
+        let (made, place) = (make(url), url)
+        var delivery = Delivery(made: made, ms: Trace.ms(since: started))
+        if case .unreadable = made { delivery.isMissing = access(place.path, F_OK) != 0 }
         return delivery
     }
 
@@ -370,6 +371,7 @@ final class ThumbnailLoader {
 
     private func finished(_ item: Item, _ delivery: Delivery, fromTier: Bool, for box: PictureBox) {
         running.remove(item.key)
+        guard !isTooLate(item, for: box) else { return startJobs() }
         switch delivery.made {
         case .picture(_, let isSharp):
             if fromTier { madeFromTiers += 1 }
@@ -386,15 +388,33 @@ final class ThumbnailLoader {
             store(item, delivery, for: box, next: nil, source: "the file")
         }
         if box != self.box { at.first = 0 }  // made for the box before: `first` passed it while it ran
+        if delivery.isMissing { lookAgain(item) }
         startJobs()
     }
 
     private func decoded(_ item: Item, _ delivery: Delivery, for box: PictureBox) {
         tickets.removeAll { $0.key == item.key }
         madeByDecoding += 1
+        guard !isTooLate(item, for: box) else { return startJobs() }
         store(item, delivery, for: box, next: nil, source: "the file decoded")
         if box != self.box { at.first = 0 }
+        if delivery.isMissing { lookAgain(item) }
         startJobs()
+    }
+
+    /// What a job made for the box before is not kept once the photo is done for this one (the box changed and changed back
+    /// while it ran): the photo is in no queue any more, and nothing would replace that picture.
+    private func isTooLate(_ item: Item, for box: PictureBox) -> Bool {
+        box != self.box && step(entries[item.key]) == nil
+    }
+
+    /// The file was not there under the name the job had. Where the photo is wanted under another one by now (it was renamed
+    /// while the job waited or ran), it starts anew with that: the steps passed it while the job was out. The old name leaves
+    /// the queue, so that of two names of one file (hard links), one of them gone, neither brings the other back for ever.
+    private func lookAgain(_ item: Item) {
+        guard queue.contains(where: { $0.key == item.key && $0.file.url != item.file.url }) else { return }
+        queue.removeAll { $0.key == item.key && $0.file.url == item.file.url }
+        at = (0, 0, 0)
     }
 
     /// Keep what a job made. A file that cannot be read keeps a picture made of it before (a JPEG whose EXIF thumbnail is

@@ -16,6 +16,8 @@ struct JPEGScan: Equatable {
     var width: Int
     var height: Int
     var components: Int
+    /// Bits per sample.
+    var precision = 8
     /// Luma (first component) sampling factors relative to the others.
     var lumaH = 1
     var lumaV = 1
@@ -28,6 +30,9 @@ struct JPEGScan: Equatable {
     /// The MPF "large thumbnail" images (camera previews, 640 px VGA class to ~1920 px full-HD class)
     /// whose own JPEG header parsed. Gain maps, disparity and multi-frame images are not listed.
     var mpfPreviews: [MPFImage] = []
+    /// Bytes before the first scan (its SOS marker). An end-of-image marker after them is the image's own: those of a
+    /// thumbnail in its metadata lie before, and entropy-coded data has none.
+    var headerLength = 0
     /// XMP or APP2 metadata announcing an HDR gain map (Ultra HDR `hdrgm`, ISO 21496-1, Apple).
     var gainMapHint = false
 
@@ -39,6 +44,22 @@ struct JPEGScan: Equatable {
         var width = 0
         var height = 0
         var coding = Coding.baseline
+        /// Its `JPEGScan.headerLength`.
+        var headerLength = 0
+
+        /// `bytes`, read from the image's place, reach its end: they have its end-of-image marker, with whatever padding
+        /// after it. Not where the index gives too short a length, or the rest was never written: ImageIO would make a
+        /// picture that is grey from there on.
+        func isWhole(_ bytes: Data) -> Bool {
+            bytes.withUnsafeBytes { bytes in
+                var i = bytes.count - 1
+                while i > headerLength {
+                    if bytes[i] == 0xD9, bytes[i - 1] == 0xFF { return true }
+                    i -= 1
+                }
+                return false
+            }
+        }
     }
 
     var isCMYK: Bool { components == 4 }
@@ -113,6 +134,7 @@ struct JPEGScan: Equatable {
             switch marker {
             case 0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF:
                 guard let sof = read(body, length - 2), sof.count >= 6 else { return nil }
+                result.precision = Int(sof[0])
                 result.height = Int(sof[1]) << 8 | Int(sof[2])
                 result.width = Int(sof[3]) << 8 | Int(sof[4])
                 result.components = Int(sof[5])
@@ -154,6 +176,7 @@ struct JPEGScan: Equatable {
             offset = body + length - 2
         }
         guard sawFrame, result.width > 0, result.height > 0 else { return nil }
+        result.headerLength = offset
         for var image in largeThumbnails {
             // One more marker walk per preview (its header: a few hundred bytes plus its own EXIF).
             guard let nested = scan(mpf: false, { offset, count in
@@ -163,6 +186,7 @@ struct JPEGScan: Equatable {
             image.width = nested.width
             image.height = nested.height
             image.coding = nested.coding
+            image.headerLength = nested.headerLength
             result.mpfPreviews.append(image)
         }
         return result
