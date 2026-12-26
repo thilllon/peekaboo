@@ -327,7 +327,7 @@ final class ThumbnailLoader {
     }
 
     /// The tier the viewer holds of `file`, if a picture can be drawn from it (`Thumbnail.canMake`: not from half floats, as
-    /// OpenEXR, a float TIFF and `[decode] hdr`'s screen tiers decode to); `sharp`: if it is large enough for the box.
+    /// a half-float OpenEXR or TIFF and `[decode] hdr`'s screen tiers decode to); `sharp`: if it is large enough for the box.
     private func usableTier(_ file: ImageFile, sharp: Bool) -> DecodedImage? {
         guard let tier = tier(file, box.longSide), Thumbnail.canMake(from: tier),
               !sharp || Thumbnail.isSharp(tier, in: box) else { return nil }

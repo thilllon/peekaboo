@@ -227,12 +227,13 @@ final class ThumbnailTests: XCTestCase {
     }
 
     /// The pixels a file cut short (one that is still being copied) does not have are black, in its thumbnail and in the viewer's
-    /// tiers: never those of a photo decoded before it, whose buffer it takes from the pool.
+    /// tiers, in HDR too: never those of a photo decoded before it, whose buffer it takes from the pool.
     func testAFileCutShortShowsNothingOfAnotherPhoto() throws {
-        func dark(gray: Bool) -> CGImage {
-            let space = CGColorSpace(name: gray ? CGColorSpace.genericGrayGamma2_2 : CGColorSpace.sRGB)!
-            let context = CGContext(data: nil, width: 1800, height: 1200, bitsPerComponent: 8, bytesPerRow: 0, space: space,
-                                    bitmapInfo: gray ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue)!
+        func dark(_ name: CFString) -> CGImage {
+            let space = CGColorSpace(name: name)!, gray = space.model == .monochrome, bits = name == CGColorSpace.itur_2100_PQ ? 16 : 8
+            let info = (gray ? CGImageAlphaInfo.none : .noneSkipLast).rawValue | (bits == 16 ? CGBitmapInfo.byteOrder16Little.rawValue : 0)
+            let context = CGContext(data: nil, width: 1800, height: 1200, bitsPerComponent: bits, bytesPerRow: 0, space: space,
+                                    bitmapInfo: info)!
             // Noise, so that the bytes are spread over the picture's rows.
             var random = SplitMix(state: 7)
             let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
@@ -242,16 +243,22 @@ final class ThumbnailTests: XCTestCase {
         func brightest(_ image: CGImage) -> Int {
             (0..<20).map { y in (0..<20).map { x in colour(image, Double(x) / 20 + 0.02, Double(y) / 20 + 0.02)[0] }.max()! }.max()!
         }
-        // A gray one is converted (`NativeImage.convert`), a HEIC in colour drawn as it is (`draw`).
-        var types: [(name: String, type: UTType, gray: Bool)] = [("colour.png", .png, false), ("gray.png", .png, true)]
+        let saved = ImageIODecoder.decodeHDR
+        defer { ImageIODecoder.decodeHDR = saved }
+        ImageIODecoder.decodeHDR = true  // for the PQ file; the others have no HDR rendition
+        // A gray one is converted (`NativeImage.convert`), a HEIC in colour drawn as it is (`draw`), one in PQ drawn in HDR.
+        var types: [(name: String, type: UTType, space: CFString)] = [("colour.png", .png, CGColorSpace.sRGB),
+                                                                      ("gray.png", .png, CGColorSpace.genericGrayGamma2_2)]
         if (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []).contains(UTType.heic.identifier) {
-            types += [("colour.heic", .heic, false), ("gray.heic", .heic, true)]
+            types += [("colour.heic", .heic, CGColorSpace.sRGB), ("gray.heic", .heic, CGColorSpace.genericGrayGamma2_2),
+                      ("pq.heic", .heic, CGColorSpace.itur_2100_PQ)]
         }
         let decoder = ImageIODecoder()
-        for (name, type, gray) in types {
-            let bytes = try Data(contentsOf: write(dark(gray: gray), "whole-" + name, type: type))
+        for (name, type, space) in types {
+            let bytes = try Data(contentsOf: write(dark(space), "whole-" + name, type: type))
             let cut = try write(bytes.prefix(bytes.count * 6 / 10), "cut-" + name)
             let pool = try pool()
+            var inHDR: [Tier] = []
             var ways: [(name: String, decode: () throws -> DecodedImage)] = [96, 600].map { side in
                 ("\(side) px", { try decoder.reduced(cut, longSide: side, pool: pool) })
             }
@@ -273,9 +280,18 @@ final class ThumbnailTests: XCTestCase {
                     }
                 }
                 leaveWhiteBuffers()
-                guard let decoded = try? way.decode(), let picture = Thumbnail.make(from: decoded, in: cell) else { continue }
-                XCTAssertLessThan(brightest(picture), 60, "\(name), \(way.name): the photo before it shows")
+                guard let decoded = try? way.decode() else { continue }
+                if decoded.isHDR {
+                    // Half floats, of which no thumbnail is drawn: what the buffer was filled with is not a number.
+                    inHDR.append(decoded.tier)
+                    let halves = decoded.pixels.baseAddress.assumingMemoryBound(to: UInt16.self)
+                    let old = stride(from: 0, to: decoded.pixels.byteCount / 2, by: 101).lazy.filter { halves[$0] == 0xFFFF }.count
+                    XCTAssertEqual(old, 0, "\(name), \(way.name) in HDR: the photo before it shows")
+                } else if let picture = Thumbnail.make(from: decoded, in: cell) {
+                    XCTAssertLessThan(brightest(picture), 60, "\(name), \(way.name): the photo before it shows")
+                }
             }
+            XCTAssertEqual(inHDR, name == "pq.heic" ? [.screen, .full] : [], name)
         }
     }
 

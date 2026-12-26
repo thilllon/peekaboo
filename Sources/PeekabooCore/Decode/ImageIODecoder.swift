@@ -201,7 +201,6 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
 
     private func decode(_ probe: DecodeProbe, url: URL, tier: Tier, target: Int, pool: PixelBufferPool,
                         early: EarlyRendition?, fromRAW: Bool) throws -> Output {
-        let info = probe.info
         switch probe.kind {
         case .jpeg(let scan):
             return try decodeJPEG(probe, scan: scan, url: url, data: nil, tier: tier, target: target, pool: pool,

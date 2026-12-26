@@ -125,9 +125,9 @@ An embedded MPF preview without an end-of-image marker (a length in the index th
 used: ImageIO makes a picture of it that is gray from there on. What ImageIO hands over in a layout the renderer cannot
 sample (CMYK, grayscale, 32-bit floats) is drawn into 8-bit BGRA (`NativeImage.convert`), in Display P3 where its colour
 space has an extended range, which has no 8-bit bitmap; half floats stay as they are. A pooled buffer is cleared before a
-draw (0.5 ms for 24 MP): ImageIO draws nothing where a file is cut short, and the photo decoded before would show there. A
-grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing reads (24 MP: screen tier 33
-instead of 52 ms).
+draw (24 MP: 0.5 ms, 0.8 of 650 ms in HDR): ImageIO draws nothing where a file is cut short, and the photo decoded before
+would show there. A grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing reads (24 MP:
+screen tier 33 instead of 52 ms).
 
 HDR (gain-map HEIC/JPEG, PQ / HLG HEIF and PNG) with `[decode] hdr` on (Settings › Performance; `PEEKABOO_HDR=1` forces it;
 off by default, 10–15× the SDR decode): `kCGImageSourceDecodeRequest = DecodeToHDR` (half-float, extended-linear Display P3),

@@ -138,11 +138,15 @@ public final class PixelBuffer: @unchecked Sendable {
         }
     }
 
-    /// A bitmap context drawing straight into this buffer (decode target). Alpha is premultiplied.
+    /// A bitmap context drawing straight into this buffer (decode target), which it clears. Alpha is premultiplied.
+    ///
+    /// ImageIO draws nothing where a file is cut short (one still being copied): a buffer the pool hands out again would show
+    /// another photo there.
     public func makeContext() -> CGContext? {
-        CGContext(data: baseAddress, width: width, height: height,
-                  bitsPerComponent: layout.bitsPerComponent, bytesPerRow: bytesPerRow,
-                  space: colorSpace, bitmapInfo: layout.cgBitmapInfo)
+        memset(baseAddress, 0, byteCount)
+        return CGContext(data: baseAddress, width: width, height: height,
+                         bitsPerComponent: layout.bitsPerComponent, bytesPerRow: bytesPerRow,
+                         space: colorSpace, bitmapInfo: layout.cgBitmapInfo)
     }
 
     /// Zero-copy texture over these bytes (shader-read only, no mipmaps).
