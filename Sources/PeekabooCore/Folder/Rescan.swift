@@ -106,6 +106,29 @@ public struct Rescan: Sendable {
         withoutUnlisted = .changed(files: without, shown: Self.place(of: shown, in: without))
     }
 
+    /// The photos of folders that cannot be listed after the app renamed files (`renames`, #125, old URL to new), and those
+    /// opened as files: `files` by the names they have now, with their companions. One whose place a renamed file has now,
+    /// without having been renamed itself, is gone (another app deleted it), and so is such a companion: listed by the same
+    /// name, it would take the other one along to the Trash. In another letter case too, where the volume ignores it: that
+    /// is all it is asked, once per such file. Linear in the files: off the main thread.
+    public static func kept(_ files: [ImageFile], _ renames: [URL: URL]) -> [ImageFile] {
+        let given = Dictionary(grouping: renames.values) { FileOperations.folded($0.lastPathComponent) }
+        func isGone(_ url: URL, _ name: String) -> Bool {
+            guard let new = given[FileOperations.folded(name)], renames[url] == nil else { return false }
+            let folder = url.deletingLastPathComponent().path
+            return new.contains {
+                $0.deletingLastPathComponent().path == folder
+                    && ($0.lastPathComponent == name || pathconf(folder, _PC_CASE_SENSITIVE) != 1)
+            }
+        }
+        return files.compactMap { file in
+            guard !isGone(file.url, file.name) else { return nil }
+            guard !file.companions.isEmpty else { return file.following(renames) }
+            let there = zip(file.companionURLs, file.companions).filter { !isGone($0, $1) }.map(\.1)
+            return file.with(companions: there).following(renames)
+        }
+    }
+
     /// The result holds a new set: the main thread takes one over, and frees the rest off the main thread.
     public var holdsFiles: Bool {
         if case .changed = outcome { return true }

@@ -107,7 +107,10 @@ public final class FileOperations {
     /// file that was replaced or edited since. A batch holds one such entry per file.
     fileprivate struct Entry: Equatable, Sendable {
         private(set) var change: Change
-        let stamp: Stamp?
+        private(set) var stamp: Stamp?
+        /// What its file was before the change (nil: the same, only elsewhere): a move to another volume makes it a new file
+        /// there. Undone (redone), the change gives that file back as a new one again (`NewFiles`).
+        let was: Stamp?
         /// A batch's changes, each with its stamp (`change` is `.batch` of theirs).
         private(set) var parts: [Entry] = []
         /// What the change did to the file's companions (#107: a pair's RAW, the `.xmp` sidecars): undone and redone with
@@ -120,14 +123,16 @@ public final class FileOperations {
         /// undo puts them back with the rest of their photo, and there is nothing to redo then. A batch's: all of its parts'.
         var rejoins = false
 
-        init(change: Change, stamp: Stamp?) {
+        init(change: Change, stamp: Stamp?, was: Stamp? = nil) {
             self.change = change
             self.stamp = stamp
+            self.was = was
         }
 
         init(batch parts: [Entry]) {
             change = .batch(parts.map(\.change))
             stamp = nil
+            was = nil
             self.parts = parts
             rejoins = !parts.isEmpty && parts.allSatisfy(\.rejoins)
         }
@@ -164,6 +169,34 @@ public final class FileOperations {
             entry.companions = companions.map { $0.following(renames) }
             return entry
         }
+
+        /// It goes by what its files are now, those of `files` among them: they are the files they were.
+        mutating func follow(_ files: NewFiles) {
+            if let stamp, let now = files.now(stamp, renamed: isRename) { self.stamp = now }
+            for (name, id) in beside { if let now = files.now(id) { beside[name] = now } }
+            for i in companions.indices { companions[i].follow(files) }
+            for i in parts.indices { parts[i].follow(files) }
+        }
+    }
+
+    /// Files that an undo or a redo gave back as new ones, with another ID: copied back from another volume, or copied once
+    /// more. What each was, by the ID it had, and what it is now, for the other changes on the stacks that name it.
+    fileprivate struct NewFiles: Sendable {
+        private var files: [UInt64: [(was: Stamp, now: Stamp)]] = [:]
+        var isEmpty: Bool { files.isEmpty }
+
+        mutating func add(_ was: Stamp?, _ now: Stamp?) {
+            guard let was, let now, now != was else { return }
+            files[was.inode, default: []].append((was, now))
+        }
+
+        /// The file of `stamp` now, when it is one of these as its change would know it (`renamed`: a rename's, #125, which
+        /// may have been edited since); nil for any other, one that replaced it included.
+        func now(_ stamp: Stamp, renamed: Bool) -> Stamp? {
+            files[stamp.inode]?.first { renamed ? stamp.isSameFile(as: $0.was) : stamp == $0.was }?.now
+        }
+
+        func now(_ id: UInt64) -> UInt64? { files[id]?.first?.now.inode }
     }
 
     private var undoEntries: [Entry] = []
@@ -186,9 +219,9 @@ public final class FileOperations {
     /// Move into `folder` (created if missing); a name collision becomes "name 2.ext".
     @discardableResult
     public func move(_ url: URL, toFolder folder: URL) throws -> Change {
-        let change = try Self.transfer(url, toFolder: folder, copy: false)
-        record(change)
-        return change
+        let moved = try Self.transfer(url, companions: [], toFolder: folder, copy: false)
+        record(moved)
+        return moved.change
     }
 
     /// Copy into `folder` (created if missing); a name collision becomes "name 2.ext".
@@ -222,8 +255,10 @@ public final class FileOperations {
         }
         guard let entry = undoEntries.popLast() else { return nil }
         let removal = copyRemoval
-        var failures: [String] = []
-        return try settle(entry, undo: true, Result { try Self.undone(entry, removal, failures: &failures) })
+        var files = NewFiles(), failures: [String] = []
+        let result = Result { try Self.undone(entry, removal, &files, failures: &failures) }
+        follow(files)
+        return try settle(entry, undo: true, result)
     }
 
     /// Redo the most recently undone change; returns the change as redone. Throws when it cannot, dropping
@@ -233,8 +268,10 @@ public final class FileOperations {
             return try settleNow(slow)
         }
         guard let entry = redoEntries.popLast() else { return nil }
-        var failures: [String] = []
-        return try settle(entry, undo: false, Result { try Self.redone(entry, failures: &failures) })
+        var files = NewFiles(), failures: [String] = []
+        let result = Result { try Self.redone(entry, &files, failures: &failures) }
+        follow(files)
+        return try settle(entry, undo: false, result)
     }
 
     /// A batch or a rename taken off its stack, undone or redone on this thread.
@@ -246,8 +283,9 @@ public final class FileOperations {
     }
 
     /// The file work of undoing one change (thread-safe: no stacks): the entry of its redo, with the identity of the item
-    /// the redo acts on. `failures`: why each of its companions that could not follow it failed (#107).
-    private static func undone(_ entry: Entry, _ removal: CopyRemoval, failures: inout [String]) throws -> Entry {
+    /// the redo acts on. `files`: those it gave back as new ones. `failures`: why each of its companions that could not
+    /// follow it failed (#107).
+    private static func undone(_ entry: Entry, _ removal: CopyRemoval, _ files: inout NewFiles, failures: inout [String]) throws -> Entry {
         let redo: Change
         switch entry.change {
         case .trashed(let original, let trashed):
@@ -267,16 +305,17 @@ public final class FileOperations {
         case .renamed, .batch:
             throw Failure("Cannot undo this change here")
         }
-        var done = Entry(change: redo, stamp: stamp(redoing: redo))
+        var done = Entry(change: redo, stamp: stamp(redoing: redo), was: entry.stamp)
+        files.add(entry.was ?? entry.stamp, done.stamp)
         // The companions follow the file; one that cannot (gone from the Trash, say) stays where it is, and says why.
         for companion in entry.companions {
-            do { done.companions.append(try undone(companion, removal, failures: &failures)) } catch { failures.append("\(error)") }
+            do { done.companions.append(try undone(companion, removal, &files, failures: &failures)) } catch { failures.append("\(error)") }
         }
         return done
     }
 
-    /// The file work of redoing one change (thread-safe: no stacks): the entry of its undo. `failures`: as `undone`'s.
-    private static func redone(_ entry: Entry, failures: inout [String]) throws -> Entry {
+    /// The file work of redoing one change (thread-safe: no stacks): the entry of its undo. The rest as `undone`'s.
+    private static func redone(_ entry: Entry, _ files: inout NewFiles, failures: inout [String]) throws -> Entry {
         let redone: Change
         switch entry.change {
         case .trashed(let original, _):
@@ -291,9 +330,10 @@ public final class FileOperations {
         case .renamed, .batch:
             throw Failure("Cannot redo this change here")
         }
-        var done = Entry(change: redone, stamp: stamp(undoing: redone))
+        var done = Entry(change: redone, stamp: stamp(undoing: redone), was: entry.stamp)
+        files.add(entry.was ?? entry.stamp, done.stamp)
         for companion in entry.companions {
-            do { done.companions.append(try Self.redone(companion, failures: &failures)) } catch { failures.append("\(error)") }
+            do { done.companions.append(try Self.redone(companion, &files, failures: &failures)) } catch { failures.append("\(error)") }
         }
         return done
     }
@@ -339,6 +379,13 @@ public final class FileOperations {
     private func follow(_ renames: [URL: URL], newest count: Int) {
         guard count > 0, !renames.isEmpty else { return }
         for i in max(0, undoEntries.count - count)..<undoEntries.count { undoEntries[i] = undoEntries[i].following(renames) }
+    }
+
+    /// The changes on both stacks go by what an undo or a redo made of their files. Before its own entry joins them.
+    private func follow(_ files: NewFiles) {
+        guard !files.isEmpty else { return }
+        for i in undoEntries.indices { undoEntries[i].follow(files) }
+        for i in redoEntries.indices { redoEntries[i].follow(files) }
     }
 
     /// Push `entry` onto the undo stack, below the `recordedSince` changes on top of it.
@@ -427,7 +474,7 @@ public final class FileOperations {
         switch entry.change {
         case _ where !entry.companions.isEmpty: break  // several files (#107)
         case .moved(let from, let to):
-            guard Self.movesByCopying || Self.crossesVolumes(to, from.deletingLastPathComponent()) else { return nil }
+            guard Self.crossesVolumes(to, from.deletingLastPathComponent()) else { return nil }
         case .batch, .renamed: break  // a rename: with the sidecars its photo has by now
         case .trashed, .copied, .tagged: return nil
         }
@@ -442,7 +489,7 @@ public final class FileOperations {
         switch entry.change {
         case _ where !entry.companions.isEmpty: break  // several files (#107)
         case .moved(let from, let to):
-            guard Self.movesByCopying || Self.crossesVolumes(from, to.deletingLastPathComponent()) else { return nil }
+            guard Self.crossesVolumes(from, to.deletingLastPathComponent()) else { return nil }
         case .copied, .batch, .renamed: break
         case .trashed, .tagged: return nil
         }
@@ -469,6 +516,7 @@ public final class FileOperations {
         public private(set) var renames: [URL: URL] = [:]
         /// The photos a rename split (`Split`): the files of each that kept the name they got.
         fileprivate var stuck: [Entry] = []
+        fileprivate var files = NewFiles()
         /// A rename's: what else there is to say, as `Batch.notes`.
         public private(set) var notes: [String] = []
         fileprivate var isUndo = true
@@ -516,12 +564,13 @@ public final class FileOperations {
             slow.entry.addRenames(back: slow.isUndo, to: &renames)
             return Dictionary(renames.map { ($0.value.path, $0.key) }, uniquingKeysWith: { first, _ in first })
         }
+        var files = NewFiles()
         func work(_ entry: Entry, _ failures: inout [String]) -> Result<Entry, Error> {
             var why: [String] = []
             defer { failures += why }
             guard entry.isRename else {
                 return Result {
-                    slow.isUndo ? try undone(entry, slow.removal, failures: &why) : try redone(entry, failures: &why)
+                    slow.isUndo ? try undone(entry, slow.removal, &files, failures: &why) : try redone(entry, &files, failures: &why)
                 }
             }
             var result: Result<Entry, Error> = .failure(Failure("Not renamed"))
@@ -533,7 +582,7 @@ public final class FileOperations {
         guard slow.entry.isBatch else {
             var failures: [String] = []
             let result = work(slow.entry, &failures)
-            var done = SlowResult(result: result, failures: failures, isUndo: slow.isUndo)
+            var done = SlowResult(result: result, failures: failures, files: files, isUndo: slow.isUndo)
             switch result {
             case .success(let entry): done.noteRenames([entry], in: folders, listing: false)
             case .failure(let error):
@@ -573,7 +622,7 @@ public final class FileOperations {
             inPlace.reverse()
         }
         var result = SlowResult(result: .success(Entry(batch: done)), kept: kept, failures: splits.map(\.message) + failures,
-                                inPlace: inPlace, isUndo: slow.isUndo)
+                                inPlace: inPlace, files: files, isUndo: slow.isUndo)
         result.noteRenames(done, stuck: splits.map(\.entry), in: folders, listing: true)
         return result
     }
@@ -595,6 +644,7 @@ public final class FileOperations {
     public func finish(_ slow: SlowChange, with done: SlowResult) throws -> Change {
         let recordedSince = recordedCount - slow.recordedBefore
         follow(done.renames, newest: recordedSince)
+        follow(done.files)
         // On top of what failed: the next undo puts the photos it split together again.
         defer {
             for entry in Self.rejoining(done.stuck) { place(entry, done: true, undo: false, recordedSince: recordedSince) }
@@ -719,10 +769,11 @@ public final class FileOperations {
     /// companions as they are.
     public static func transfer(_ url: URL, companions: [URL], toFolder folder: URL, copy: Bool) throws -> Grouped {
         let mode: Mode = copy ? .copy : .move
-        let change = try transfer(url, toFolder: folder, mode: mode,
-                                  as: freeName(for: url, companions: companions, in: folder, copy: copy))
+        let name = freeName(for: url, companions: companions, in: folder, copy: copy)
+        let was = Stamp(url)
+        let change = try transfer(url, toFolder: folder, mode: mode, as: name)
         var failures: [String] = []
-        let entry = grouped(change, of: url, companions: companions, failures: &failures) { companion, name in
+        let entry = grouped(change, of: url, was: was, companions: companions, failures: &failures) { companion, name in
             try transfer(companion, toFolder: folder, mode: mode, as: name)
         }
         return Grouped(entry: entry, failures: failures)
@@ -736,9 +787,10 @@ public final class FileOperations {
     /// `change`, done to `url`, as an entry with what `work` then did to each of `companions`, under the name it follows
     /// (`url`'s new stem, when the change gave the photo another name). A companion that fails stays where it is: `failures`
     /// says why, and so of one that is gone, unless it was to go to the Trash. `work` returns nil to leave one as it is.
-    private static func grouped(_ change: Change, of url: URL, companions: [URL], failures: inout [String],
+    /// `was`: as `Entry.was` (the Trash is on the file's own volume: none).
+    private static func grouped(_ change: Change, of url: URL, was: Stamp? = nil, companions: [URL], failures: inout [String],
                                 _ work: (_ companion: URL, _ name: String) throws -> Change?) -> Entry {
-        var entry = Entry(change: change, stamp: stamp(undoing: change))
+        var entry = Entry(change: change, stamp: stamp(undoing: change), was: was)
         guard !companions.isEmpty else { return entry }
         let stem = Self.stem(url.lastPathComponent)
         var newStem = stem
@@ -751,14 +803,14 @@ public final class FileOperations {
         }
         for companion in companions {
             var name = companion.lastPathComponent
-            guard itemExists(companion) else {
+            guard let was = Stamp(companion) else {
                 if !isTrash { failures.append("\(name) is no longer there") }
                 continue
             }
             if newStem != stem, name.hasPrefix(stem) { name = newStem + name.dropFirst(stem.count) }
             do {
                 guard let done = try work(companion, name) else { continue }
-                entry.companions.append(Entry(change: done, stamp: Self.stamp(undoing: done)))
+                entry.companions.append(Entry(change: done, stamp: Self.stamp(undoing: done), was: was))
             } catch {
                 failures.append("\(error)")
             }
@@ -1415,8 +1467,10 @@ public final class FileOperations {
             }
             do {
                 let together = i < companions.count ? companions[i] : []
-                let change = try work(url, together.isEmpty ? nil : photoName(url, together))
-                batch.append(grouped(change, of: url, companions: together, failures: &batch.failures) {
+                let name = together.isEmpty ? nil : photoName(url, together)
+                let was = Stamp(url)
+                let change = try work(url, name)
+                batch.append(grouped(change, of: url, was: was, companions: together, failures: &batch.failures) {
                     companion, name in try work(companion, name)
                 })
             } catch {
@@ -1895,6 +1949,7 @@ public final class FileOperations {
                 probe = parent
             }
         }
+        guard !movesByCopying else { return true }
         guard let a = volume(url), let b = volume(folder) else { return false }
         return !a.isEqual(b)
     }

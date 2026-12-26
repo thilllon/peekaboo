@@ -2935,6 +2935,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// picks-only view and the filters keep them), and so do their tags read for the HUD. The names come made: two lookups
     /// by name per file. Returns the renames, the URL listed to the one the file has, for what the pipeline decoded.
     private func takeRenames() -> [URL: URL] {
+        // A photo opened by the name a batch had given it: the set lists it by that one from now on.
+        if let file = unlistedFile, FileActions.isNewName(file.url) { unlistedFile = nil }
         let taken = fileActions.renamesTaken()
         guard !landedRenames.isEmpty else { return [:] }
         let landed = landedRenames
@@ -2982,16 +2984,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// A listing or a file operation is done: the undo or redo that waited for it (#125), once nothing changes files any more
     /// and the names after a rename are listed. The next one comes after it.
     private func takeWaitingUndos() {
-        guard !waitingUndos.isEmpty, !holdsUndos, landedRenames.isEmpty, fileActions.busy == nil else { return }
-        perform(waitingUndos.removeFirst())
+        guard !waitingUndos.isEmpty, !holdsUndos else { return }
+        holdsUndos = true  // each comes here again
+        defer { holdsUndos = false }
+        while !waitingUndos.isEmpty, landedRenames.isEmpty, fileActions.busy == nil { perform(waitingUndos.removeFirst()) }
     }
 
     /// Runs a file action (`FileActions`), then the undos that wait (#125), unless it drops them (`waitingUndos`): one that did
     /// nothing, or is not about a photo, leaves them.
     private func runFileAction(_ action: Action, _ run: () -> FileActionResult) {
+        let held = holdsUndos
         holdsUndos = true
         let result = run()
-        holdsUndos = false
+        holdsUndos = held
         switch action {
         case .undo, .redo: if result.failed { waitingUndos = [] }
         case .configFile, .reloadConfig, .makeDefault: break
@@ -5146,10 +5151,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     Rescan(folder: $0, browsing: browsing, unlisted: base.unlisted, shown: shown, always: refused || renamed)
                 }
             }
-            // A folder that cannot be listed after a rename (#125) keeps its photos, by the names they have now.
+            // A folder that cannot be listed after a rename (#125) keeps its photos (`Rescan.kept`).
             let keeps = renamed && rescan == nil && !reopens
             if keeps {
-                let kept = FolderScanner.order.sort(browsing.map { $0.following(renames) })
+                let kept = FolderScanner.order.sort(Rescan.kept(browsing, renames))
                 rescan = Rescan(set: [], browsing: kept, in: BrowseSet(items: [.folder(folder)]), unlisted: base.unlisted,
                                 shown: shown, always: !kept.isEmpty)
             }
@@ -5660,8 +5665,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 if case .failure = entry.result { return entry.item } else { return nil }
             }
             if !renames.isEmpty, !renamed.isEmpty || !unread.isEmpty {
-                // By the names they have now: those files, and the photos that a folder keeps which could not be listed.
-                for i in browsing.indices { browsing[i] = browsing[i].following(renames) }
+                // Those files, and the photos of a folder that could not be listed.
+                browsing = Rescan.kept(browsing, renames)
                 for k in unread {
                     let range = set.range(of: k, in: browsing)
                     browsing.replaceSubrange(range, with: FolderScanner.order.sort(Array(browsing[range])))

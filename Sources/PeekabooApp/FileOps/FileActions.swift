@@ -131,7 +131,7 @@ final class FileActions {
     private var sidecarRedo: [URL: [SidecarStep]] = [:]
     /// The sidecar writes queued or running, each with the file it reports, as the viewer lists it. Main thread.
     private var sidecarWrites: [SidecarReport] = []
-    private final class SidecarReport: @unchecked Sendable {
+    final class SidecarReport: @unchecked Sendable {
         var file: URL
         init(file: URL) { self.file = file }
     }
@@ -140,39 +140,53 @@ final class FileActions {
     /// listing shows it (`renamesTaken`). A mark set, tags read and a file handed out by the listed name go to the file.
     private static let renaming = RenamesInFlight()
 
-    private final class RenamesInFlight: @unchecked Sendable {
+    /// Internal for tests.
+    final class RenamesInFlight: @unchecked Sendable {
         private let lock = NSLock()
         /// The URL the viewer lists to the one the file has, and back.
         private var renames: [URL: URL] = [:]
         private var names: [URL: URL] = [:]
-        /// The IDs of those files.
-        private var ids: Set<UInt64> = []
+        /// Those files, wherever they are.
+        private var files: Set<FileID> = []
         /// Where the RAWs of the sidecar writes queued are.
         private var writes: [ObjectIdentifier: URL] = [:]
+
+        /// A file by its ID and its volume: FAT and exFAT cards number their files alike.
+        private struct FileID: Hashable {
+            let volume: Int32, id: UInt64
+
+            init?(_ url: URL) {
+                var st = stat()
+                guard stat(url.path, &st) == 0 else { return nil }
+                (volume, id) = (st.st_dev, st.st_ino)
+            }
+        }
 
         func current(_ url: URL) -> URL { lock.withLock { renames.isEmpty ? url : renames[url] ?? url } }
 
         /// The file listed at `url` has that name, and no renamed one got it.
         func isListed(_ url: URL) -> Bool { renamed(at: url) == nil && lock.withLock { renames[url] == nil } }
 
-        /// The renamed file that is where the viewer lists one that no rename took away from there; nil when none is. By its
-        /// ID: a volume that ignores letter case finds it by other names than the one it got. One `stat`, only while renames
+        /// The ID of the renamed file that is where the viewer lists one that no rename took away from there; nil when none
+        /// is. A volume that ignores letter case finds it by other names than the one it got. One `stat`, only while renames
         /// are in flight.
-        func renamed(at url: URL) -> ImageFile? {
-            guard lock.withLock({ !ids.isEmpty && renames[url] == nil }) else { return nil }
-            let file = FileOperations.imageFile(at: url)
-            return lock.withLock { ids.contains(file.fileID) } ? file : nil
+        func renamed(at url: URL) -> UInt64? {
+            guard lock.withLock({ !files.isEmpty && renames[url] == nil }), let file = FileID(url) else { return nil }
+            return lock.withLock { files.contains(file) } ? file.id : nil
         }
+
+        /// The file at `url` got that name from a rename: the viewer lists it by another.
+        func isNew(_ url: URL) -> Bool { lock.withLock { names[url] != nil } }
 
         /// The file at `from` is `to` now, or again (a rename taken back). All are of one rename or batch, or of its undo or
         /// redo: the viewer begins none before the listing after the last one (`listsPresentNames`, `waitingUndos`).
         func add(_ from: URL, _ to: URL) {
-            let id = FileOperations.imageFile(at: to).fileID
+            let file = FileID(to)
             lock.withLock {
                 let listed = names.removeValue(forKey: from) ?? from
                 renames[listed] = listed == to ? nil : to
                 if listed != to { names[to] = listed }
-                if listed == to { ids.remove(id) } else if id != 0 { ids.insert(id) }
+                if let file { if listed == to { files.remove(file) } else { files.insert(file) } }
                 for (write, url) in writes where url == from { writes[write] = to }
             }
         }
@@ -188,7 +202,7 @@ final class FileActions {
         /// The viewer lists every file by the name it has now. Returns the names let go.
         func clear() -> (renames: [URL: URL], names: [URL: URL]) {
             lock.withLock {
-                defer { (renames, names, ids) = ([:], [:], []) }
+                defer { (renames, names, files) = ([:], [:], []) }
                 return (renames, names)
             }
         }
@@ -205,11 +219,15 @@ final class FileActions {
 
     /// What a toast says for `file` when it is not there any more (another app deleted it) and a rename gave its name to
     /// another photo that is not listed by it yet: nothing marks that one, takes it or hands it out for `file`. Else nil, also
-    /// for a renamed photo that is listed by its new name already (opened by it while a batch runs, say).
+    /// for a renamed photo that is listed by its new name already (opened by it while a batch runs, say: its ID is not known
+    /// at once).
     static func gone(_ file: ImageFile) -> String? {
-        guard file.fileID != 0, let there = renaming.renamed(at: file.url) else { return nil }
-        return there.fileID == file.fileID && there.byteSize == file.byteSize ? nil : "\(file.name) is no longer there"
+        guard file.fileID != 0, let there = renaming.renamed(at: file.url), there != file.fileID else { return nil }
+        return "\(file.name) is no longer there"
     }
+
+    /// Whether the file at `url` got that name from a rename, and the viewer lists it by the one it had.
+    static func isNewName(_ url: URL) -> Bool { renaming.isNew(url) }
 
     /// Where the file the viewer lists at `url` is now, a rename that runs counted. Any thread: one lock.
     static func current(_ url: URL) -> URL { renaming.current(url) }
@@ -851,14 +869,14 @@ final class FileActions {
             began()
             let owner = WeakFileActions(self)
             DispatchQueue.global(qos: .userInitiated).async {
-                let result = Result { try FileOperations.transfer(file.url, toFolder: folder, copy: copy) }
+                let result = Result { try FileOperations.transfer(file.url, companions: [], toFolder: folder, copy: copy) }
                 DispatchQueue.main.async {
                     guard let actions = owner.value else { return }
                     defer { actions.ended() }
                     switch result {
-                    case .success(let change):
-                        actions.operations.record(change)
-                        if !copy { actions.onLateResult?(moved(change, viewerDroppedIt: true)) }
+                    case .success(let done):
+                        actions.operations.record(done)
+                        if !copy { actions.onLateResult?(moved(done.change, viewerDroppedIt: true)) }
                     case .failure(let error):
                         actions.onLateResult?(FileActionResult(outcome: copy ? .unchanged : .restored(file), toast: "\(error)"))
                     }

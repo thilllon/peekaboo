@@ -17,6 +17,7 @@ final class RenameTests: XCTestCase {
     override func tearDownWithError() throws {
         FileOperations.beforeRenaming = nil
         FileOperations.renamesExclusively = true
+        FileOperations.movesByCopying = false
         FolderScanner.pairsRawJPEG = true
         try? fm.removeItem(at: root)
     }
@@ -930,6 +931,147 @@ final class RenameTests: XCTestCase {
         XCTAssertEqual(listing(), ["a.jpg"])
         _ = try ops.undo()
         XCTAssertEqual(FileOperations.tags(of: photo).names, [])
+    }
+
+    /// A photo with its RAW and sidecar, or a batch, is renamed, then moved to another volume: the undo of the move brings
+    /// back other files, copies, and the undo of the rename gives these their names all the same. So does every redo and undo
+    /// after them.
+    func testARenameIsUndoneAfterAMoveToAnotherVolumeIs() throws {
+        FileOperations.movesByCopying = true
+        let card = root.appendingPathComponent("card", isDirectory: true)
+        func onCard() -> [String] { ((try? fm.contentsOfDirectory(atPath: card.path)) ?? []).sorted() }
+        let jpeg = try make("a.JPG"), other = try make("b.JPG")
+        let companions = [try make("a.CR3"), try make("a.xmp")]
+        let named = ["W1.CR3", "W1.JPG", "W1.xmp"].map { root.appendingPathComponent($0) }
+        for batch in [false, true] {
+            let ops = FileOperations()
+            let first = FileOperations.Rename(url: jpeg, name: "W1.JPG", companions: companions)
+            if batch {
+                ops.record(FileOperations.renameAll([first, FileOperations.Rename(url: other, name: "W2.JPG")]))
+                ops.record(FileOperations.moveAll([named[1], root.appendingPathComponent("W2.JPG")],
+                                                  companions: [[named[0], named[2]], []], toFolder: { _ in card }))
+            } else {
+                ops.record(try FileOperations.rename(first))
+                ops.record(try FileOperations.transfer(named[1], companions: [named[0], named[2]], toFolder: card, copy: false))
+            }
+            let left = batch ? ["card"] : ["b.JPG", "card"]
+            for _ in 0..<3 {
+                XCTAssertEqual(listing(), left)
+                XCTAssertEqual(onCard(), named.map(\.lastPathComponent) + (batch ? ["W2.JPG"] : []))
+                XCTAssertNotNil(try ops.undo())
+                XCTAssertNotNil(try ops.undo())
+                XCTAssertEqual(listing(), ["a.CR3", "a.JPG", "a.xmp", "b.JPG", "card"], "batch \(batch)")
+                XCTAssertNotNil(try ops.redo())
+                XCTAssertNotNil(try ops.redo())
+            }
+            for _ in 0..<2 { _ = try ops.undo() }
+        }
+    }
+
+    /// Any change of a file that another undo or redo gave back as a new one still knows it: two moves in turn, the rename of
+    /// a copy that was put away and is made again. A RAW that a JPEG left is the one that was beside it.
+    func testChangesKnowAFileThatCameBackAsAnother() throws {
+        FileOperations.movesByCopying = true
+        let a = root.appendingPathComponent("a", isDirectory: true), b = root.appendingPathComponent("b", isDirectory: true)
+        func files() -> [String] { [a, b].flatMap { d in ((try? fm.contentsOfDirectory(atPath: d.path)) ?? []).map { d.lastPathComponent + "/" + $0 } } }
+        var ops = FileOperations()
+        ops.trashesUndoneCopies = false
+        try ops.move(try make("1.jpg"), toFolder: a)
+        try ops.move(a.appendingPathComponent("1.jpg"), toFolder: b)
+        for _ in 0..<2 {
+            for _ in 0..<2 { XCTAssertNotNil(try ops.undo()) }
+            XCTAssertEqual(files() + listing(), ["1.jpg", "a", "b"])
+            for _ in 0..<2 { XCTAssertNotNil(try ops.redo()) }
+            XCTAssertEqual(files(), ["b/1.jpg"])
+        }
+        try ops.copy(b.appendingPathComponent("1.jpg"), toFolder: a)
+        ops.record(try FileOperations.rename(FileOperations.Rename(url: a.appendingPathComponent("1.jpg"), name: "2.jpg")))
+        for _ in 0..<2 {
+            for _ in 0..<2 { XCTAssertNotNil(try ops.undo()) }
+            XCTAssertEqual(files(), ["b/1.jpg"])
+            for _ in 0..<2 { XCTAssertNotNil(try ops.redo()) }
+            XCTAssertEqual(files(), ["a/2.jpg", "b/1.jpg"])
+        }
+
+        ops = FileOperations()
+        let pair = [try make("p.CR3"), try make("p.JPG")]
+        ops.record(try FileOperations.transfer(pair[1], companions: [pair[0]], toFolder: a, copy: false))
+        ops.record(try FileOperations.transfer(a.appendingPathComponent("p.JPG"), companions: [a.appendingPathComponent("p.CR3")],
+                                               toFolder: b, copy: false))
+        for _ in 0..<2 {
+            for _ in 0..<2 { XCTAssertEqual(try undoOnce(ops).failures, []) }
+            XCTAssertTrue(pair.allSatisfy { fm.fileExists(atPath: $0.path) }, "the RAW too")
+            for _ in 0..<2 { XCTAssertNotNil(try ops.redo()) }
+        }
+
+        ops = FileOperations()
+        let raw = try make("c.CR3")
+        ops.record(try FileOperations.rename(FileOperations.Rename(url: try make("c.JPG"), name: "W.JPG")))
+        try ops.move(raw, toFolder: a)
+        _ = try ops.undo()
+        XCTAssertEqual(try undoOnce(ops).notes, [], "it was beside the photo")
+    }
+
+    /// Only the very file that was renamed or moved: one that replaced it before the move is not, though the move took that
+    /// one away and back; nor, for the undo of a move, one edited since.
+    func testAFileThatReplacedARenamedOneStaysAfterItsMove() throws {
+        FileOperations.movesByCopying = true
+        let card = root.appendingPathComponent("card", isDirectory: true), out = root.appendingPathComponent("out", isDirectory: true)
+        let ops = FileOperations()
+        let named = root.appendingPathComponent("W.jpg")
+        for edited in [false, true] {
+            ops.record(try FileOperations.rename(FileOperations.Rename(url: try make("a.jpg"), name: "W.jpg")))
+            if edited {
+                let handle = try FileHandle(forWritingTo: named)
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data(" and more".utf8))
+                try handle.close()
+            } else {
+                XCTAssertEqual(Darwin.rename(try make("saving", "a new version").path, named.path), 0)
+            }
+            try ops.move(named, toFolder: card)
+            _ = try ops.undo()
+            if edited {
+                XCTAssertNotNil(try ops.undo(), "edited in place, it is the photo")
+                XCTAssertEqual(listing(), ["a.jpg", "card"])
+            } else {
+                XCTAssertThrowsError(try ops.undo()) {
+                    XCTAssertEqual("\($0)", "W.jpg was replaced since it was renamed: left as it is")
+                }
+                XCTAssertEqual(listing(), ["W.jpg", "card"])
+                try fm.removeItem(at: named)
+            }
+        }
+        let onCard = card.appendingPathComponent("a.jpg")
+        try ops.move(root.appendingPathComponent("a.jpg"), toFolder: card)
+        try Data("edited".utf8).write(to: onCard)
+        try ops.move(onCard, toFolder: out)
+        _ = try ops.undo()
+        XCTAssertThrowsError(try ops.undo()) {
+            XCTAssertEqual("\($0)", "a.jpg was replaced or edited since it was moved: left as it is")
+        }
+        XCTAssertEqual(try String(contentsOf: onCard, encoding: .utf8), "edited")
+    }
+
+    /// The photos of a folder that cannot be listed after a rename: one whose place a renamed one has now is gone, in another
+    /// letter case too where the volume ignores it, and so is such a RAW. One renamed itself is not, nor one of that name in
+    /// another folder.
+    func testWhatAFolderKeepsThatCannotBeListed() throws {
+        let ignoresCase = pathconf(root.path, _PC_CASE_SENSITIVE) != 1
+        func file(_ name: String, _ id: UInt64, _ companions: [String] = []) -> ImageFile {
+            ImageFile(url: root.appendingPathComponent(name), name: (name as NSString).lastPathComponent, byteSize: 1, modified: 1,
+                      fileID: id, companions: companions)
+        }
+        func kept(_ files: [ImageFile], _ renames: [String: String]) -> [String] {
+            Rescan.kept(files, Dictionary(uniqueKeysWithValues: renames.map { (root.appendingPathComponent($0), root.appendingPathComponent($1)) }))
+                .map { "\(([$0.name] + $0.companions).joined(separator: "+")) \($0.fileID)" }
+        }
+        let files = [file("A.JPG", 1, ["A.CR3"]), file("B.JPG", 2), file("X.JPG", 3), file("two/X.JPG", 4)]
+        XCTAssertEqual(kept(files, ["A.JPG": "X.JPG", "A.CR3": "X.CR3"]), ["X.JPG+X.CR3 1", "B.JPG 2", "X.JPG 4"])
+        XCTAssertEqual(kept(files, ["B.JPG": "x.JPG"]), ["A.JPG+A.CR3 1", "x.JPG 2"] + (ignoresCase ? [] : ["X.JPG 3"]) + ["X.JPG 4"])
+        XCTAssertEqual(kept(files, ["A.JPG": "B.JPG", "A.CR3": "B.CR3", "B.JPG": "X.JPG", "X.JPG": "a.JPG"]),
+                       ["B.JPG+B.CR3 1", "X.JPG 2", "a.JPG 3", "X.JPG 4"], "each renamed itself")
+        XCTAssertEqual(kept(files, ["W.CR3": "A.CR3"]), ["A.JPG 1", "B.JPG 2", "X.JPG 3", "X.JPG 4"], "another shot's RAW")
     }
 
     /// The folder's tag read finds a photo that a rename has taken meanwhile, and its sidecar, and looks up no photo that is
