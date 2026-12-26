@@ -1461,7 +1461,9 @@ final class FileActions {
                 try operations.setTags(tags, of: url, before: before)
                 break
             } catch {
-                // One that comes past just now: once more, where the file is by then, with the tags if only the label is missing.
+                // One that comes past just now, and is done with the photo first (`guarding`): once more, where the file is by
+                // then, with the tags if only the label is missing.
+                if isRenaming { Self.sidecarQueue.sync {} }
                 let place = Self.current(context.file.url)
                 guard place != url else { return .failed("\(error)") }
                 url = place

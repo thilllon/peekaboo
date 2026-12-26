@@ -1311,6 +1311,23 @@ final class RenameViewerTests: ViewerTestCase {
             viewer.perform(.undo)
             XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.names(viewer) == ["A.JPG"] }, why)
         }
+        // Written once the file has its new name, which nothing knows for some microseconds more.
+        for i in 0..<100 {
+            let from = i % 2 == 0 ? "A" : "Y", to = i % 2 == 0 ? "Y" : "A"
+            let hold = Hold(before: from + ".JPG")
+            defer { hold.release() }
+            let path = folder.appendingPathComponent(to + ".JPG").path
+            FileOperations.beforeTagging = { _ in
+                FileOperations.beforeTagging = nil
+                hold.release()
+                while access(path, F_OK) != 0 {}
+            }
+            viewer.perform(.rename(to))
+            XCTAssertTrue(spin(20) { hold.isReached })
+            viewer.perform(.rate(i % 5 + 1))
+            XCTAssertEqual(toastText(viewer), String(repeating: "★", count: i % 5 + 1), "\(i)")
+            XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.names(viewer) == [to + ".JPG"] }, "\(i)")
+        }
     }
 
     // MARK: While a batch runs
