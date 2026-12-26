@@ -11,8 +11,9 @@ public struct FrameLook: Sendable {
     public internal(set) var faces = 0, closed = 0
     /// The widest face, in pixels of the decoded picture (0: none).
     public internal(set) var faceWidth = 0
-    /// How sharp those faces are (0: none), and how sharp the whole picture is: to compare with frames of the same size
-    /// that show the same, never on a scale of its own.
+    /// How sharp those faces are (0: none), and how sharp the whole picture is: to compare with frames of the same size and
+    /// pixel layout that show the same, never on a scale of its own. Pixels of ten bits a colour and half floats are read
+    /// as gray, the others as green, and in a colourful photo the gray is less sharp (0.6 times in one).
     public internal(set) var detail: Float = 0, whole: Float = 0
     /// The picture's size in pixels, and its brightness in 24 × 16 cells, row after row.
     var wide = 0, high = 0, small: [UInt8] = []
