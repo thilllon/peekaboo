@@ -621,11 +621,7 @@ final class FileActions {
         switch action {
         case .undo: return undo()
         case .redo: return redo()
-        case .configFile, .reloadConfig, .makeDefault: break
-        case .trash, .delete, .move, .copy:
-            if let refusal = renamedSinceListed(context.file) { return refusal }
-        default:
-            if let gone = Self.gone(context.file) { return FileActionResult(toast: gone) }
+        default: if let refusal = refusal(of: action, context.file) { return refusal }
         }
         switch action {
         case .trash:
@@ -705,6 +701,15 @@ final class FileActions {
     }
 
     // MARK: Trash, delete, move, copy
+
+    /// Why `action` does nothing with `file` now, after a rename (#125); nil when it goes ahead.
+    func refusal(of action: Action, _ file: ImageFile) -> FileActionResult? {
+        switch action {
+        case .undo, .redo, .configFile, .reloadConfig, .makeDefault: return nil  // not about the photo
+        case .trash, .delete, .move, .copy: return renamedSinceListed(file)
+        default: return Self.gone(file).map { FileActionResult(toast: $0) }
+        }
+    }
 
     /// Why `file` is not trashed, deleted, moved or copied now: it, its RAW or a sidecar has another name than the listing
     /// says (#125), whose old one may be another photo's by now. The toast says what to wait for. `asked`: the file ID found

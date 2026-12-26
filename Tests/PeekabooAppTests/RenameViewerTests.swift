@@ -766,6 +766,7 @@ final class RenameViewerTests: ViewerTestCase {
                     XCTAssertEqual(self.listing(), names, line: line)
                     self.assertNothingTakes(viewer, waits, "\(step.id), as files \(asFiles)", line: line)
                     more()
+                    viewer.perform(.exec("true"))  // what waits goes: each step is looked at alone
                 }
             }
             func onScreen(_ id: UInt64, _ name: String, _ line: UInt = #line) {
@@ -981,7 +982,7 @@ final class RenameViewerTests: ViewerTestCase {
     }
 
     /// An undo that waits is dropped by another file action, which would be what it undoes, by a photo handed to another app,
-    /// and by one that fails: its toast stays.
+    /// and by one that fails: its toast stays. A file action that is refused leaves it.
     func testAWaitingUndoGivesWay() throws {
         let viewer = try makeViewer()
         for stem in ["A", "B", "C"] { try write(stem, 0.4, in: folder) }
@@ -999,9 +1000,13 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertEqual(listing(), ["B.JPG", "C.JPG", "X.JPG"])
         XCTAssertEqual(FileOperations.tags(of: folder.appendingPathComponent("C.JPG")).names, ["★★★"])
 
-        // A photo handed to another app keeps the name it has then: an undo that waits would take it away.
         viewer.perform(.undo)
         rename(viewer, "B.JPG", as: "Y")
+        beforeTheListing(viewer, [.rename("W"), .undo, .undo]) { self.assertNothingTakes(viewer, waits, "undone next") }
+        XCTAssertTrue(spin(10) { self.names(viewer) == ["B.JPG", "C.JPG", "X.JPG"] }, "\(names(viewer))")
+        rename(viewer, "B.JPG", as: "Y")
+
+        // A photo handed to another app keeps the name it has then: an undo that waits would take it away.
         let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
         for drags in [false, true] {
             var handed: URL?

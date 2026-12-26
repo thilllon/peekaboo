@@ -227,8 +227,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// known by URL (marks, tags, decoded pixels) stays with the names listed (`takeRenames`).
     private var landedRenames: [Renames] = []
     /// ⌘Z and ⇧⌘Z pressed while a rename runs, or before the listing after it (#125), in order: each comes after the rename
-    /// before it (`takeWaitingUndos`). Another file action, which would be the one undone, drops them, and so does a photo
-    /// handed to another app (`handOut`), which goes by its name.
+    /// before it (`takeWaitingUndos`). Another file action that goes ahead, which would be the one undone, drops them, and so
+    /// does a photo handed to another app (`handOut`), which goes by its name.
     private var waitingUndos: [Action] = []
     /// The latest tag read asked for each file: an older one that lands later is stale.
     private var tagReadSerials: [URL: Int] = [:]
@@ -3535,7 +3535,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     hud.showToast("\(action == .undo ? "Undo" : "Redo") waits for the last rename")
                     return
                 }
-            default: waitingUndos = []
+            default:
+                if !waitingUndos.isEmpty, let file = pipeline.currentFile, fileActions.refusal(of: action, file) == nil {
+                    waitingUndos = []
+                }
             }
             if let file = pipeline.currentFile {
                 handle(fileActions.perform(action, context: FileActionContext(
