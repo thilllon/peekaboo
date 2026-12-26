@@ -75,6 +75,10 @@ struct FileActionResult: Equatable {
     /// the move or the folder panel made it, or when it held none of the tree's photos, so that a file moved there
     /// leaves the set and a copy never joins it.
     var destinations: [Destination] = []
+    /// Nothing came of it: refused, cancelled or failed; its toast, if any, says why. Not an undo that has to wait.
+    var failed = false
+
+    static func failed(_ toast: String? = nil) -> FileActionResult { FileActionResult(toast: toast, failed: true) }
 
     enum ProgressToast { case start, update }
 
@@ -141,24 +145,34 @@ final class FileActions {
         /// The URL the viewer lists to the one the file has, and back.
         private var renames: [URL: URL] = [:]
         private var names: [URL: URL] = [:]
+        /// The IDs of those files.
+        private var ids: Set<UInt64> = []
         /// Where the RAWs of the sidecar writes queued are.
         private var writes: [ObjectIdentifier: URL] = [:]
 
         func current(_ url: URL) -> URL { lock.withLock { renames.isEmpty ? url : renames[url] ?? url } }
 
-        /// The file listed at `url` has that name, and no other file got it.
-        func isListed(_ url: URL) -> Bool { lock.withLock { renames[url] == nil && names[url] == nil } }
+        /// The file listed at `url` has that name, and no renamed one got it.
+        func isListed(_ url: URL) -> Bool { renamed(at: url) == nil && lock.withLock { renames[url] == nil } }
 
-        /// Another file got the name of the one listed at `url`, which no rename took away from there: it is gone.
-        func isGone(_ url: URL) -> Bool { lock.withLock { renames[url] == nil && names[url] != nil } }
+        /// The renamed file that is where the viewer lists one that no rename took away from there; nil when none is. By its
+        /// ID: a volume that ignores letter case finds it by other names than the one it got. One `stat`, only while renames
+        /// are in flight.
+        func renamed(at url: URL) -> ImageFile? {
+            guard lock.withLock({ !ids.isEmpty && renames[url] == nil }) else { return nil }
+            let file = FileOperations.imageFile(at: url)
+            return lock.withLock { ids.contains(file.fileID) } ? file : nil
+        }
 
         /// The file at `from` is `to` now, or again (a rename taken back). All are of one rename or batch, or of its undo or
         /// redo: the viewer begins none before the listing after the last one (`listsPresentNames`, `waitingUndos`).
         func add(_ from: URL, _ to: URL) {
+            let id = FileOperations.imageFile(at: to).fileID
             lock.withLock {
                 let listed = names.removeValue(forKey: from) ?? from
                 renames[listed] = listed == to ? nil : to
                 if listed != to { names[to] = listed }
+                if listed == to { ids.remove(id) } else if id != 0 { ids.insert(id) }
                 for (write, url) in writes where url == from { writes[write] = to }
             }
         }
@@ -174,7 +188,7 @@ final class FileActions {
         /// The viewer lists every file by the name it has now. Returns the names let go.
         func clear() -> (renames: [URL: URL], names: [URL: URL]) {
             lock.withLock {
-                defer { (renames, names) = ([:], [:]) }
+                defer { (renames, names, ids) = ([:], [:], []) }
                 return (renames, names)
             }
         }
@@ -190,8 +204,12 @@ final class FileActions {
     }
 
     /// What a toast says for `file` when it is not there any more (another app deleted it) and a rename gave its name to
-    /// another photo that is not listed by it yet: nothing marks that one, takes it or hands it out for `file`. Else nil.
-    static func gone(_ file: ImageFile) -> String? { renaming.isGone(file.url) ? "\(file.name) is no longer there" : nil }
+    /// another photo that is not listed by it yet: nothing marks that one, takes it or hands it out for `file`. Else nil, also
+    /// for a renamed photo that is listed by its new name already (opened by it while a batch runs, say).
+    static func gone(_ file: ImageFile) -> String? {
+        guard file.fileID != 0, let there = renaming.renamed(at: file.url) else { return nil }
+        return there.fileID == file.fileID && there.byteSize == file.byteSize ? nil : "\(file.name) is no longer there"
+    }
 
     /// Where the file the viewer lists at `url` is now, a rename that runs counted. Any thread: one lock.
     static func current(_ url: URL) -> URL { renaming.current(url) }
@@ -379,24 +397,24 @@ final class FileActions {
     }
 
     func undo() -> FileActionResult {
-        if let busy = busyResult() { return busy }
+        if let busy { return FileActionResult(toast: busy) }
         if let slow = operations.takeSlowUndo() { return runInBackground(slow) }
         do {
             guard let change = try operations.undo() else { return FileActionResult(toast: "Nothing to undo") }
             return describe(change, undo: true)
         } catch {
-            return FileActionResult(toast: "Undo failed: \(error)")
+            return .failed("Undo failed: \(error)")
         }
     }
 
     func redo() -> FileActionResult {
-        if let busy = busyResult() { return busy }
+        if let busy { return FileActionResult(toast: busy) }
         if let slow = operations.takeSlowRedo() { return runInBackground(slow) }
         do {
             guard let change = try operations.redo() else { return FileActionResult(toast: "Nothing to redo") }
             return describe(change, undo: false)
         } catch {
-            return FileActionResult(toast: "Redo failed: \(error)")
+            return .failed("Redo failed: \(error)")
         }
     }
 
@@ -406,13 +424,10 @@ final class FileActions {
 
     /// Why an undo or redo cannot start now: one runs (`slowInFlight`), or a batch whose change joins the stack once it
     /// is done (an undo now would reach the change before it).
-    private func busyResult() -> FileActionResult? {
-        if let slow = slowInFlight {
-            return FileActionResult(toast: "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish")
-        }
-        if let job { return FileActionResult(toast: "Still \(job.busy): wait for it to finish") }
-        if groupsInFlight > 0 { return FileActionResult(toast: "Still busy with the last photo: wait for it to finish") }
-        return nil
+    var busy: String? {
+        if let slow = slowInFlight { return "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish" }
+        if let job { return "Still \(job.busy): wait for it to finish" }
+        return groupsInFlight > 0 ? "Still busy with the last photo: wait for it to finish" : nil
     }
 
     /// Like the forward move and copy: the bytes move off the main thread, the viewer updates at once where it
@@ -478,7 +493,7 @@ final class FileActions {
                     if let leaving, FileManager.default.fileExists(atPath: leaving.url.path) { outcome = .restored(leaving) }
                     // A rename that could not be taken back whole (#125): some of its files have other names now.
                     if !result.photos.isEmpty { outcome = .renamed(Renames(result.photos)) }
-                    actions.onLateResult?(FileActionResult(outcome: outcome, toast: "\(verb) failed: \(error)"))
+                    actions.onLateResult?(FileActionResult(outcome: outcome, toast: "\(verb) failed: \(error)", failed: true))
                 }
             }
         }
@@ -545,7 +560,8 @@ final class FileActions {
                 if let note = Self.first(of: result.notes) { text += " · " + note }
                 actions.onLateResult?(FileActionResult(outcome: renames.isEmpty ? .batchEnded(result.inPlace) : .renamed(renames),
                                                        toast: text,
-                                                       toastSeconds: result.failures.isEmpty && result.notes.isEmpty ? 2.5 : 6))
+                                                       toastSeconds: result.failures.isEmpty && result.notes.isEmpty ? 2.5 : 6,
+                                                       failed: done.isEmpty))
             }
         }
         return FileActionResult(toast: "\(verb): " + Self.batchText(running: changes, undo: isUndo), progress: .start)
@@ -631,7 +647,7 @@ final class FileActions {
                 try operations.trash(url)
                 return FileActionResult(outcome: .removed(context.file), toast: "Moved to Trash · ⌘Z")
             } catch {
-                return FileActionResult(toast: "\(error)")
+                return .failed("\(error)")
             }
         case .delete: return deletePermanently(context)
         case .move(let target): return transfer(target, copy: false, context: context)
@@ -703,11 +719,11 @@ final class FileActions {
     // MARK: Trash, delete, move, copy
 
     /// Why `action` does nothing with `file` now, after a rename (#125); nil when it goes ahead.
-    func refusal(of action: Action, _ file: ImageFile) -> FileActionResult? {
+    private func refusal(of action: Action, _ file: ImageFile) -> FileActionResult? {
         switch action {
         case .undo, .redo, .configFile, .reloadConfig, .makeDefault: return nil  // not about the photo
         case .trash, .delete, .move, .copy: return renamedSinceListed(file)
-        default: return Self.gone(file).map { FileActionResult(toast: $0) }
+        default: return Self.gone(file).map { .failed($0) }
         }
     }
 
@@ -717,7 +733,7 @@ final class FileActions {
     /// not the photo's either.
     private func renamedSinceListed(_ file: ImageFile, asked: UInt64? = nil) -> FileActionResult? {
         if Self.isListed(file), asked == nil || asked == FileOperations.imageFile(at: file.url).fileID { return nil }
-        return FileActionResult(toast: Self.gone(file) ?? busyBatch ?? "Still reading the folder: try again in a moment")
+        return .failed(Self.gone(file) ?? busyBatch ?? "Still reading the folder: try again in a moment")
     }
 
     /// Asks before `file.delete`: its message and informative text, true to delete. An alert; tests answer it.
@@ -739,7 +755,7 @@ final class FileActions {
                 + "\(companions.count == 1 ? "goes" : "go") to the Trash (⌘Z puts \(companions.count == 1 ? "it" : "them") "
                 + "back). Use Move to Trash (⌘⌫) to keep the option."
         let asked = FileOperations.imageFile(at: context.file.url).fileID
-        guard confirmDelete("Delete “\(context.file.name)” permanently?", informative) else { return FileActionResult() }
+        guard confirmDelete("Delete “\(context.file.name)” permanently?", informative) else { return .failed() }
         if let refusal = renamedSinceListed(context.file, asked: asked) { return refusal }
         do {
             try FileManager.default.removeItem(at: context.file.url)
@@ -752,7 +768,7 @@ final class FileActions {
             return FileActionResult(outcome: .removed(context.file), toast: "Deleted \(context.file.name), "
                                     + "\(Self.names(context.file.companions)) moved to the Trash")
         } catch {
-            return FileActionResult(toast: "Cannot delete \(context.file.name): \(error.localizedDescription)")
+            return .failed("Cannot delete \(context.file.name): \(error.localizedDescription)")
         }
     }
 
@@ -769,15 +785,15 @@ final class FileActions {
         switch target {
         case "ask":
             guard let chosen = askDestination(title: title, prompt: prompt, context: context) else {
-                return .none(FileActionResult())
+                return .none(.failed())
             }
             return .folder(chosen.folder, made: chosen.made)
         case "last":
-            guard let last = lastDestination else { return .none(FileActionResult(toast: "No previous destination yet")) }
+            guard let last = lastDestination else { return .none(.failed("No previous destination yet")) }
             return .folder(last)
         default:
             guard let resolved = FileOperations.destination(for: target, slots: config().slots, imageURL: context.file.url) else {
-                return .none(FileActionResult(toast: "Slot \(target) is not set: add it under [slots] in config.toml"))
+                return .none(.failed("Slot \(target) is not set: add it under [slots] in config.toml"))
             }
             return .folder(resolved)
         }
@@ -859,7 +875,7 @@ final class FileActions {
             result.destinations = [placed]
             return result
         } catch {
-            return FileActionResult(toast: "\(error)")
+            return .failed("\(error)")
         }
     }
 
@@ -941,7 +957,7 @@ final class FileActions {
                     actions.onLateResult?(late)
                 case .failure(let error):
                     let outcome: FileActionOutcome = removes.map { .restored($0) } ?? .unchanged
-                    actions.onLateResult?(FileActionResult(outcome: outcome, toast: "\(error)"))
+                    actions.onLateResult?(FileActionResult(outcome: outcome, toast: "\(error)", failed: true))
                 }
             }
         }
@@ -1095,8 +1111,8 @@ final class FileActions {
     /// A batch runs (copying the picks, trashing or moving the rejects), or a batch's undo or redo, or a rename (#125), whose
     /// files a batch would look for where they are not: why another batch cannot start now.
     var busyBatch: String? {
-        if case .batch? = slowInFlight?.change { return busyResult()?.toast }
-        return job != nil || isRenaming ? busyResult()?.toast : nil
+        if case .batch? = slowInFlight?.change { return busy }
+        return job != nil || isRenaming ? busy : nil
     }
 
     /// While a rename runs (`busyBatch`): why the picks are not handed out, some under names they lose a moment later.
@@ -1435,21 +1451,30 @@ final class FileActions {
     private func tag(_ context: FileActionContext, sets property: XMPSidecar.Edit.Property, done: String,
                      _ change: (FileOperations.Tags) -> FileOperations.Tags) -> FileActionResult {
         guard config().ratingStorage == .finderTags else {
-            return FileActionResult(toast: "Ratings are off ([rating] storage = \"none\")")
+            return .failed("Ratings are off ([rating] storage = \"none\")")
         }
-        let url = Self.current(context.file.url)  // a rename the viewer does not list yet may have been past it (#125)
-        do {
-            let before = FileOperations.tags(of: url)
-            let tags = change(before)
-            try operations.setTags(tags, of: url)
-            var marks = marks(of: tags)
-            if let edit = writeSidecar(of: context.file, at: url, before: before, after: tags, setting: property) {
-                marks = marks.sidecarSays(edit)
+        var url = Self.current(context.file.url)  // a rename the viewer does not list yet may have been past it (#125)
+        var before = FileOperations.tags(of: url)
+        var tags = change(before)
+        while true {
+            do {
+                try operations.setTags(tags, of: url, before: before)
+                break
+            } catch {
+                // One that comes past just now: once more, where the file is by then, with the tags if only the label is missing.
+                let place = Self.current(context.file.url)
+                guard place != url else { return .failed("\(error)") }
+                url = place
+                let there = FileOperations.tags(of: url)
+                if there.names != tags.names || there.label == tags.label { before = there }
+                tags = change(before)
             }
-            return FileActionResult(outcome: .changed(context.file, marks: marks), toast: done)
-        } catch {
-            return FileActionResult(toast: "\(error)")
         }
+        var marks = marks(of: tags)
+        if let edit = writeSidecar(of: context.file, at: url, before: before, after: tags, setting: property) {
+            marks = marks.sidecarSays(edit)
+        }
+        return FileActionResult(outcome: .changed(context.file, marks: marks), toast: done)
     }
 
     /// With `[rating] xmp` (#108): the marks set on `file`, which is at `url` now (Finder tags `before` → `after`), also go to
@@ -1583,7 +1608,7 @@ final class FileActions {
     /// #124).
     func openWith(_ spec: String, _ urls: [URL], photos: Noun? = nil) -> FileActionResult {
         guard let app = appURL(for: spec) else {
-            return FileActionResult(toast: config().apps[spec] == nil
+            return .failed(config().apps[spec] == nil
                 ? "No app “\(spec)”: set it under [apps] in config.toml"
                 : "App not found: \(config().apps[spec]!)")
         }
@@ -1629,13 +1654,13 @@ final class FileActions {
         other.target = picker
         other.tag = -1
         let chosen = window?.contentView.map { picker.run(menu, in: $0) } ?? -1
-        guard let tag = chosen else { return FileActionResult() }
+        guard let tag = chosen else { return .failed() }
         if tag >= 0 { return open([url], with: apps[tag]) }
         let panel = NSOpenPanel()
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.application]
         panel.prompt = "Open"
-        guard panel.runModal() == .OK, let app = panel.url else { return FileActionResult() }
+        guard panel.runModal() == .OK, let app = panel.url else { return .failed() }
         return open([url], with: app)
     }
 
@@ -1751,7 +1776,7 @@ final class FileActions {
     /// end lists the folder once (`.renamed`). One at a time, after whatever else changes files: the names it checks are
     /// those the last change left, and the undos go in that order.
     func rename(_ file: ImageFile, as text: String, capture: CaptureMetadata?) -> FileActionResult {
-        if let busy = busyResult() { return busy }
+        if let busy { return FileActionResult(toast: busy) }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
@@ -1794,7 +1819,7 @@ final class FileActions {
     /// on the undo stack: ⌘Z puts back every name. The folder's rescans wait for its end, which lists it once.
     func renameAll(_ files: [ImageFile], as text: String, captures: CaptureIndex, photos: Noun) -> FileActionResult {
         // A photo that still gets its name, say: the names are checked once.
-        if let busy = busyResult() { return busy }
+        if let busy { return FileActionResult(toast: busy) }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
@@ -1847,7 +1872,7 @@ final class FileActions {
                 defer { actions.ended() }
                 if let refusal {
                     Trace.log("rename \(photos.many): refused, \(refusal)")
-                    actions.onLateResult?(FileActionResult(toast: "Nothing renamed: \(refusal)", toastSeconds: 6))
+                    actions.onLateResult?(FileActionResult(toast: "Nothing renamed: \(refusal)", toastSeconds: 6, failed: true))
                     return
                 }
                 actions.renamesLanded(result.renames, since: since)
@@ -1876,7 +1901,8 @@ final class FileActions {
         if let note = first(of: batch.notes) { text += " · " + note }
         if renamed > 0 { text += " · ⌘Z" }
         return FileActionResult(outcome: .renamed(renames), toast: text,
-                                toastSeconds: batch.failures.isEmpty && batch.notes.isEmpty && batch.stopped == 0 ? 2.5 : 6)
+                                toastSeconds: batch.failures.isEmpty && batch.notes.isEmpty && batch.stopped == 0 ? 2.5 : 6,
+                                failed: renames.isEmpty)
     }
 
     // MARK: App

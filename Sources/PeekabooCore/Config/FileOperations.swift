@@ -89,6 +89,9 @@ public final class FileOperations {
     /// Tests: runs right before each file of a rename gets its new name, after every check, on the renaming thread (stands
     /// in for another app that takes a name, or for a slow card).
     nonisolated(unsafe) static var beforeRenaming: ((_ url: URL, _ name: String) -> Void)?
+    /// Tests: runs right before the tags of a file are written, and again before its label (stands in for a rename that comes
+    /// in between).
+    nonisolated(unsafe) static var beforeTagging: ((_ url: URL) -> Void)?
     /// Tests: false renames as on a volume without exclusive renames.
     nonisolated(unsafe) static var renamesExclusively = true
 
@@ -196,11 +199,11 @@ public final class FileOperations {
         return change
     }
 
-    /// Replace the Finder tags and colour label.
+    /// Replace the Finder tags and colour label. `before`: those just read, which its undo writes back (nil: read here).
     @discardableResult
-    public func setTags(_ tags: Tags, of url: URL) throws -> Change {
-        let before = Self.tags(of: url)
-        try Self.write(tags, to: url)
+    public func setTags(_ tags: Tags, of url: URL, before: Tags? = nil) throws -> Change {
+        let before = before ?? Self.tags(of: url)
+        try Self.write(tags, to: url, label: before.label != tags.label)
         let change = Change.tagged(url, before: before, after: tags)
         record(change)
         return change
@@ -2191,8 +2194,10 @@ public final class FileOperations {
         return PicksRead(marks: PickSet(read: found), listing: listing, read: unread.count)
     }
 
-    /// Write the tag attribute the way Finder does (so colour tags show their colour), then the label number.
-    static func write(_ tags: Tags, to url: URL) throws {
+    /// Write the tag attribute the way Finder does (so colour tags show their colour), then the label number, unless the file
+    /// has it (`label` false).
+    static func write(_ tags: Tags, to url: URL, label: Bool = true) throws {
+        beforeTagging?(url)
         let path = url.path
         if tags.names.isEmpty {
             if removexattr(path, tagAttribute, 0) != 0, errno != ENOATTR {
@@ -2209,6 +2214,8 @@ public final class FileOperations {
             let result = data.withUnsafeBytes { setxattr(path, tagAttribute, $0.baseAddress, data.count, 0, 0) }
             if result != 0 { throw Failure("Cannot tag \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
         }
+        guard label else { return }
+        beforeTagging?(url)
         do {
             try (url as NSURL).setResourceValue(tags.label, forKey: .labelNumberKey)
         } catch {

@@ -79,9 +79,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Work that finishes later (exec:, open-with, make-default) still updates the list and shows its toast.
         actions.onLateResult = { [weak self] result in
             guard let self else { return }
+            // What they wait for failed (#125): they go too, and its toast stays.
+            if result.failed { self.waitingUndos = [] }
             self.handle(result)
-            // The rename they wait for failed (#125): they go too, and its toast stays.
-            if self.landedRenames.isEmpty, self.fileActions.busyRename == nil { self.waitingUndos = [] }
+            self.takeWaitingUndos()
         }
         actions.onIdle = { [weak self] in self?.onFileOperationsEnded?() }
         actions.onSidecarWriteBegins = { [weak self] folder in self?.watcher(of: folder)?.ownChangeBegins() }
@@ -226,10 +227,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The app's renames (#125) since the set was listed, in order: the next listing takes them, and until then all that is
     /// known by URL (marks, tags, decoded pixels) stays with the names listed (`takeRenames`).
     private var landedRenames: [Renames] = []
-    /// ⌘Z and ⇧⌘Z pressed while a rename runs, or before the listing after it (#125), in order: each comes after the rename
-    /// before it (`takeWaitingUndos`). Another file action that goes ahead, which would be the one undone, drops them, and so
-    /// does a photo handed to another app (`handOut`), which goes by its name.
+    /// ⌘Z and ⇧⌘Z pressed while a rename runs, or before the listing after it (#125), in order: each comes after the change
+    /// before it (`takeWaitingUndos`). One that fails drops the rest, and so does another file action that goes ahead
+    /// (`runFileAction`), which would be the one undone, or a photo handed to another app (`handOut`), which goes by its name.
     private var waitingUndos: [Action] = []
+    /// A file action runs, and may ask where to or whether to: they wait for the answer too.
+    private var holdsUndos = false
     /// The latest tag read asked for each file: an older one that lands later is stale.
     private var tagReadSerials: [URL: Int] = [:]
     private var tagReadSerial = 0
@@ -2957,24 +2960,45 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 ? Set(tags.keys).union(tagSummaries.keys).compactMap { from in renames.map[from].map { (from, $0) } }
                 : renames.files.map { ($0.from, $0.to) }
             for (from, to) in moving {
-                if let t = tags.removeValue(forKey: from) { tags[to] = t }
-                if let summary = tagSummaries.removeValue(forKey: from) { tagSummaries[to] = summary }
+                let t = tags.removeValue(forKey: from), summary = tagSummaries.removeValue(forKey: from)
+                // Known by the new name too (a photo opened by it while its batch ran, say): read again.
+                let isNew = tags[to] == nil
+                tags[to] = isNew ? t : nil
+                tagSummaries[to] = isNew ? summary : nil
             }
         }
         return taken
     }
 
-    /// The set lists its files as they are called now, companions included: its listing is there, and no rename waits for
-    /// another (#125). Else a toast says to try again, once the listing that is on its way is there.
+    /// The set lists its files as they are called now, companions included: its listing is there, no rename waits for another
+    /// (#125), and no undo waits, which may give a name to another photo. Else a toast says what to wait for.
     private func listsPresentNames() -> Bool {
-        guard listingPending || !landedRenames.isEmpty else { return true }
-        hud.showToast("Still reading the \(spansFolders ? "folders" : "folder"): try again in a moment")
+        let reads = listingPending || !landedRenames.isEmpty
+        guard reads || !waitingUndos.isEmpty else { return true }
+        hud.showToast((reads ? nil : fileActions.busy) ?? "Still reading the \(spansFolders ? "folders" : "folder"): try again in a moment")
         return false
     }
 
-    /// The names after a rename are listed: the undos and redos that waited for them (#125), up to one that renames again.
+    /// A listing or a file operation is done: the undo or redo that waited for it (#125), once nothing changes files any more
+    /// and the names after a rename are listed. The next one comes after it.
     private func takeWaitingUndos() {
-        while !waitingUndos.isEmpty, landedRenames.isEmpty, fileActions.busyRename == nil { perform(waitingUndos.removeFirst()) }
+        guard !waitingUndos.isEmpty, !holdsUndos, landedRenames.isEmpty, fileActions.busy == nil else { return }
+        perform(waitingUndos.removeFirst())
+    }
+
+    /// Runs a file action (`FileActions`), then the undos that wait (#125), unless it drops them (`waitingUndos`): one that did
+    /// nothing, or is not about a photo, leaves them.
+    private func runFileAction(_ action: Action, _ run: () -> FileActionResult) {
+        holdsUndos = true
+        let result = run()
+        holdsUndos = false
+        switch action {
+        case .undo, .redo: if result.failed { waitingUndos = [] }
+        case .configFile, .reloadConfig, .makeDefault: break
+        default: if !result.failed { waitingUndos = [] }
+        }
+        handle(result)
+        takeWaitingUndos()
     }
 
     /// The browsing set's photos flagged Reject, in its order.
@@ -3527,27 +3551,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if slideshow != nil, action != .slideshow { stopSlideshow(toast: nil) }
         if action != pendingZoom?.action { pendingZoom = nil }  // another key: the zoom waiting for its photo's data is dropped
         if fileActions.handles(action) {
-            switch action {
-            case .undo, .redo:
+            if action == .undo || action == .redo, !landedRenames.isEmpty || fileActions.busyRename != nil {
                 // It may put another photo back under a name that a renamed one is still listed by (#125).
-                guard landedRenames.isEmpty, fileActions.busyRename == nil else {
-                    waitingUndos.append(action)
-                    hud.showToast("\(action == .undo ? "Undo" : "Redo") waits for the last rename")
-                    return
-                }
-            default:
-                if !waitingUndos.isEmpty, let file = pipeline.currentFile, fileActions.refusal(of: action, file) == nil {
-                    waitingUndos = []
-                }
+                waitingUndos.append(action)
+                hud.showToast("\(action == .undo ? "Undo" : "Redo") waits for the last rename")
+                return
             }
             if let file = pipeline.currentFile {
-                handle(fileActions.perform(action, context: FileActionContext(
-                    file: file, index: pipeline.index, count: pipeline.files.count, window: window)))
+                runFileAction(action) {
+                    fileActions.perform(action, context: FileActionContext(
+                        file: file, index: pipeline.index, count: pipeline.files.count, window: window))
+                }
                 return
             }
             switch action {
-            case .undo: handle(fileActions.undo()); return
-            case .redo: handle(fileActions.redo()); return
+            case .undo: runFileAction(action, fileActions.undo); return
+            case .redo: runFileAction(action, fileActions.redo); return
             case .configFile, .reloadConfig, .makeDefault: break  // app-level fallbacks below
             default: return
             }
