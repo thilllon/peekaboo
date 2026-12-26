@@ -120,7 +120,9 @@ final class MetadataSweep: @unchecked Sendable {
     private var incomingStart: ImageFile?
     private var incomingGeneration = 0
     private var probed: [Probed] = []
+    /// The renames since the set given last, and those before it that the thread has not taken with it yet.
     private var renames: [[URL: URL]] = []
+    private var incomingRenames: [[URL: URL]] = []
     private var allowed = false
     private var hasWork = false
     private var waitsForIdle = false
@@ -171,6 +173,8 @@ final class MetadataSweep: @unchecked Sendable {
         incoming = files
         incomingStart = start
         incomingGeneration = generation
+        incomingRenames += renames
+        renames.removeAll()
         let spawn = allowed && !started && !stopped
         if spawn { started = true }
         condition.signal()
@@ -253,7 +257,7 @@ final class MetadataSweep: @unchecked Sendable {
                     incoming = nil
                     incomingStart = nil
                     swap(&fed, &probed)
-                    swap(&moved, &renames)
+                    swap(&moved, &incomingRenames)
                     break
                 }
                 if allowed && hasWork {

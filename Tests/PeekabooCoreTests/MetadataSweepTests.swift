@@ -179,6 +179,37 @@ final class MetadataSweepTests: PipelineTestCase {
         XCTAssertEqual(pipeline.captureIndex.metadata(of: next[5]), MetadataReads.metadata(next[5].url))
     }
 
+    /// A second rename (#125) comes before the sweep's thread has taken the listing after the first one, which has the photo by
+    /// its old name still: what is known of it stays, and is not read again.
+    func testARenameCountsFromTheNextSetOn() {
+        let reads = MetadataReads(delayMs: 0)
+        let pipeline = makePipeline(FakeDecoder(), reads: reads)
+        let shown = makeFiles(1)
+        var set = makeOthers(20)
+        let first = set[5], second = set[6]
+        pipeline.setFiles(shown, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, shown[0], .screen) })
+        pipeline.sweepMetadata(of: set)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+        // The thread is busy with a file that takes its time.
+        reads.delayMs = 400
+        pipeline.sweepMetadata(of: set + makeOthers(1, from: 5000))
+        spin(for: 0.1)
+        set[5] = first.renamed(to: URL(fileURLWithPath: "/peekaboo-test/renamed05.jpg"))
+        pipeline.followRenames([set[5].url: first.url])
+        pipeline.sweepMetadata(of: set)
+        set[6] = second.renamed(to: first.url)
+        pipeline.followRenames([first.url: second.url])
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+        for _ in 0..<2 {
+            XCTAssertEqual(pipeline.captureIndex.metadata(of: set[5]), MetadataReads.metadata(first.url))
+            XCTAssertEqual(pipeline.captureIndex.metadata(of: set[6]), MetadataReads.metadata(second.url))
+            pipeline.sweepMetadata(of: set)
+            XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+        }
+        XCTAssertEqual(reads.count, 21, "read again")
+    }
+
     /// A decode of the folder left lands after the next folder's set was given: its probe is no entry of the new index.
     func testAProbeOfTheSetBeforeIsDropped() {
         let reads = MetadataReads(delayMs: 0)
