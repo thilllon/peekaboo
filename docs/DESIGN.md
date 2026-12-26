@@ -786,15 +786,19 @@ viewers score 21–26 dB and alias 10–25× more.
      makes the others: those the decoder's paths would decode twice, finding out that they cannot use the first (grayscale
      and interlaced PNGs: 24 MP 116 instead of 239 ms), and JPEGs the hardware does not decode (CMYK, 12-bit, arithmetic
      coding, unusual chroma), TIFF and the like.
-     The whole file is asked of the disk first (`F_RDADVISE`). The kernel holds back the reads of a utility thread, one by
-     one, as long as anybody else reads, and beside the preview sweep QuickLook's processes always do: the first of 19 rows
-     of 71 MB TIFFs took 12 s. An advice is not held back.
 
   The first two run on a utility queue, two at a time, none started while the image on screen decodes or the window is
   closed. A decode is only the pipeline's idle work (`runWhenIdle`), at most two handed over: one at a time on a thread of
   its own, once nothing is queued or decoding and the plan after the last decode has nothing more, never in a skim, never on
-  the hardware engines beside a sweep job; a tier that lands meanwhile is used instead. While the image on screen decodes,
-  that work is held where it is queued (`holdsIdleWork`: a lock to hold, one to let go), and a submission wakes the
+  the hardware engines beside a sweep job; a tier that lands meanwhile is used instead. The preview sweep and these
+  decodes give way to each other (`DecodeScheduler.idleGoesFirst`, `sweepMakes`). A decode of a file the sweep has queued
+  waits for that preview, so that no file is read twice; while any other runs or is next, the sweep starts nothing. The
+  kernel holds back the reads of a utility thread, one by one, as long as another reads, and beside the sweep QuickLook's
+  processes always do: of 19 rows of 71 MB TIFFs the first had come after as much as 10 s, the last after 13. Asking the
+  disk for the whole file ahead (`F_RDADVISE`), which is not held back, filled those rows in 1.5 s instead of 2.5, but the
+  next photo came 10 ms later for it; as it is, a decode that runs when the user moves on still gives way to the viewer's
+  reads. While the image on screen decodes, they are held where they are queued (`holdsIdleWork`: a lock to hold, one to
+  let go), and a submission wakes the
   threads only when the idle thread waits and may start it: taking 17 waiting decodes back and handing them again, each
   with a wake-up of the ten decode and sweep threads, had cost every click on an undecoded row 0.24 ms of main thread (up
   to 0.6 ms); now 0.01 ms. Decoded beside the prefetch, they had made the next HEIC's screen tier 26 % later on the corpus

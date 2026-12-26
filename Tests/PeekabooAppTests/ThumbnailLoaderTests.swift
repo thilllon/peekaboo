@@ -23,6 +23,7 @@ final class ThumbnailRecorder: @unchecked Sendable {
     private var running = 0
     private var most = 0
     private var held = false
+    private var letGo: Set<String> = []
     private let delay: TimeInterval
     private let needsDecode: @Sendable (String) -> Bool
     private let isBlurred: @Sendable (String) -> Bool
@@ -54,10 +55,17 @@ final class ThumbnailRecorder: @unchecked Sendable {
     }
 
     /// Jobs that start from now on finish only after `release`.
-    func hold() { lock.withLock { held = true } }
+    func hold() { lock.withLock { (held, letGo) = (true, []) } }
     func release() {
         lock.withLock {
             held = false
+            lock.broadcast()
+        }
+    }
+    /// Those of one file alone may finish.
+    func release(_ name: String) {
+        lock.withLock {
+            letGo.insert(name)
             lock.broadcast()
         }
     }
@@ -74,7 +82,7 @@ final class ThumbnailRecorder: @unchecked Sendable {
         lock.withLock {
             running += 1
             most = max(most, running)
-            while held { lock.wait() }
+            while held, !letGo.contains(name) { lock.wait() }
         }
         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         lock.withLock { running -= 1 }
@@ -263,8 +271,8 @@ final class ThumbnailLoaderTests: XCTestCase {
         want(loader, files, 101..<111)
         XCTAssertTrue(spin(5) { idle.names == ["d001.jpg", "d002.jpg"] }, "\(idle.names) wait for the pipeline")
         want(loader, files, 0..<2)
-        XCTAssertTrue(spin(5) { idle.waiting.isEmpty }, "decodes nobody wants wait: \(idle.names)")
-        XCTAssertEqual(loader.pendingCount, 0)
+        // The first step of the photo that came into view last may still run.
+        XCTAssertTrue(spin(5) { loader.pendingCount == 0 }, "decodes nobody wants wait: \(idle.names)")
     }
 
     /// Never more than two jobs, and never more than two decodes handed to the pipeline, which runs one at a time: a later
@@ -476,9 +484,12 @@ final class ThumbnailLoaderTests: XCTestCase {
         loader.box = PictureBox(width: 200, height: 200)
         XCTAssertTrue(spin(5) { recorder.jobs.count == 8 })
         XCTAssertEqual(loader.picture(of: files[0])?.width, 96, "the old picture stands in")
-        // Yet another one while those run: what lands for the box before is made again.
+        // Yet another one while those run: what lands for the box before is made again, also of a photo that was passed as the
+        // next ones were started.
         loader.box = PictureBox(width: 300, height: 300)
         spin(0.02)
+        recorder.release(files[1].name)
+        XCTAssertTrue(spin(5) { recorder.jobs.contains { $0.box.width == 300 && $0.name == files[2].name } })
         recorder.release()
         XCTAssertTrue(spin(5) { loader.pendingCount == 0 && files.allSatisfy { loader.picture(of: $0)?.width == 300 } },
                       "\(files.map { loader.picture(of: $0)?.width ?? 0 })")
@@ -527,6 +538,25 @@ final class ThumbnailLoaderTests: XCTestCase {
         goes.signal()
         XCTAssertTrue(spin(5) { decoding.madeByDecoding == 1 && decoding.pendingCount == 0 })
         XCTAssertEqual(decoding.picture(of: files[0])?.width, 160)
+    }
+
+    /// A photo whose file is being decoded for the box before when another comes: the picture is drawn again, smaller, without
+    /// a second decode.
+    func testADecodeForTheBoxBeforeIsDrawnForTheNewOne() {
+        let recorder = ThumbnailRecorder(needsDecode: { _ in true }), idle = IdleWork()
+        let loader = loader(recorder.maker), file = file("photo.png", id: 1)
+        idle.attach(to: loader)
+        loader.box = PictureBox(width: 296, height: 296)
+        want(loader, [file])
+        XCTAssertTrue(spin(5) { idle.waiting.count == 1 })
+        recorder.hold()
+        idle.runOne()
+        XCTAssertTrue(spin(5) { recorder.jobs.last?.decoded == true })
+        loader.box = PictureBox(width: 160, height: 160)
+        spin(0.02)
+        recorder.release()
+        XCTAssertTrue(spin(5) { loader.picture(of: file)?.width == 160 }, "\(loader.picture(of: file)?.width ?? 0) px")
+        XCTAssertEqual(recorder.jobs.filter(\.decoded).count, 1, "decoded again")
     }
 
     // MARK: Files
@@ -617,7 +647,7 @@ final class ThumbnailLoaderTests: XCTestCase {
             spin(0.03)
             if decodes {
                 idle.runOne()
-                XCTAssertTrue(spin(5) { !idle.waiting.isEmpty }, "the photo is not read under its new name")
+                guard spin(5, until: { !idle.waiting.isEmpty }) else { return XCTFail("the photo is not read under its new name") }
                 idle.runOne()
             } else {
                 goes.signal()

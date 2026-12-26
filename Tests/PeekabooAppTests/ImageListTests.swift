@@ -16,7 +16,7 @@ final class RecordingDecoder: ImageDecoder, @unchecked Sendable {
     private let lock = NSLock()
     private var inFlight = 0
     private var sweeping = 0
-    private var swept = 0
+    private var swept: [String] = []
     /// The lane every decode says it takes (nil: ImageIO's answer).
     var lane: DecodeLane?
     var laneDelay: TimeInterval = 0
@@ -37,9 +37,9 @@ final class RecordingDecoder: ImageDecoder, @unchecked Sendable {
 
     func probe(_ url: URL) throws -> ImageInfo { try base.probe(url) }
 
-    /// Decodes of the preview sweep: running, and in all.
+    /// Decodes of the preview sweep: running, and the files of those that are done.
     var sweepDecodesInFlight: Int { lock.withLock { sweeping } }
-    var sweepDecodes: Int { lock.withLock { swept } }
+    var sweptFiles: [String] { lock.withLock { swept } }
 
     func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane { lane ?? base.lane(for: url, info: info, tier: tier) }
 
@@ -54,13 +54,17 @@ final class RecordingDecoder: ImageDecoder, @unchecked Sendable {
         defer { if onLane { lock.lock(); inFlight -= 1; lock.unlock() } }
         if onLane, laneDelay > 0 { Thread.sleep(forTimeInterval: laneDelay) }
         if Thread.current.name?.hasPrefix("peekaboo.sweep") == true {
-            lock.withLock {
-                sweeping += 1
-                swept += 1
-            }
+            lock.withLock { sweeping += 1 }
             Thread.sleep(forTimeInterval: sweepDelay)
         }
-        defer { if Thread.current.name?.hasPrefix("peekaboo.sweep") == true { lock.withLock { sweeping -= 1 } } }
+        defer {
+            if Thread.current.name?.hasPrefix("peekaboo.sweep") == true {
+                lock.withLock {
+                    sweeping -= 1
+                    swept.append(url.lastPathComponent)
+                }
+            }
+        }
         if failingSharp.contains(url.lastPathComponent) {
             if tier != .preview {
                 if sharpFailureDelay > 0 { Thread.sleep(forTimeInterval: sharpFailureDelay) }
@@ -1279,9 +1283,31 @@ final class ImageListTests: ViewerTestCase {
             XCTAssertTrue(spin(30) { list.thumbnails.pendingCount == 0 && self.cells(list).allSatisfy(self.showsThumbnail) })
             spin(0.1)
         }
-        XCTAssertGreaterThan(decoder.sweepDecodes, 0, "the sweep did not run")
+        XCTAssertFalse(decoder.sweptFiles.isEmpty, "the sweep did not run")
         XCTAssertGreaterThan(thumbnails.jobs.filter(\.decoded).count, 0, "no thumbnail here needs a decode")
         XCTAssertEqual(besideTheSweep.value, 0)
+    }
+
+    /// The rows next to the photo on screen, whose previews the sweep makes first, get their thumbnails from these: none of the
+    /// files is decoded for its thumbnail while the sweep is still to decode it.
+    func testRowsTheSweepIsAboutToMakeAreLeftToIt() throws {
+        let decoder = RecordingDecoder()
+        decoder.lane = .cpu
+        decoder.sweepDelay = 0.15
+        let thumbnails = ThumbnailRecorder(needsDecode: { _ in true })
+        let early = Locked<[String]>([])
+        thumbnails.onDecode = { name in if !decoder.sweptFiles.contains(name) { early.mutate { $0.append(name) } } }
+        let viewer = try makeViewer(thumbnailMaker: thumbnails.maker, decoder: decoder)
+        let urls = writeSequence(80, width: 320, height: 240)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.imageList)
+        let list = try XCTUnwrap(panel(viewer))
+        display(viewer)
+        XCTAssertTrue(spin(30) { list.thumbnails.pendingCount == 0 && self.cells(list).allSatisfy(self.showsThumbnail) })
+        // Those within the sweep's first batch (it goes both ways round the folder), but for the ones the viewer prefetched.
+        let near = Set(urls[1..<10].map(\.lastPathComponent)).intersection(decoder.sweptFiles)
+        XCTAssertGreaterThan(near.count, 3, "the sweep made no previews of the rows")
+        XCTAssertEqual(early.value.filter(near.contains), [], "decoded for the thumbnail, and again by the sweep")
     }
 
     /// The list closes while the viewer decodes the image on screen: its thumbnails are let go, nothing more is made for it,

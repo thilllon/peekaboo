@@ -227,46 +227,54 @@ final class ThumbnailTests: XCTestCase {
     }
 
     /// The pixels a file cut short (one that is still being copied) does not have are black, in its thumbnail and in the viewer's
-    /// tiers: never those of the photo decoded before it, whose buffer it takes from the pool.
+    /// tiers: never those of a photo decoded before it, whose buffer it takes from the pool.
     func testAFileCutShortShowsNothingOfAnotherPhoto() throws {
-        func plain(_ gray: Bool, _ rgb: [CGFloat]) -> CGImage {
-            let space = gray ? CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)! : CGColorSpace(name: CGColorSpace.sRGB)!
+        func dark(gray: Bool) -> CGImage {
+            let space = CGColorSpace(name: gray ? CGColorSpace.genericGrayGamma2_2 : CGColorSpace.sRGB)!
             let context = CGContext(data: nil, width: 1800, height: 1200, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                     bitmapInfo: gray ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue)!
             // Noise, so that the bytes are spread over the picture's rows.
             var random = SplitMix(state: 7)
-            let bytes = context.data!.assumingMemoryBound(to: UInt8.self), pixel = gray ? 1 : 4
-            for y in 0..<1200 {
-                for x in 0..<1800 {
-                    for c in 0..<min(pixel, 3) {
-                        bytes[y * context.bytesPerRow + x * pixel + c] = UInt8(rgb[c] * 200) + UInt8(random.next() & 31)
-                    }
-                }
-            }
+            let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+            for i in 0..<context.bytesPerRow * 1200 { bytes[i] = UInt8(random.next() & 31) }
             return context.makeImage()!
         }
+        func brightest(_ image: CGImage) -> Int {
+            (0..<20).map { y in (0..<20).map { x in colour(image, Double(x) / 20 + 0.02, Double(y) / 20 + 0.02)[0] }.max()! }.max()!
+        }
+        // A gray one is converted (`NativeImage.convert`), a HEIC in colour drawn as it is (`draw`).
         var types: [(name: String, type: UTType, gray: Bool)] = [("colour.png", .png, false), ("gray.png", .png, true)]
-        if (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []).contains(UTType.heic.identifier) { types.append(("photo.heic", .heic, false)) }
+        if (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []).contains(UTType.heic.identifier) {
+            types += [("colour.heic", .heic, false), ("gray.heic", .heic, true)]
+        }
+        let decoder = ImageIODecoder()
         for (name, type, gray) in types {
-            let whole = write(plain(gray, [1, 0, 0]), "whole-" + name, type: type)  // red, or white
-            let other = write(plain(gray, [0, 0, 1]), "other-" + name, type: type)  // blue, or black
-            let bytes = try Data(contentsOf: other)
+            let bytes = try Data(contentsOf: write(dark(gray: gray), "whole-" + name, type: type))
             let cut = try write(bytes.prefix(bytes.count * 6 / 10), "cut-" + name)
-            let pool = try pool(), decoder = ImageIODecoder()
-            func brightest(_ image: CGImage) -> Int {
-                (0..<20).map { y in (0..<20).map { x in colour(image, Double(x) / 20 + 0.02, Double(y) / 20 + 0.02)[0] }.max()! }.max()!
+            let pool = try pool()
+            var ways: [(name: String, decode: () throws -> DecodedImage)] = [96, 600].map { side in
+                ("\(side) px", { try decoder.reduced(cut, longSide: side, pool: pool) })
             }
-            for box in [list, PictureBox(width: 600, height: 600)] {
-                let first = try XCTUnwrap(Thumbnail.decode(whole, in: box, decoder: decoder, pool: pool))
-                XCTAssertGreaterThan(brightest(first), 180, name)
-                guard let picture = Thumbnail.decode(cut, in: box, decoder: decoder, pool: pool) else { continue }
-                XCTAssertLessThan(brightest(picture), 60, "\(name) in \(box): the photo before it shows")
+            ways += [Tier.preview, .screen, .full].map { tier in
+                ("\(tier)", { try decoder.decode(cut, tier: tier, targetLongSide: 1000, pool: pool) })
             }
-            for tier in [Tier.preview, .screen, .full] {
-                _ = try decoder.decode(whole, tier: tier, targetLongSide: 1000, pool: pool)
-                guard let decoded = try? decoder.decode(cut, tier: tier, targetLongSide: 1000, pool: pool),
-                      let picture = Thumbnail.make(from: decoded, in: cell) else { continue }
-                XCTAssertLessThan(brightest(picture), 60, "\(name), \(tier): the photo before it shows")
+            for way in ways {
+                /// The buffers the decode took are white when it takes them again.
+                func leaveWhiteBuffers() {
+                    let taken = autoreleasepool { try? way.decode().pixels }.map {
+                        ($0.width, $0.height, $0.layout, $0.alpha, $0.colorSpace)
+                    }
+                    guard let (width, height, layout, alpha, space) = taken else { return }
+                    autoreleasepool {
+                        guard let used = pool.make(width: width, height: height, layout: layout, alpha: alpha, colorSpace: space) else {
+                            return XCTFail("no buffer")
+                        }
+                        memset(used.baseAddress, 0xFF, used.byteCount)
+                    }
+                }
+                leaveWhiteBuffers()
+                guard let decoded = try? way.decode(), let picture = Thumbnail.make(from: decoded, in: cell) else { continue }
+                XCTAssertLessThan(brightest(picture), 60, "\(name), \(way.name): the photo before it shows")
             }
         }
     }
