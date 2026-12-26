@@ -415,13 +415,39 @@ final class PointerKeyTests: ViewerTestCase {
         XCTAssertLessThan(center(viewer).x, before.x, "caught, it did not follow the pointer")
         usleep(60_000)
         view.mouseUp(with: mouse(view, .leftMouseUp, middle))
+        XCTAssertEqual(viewer.pipeline.index, 2)
 
-        renderer(viewer).pan(by: CGVector(dx: 100_000, dy: 0))
-        motion.fling(CGVector(dx: 900, dy: 0))
-        view.mouseDown(with: mouse(view, .leftMouseDown, middle))
-        XCTAssertEqual(motion.velocity, .zero)
-        view.mouseUp(with: mouse(view, .leftMouseUp, middle))
-        XCTAssertEqual(viewer.pipeline.index, 3, "a click on a photo at its edge")
+        // At the left or the top edge. The drag of a hand is never quite straight, so its fling creeps along the edge.
+        for (along, still) in [(0, true), (5, true), (40, false)] as [(CGFloat, Bool)] {
+            for left in [true, false] {
+                let index = viewer.pipeline.index
+                XCTAssertTrue(spin(10) { viewer.displayedFile == viewer.pipeline.currentFile })
+                viewer.perform(.zoomFit)
+                viewer.perform(.zoomActual)
+                renderer(viewer).pan(by: left ? CGVector(dx: 100_000, dy: 0) : CGVector(dx: 0, dy: 100_000))
+                motion.fling(left ? CGVector(dx: 900, dy: along) : CGVector(dx: along, dy: 900))
+                click(view, middle)
+                XCTAssertEqual(motion.velocity, .zero)
+                XCTAssertEqual(viewer.pipeline.index, still ? index + 1 : index, "\(along) pt/s along the \(left ? "left" : "top") edge")
+            }
+        }
+    }
+
+    /// A drag whose button-up never came ends with the next click, with a binding or without.
+    func testAClickEndsADragThatLostItsButtonUp() throws {
+        let (viewer, view) = try openViewer()
+        viewer.perform(.zoomActual)
+        for flags in [.shift, []] as [NSEvent.ModifierFlags] {
+            view.mouseDown(with: mouse(view, .leftMouseDown, middle))
+            view.mouseDragged(with: dragged(view, middle, by: 10))
+            XCTAssertTrue(renderer(viewer).isInteracting)
+            view.mouseDown(with: mouse(view, .leftMouseDown, middle, flags))
+            if flags.isEmpty { view.mouseDragged(with: dragged(view, middle, by: 2)) }
+            view.mouseUp(with: mouse(view, .leftMouseUp, middle, flags))
+            XCTAssertFalse(renderer(viewer).isInteracting, flags.isEmpty ? "with a binding" : "without one")
+            XCTAssertEqual(try motion(viewer).velocity, .zero, "a click that trembled flung the photo")
+        }
+        XCTAssertEqual(viewer.pipeline.index, 3)
     }
 
     /// The title-bar strip stays the window's, compare mode's clicks the panes', and the click that brings the window

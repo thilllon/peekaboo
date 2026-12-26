@@ -3239,11 +3239,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return chord
     }
 
-    /// Asked at a bound click's press only. A fling that holds the photo at its edge moves nothing.
+    /// Asked at a bound click's press only. A fling that holds the photo at its edge moves nothing, or next to nothing:
+    /// the drag of a hand is never quite straight, so the photo still creeps along the edge.
     func viewerGlides(_: ViewerView) -> Bool {
-        guard motion.velocity != .zero else { return false }
+        let velocity = motion.velocity
+        guard velocity != .zero else { return false }
+        func moving(_ speed: CGFloat) -> CGFloat { abs(speed) < MotionDriver.stillSpeed ? 0 : speed }
         let view = renderer.viewState
-        renderer.pan(by: motion.velocity)
+        renderer.pan(by: CGVector(dx: moving(velocity.dx), dy: moving(velocity.dy)))
         defer { renderer.restore(view) }
         return renderer.viewState != view
     }
@@ -6178,13 +6181,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             pressMoved = phase == .began ? nil : .zero
             dragVelocity = .zero
             lastDragEvent = now
-        case .cancelled:
+        case .ended, .cancelled:
             pressMoved = nil
-        case .ended:
+            // A click ends a drag too, one whose button-up never came.
             guard dragging else { return }
             dragging = false
             // Momentum only if the pointer was still moving when released.
-            if Double(now &- lastDragEvent) / 1e6 < 50 { motion.fling(dragVelocity) }
+            if phase == .ended, Double(now &- lastDragEvent) / 1e6 < 50 { motion.fling(dragVelocity) }
             gate.release()
         default:
             let dt = max(Double(now &- lastDragEvent) / 1e9, 1.0 / 240)

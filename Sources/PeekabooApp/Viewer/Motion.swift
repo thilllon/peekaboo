@@ -78,6 +78,8 @@ final class MotionDriver: NSObject {
     private var owed: [Action.Direction: CGFloat] = [:]
     /// Momentum velocity in points per second.
     private(set) var velocity = CGVector.zero
+    /// Slower than this (points per second) a photo counts as still: a fling ends there, less than 4 pt short.
+    static let stillSpeed: CGFloat = 12
 
     /// Fraction of the viewport per second while a pan key is held.
     var keySpeed: CGFloat = 1.4
@@ -175,7 +177,7 @@ final class MotionDriver: NSObject {
             delta.dy += velocity.dy * step
             let decay = CGFloat(exp(-Double(step) / 0.32))
             velocity = CGVector(dx: velocity.dx * decay, dy: velocity.dy * decay)
-            if hypot(velocity.dx, velocity.dy) < 12 { velocity = .zero }
+            if hypot(velocity.dx, velocity.dy) < Self.stillSpeed { velocity = .zero }
         }
         if delta != .zero { onPan?(delta) }
         let owedAny = owed.values.contains { $0 > 0.01 }
