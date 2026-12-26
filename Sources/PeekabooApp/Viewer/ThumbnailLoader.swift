@@ -58,6 +58,12 @@ final class ThumbnailLoader {
             byteSize = file.byteSize
             path = file.fileID == 0 ? file.url.path : nil
         }
+
+        /// The identity alone: two versions of a file are hardly ever held at once, and every photo wanted is looked up in
+        /// every `ask`.
+        func hash(into hasher: inout Hasher) {
+            if let path { hasher.combine(path) } else { hasher.combine(fileID) }
+        }
     }
 
     /// Photos of a browsing set: those in `ranges` of `files`, the most wanted first. (Positions, not a list of the photos: a
@@ -257,11 +263,11 @@ final class ThumbnailLoader {
         at = (0, 0, 0)
         let wanted = self.wanted()
         for range in wanted.ranges {
+            queue.reserveCapacity(queue.count + range.count)
             for i in range {
-                let key = Key(wanted.files[i])
-                let entry = entries[key]
+                let file = wanted.files[i], key = Key(file), entry = entries[key]
                 entry?.asked = asks
-                if step(entry) != nil { queue.append((wanted.files[i], key)) }
+                if step(entry) != nil { queue.append((file, key)) }
             }
         }
         tickets.removeAll { entries[$0.key]?.asked != asks && cancelIdle($0.ticket) }

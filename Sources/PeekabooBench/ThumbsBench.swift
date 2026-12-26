@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 /// The steps of a thumbnail (`ThumbnailLoader`) for each file in a box of pixels (default 96, the image list's; the grid's at
 /// 160 pt and 2x is 296x256), on a utility-QoS thread as the app makes them: `first`, the smallest rendition in the file
 /// (`Thumbnail.embedded`: its first call, with the file and ImageIO cold, and the median of the next N, default 5; "blurred" when
-/// it has too few pixels for the box); `sharp`, the smallest rendition in the file with enough pixels; `decode`, the image itself
+/// it has too few pixels for the box); `sharp`, then, the smallest rendition in the file with enough; `decode`, the image itself
 /// through the viewer's decoder (`Thumbnail.decode`: wall and CPU time, the engines' not counted); "-" where the file gives none.
 /// Then the median of N made from the viewer's `.preview` tier of the file and from its `.screen` tier (decoded first as the
 /// pipeline does, at 512 and 3456 px, not timed), which the list uses when the pipeline holds them. Last, the wall time to fill
@@ -82,7 +82,9 @@ func runThumbsBench(_ args: ArraySlice<String>) throws {
         }
         return (made, times.sorted()[times.count / 2], (processCPU() - before) / Double(iterations))
     }
-    func column(_ text: String, _ width: Int = 26) -> String { text.padding(toLength: width, withPad: " ", startingAt: 0) }
+    func column(_ text: String, _ width: Int) -> String {
+        text + String(repeating: " ", count: max(1, width - text.count))
+    }
     var byStep: [String: [Double]] = [:]
     var fromPreviews: [Double] = []
     var fromScreenTiers: [Double] = []
@@ -90,19 +92,27 @@ func runThumbsBench(_ args: ArraySlice<String>) throws {
     for url in files {
         let (_, cold) = onUtilityThread { Thumbnail.embedded(url, in: shown) }
         var line = column(url.lastPathComponent, 46)
+        var firstIsSharp = false
         for step in ["first", "sharp", "decode"] {
+            let width = ["first": 44, "sharp": 26, "decode": 40][step] ?? 0
+            // The loader asks for no better picture than a sharp first one.
+            guard step != "sharp" || !firstIsSharp else {
+                line += column("", width)
+                continue
+            }
             let result = measured {
                 guard step == "decode" else { return Thumbnail.embedded(url, in: shown, sharp: step == "sharp") }
                 return Thumbnail.decode(url, in: shown, decoder: decoder, pool: pool).map { .picture($0, isSharp: true) } ?? .unreadable
             }
             guard case .picture(let image, let isSharp) = result.made else {
-                line += column("\(step) -")
+                line += column("\(step) -", width)
                 continue
             }
+            if step == "first" { firstIsSharp = isSharp }
             byStep[step, default: []].append(result.ms)
             line += column("\(step) \(image.width)x\(image.height) " + String(format: "%.2f ms", result.ms)
                            + (step == "first" ? String(format: " (cold %.2f)", cold) + (isSharp ? "" : " blurred") : "")
-                           + (step == "decode" ? String(format: " (CPU %.1f)", result.cpu) : ""), step == "first" ? 46 : 30)
+                           + (step == "decode" ? String(format: " (CPU %.1f)", result.cpu) : ""), width)
         }
         for (tier, label) in [(Tier.preview, "preview"), (.screen, "screen tier")] {
             guard let held = decoded(url, tier) else { continue }
@@ -110,7 +120,7 @@ func runThumbsBench(_ args: ArraySlice<String>) throws {
             // HDR and half-float tiers make none: the list asks the file then.
             guard case .picture = result.made else { continue }
             if tier == .preview { fromPreviews.append(result.ms) } else { fromScreenTiers.append(result.ms) }
-            line += String(format: "  the viewer's %dx%d %@ %.3f ms", held.pixels.width, held.pixels.height, label, result.ms)
+            line += String(format: "%@ %dx%d %.2f ms  ", label, held.pixels.width, held.pixels.height, result.ms)
         }
         print(line)
     }

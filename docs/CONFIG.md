@@ -657,8 +657,8 @@ decoded again). It is built the first time you open it, and whether it is open i
 Peekaboo's defaults (`PeekabooImageListOpen`), not in this file. Thumbnails are made in the background, only for the
 rows on screen and, once the image on screen is next to their edge, the row on each side (usually ready by the step that
 brings it into view), from what the viewer already decoded (the image on screen, its neighbours, previews) or the files'
-embedded previews; a file with neither is decoded for its thumbnail (QuickLook's thumbnail cache first) only once the
-viewer has nothing else to decode.
+embedded previews; a file with neither is decoded for its thumbnail only once the viewer has nothing else to decode, and
+never while a key is held down. They are let go when the list closes.
 
 #### Compare
 
