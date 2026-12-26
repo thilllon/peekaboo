@@ -471,8 +471,8 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         XCTAssertEqual(ran.value.map { $0.job }, [1, 2, 3, 4])
     }
 
-    /// Deferred idle work (the face searches, #105) starts after every other idle job, even ones submitted later, and does
-    /// not keep the metadata sweep waiting while it waits (`isIdle`); one that runs does.
+    /// Deferred idle work (the face searches, #105) starts after every other idle job that may start, even ones submitted
+    /// later, and does not keep the metadata sweep waiting while it waits (`isIdle`); one that runs does.
     func testDeferredIdleWorkGoesLast() throws {
         let scheduler = DecodeScheduler(decoder: FakeDecoder(), pool: PixelBufferPool(device: device), limits: LaneLimits()) { _ in }
         defer { scheduler.stop() }

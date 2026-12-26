@@ -123,7 +123,7 @@ take ImageIO's tone-mapped SDR rendition like PQ / HLG HEIF: the decoder would h
 
 An embedded MPF preview without an end-of-image marker (a length in the index that is too short, bytes never written) is not
 used: ImageIO makes a picture of it that is gray from there on. What ImageIO hands over in a layout the renderer cannot
-sample (CMYK, grayscale, 32-bit floats) is drawn into 8-bit BGRA (`NativeImage.convert`), in Display P3 where its colour
+sample (CMYK, grayscale, 32-bit floats) is drawn into 8-bit BGRA (`NativeImage.convert`), in Display P3 where its RGB
 space has an extended range, which has no 8-bit bitmap; half floats stay as they are. A pooled buffer is cleared before a
 draw (24 MP: 0.5 ms, 0.8 of 650 ms in HDR): ImageIO draws nothing where a file is cut short, and the photo decoded before
 would show there. A grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing reads (24 MP:
@@ -816,10 +816,10 @@ viewers score 21–26 dB and alias 10–25× more.
 - Face zoom (#105, `zoom.face`, `[view] face_zoom`): Vision's face rectangles (`VNDetectFaceRectanglesRequest`) on the
   screen tiers the pipeline already holds of the photo on screen and ±2 (`FaceIndex`), each as the pipeline's deferred
   idle work (`runWhenIdle(deferred:)`: it never starts beside a decode, one that runs when the user moves on finishes
-  beside the next photo's decode, and it starts after the image list's thumbnails; while it waits it does not hold the
-  metadata sweep back), only while the photo on screen is sharp and the user does not skim (searches still waiting are
-  dropped then, and those of photos left behind, or of a file written again), once per file version (`FileStamp`, 512
-  files kept).
+  beside the next photo's decode, and it starts after the image list's thumbnails, unless these wait for the preview
+  sweep; while it waits it does not hold the metadata sweep back), only while the photo on screen is sharp and the user
+  does not skim (searches still waiting are dropped then, and those of photos left behind, or of a file written again),
+  once per file version (`FileStamp`, 512 files kept).
   The image is the tier's pixels in place (a `CGImage` over the buffer, an IOSurface locked read-only), with its EXIF
   orientation, so the rectangles are in the picture as shown; the renderer maps one through the user's turns and flips
   (`Renderer.zoom(toRegion:)`). 8–15 ms per 3456 px screen tier on the M4 Pro, median 12 ms (`peekaboo-bench faces`, 19

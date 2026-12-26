@@ -197,8 +197,8 @@ final class ThumbnailTests: XCTestCase {
         }
     }
 
-    /// A picture in 32-bit floats (float TIFF, OpenEXR) has no layout the renderer reads and an extended-range colour space, which
-    /// has no 8-bit bitmap: it is converted, for the thumbnail and for the viewer's tiers.
+    /// A colour picture in 32-bit floats (float TIFF, OpenEXR) has no layout the renderer reads and an extended-range colour
+    /// space, which has no 8-bit bitmap: it is converted, for the thumbnail and for the viewer's tiers.
     func testA32BitFloatImageGivesAPicture() throws {
         let spaces = [CGColorSpace.sRGB, CGColorSpace.extendedLinearSRGB, CGColorSpace.linearDisplayP3, CGColorSpace.extendedLinearITUR_2020]
         for (type, name) in [("public.tiff", "tiff"), ("com.ilm.openexr-image", "exr")] {
