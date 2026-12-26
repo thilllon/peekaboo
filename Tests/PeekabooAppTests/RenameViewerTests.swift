@@ -437,7 +437,7 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { self.toastText(viewer) == "No AF point recorded" }, toastText(viewer) ?? "-")
         viewer.perform(.zoomFace)
         XCTAssertTrue(spin(10) { self.toastText(viewer) == "No faces found" }, toastText(viewer) ?? "-")
-        let thumbnail = ThumbnailLoader.key(viewer.pipeline.files[0])
+        let thumbnail = ThumbnailLoader.Key(viewer.pipeline.files[0])
 
         viewer.perform(.rename("X"))
         XCTAssertTrue(spin(20) { self.names(viewer) == ["B.tif", "X.tif"] && !viewer.isRunningFileOperation })
@@ -445,7 +445,7 @@ final class RenameViewerTests: ViewerTestCase {
         viewer.perform(.rename("A"))
         XCTAssertTrue(spin(20) { self.names(viewer) == ["A.tif", "X.tif"] && !viewer.isRunningFileOperation })
         XCTAssertEqual(photos(), ["A.tif light 9", "X.tif dark 5"])
-        XCTAssertNotEqual(ThumbnailLoader.key(viewer.pipeline.files[0]), thumbnail, "the list shows the other one's")
+        XCTAssertNotEqual(ThumbnailLoader.Key(viewer.pipeline.files[0]), thumbnail, "the list shows the other one's")
         viewer.perform(.first)
         viewer.perform(.zoomAFPoint)
         XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("AF point") == true }, toastText(viewer) ?? "-")
@@ -1634,10 +1634,12 @@ final class RenameViewerTests: ViewerTestCase {
             listed.signal()
         }
         // Made from the files, none from a tier held.
-        let maker = ThumbnailLoader.Maker(cheap: { url, _, size in
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let standard = ThumbnailLoader.standard(decoder: ImageIODecoder(), pool: PixelBufferPool(device: device))
+        let maker = ThumbnailLoader.Maker(cheap: { url, _, box, sharp in
             if url.lastPathComponent == "W3.jpg" { untilListed() }
-            return ThumbnailLoader.standard.cheap(url, nil, size)
-        }, decode: { ThumbnailLoader.standard.decode($0, $1) })
+            return standard.cheap(url, nil, box, sharp)
+        }, decode: standard.decode)
         let viewer = try makeViewer(thumbnailMaker: maker)
         viewer.readAFPoint = { url in
             if url.lastPathComponent == "W1.jpg" { untilListed() }
@@ -1675,7 +1677,9 @@ final class RenameViewerTests: ViewerTestCase {
         viewer.perform(.zoomAFPoint)
         XCTAssertTrue(spin(20) { toastText(viewer) == "No AF point recorded" }, toastText(viewer) ?? "no toast")
         viewer.perform(.imageList)
-        XCTAssertTrue(spin(20) { rows() == [true, true, false, true, false] }, "rows without their thumbnail: \(rows())")
+        // These files have no picture in them, and none is decoded for a photo before all those above it have had their look:
+        // the third one's is held here, after it the fifth's found nothing.
+        XCTAssertTrue(spin(20) { rows() == [true, true, false, false, false] }, "rows without their thumbnail: \(rows())")
         try FileManager.default.moveItem(at: away, to: urls[4])
         viewer.perform(.zoomAFPoint)
         XCTAssertTrue(spin(20) { toastText(viewer)?.hasPrefix("AF point") == true }, toastText(viewer) ?? "no toast")

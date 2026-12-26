@@ -233,7 +233,7 @@ final class TileLayoutTests: XCTestCase {
 }
 
 /// Random numbers that are the same in every run (SplitMix64).
-private struct SplitMix: RandomNumberGenerator {
+struct SplitMix: RandomNumberGenerator {
     var state: UInt64
 
     mutating func next() -> UInt64 {

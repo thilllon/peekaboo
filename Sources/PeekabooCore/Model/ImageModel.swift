@@ -232,6 +232,9 @@ public protocol ImageDecoder: Sendable {
     /// when the file holds a full-size JPEG (`RAWSource`). Other tiers and files ignore it.
     func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?,
                 fromRAW: Bool) throws -> DecodedImage
+    /// The image itself at the smallest size that covers `longSide`, for a thumbnail: never a preview embedded in the file
+    /// but a RAW's, and never HDR. On the lane of `.screen`.
+    func reduced(_ url: URL, longSide: Int, pool: PixelBufferPool) throws -> DecodedImage
     /// The lane `decode` would use for this file and tier (cheap; `info` may be nil before probing).
     func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane
 }
@@ -247,5 +250,9 @@ public extension ImageDecoder {
     func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?,
                 fromRAW: Bool) throws -> DecodedImage {
         try decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool, partial: partial)
+    }
+
+    func reduced(_ url: URL, longSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
+        try decode(url, tier: .screen, targetLongSide: longSide, pool: pool)
     }
 }
