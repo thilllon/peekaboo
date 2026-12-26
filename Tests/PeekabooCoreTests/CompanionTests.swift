@@ -73,6 +73,18 @@ final class CompanionTests: XCTestCase {
         XCTAssertFalse(opened.unlisted)
     }
 
+    /// A camera RAW goes by its name's extension, in any case; the companion that is one is the pair's RAW.
+    func testACameraRAWIsKnownByItsName() {
+        func file(_ name: String, _ companions: String...) -> ImageFile {
+            ImageFile(url: shoot.appendingPathComponent(name), name: name, byteSize: 1, modified: 0, fileID: 1,
+                      companions: companions)
+        }
+        for name in ["IMG_0001.CR3", "a.dng", "결혼식 1.Nef", "a.jpg.ARW"] { XCTAssertTrue(file(name).isRAW, name) }
+        for name in ["IMG_0001.JPG", "a.cr3.jpg", "a.cr3 2", "a.", "cr3", ".CR3", ""] { XCTAssertFalse(file(name).isRAW, name) }
+        XCTAssertEqual(file("a.jpg", "a.xmp", "a.CR3").pairedRAW, shoot.appendingPathComponent("a.CR3"))
+        XCTAssertNil(file("a.jpg", "a.xmp").pairedRAW)
+    }
+
     /// `[general] pair_raw_jpeg = false`: a RAW and a JPEG are two entries, and a sidecar goes with the RAW of its stem.
     func testPairingOffListsBothAndTheSidecarGoesWithTheRAW() throws {
         try make("IMG_0001.CR3", "IMG_0001.JPG", "IMG_0001.xmp", "IMG_0002.JPG")

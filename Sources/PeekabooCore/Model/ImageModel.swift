@@ -38,9 +38,7 @@ public struct ImageFile: Hashable, Sendable {
     /// file (no companions: one test).
     public var pairedRAW: URL? {
         guard !companions.isEmpty else { return nil }
-        guard let raw = companions.first(where: {
-            CostModel.rawExtensions.contains(($0 as NSString).pathExtension.lowercased())
-        }) else { return nil }
+        guard let raw = companions.first(where: Self.isRAW) else { return nil }
         return url.deletingLastPathComponent().appendingPathComponent(raw, isDirectory: false)
     }
 
@@ -49,6 +47,15 @@ public struct ImageFile: Hashable, Sendable {
         guard !companions.isEmpty else { return [] }
         let folder = url.deletingLastPathComponent()
         return companions.map { folder.appendingPathComponent($0, isDirectory: false) }
+    }
+
+    /// Whether the file is a camera RAW, by its name: nothing is read.
+    public var isRAW: Bool { Self.isRAW(name) }
+
+    /// The same for a name, for a fifth of what it takes with `NSString.pathExtension`: the grid (#115) asks for every
+    /// cell it makes.
+    static func isRAW(_ name: String) -> Bool {
+        FolderScanner.lowercasedExtension(name).map(CostModel.rawExtensions.contains) ?? false
     }
 
     /// Changes whenever the file's contents may have changed (size or modification time).
