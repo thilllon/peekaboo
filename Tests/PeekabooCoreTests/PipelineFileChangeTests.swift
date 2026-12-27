@@ -51,6 +51,38 @@ final class FirstScreenFailsDecoder: ImageDecoder, @unchecked Sendable {
     }
 }
 
+/// Reads the first byte of a file into its pixels. The first screen-tier decode of `held` runs `before` ahead of opening the
+/// file and `after` once it has read it, on the decoding thread.
+final class FirstByteDecoder: ImageDecoder, @unchecked Sendable {
+    private let base = FileContentDecoder()
+    private let held: String
+    private let before: @Sendable () -> Void, after: @Sendable () -> Void
+    private let lock = NSLock()
+    private var names: [String] = []
+
+    init(holding held: String = "", before: @escaping @Sendable () -> Void = {}, after: @escaping @Sendable () -> Void = {}) {
+        (self.held, self.before, self.after) = (held, before, after)
+    }
+
+    func probe(_ url: URL) throws -> ImageInfo { try base.probe(url) }
+
+    func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
+        let name = url.lastPathComponent
+        let isHeld = tier == .screen && name == held && screens(of: name) == 0
+        if tier == .screen { lock.withLock { names.append(name) } }
+        if isHeld { before() }
+        let byte = (try? Data(contentsOf: url))?.first
+        if isHeld { after() }
+        let image = try base.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool)
+        guard let byte else { throw DecodeError.unreadable(name) }
+        image.pixels.baseAddress.storeBytes(of: byte, as: UInt8.self)
+        return image
+    }
+
+    /// The screen-tier decodes of the file named `name` so far.
+    func screens(of name: String) -> Int { lock.withLock { names.filter { $0 == name }.count } }
+}
+
 /// The cache follows the file on disk, not the listing: a file being copied in, or rewritten in place, raises no
 /// event on its directory once it exists.
 final class PipelineFileChangeTests: PipelineTestCase {
@@ -166,6 +198,99 @@ final class PipelineFileChangeTests: PipelineTestCase {
         pipeline.navigate(to: 0, isRepeat: false)
         XCTAssertTrue(spin(timeout: 3) { self.decodedBytes(pipeline, files[0]) == 2000 },
                       "still the old content: \(String(describing: decodedBytes(pipeline, files[0]))) bytes")
+    }
+
+    // MARK: Files that get each other's names (#125)
+
+    private func firstByte(_ pipeline: ImagePipeline, _ name: String) -> UInt8? {
+        pipeline.files.first { $0.name == name }.flatMap { pipeline.best(for: $0) }?.pixels.baseAddress.load(as: UInt8.self)
+    }
+
+    private func writeFirst(_ byte: UInt8, _ name: String, count: Int = 1000) throws {
+        try Data([byte] + [UInt8](repeating: 0, count: count - 1)).write(to: url(name))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: url(name).path)
+    }
+
+    /// The app renames `from`, and the listing with its new name comes. The photo on screen stays there.
+    private func rename(_ from: String, to: String, in pipeline: ImagePipeline) throws {
+        try FileManager.default.moveItem(at: url(from), to: url(to))
+        let files = try FolderScanner.scan(directory)
+        let shown = pipeline.currentFile?.following([url(from): url(to)])
+        pipeline.setFiles(files, index: files.firstIndex { $0 == shown } ?? 0, keepingDirection: true, renamed: [url(from): url(to)])
+    }
+
+    /// Two photos of exactly the same size and date (uncompressed RAWs of a burst), and a decode of the first is under way, or
+    /// has ended and not landed, when the second gets its name: neither has the pixels of the other then. Nor when a decode
+    /// opened the second under a name that is the first one's again by its end, whatever their sizes and dates.
+    func testADecodeIsNotTakenForThePhotoThatGotTheName() throws {
+        enum Hold: CaseIterable { case whileItDecodes, untilItHasEnded, whileTheNameIsAnothers }
+        for hold in Hold.allCases {
+            try? FileManager.default.removeItem(at: directory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try writeFirst(1, "a.jpg")
+            try writeFirst(2, "b.jpg", count: hold == .whileTheNameIsAnothers ? 1200 : 1000)
+            let begun = DispatchSemaphore(value: 0), open = DispatchSemaphore(value: 0)
+            let opened = DispatchSemaphore(value: 0), end = DispatchSemaphore(value: 0)
+            let decoder = FirstByteDecoder(holding: "a.jpg", before: {
+                begun.signal()
+                _ = open.wait(timeout: .now() + 20)
+            }, after: {
+                opened.signal()
+                _ = end.wait(timeout: .now() + 20)
+            })
+            let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+            pipeline.setFiles(try FolderScanner.scan(directory), index: 0)
+            XCTAssertEqual(begun.wait(timeout: .now() + 10), .success)
+            if hold != .whileTheNameIsAnothers {
+                open.signal()
+                XCTAssertEqual(opened.wait(timeout: .now() + 10), .success)
+            }
+            if hold == .untilItHasEnded {
+                end.signal()
+                Thread.sleep(forTimeInterval: 0.2)  // its outcome waits for this thread
+            }
+            try rename("a.jpg", to: "x.jpg", in: pipeline)
+            try rename("b.jpg", to: "a.jpg", in: pipeline)
+            var expected: [String: UInt8] = ["a.jpg": 2, "x.jpg": 1]
+            if hold == .whileTheNameIsAnothers {
+                open.signal()
+                XCTAssertEqual(opened.wait(timeout: .now() + 10), .success)
+                try rename("a.jpg", to: "b.jpg", in: pipeline)
+                try rename("x.jpg", to: "a.jpg", in: pipeline)
+                expected = ["a.jpg": 1, "b.jpg": 2]
+            }
+            end.signal()
+            // Each on screen in turn, decoded and settled.
+            for name in expected.keys.sorted() {
+                pipeline.navigate(to: try XCTUnwrap(pipeline.files.firstIndex { $0.name == name }), isRepeat: false)
+                XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, pipeline.currentFile!, .screen) }, "\(hold): \(name) is not decoded")
+                spin(for: 0.15)
+                XCTAssertEqual(firstByte(pipeline, name), expected[name], "\(hold): \(name) has the pixels of the other")
+            }
+        }
+    }
+
+    /// An app saves a photo as a new file under its name, in a set that is not listed again: the new contents show, also those
+    /// of the size and date the photo had, and they are decoded once.
+    func testAFileSavedAnewUnderItsNameShowsAndIsDecodedOnce() throws {
+        for size in [1000, 1300] {
+            try writeFirst(1, "a.jpg")
+            try writeFirst(3, "b.jpg")
+            let decoder = FirstByteDecoder()
+            let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+            pipeline.setFiles(try FolderScanner.scan(directory), index: 0)
+            XCTAssertTrue(spin(timeout: 10) { self.firstByte(pipeline, "a.jpg") == 1 && self.has(pipeline, pipeline.files[1], .screen) })
+            pipeline.navigate(to: 1, isRepeat: false)
+            let before = decoder.screens(of: "a.jpg"), old = pipeline.files[0].fileID
+            try writeFirst(7, "new", count: size)
+            XCTAssertEqual(Darwin.rename(url("new").path, url("a.jpg").path), 0)
+            pipeline.navigate(to: 0, isRepeat: false)
+            XCTAssertTrue(spin(timeout: 5) { self.firstByte(pipeline, "a.jpg") == 7 && self.has(pipeline, pipeline.files[0], .screen) },
+                          "\(size): still the photo as it was")
+            XCTAssertNotEqual(pipeline.files[0].fileID, old, "the photo is the new file")
+            spin(for: 0.4)
+            XCTAssertEqual(decoder.screens(of: "a.jpg"), before + 1, "\(size): decoded again and again")
+        }
     }
 
     /// Files whose modification time is far ahead of the clock (a camera with a wrong clock) are not rechecked.

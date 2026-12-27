@@ -11,17 +11,6 @@ import XCTest
 /// `promptMs` of the moment the scheduler lets it. Waits for what must happen give up after 10 s only: a busy runner
 /// stretches every decode and every wake-up.
 final class PipelineIdleWorkTests: PipelineTestCase {
-    private final class LockedValue<Value>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var stored: Value
-        init(_ value: Value) { stored = value }
-        var value: Value {
-            get { lock.lock(); defer { lock.unlock() }; return stored }
-            set { lock.lock(); stored = newValue; lock.unlock() }
-        }
-        func mutate(_ body: (inout Value) -> Void) { lock.lock(); body(&stored); lock.unlock() }
-    }
-
     /// Closed until the test opens it; a decoding thread waits on it (10 s at most, so that a test that fails never
     /// leaves a decode waiting).
     private final class Gate: @unchecked Sendable {

@@ -38,6 +38,16 @@ final class ResumeTests: XCTestCase {
         XCTAssertNil(placeholder.index(in: [file("a.JPG", id: 0)]))
     }
 
+    /// Two photos of one size and date have each other's names since (undone renames, #125): the photo left counts, not the
+    /// one under its name.
+    func testThePhotoCountsNotAnotherOfItsSizeAndDateUnderItsName() {
+        let position = ResumePosition(file("b.JPG", id: 1))
+        XCTAssertEqual(position.index(in: [file("a.JPG", id: 1), file("b.JPG", id: 2)]), 0)
+        XCTAssertEqual(position.index(in: [file("b.JPG", id: 2), file("c.JPG", id: 1)]), 1)
+        XCTAssertEqual(position.index(in: [file("a.JPG", id: 1), file("b.JPG", id: 1)]), 1, "two names of the photo")
+        XCTAssertEqual(position.index(in: [file("a.JPG", id: 0), file("b.JPG", id: 0)]), 1, "a listing without file IDs")
+    }
+
     /// Fail safe: a photo that is gone, edited, or another photo under its name (the folder emptied and filled with the
     /// next shoot, another camera's card at the same mount point) is not where the folder resumes.
     func testAnotherPhotoUnderItsNameIsNotThePhoto() {

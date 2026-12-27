@@ -1,14 +1,15 @@
 import Darwin
 import Foundation
 
-/// Size and content modification time of a file as `stat` reports them: what the folder listing records and what
-/// every write changes. Decodes are checked against the file on disk with it rather than against the listing, which
-/// goes stale while a file is written in place (that raises no event on the directory).
+/// Size, content modification time and file ID of a file as `stat` reports them: what the folder listing records, what
+/// every write changes, and which file it is: a rename (#125) can give a name to another one of the same size and date.
+/// Decodes are checked against the file on disk with it rather than against the listing, which goes stale while a file is
+/// written in place (that raises no event on the directory).
 struct FileStamp: Equatable, Sendable {
     let size: Int64
     /// Seconds since 1970, like `ImageFile.modified`.
     let modified: Double
-    /// Which file it was (its inode). Not compared: a stamp is of the contents.
+    /// Its inode; 0 where a listing does not tell, which equals any.
     let fileID: UInt64
 
     init(size: Int64, modified: Double, fileID: UInt64) {
@@ -17,7 +18,9 @@ struct FileStamp: Equatable, Sendable {
         self.fileID = fileID
     }
 
-    static func == (a: FileStamp, b: FileStamp) -> Bool { a.size == b.size && a.modified == b.modified }
+    static func == (a: FileStamp, b: FileStamp) -> Bool {
+        a.size == b.size && a.modified == b.modified && (a.fileID == b.fileID || a.fileID == 0 || b.fileID == 0)
+    }
 
     /// The stamp the listing recorded; nil when it did not stat the file (opened before its folder was listed).
     init?(_ file: ImageFile) {

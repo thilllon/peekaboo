@@ -123,6 +123,8 @@ final class MetadataSweep: @unchecked Sendable {
     /// The renames since the set given last, and those before it that the thread has not taken with it yet.
     private var renames: [[URL: URL]] = []
     private var incomingRenames: [[URL: URL]] = []
+    /// When the last of them came: what a read or a decode that began before found may be of another photo.
+    private var renamedAt: UInt64 = 0
     private var allowed = false
     private var hasWork = false
     private var waitsForIdle = false
@@ -185,10 +187,13 @@ final class MetadataSweep: @unchecked Sendable {
 
     /// A decode probed the file at `url` (as `stamp` says it is) and found `metadata`: the sweep does not read it again.
     /// Any thread (the decode workers); takes the lock to append, never wakes the thread: it takes the probes with its
-    /// next read or set, so probes alone never make a batch (once a pass is over, they wait for the next set).
-    func note(_ url: URL, stamp: FileStamp, metadata: CaptureMetadata) {
+    /// next read or set, so probes alone never make a batch (once a pass is over, they wait for the next set). `began`: when
+    /// the decode did (`Trace.now()`).
+    func note(_ url: URL, stamp: FileStamp, metadata: CaptureMetadata, began: UInt64) {
         condition.lock()
-        if probed.count < Self.probedCapacity { probed.append(Probed(url: url, stamp: stamp, metadata: metadata)) }
+        if probed.count < Self.probedCapacity, began >= renamedAt {
+            probed.append(Probed(url: url, stamp: stamp, metadata: metadata))
+        }
         condition.unlock()
     }
 
@@ -197,6 +202,7 @@ final class MetadataSweep: @unchecked Sendable {
     func follow(_ old: [URL: URL]) {
         condition.lock()
         renames.append(old)
+        renamedAt = Trace.now()
         condition.unlock()
     }
 
@@ -269,9 +275,14 @@ final class MetadataSweep: @unchecked Sendable {
             }
             guard !stopped else { condition.unlock(); return }
             condition.unlock()
-            for old in moved { index.move(old) }
-            if let set { begin(set, from: start, generation: setGeneration) }
-            if !fed.isEmpty { take(fed) }
+            if let set {
+                // The probes first: the set tells which of them, and of the entries, are of the files it lists.
+                for probe in fed { index.entries[probe.url] = CaptureIndex.Entry(stamp: probe.stamp, metadata: interned(probe.metadata)) }
+                for old in moved { index.move(old) }
+                begin(set, from: start, generation: setGeneration)
+            } else if !fed.isEmpty {
+                take(fed)
+            }
             if reads {
                 if isIdle() { readNext() } else { waitForIdle() }
             }
@@ -291,9 +302,9 @@ final class MetadataSweep: @unchecked Sendable {
         condition.unlock()
     }
 
-    /// Probes of the decodes: kept for the files of the set, unless the index knows that version of the file already (a
-    /// probe that lands after another set was given, of a file of the set before, is dropped). A file of the pass the
-    /// probe is kept for is skipped when the pass reaches it.
+    /// Probes of the decodes since the set was given: kept for its files, unless the index knows that version of the file
+    /// already (a probe that lands after another set was given, of a file of the set before, is dropped). A file of the pass
+    /// the probe is kept for is skipped when the pass reaches it.
     private func take(_ fed: [Probed]) {
         for probe in fed where members.contains(probe.url) && index.entries[probe.url]?.stamp != probe.stamp {
             noteRating(probe.url, probe.metadata, replacing: index.entries[probe.url])
@@ -347,11 +358,12 @@ final class MetadataSweep: @unchecked Sendable {
         if let entry = index.entries[file.url], FileStamp(file).map({ $0 == entry.stamp }) ?? true {
             pass.known += 1
         } else {
+            let began = Trace.now()
             let before = FileStamp.read(file.url)
             let metadata = reader(file.url)
             let after = FileStamp.read(file.url)
             pass.read += 1
-            if metadata != nil || before != nil,
+            if metadata != nil || before != nil, !wasRenamed(since: began),
                let stamp = Self.stamp(before: before, after: after, listed: FileStamp(file)) {
                 noteRating(file.url, metadata ?? CaptureMetadata(), replacing: index.entries[file.url])
                 index.entries[file.url] = CaptureIndex.Entry(stamp: stamp, metadata: interned(metadata ?? CaptureMetadata()))
@@ -368,6 +380,9 @@ final class MetadataSweep: @unchecked Sendable {
         unpublished = true
         publishNow = true
     }
+
+    /// The app renamed files since `began` (#125): a set with their new names comes, and is read.
+    private func wasRenamed(since began: UInt64) -> Bool { condition.lock(); defer { condition.unlock() }; return renamedAt > began }
 
     /// The version a read saw: the file's as `stat` saw it before and after (nil when it changed between: being
     /// written), or the listed one when it could not be `stat`ed at all.

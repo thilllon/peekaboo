@@ -1048,18 +1048,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// The photo of `position` (its path under `folder`) as it is on disk, if it is still that photo: at its path with
-    /// the size and date remembered (one `stat`), else renamed in its own folder (one listing of that folder: its file
-    /// ID, size and date), as `ResumePosition.index(in:)` finds it in a listing. Nil when its folder no longer holds it
-    /// as it was (edited, removed, moved away): the folders up to it are not listed for it then.
+    /// the file ID, size and date remembered (one `stat`), else as `ResumePosition.index(in:)` finds it in a listing of its
+    /// own folder. Nil when its folder no longer holds it as it was (edited, removed, moved away): the folders up to it are
+    /// not listed for it then.
     private static func photo(_ position: ResumePosition, under folder: URL) -> ImageFile? {
         let url = URL(fileURLWithPath: folder.path + "/" + position.name, isDirectory: false)
         guard FolderScanner.isSupported(url) else { return nil }
         let file = FileOperations.imageFile(at: url)
-        if file.byteSize == position.byteSize, file.modified == position.modified, file.fileID != 0 { return file }
-        guard position.fileID != 0, let files = try? FolderScanner.scan(url.deletingLastPathComponent()) else { return nil }
-        return files.first {
+        let isThere = file.byteSize == position.byteSize && file.modified == position.modified && file.fileID != 0
+        if isThere, file.fileID == position.fileID { return file }
+        let files = position.fileID == 0 ? nil : try? FolderScanner.scan(url.deletingLastPathComponent())
+        return files?.first {
             $0.fileID == position.fileID && $0.byteSize == position.byteSize && $0.modified == position.modified
-        }
+        } ?? (isThere ? file : nil)
     }
 
     /// What is still to list before a tree's first images (`pending`, #120), and the listing they make: the folders up to
@@ -2262,7 +2263,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let url = file.url
         // Two reads of one file can land out of order (a tag written between them): only the last one asked for counts.
         tagReadSerial &+= 1
-        let serial = tagReadSerial
+        let serial = tagReadSerial, listing = FileActions.listing
         tagReadSerials[url] = serial
         // A folder-wide read that begins meanwhile (a copy's, say) is newer, and what lands during it keeps its state.
         let picksGeneration = picksReadGeneration
@@ -2272,10 +2273,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // label number from a fresh URL: NSURL caches resource values, which would hide a tag just written.
             // A file that a rename has been past (#125) is read under its new name, never as one without tags.
             let none = FileOperations.Tags()
-            let tags = FileActions.reading(url) {
+            let read = FileActions.reading(url, of: listing) {
                 let tags = FileOperations.tags(of: URL(fileURLWithPath: $0.path, isDirectory: false))
                 return tags == none ? nil : tags
-            }.result ?? none
+            }
+            let tags = read?.result ?? none
             let result = FileTags(names: tags.names, labelNumber: tags.label)
             let marks = FileOperations.marks(of: tags, star: star)
             DispatchQueue.main.async {
@@ -2283,7 +2285,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 self.tagReadSerials[url] = nil
                 // Read before it, this read must not undo what the folder's read finds: the file is read again (a tag
                 // read ahead for a neighbour can still be in flight when a copy reads the folder's tags).
-                guard picksGeneration == self.picksReadGeneration else { return self.loadTags(for: file, force: true) }
+                // Nor is anything known of it when the photos were listed by new names meanwhile.
+                guard picksGeneration == self.picksReadGeneration, read != nil else { return self.loadTags(for: file, force: true) }
                 if self.tags.count > self.tagCacheLimit { self.trimTagCache() }
                 let changed = self.tags[url] != result
                 let summary = result.summary
@@ -2409,7 +2412,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard configStore.config.ratingXMP, configStore.config.ratingStorage == .finderTags, !ratings.isEmpty,
               picksKnown else { return }
         guard ratings.count > Self.capturedRatingsOnMainThread else { return applyCapturedRatings(ratings) }
-        let known = picks
+        let known = picks, generation = picksReadGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let changed = ratings.filter { rating in
                 let marks = known.marks(of: rating.url)
@@ -2417,7 +2420,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             guard !changed.isEmpty else { return }
             DispatchQueue.main.async {
-                guard let self, self.configStore.config.ratingXMP, self.picksKnown else { return }
+                // A folder listed meanwhile may have other photos under these names (#125): its own set brings their ratings.
+                guard let self, self.configStore.config.ratingXMP, self.picksKnown,
+                      generation == self.picksReadGeneration else { return }
                 self.applyCapturedRatings(changed)
             }
         }
@@ -4369,18 +4374,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 guard let self, self.awaitsZoom(.zoomAFPoint, of: file) else { return }
                 self.hud.showToast("Reading the AF point…")
             }
-            let read = readAFPoint, orientation = info.orientation
+            let read = readAFPoint, orientation = info.orientation, listing = FileActions.listing
             let subject = info.capture.subjectArea.flatMap {
                 AFPoint.region(of: $0, width: info.pixelWidth, height: info.pixelHeight)
             }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let start = Trace.now()
-                let (recorded, place) = FileActions.reading(file.url, read)
-                let keep = recorded != nil || FileManager.default.fileExists(atPath: place.path)
-                let region = recorded ?? file.pairedRAW.flatMap { FileActions.reading($0, read).result } ?? subject
+                let own = FileActions.reading(file.url, of: listing, read)
+                let keep = own.map { $0.result != nil || FileManager.default.fileExists(atPath: $0.place.path) } ?? false
+                let region = own?.result ?? file.pairedRAW.flatMap { FileActions.reading($0, of: listing, read)?.result } ?? subject
                 let area = region.map { AFPoint.oriented($0, orientation) }
+                let isStale = FileActions.listing != listing
                 let ms = Trace.ms(since: start)
-                DispatchQueue.main.async { self?.found(afPoint: area, of: file, keep: keep, ms: ms) }
+                DispatchQueue.main.async { self?.found(afPoint: area, of: file, keep: keep && !isStale, isStale: isStale, ms: ms) }
             }
             return
         }
@@ -4399,11 +4405,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         hud.showToast("AF point")
     }
 
-    /// `keep`: remember it. Not what is found of a file that is not there any more (`FileActions.reading`).
-    private func found(afPoint area: CGRect?, of file: ImageFile, keep: Bool, ms: Double) {
+    /// `keep`: remember it. Not what is found of a file that is not there any more (`FileActions.reading`). `isStale`: the
+    /// photos were listed by new names meanwhile, so it says nothing: who waits for it has the file read again.
+    private func found(afPoint area: CGRect?, of file: ImageFile, keep: Bool, isStale: Bool, ms: Double) {
         Trace.log("af point \(file.name): \(area.map { "\($0)" } ?? "none") in \(String(format: "%.2f", ms)) ms")
         if afPoints.count >= 512 { afPoints.removeAll() }
-        afPoints[file.url] = (file.version, area)
+        afPoints[file.url] = isStale ? nil : (file.version, area)
         defer { if !keep { afPoints[file.url] = nil } }
         guard awaitsZoom(.zoomAFPoint, of: file), pipeline.currentFile == file else { return }
         pendingZoom = nil  // answered: a stale version's answer reads the file again

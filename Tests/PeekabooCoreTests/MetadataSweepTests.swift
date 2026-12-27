@@ -210,6 +210,92 @@ final class MetadataSweepTests: PipelineTestCase {
         XCTAssertEqual(reads.count, 21, "read again")
     }
 
+    /// Names that go from one photo to another (#125) while the sweep reads, a decode's probe waits for it or a batch is on
+    /// its way: no photo gets the capture time or the rating of the other.
+    func testWhatIsReadOfANameIsNotTakenForThePhotoThatGotIt() {
+        func file(_ name: String, _ id: UInt64) -> ImageFile {
+            ImageFile(url: URL(fileURLWithPath: "/peekaboo-test/\(name).jpg"), name: name + ".jpg", byteSize: 1000, modified: 1, fileID: id)
+        }
+        let a = file("a", 1), b = file("b", 2), x = file("x", 1), taken = file("a", 2)
+        let five = CaptureMetadata(rating: 5), two = CaptureMetadata(rating: 2)
+        let batches = LockedValue<[MetadataSweep.Batch]>([])
+        let reads = LockedValue<[URL]>([])
+        let gate = DispatchSemaphore(value: 0), reading = DispatchSemaphore(value: 0)
+        let held = LockedValue(false)
+        let sweep = MetadataSweep(reader: { url in
+            reads.mutate { $0.append(url) }
+            if held.value {
+                reading.signal()
+                _ = gate.wait(timeout: .now() + 20)
+            }
+            return url == b.url ? two : five
+        }, publish: { batch in batches.mutate { $0.append(batch) } })
+        defer { sweep.stop() }
+        sweep.batchInterval = 0
+        func last(_ generation: Int) -> MetadataSweep.Batch? {
+            XCTAssertTrue(spin(timeout: 10) { batches.value.contains { $0.generation == generation && $0.isComplete } })
+            return batches.value.last { $0.generation == generation }
+        }
+        // Probes of both, and `a` gets the name x and `b` that of `a` before the next set is given.
+        let probed = Trace.now()
+        sweep.note(a.url, stamp: FileStamp(a)!, metadata: five, began: probed)
+        sweep.note(b.url, stamp: FileStamp(b)!, metadata: two, began: probed)
+        sweep.follow([x.url: a.url])
+        sweep.follow([a.url: b.url])
+        _ = sweep.sweep([taken, x], from: nil, generation: 1)
+        sweep.setAllowed(true)
+        var batch = last(1)
+        XCTAssertEqual(batch?.index.metadata(of: taken)?.rating, 2, "the photo with the name now")
+        XCTAssertEqual(batch?.index.metadata(of: x)?.rating, 5)
+        XCTAssertEqual(batch?.ratings.map(\.stars).sorted(), [2, 5])
+        XCTAssertEqual(batch?.ratings.first { $0.url == a.url }?.stars, 2)
+        XCTAssertEqual(reads.value, [], "both were probed")
+
+        // A decode that began before the renames ends after the set was given.
+        sweep.note(a.url, stamp: FileStamp(a)!, metadata: five, began: probed)
+        _ = sweep.sweep([taken, x, file("c", 3)], from: nil, generation: 2)
+        batch = last(2)
+        XCTAssertEqual(batch?.index.metadata(of: taken)?.rating, 2)
+
+        // A photo is read while names change: nothing is kept of it until the set with the new names is read.
+        held.value = true
+        let d = file("d", 4), e = file("e", 4)
+        _ = sweep.sweep([d], from: nil, generation: 3)
+        XCTAssertEqual(reading.wait(timeout: .now() + 10), .success)
+        sweep.follow([e.url: d.url])
+        sweep.follow([d.url: e.url])
+        held.value = false
+        gate.signal()
+        XCTAssertNotNil(last(3))
+        XCTAssertNil(last(3)?.index.metadata(of: d), "kept what may be another photo's")
+        _ = sweep.sweep([d], from: nil, generation: 4)
+        XCTAssertEqual(last(4)?.index.metadata(of: d)?.rating, 5)
+    }
+
+    /// Ratings of a set whose files are renamed (#125) before its batch lands are of names that may be other photos' by now: they
+    /// are not handed over, and the first batch of the next set has them all.
+    func testRatingsOfNamesThatPhotosLeftAreNotHandedOver() {
+        let reads = MetadataReads(delayMs: 0)
+        let pipeline = makePipeline(FakeDecoder(), reads: reads)
+        let shown = makeFiles(1)
+        var set = makeOthers(3)
+        pipeline.setFiles(shown, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, shown[0], .screen) })
+        var handed: [String] = []
+        pipeline.onCaptureMetadata = { handed += pipeline.capturedRatings.map(\.url.lastPathComponent) }
+        pipeline.sweepMetadata(of: set)
+        let deadline = Date().addingTimeInterval(10)
+        while reads.count < 3, Date() < deadline { usleep(1000) }  // its batches wait for this thread
+        let old = set[1].url
+        set[1] = set[1].following([old: URL(fileURLWithPath: "/peekaboo-test/renamed.jpg")])
+        pipeline.followRenames([set[1].url: old])
+        spin(for: 0.2)
+        XCTAssertEqual(handed, [])
+        pipeline.sweepMetadata(of: set)
+        XCTAssertTrue(spin(timeout: 10) { pipeline.isMetadataComplete })
+        XCTAssertEqual(Set(handed), Set(set.map(\.name)))
+    }
+
     /// A decode of the folder left lands after the next folder's set was given: its probe is no entry of the new index.
     func testAProbeOfTheSetBeforeIsDropped() {
         let reads = MetadataReads(delayMs: 0)

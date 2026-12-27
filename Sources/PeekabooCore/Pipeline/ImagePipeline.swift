@@ -288,6 +288,8 @@ public final class ImagePipeline {
     private let releaser = Releaser()
     /// When the browsing set was last replaced (`Trace.now()`): its stamps are at least that recent.
     private var listedAt: UInt64 = 0
+    /// When the last set after renames of the app's (`setFiles(renamed:)`) was given, and the one before that.
+    private var renamedAt = (last: UInt64(0), before: UInt64(0))
     /// The last `redecode(where:)`: when it ran, and which tiers it made stale.
     private var staleRendition: (since: UInt64, matches: (ImageInfo, Tier) -> Bool)?
     /// Files to `stat` again and when (`Trace.now()` nanos): recently written ones, and the image navigated to.
@@ -332,7 +334,7 @@ public final class ImagePipeline {
             // file again (a file `stat` could not see goes by its listing).
             if outcome.probed, outcome.job.source == nil, !outcome.changedDuringDecode, let info = outcome.info,
                let stamp = outcome.stamp ?? FileStamp(outcome.job.file) {
-                sweep.note(outcome.job.key.url, stamp: stamp, metadata: info.capture)
+                sweep.note(outcome.job.key.url, stamp: stamp, metadata: info.capture, began: outcome.started)
             }
             inbox.push(outcome)
             DispatchQueue.main.async { box.pipeline?.drainInbox() }
@@ -392,6 +394,7 @@ public final class ImagePipeline {
         self.files = files
         filesRevision &+= 1
         listedAt = Trace.now()
+        if !renamed.isEmpty { renamedAt = (listedAt, renamedAt.last) }
         rebuildPosition()
         slots = [Slot](repeating: Slot(), count: files.count)
         cachedIndices.removeAll(keepingCapacity: true)
@@ -1072,7 +1075,8 @@ public final class ImagePipeline {
         }
         metadataTaken = batch.generation
         metadataPass = (batch.files, batch.known, batch.read)
-        capturedRatings = batch.ratings
+        // Of names that photos have left (#125): the first batch of the set given next has every rating.
+        capturedRatings = metadataRenames.isEmpty ? batch.ratings : []
         flushReleases()
         onCaptureMetadata?()
         guard Trace.enabled, batch.isComplete else { return }
@@ -1321,7 +1325,10 @@ public final class ImagePipeline {
         let key = outcome.job.key
         scheduler.acknowledge(key)
         defer { scheduleReplan() }
-        guard let i = position(of: key.url, name: outcome.job.file.name) else { stats.wasted += 1; return }
+        guard let i = position(of: key.url, name: outcome.job.file.name), !mayBeOfAnotherPhoto(outcome) else {
+            stats.wasted += 1
+            return
+        }
         let tuning = config.tuning
         let bit: UInt8 = 1 << key.tier.rawValue
         // Written while it was decoded: the pixels match no version of the file. Decode again once it is quiet.
@@ -1411,13 +1418,17 @@ public final class ImagePipeline {
     private func handlePartial(_ outcome: DecodeOutcome) {
         let key = outcome.job.key
         guard case .success(let image) = outcome.result, let i = position(of: key.url, name: outcome.job.file.name),
-              i == index, !isCached(i, key.tier), !isStale(outcome, at: i) else { return }
+              i == index, !isCached(i, key.tier), !isStale(outcome, at: i), !mayBeOfAnotherPhoto(outcome) else { return }
         if let listed = FileStamp(files[i]), let decoded = outcome.stamp ?? FileStamp(outcome.job.file), decoded != listed {
             return
         }
         stats.partials += 1
         onDecoded?(files[i], image)
     }
+
+    /// The name may have been another photo's when the decoder opened it, although `stat` saw the listed one before and
+    /// after: that takes several renames (#125), each with a listing of its own.
+    private func mayBeOfAnotherPhoto(_ outcome: DecodeOutcome) -> Bool { outcome.started < renamedAt.before }
 
     /// The decode began before `redecode(where:)` made its tier stale: it shows the old rendition.
     private func isStale(_ outcome: DecodeOutcome, at i: Int) -> Bool {
@@ -1474,8 +1485,8 @@ public final class ImagePipeline {
         guard !due.isEmpty else { return }
         let box = weakSelf
         Self.statQueue.async {
-            let stamps = due.map { FileStamp.read($0) }
             let observedAt = Trace.now()
+            let stamps = due.map { FileStamp.read($0) }
             let wall = Date().timeIntervalSince1970
             DispatchQueue.main.async { box.pipeline?.applyRechecks(due, stamps, observedAt: observedAt, wall: wall) }
         }

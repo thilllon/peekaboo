@@ -150,6 +150,8 @@ final class FileActions {
         private var files: Set<FileID> = []
         /// Where the RAWs of the sidecar writes queued are.
         private var writes: [ObjectIdentifier: URL] = [:]
+        /// How often `clear` let names go.
+        private var listings = 0
 
         /// A file by its ID and its volume: FAT and exFAT cards number their files alike.
         private struct FileID: Hashable {
@@ -163,6 +165,11 @@ final class FileActions {
         }
 
         func current(_ url: URL) -> URL { lock.withLock { renames.isEmpty ? url : renames[url] ?? url } }
+
+        var listing: Int { lock.withLock { listings } }
+        func current(_ url: URL, of listing: Int) -> URL? {
+            lock.withLock { listing == listings ? renames[url] ?? url : nil }
+        }
 
         /// The file listed at `url` has that name, and no renamed one got it.
         func isListed(_ url: URL) -> Bool { renamed(at: url) == nil && lock.withLock { renames[url] == nil } }
@@ -202,6 +209,7 @@ final class FileActions {
         /// The viewer lists every file by the name it has now. Returns the names let go.
         func clear() -> (renames: [URL: URL], names: [URL: URL]) {
             lock.withLock {
+                if !renames.isEmpty { listings += 1 }
                 defer { (renames, names, files) = ([:], [:], []) }
                 return (renames, names)
             }
@@ -232,15 +240,21 @@ final class FileActions {
     /// Where the file the viewer lists at `url` is now, a rename that runs counted. Any thread: one lock.
     static func current(_ url: URL) -> URL { renaming.current(url) }
 
-    /// What `read` finds (nil: nothing) of the file the viewer lists at `url`, by the name it has then, `place`: looked for
-    /// again when a rename took that away meanwhile. Off the main thread. Nothing found at a `place` where no file is says
-    /// nothing of the file: who remembers what is read asks (`url` names none once the renames are listed, but does again
-    /// when they are undone).
-    static func reading<T>(_ url: URL, _ read: (URL) -> T?) -> (result: T?, place: URL) {
-        while true {
-            let place = current(url), result = read(place)
-            if result != nil || place == current(url) { return (result, place) }
+    /// The names the viewer lists its files by, as a number: another one once a listing has taken renames (#125). What is to be
+    /// read later is asked for with it (`reading`), on the main thread, where the names are.
+    static var listing: Int { renaming.listing }
+
+    /// What `read` finds (nil: nothing) of the file that `listing` has at `url`, by the name it has then, `place`: looked for
+    /// again when a rename took that away meanwhile. Nil when the viewer lists other names by now, also when `read` ends:
+    /// `url` may be another photo's, and who asked asks again. Off the main thread; two locks. Nothing found at a `place`
+    /// where no file is says nothing of the file: who remembers what is read asks.
+    static func reading<T>(_ url: URL, of listing: Int, _ read: (URL) -> T?) -> (result: T?, place: URL)? {
+        while let place = renaming.current(url, of: listing) {
+            let result = read(place)
+            guard let now = renaming.current(url, of: listing) else { return nil }
+            if result != nil || now == place { return (result, place) }
         }
+        return nil
     }
 
     /// The renames of one photo and its companions run on the sidecar queue: a write queued before them has made its

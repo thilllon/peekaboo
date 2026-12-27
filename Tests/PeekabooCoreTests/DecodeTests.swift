@@ -462,6 +462,21 @@ final class DecodeTests: XCTestCase {
         XCTAssertEqual(image.pixels.width, 640)
     }
 
+    /// Two files of one size and date that swap names (#125): each has its own probe.
+    func testProbesOfFilesOfOneSizeAndDateStayApart() throws {
+        let urls = [try write(try quadrants(320, 240), "a.jpg", type: .jpeg), try write(try quadrants(200, 300), "b.jpg", type: .jpeg)]
+        for url in urls {
+            var data = try Data(contentsOf: url)
+            data.append(Data(count: 100_000 - data.count))
+            try data.write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: url.path)
+        }
+        let decoder = ImageIODecoder(), other = dir.appendingPathComponent("other.jpg")
+        XCTAssertEqual(try urls.map { try decoder.probe($0).pixelWidth }, [320, 200])
+        for (from, to) in [(urls[0], other), (urls[1], urls[0]), (other, urls[1])] { try FileManager.default.moveItem(at: from, to: to) }
+        XCTAssertEqual(try urls.map { try decoder.probe($0).pixelWidth }, [200, 320])
+    }
+
     func testUnreadableFileThrows() throws {
         let url = dir.appendingPathComponent("garbage.jpg")
         try Data("not an image".utf8).write(to: url)

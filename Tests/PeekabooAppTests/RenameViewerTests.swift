@@ -1704,6 +1704,118 @@ final class RenameViewerTests: ViewerTestCase {
         viewer.perform(.imageList)
     }
 
+    /// `A.JPG`, dark, and `B.JPG`, light and larger, that swap names by three renames: so `A.JPG` is the light one until three
+    /// undos, each with its listing. Returns the light one's file ID.
+    private func openSwapped(_ viewer: ViewerWindowController) throws -> UInt64 {
+        writeImage(folder.appendingPathComponent("A.JPG"), width: 600, height: 400, gray: 0.1)
+        let light = writeImage(folder.appendingPathComponent("B.JPG"), width: 720, height: 400, gray: 0.9)
+        let id = FileOperations.imageFile(at: light).fileID
+        openAndWait(viewer, [folder.appendingPathComponent("A.JPG")])
+        for (name, new) in [("A.JPG", "X"), ("B.JPG", "A"), ("X.JPG", "B")] { rename(viewer, name, as: new) }
+        show(viewer, "A.JPG")
+        XCTAssertEqual(viewer.pipeline.currentFile?.fileID, id)
+        XCTAssertNotNil(sharpPixels(viewer))
+        return id
+    }
+
+    /// Three times `action` (an undo, a redo), after which the light photo is listed as `name`.
+    private func threeTimes(_ action: Action, _ viewer: ViewerWindowController, _ light: UInt64, is name: String, line: UInt = #line) {
+        for _ in 0..<3 { viewer.perform(action); if action == .redo { idle(viewer, line: line) } }
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.first { $0.fileID == light }?.name == name && !viewer.isRunningFileOperation },
+                      "\(names(viewer)), \(toastText(viewer) ?? "")", line: line)
+    }
+
+    /// The image list decodes a photo for its row once nothing else runs, and undone renames can be listed until then: that
+    /// decode opens the photo that has the name now, whose picture is not the row's.
+    func testNoRowShowsThePhotoThatGotTheNameWhileItsDecodeWaited() throws {
+        let isFirst = Locked(true), go = DispatchSemaphore(value: 0)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let standard = ThumbnailLoader.standard(decoder: ImageIODecoder(), pool: PixelBufferPool(device: device))
+        let viewer = try makeViewer(thumbnailMaker: ThumbnailLoader.Maker(cheap: { url, _, box, sharp in
+            standard.cheap(url, nil, box, sharp)  // none from a tier held
+        }, decode: { url, box in
+            var isHeld = false
+            isFirst.mutate { (isHeld, $0) = ($0, false) }
+            if isHeld { _ = go.wait(timeout: .now() + 30) }
+            return standard.decode(url, box)
+        }))
+        let light = try openSwapped(viewer)
+        viewer.perform(.imageList)
+        XCTAssertTrue(spin(20) { !isFirst.value }, "no photo is decoded for its row")
+        threeTimes(.undo, viewer, light, is: "B.JPG")
+        go.signal()
+        let list: ImageListPanel = try XCTUnwrap(property(viewer, "imageList"))
+        func rows() -> [String] {
+            viewer.window?.layoutIfNeeded()
+            viewer.window?.displayIfNeeded()
+            var rows: [String] = []
+            list.table.enumerateAvailableRowViews { row, _ in
+                let thumbnail: CALayer? = (row.view(atColumn: 0) as? ImageListCell).flatMap { self.property($0, "thumbnail") }
+                guard let contents = thumbnail?.contents else { return rows.append("none") }
+                var pixel = [UInt8](repeating: 0, count: 4)
+                let image = contents as! CGImage
+                let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+                context?.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))  // its corner
+                rows.append(pixel[0] > 128 ? "light" : "dark")
+            }
+            return rows
+        }
+        XCTAssertTrue(spin(20) { rows().count == 2 && !rows().contains("none") }, "\(rows())")
+        XCTAssertEqual(rows(), ["dark", "light"], "A.JPG and B.JPG")
+        viewer.perform(.imageList)
+    }
+
+    /// What is read by a photo's name while undone renames are listed, its AF point and the metadata window's rows, may be another
+    /// photo's: it is not shown, nor remembered for when the photo has that name again (a redo).
+    func testWhatIsReadOfANameThatAnotherPhotoGotIsNotThePhotos() throws {
+        let viewer = try makeViewer()
+        let light = try openSwapped(viewer)
+        let isHeld = Locked(true), begun = Locked(0), go = DispatchSemaphore(value: 0)
+        let hold: @Sendable () -> Void = {
+            guard isHeld.value else { return }
+            begun.mutate { $0 += 1 }
+            _ = go.wait(timeout: .now() + 30)
+        }
+        viewer.readAFPoint = { url in
+            hold()
+            return FileOperations.imageFile(at: url).fileID == light ? CGRect(x: 0.6, y: 0.6, width: 0.05, height: 0.05) : nil
+        }
+        viewer.perform(.metadata)
+        let window = try XCTUnwrap(viewer.metadataWindow)
+        XCTAssertTrue(spin(10) { window.shownFile?.fileID == light })
+        viewer.perform(.next)
+        XCTAssertTrue(spin(10) { window.shownFile != nil && window.shownFile?.fileID != light })
+        viewer.metadataQuietTime = 0.05
+        var shown: [String] = []
+        window.read = { file in
+            hold()
+            let isLight = FileOperations.imageFile(at: file.url).fileID == light
+            return MetadataReport(sections: [.init("EXIF", [.init("Lens Model", isLight ? "light" : "dark")])])
+        }
+        viewer.perform(.previous)
+        XCTAssertNotNil(sharpPixels(viewer))
+        XCTAssertTrue(spin(10) { begun.value == 1 }, "the window does not read")
+        viewer.perform(.zoomAFPoint)
+        XCTAssertTrue(spin(10) { begun.value == 2 }, "the AF point is not read")
+        viewer.metadataQuietTime = 1.5  // the pause after which the window is asked for the photo anew
+        threeTimes(.undo, viewer, light, is: "B.JPG")
+        isHeld.mutate { $0 = false }
+        for _ in 0..<2 { go.signal() }
+        XCTAssertTrue(spin(20) {
+            if let lens = window.report?.sections.first?.fields.first?.value, shown.last != lens { shown.append(lens) }
+            return shown.last == "light" && window.shownFile?.name == "B.JPG"
+        }, "\(shown)")
+        XCTAssertFalse(shown.contains("dark"), "the window showed the other photo's: \(shown)")
+        XCTAssertEqual(begun.value, 2)
+        threeTimes(.redo, viewer, light, is: "A.JPG")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "A.JPG")
+        viewer.perform(.zoomAFPoint)
+        XCTAssertTrue(spin(20) { ["AF point", "AF point, the whole photo in view", "No AF point recorded"].contains(self.toastText(viewer)) })
+        XCTAssertNotEqual(toastText(viewer), "No AF point recorded", "the other photo's answer was remembered")
+        viewer.perform(.metadata)
+    }
+
     /// A shuffled slideshow holds the listing until it stops: it does not begin while the photos have names that are not
     /// listed yet, under which it would find none of them.
     func testAShuffledSlideshowWaitsForTheNewNames() throws {
