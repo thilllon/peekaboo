@@ -130,7 +130,9 @@ public final class ImagePipeline {
     ///   files the same.
     /// - A rename by the app (`setFiles(renamed:)`) keeps it, also when two photos swap names; by another app it drops it.
     /// - Of a RAW+JPEG pair (#107) the file listed is the one picked. When the other one is listed in its place, the photo
-    ///   is dropped, and so is a JPEG that has got its RAW since: an action would take that one along.
+    ///   is dropped, and so is a JPEG that has got a RAW since, or another one than it had (a converter's `IMG_1.DNG` comes
+    ///   before `IMG_1.NEF`): an action would take that one along. A listing knows a pair's RAW by its name only: one
+    ///   replaced under the same name goes unseen here, and an action has to look at that file itself.
     /// - A photo that leaves the set, by a filter too, is dropped, and comes back unselected. Another folder or set
     ///   (`settingAside: false`) starts with nothing selected.
     public var selection = PhotoSelection() { didSet { selectionRevision &+= 1 } }
@@ -551,10 +553,28 @@ public final class ImagePipeline {
 
     /// `setFiles`: the selection, made in the set `old`, goes along to `files`.
     private func moveSelection(from old: [ImageFile], renamed: [URL: URL]) {
+        // Made only where a selected RAW+JPEG pair meets renames: the URLs as strings, old to new, and the old ones without
+        // their endings.
+        lazy var renames = Dictionary(renamed.map { ($0.absoluteString, $1.absoluteString) }, uniquingKeysWith: { a, _ in a })
+        lazy var stems = Set(renamed.keys.map { FolderScanner.stem($0.absoluteString) })
         var shift = 0
         selection.moved(count: files.count) { i in
             let photo = old[i]
-            func isThere(_ j: Int) -> Bool { Self.isSame(files[j], as: photo, amongRenames: !renamed.isEmpty) }
+            // Whether `files[j]`, listed by the name the photo had or was given, is the photo for sure (`selection`). Among
+            // renames names have changed hands, so that only the file IDs say whose one is.
+            func isThere(_ j: Int) -> Bool {
+                guard let stamp = FileStamp(files[j]), stamp == FileStamp(photo),
+                      renamed.isEmpty || files[j].fileID != 0 && photo.fileID != 0 else { return false }
+                // The RAW of a pair: gone, or the one it was. Nearly always nothing of the pair's name was renamed.
+                let companions = files[j].companions
+                if companions.isEmpty || companions == photo.companions
+                    && (renamed.isEmpty || !stems.contains(FolderScanner.stem(photo.url.absoluteString))) { return true }
+                guard let raw = companions.first(where: ImageFile.isRAW) else { return true }
+                guard let was = photo.companions.first(where: ImageFile.isRAW) else { return false }
+                if renamed.isEmpty { return raw == was }
+                let from = Self.url(ofRAW: was, pairedWith: photo)
+                return Self.url(ofRAW: raw, pairedWith: files[j]) == renames[from] ?? from
+            }
             // Most photos stay together: as many places on as the one before. A lookup costs twice as much.
             let next = i + shift
             if files.indices.contains(next), isThere(next),
@@ -569,13 +589,10 @@ public final class ImagePipeline {
         }
     }
 
-    /// Whether `now`, listed by the name `photo` had or was given, is that photo for sure (`selection`). `amongRenames`:
-    /// names have changed hands, so that only the file IDs say whose one is.
-    private static func isSame(_ now: ImageFile, as photo: ImageFile, amongRenames: Bool) -> Bool {
-        guard let stamp = FileStamp(now), stamp == FileStamp(photo),
-              !amongRenames || now.fileID != 0 && photo.fileID != 0 else { return false }
-        return now.companions == photo.companions || photo.companions.contains(where: ImageFile.isRAW)
-            || !now.companions.contains(where: ImageFile.isRAW)
+    /// The URL of the RAW `raw` as a string: that of the JPEG it is paired with, which has the same name stem, with the RAW's
+    /// ending. `ImageFile.pairedRAW` takes several times as long.
+    private static func url(ofRAW raw: String, pairedWith jpeg: ImageFile) -> String {
+        String(FolderScanner.stem(jpeg.url.absoluteString) + raw[FolderScanner.stem(raw).endIndex...])
     }
 
     /// The same browsing set in another order: `files[k]` becomes the file at `order[k]` before, and the file on screen

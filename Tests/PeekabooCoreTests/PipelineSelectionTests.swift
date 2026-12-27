@@ -194,10 +194,12 @@ final class PipelineSelectionTests: PipelineTestCase {
         }
     }
 
-    /// A RAW+JPEG pair (#107) is listed by its JPEG: the file listed is the one picked. A sidecar changes nothing.
+    /// A RAW+JPEG pair (#107) is listed by its JPEG: the file listed is the one picked, with the RAW it had, or without one.
+    /// A sidecar changes nothing.
     func testThePhotoOfAPairIsTheFileThatWasListed() {
         let raw = file("IMG_1.CR3", id: 1), jpeg = file("IMG_1.JPG", id: 2), other = file("IMG_2.JPG", id: 3)
         let pair = jpeg.with(companions: ["IMG_1.CR3"])
+        func listed(_ files: ImageFile...) -> [ImageFile] { FolderScanner.images(files, pairs: true, order: .name) }
         for (story, before, after, stays) in [
             ("the RAW's JPEG comes", raw, [pair], false),
             ("the pair's JPEG goes", pair, [raw], false),
@@ -207,16 +209,65 @@ final class PipelineSelectionTests: PipelineTestCase {
             ("a sidecar comes", jpeg, [jpeg.with(companions: ["IMG_1.xmp"])], true),
             ("a sidecar comes to the pair", pair, [pair.with(companions: ["IMG_1.CR3", "IMG_1.xmp"])], true),
             ("the pair as it was", pair, [pair], true),
+            ("another RAW is listed as the pair's", pair, listed(jpeg, raw, file("IMG_1.ARW", id: 4)), false),
+            ("another RAW in the RAW's place", pair, listed(jpeg, file("IMG_1.DNG", id: 4)), false),
+            ("a RAW that sorts after the pair's", pair, listed(jpeg, raw, file("IMG_1.DNG", id: 4)), true),
         ] {
             let pipeline = pipeline([before, other], selecting: [before, other])
             pipeline.setFiles(after + [other], index: 0, keepingDirection: true)
             XCTAssertEqual(selected(pipeline), stays ? [before, other] : [other], story)
         }
-        // The pair renamed by the app.
-        let to = [jpeg.url: file("New.JPG", id: 0).url, raw.url: file("New.CR3", id: 0).url]
-        let pipeline = pipeline([pair, other], selecting: [pair])
-        pipeline.setFiles([other, pair.following(to)], index: 0, renamed: to)
-        XCTAssertEqual(selected(pipeline).map(\.companions), [["New.CR3"]])
+        // Renamed by the app: the RAW goes along, or stays behind, and the pair may be listed with another one then.
+        func to(_ name: String) -> URL { file(name, id: 0).url }
+        let new = file("New.JPG", id: 2), pair2 = other.with(companions: ["IMG_2.CR3"]), raw2 = to("IMG_2.CR3")
+        let swapped = [file("IMG_1.JPG", id: 3).with(companions: ["IMG_1.CR3"]),
+                       file("IMG_2.JPG", id: 2).with(companions: ["IMG_2.CR3"])]
+        for (story, renamed, after, stays) in [
+            ("both", [jpeg.url: new.url, raw.url: to("New.CR3")], [new.with(companions: ["New.CR3"])], [2, 3]),
+            ("the RAW to another ending", [raw.url: to("IMG_1.cr3")], [jpeg.with(companions: ["IMG_1.cr3"])], [2, 3]),
+            ("another file of its name", [to("IMG_1.DNG"): to("New.DNG")], [pair], [2, 3]),
+            ("the RAW stayed behind", [jpeg.url: new.url], [new], [2, 3]),
+            ("and another one has the new name", [jpeg.url: new.url], [new.with(companions: ["New.CR3"])], [3]),
+            ("and another one has its old name", [raw.url: to("New.CR3")], [pair], [3]),
+            ("two pairs swap names", [jpeg.url: other.url, raw.url: raw2, other.url: jpeg.url, raw2: raw.url], swapped, [2, 3]),
+            ("without their RAWs", [jpeg.url: other.url, other.url: jpeg.url], swapped, []),
+        ] as [(String, [URL: URL], [ImageFile], [UInt64])] {
+            let pipeline = pipeline([pair, pair2], selecting: [pair, pair2])
+            pipeline.setFiles(after.count == 2 ? after : after + [pair2], index: 0, keepingDirection: true, renamed: renamed)
+            XCTAssertEqual(Set(selected(pipeline).map(\.fileID)), Set(stays), story)
+        }
+    }
+
+    /// Pairs renamed on the disk by the app, whatever their names hold: each is the same pair, by the names the renames tell.
+    /// One whose RAW another app then replaces by one of another kind is dropped.
+    func testPairsRenamedOnDiskStaySelected() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pairs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stems = ["IMG_1", "한글 #2;x=1&y+z", "50 % é.v2", "Ünder [a] {b}'s ~3?*"]
+        for ending in stems.flatMap({ [$0 + ".JPG", $0 + ".CR3", $0 + ".xmp"] }) {
+            try Data(ending.utf8).write(to: directory.appendingPathComponent(ending))
+        }
+        let files = try FolderScanner.scan(directory)
+        XCTAssertEqual(files.map(\.companions.count), [2, 2, 2, 2])
+        let pipeline = pipeline(files, selecting: files)
+        let batch = FileOperations.renameAll(files.map {
+            FileOperations.Rename(url: $0.url, name: "Trip, " + $0.name, companions: $0.companionURLs)
+        })
+        XCTAssertEqual(batch.renames.count, 12)
+        pipeline.setFiles(try FolderScanner.scan(directory), index: 0, keepingDirection: true, renamed: batch.renames)
+        XCTAssertEqual(Set(selected(pipeline).map(\.fileID)), Set(files.map(\.fileID)))
+        XCTAssertTrue(pipeline.files.allSatisfy { $0.name.hasPrefix("Trip, ") })
+
+        // Renamed again by the app, and one RAW made a DNG by another one before the listing.
+        let now = pipeline.files, raw = try XCTUnwrap(now[1].pairedRAW)
+        let again = FileOperations.renameAll(now.map {
+            FileOperations.Rename(url: $0.url, name: String($0.name.dropFirst(6)), companions: $0.companionURLs)
+        })
+        let to = try XCTUnwrap(again.renames[raw])
+        XCTAssertEqual(rename(to.path, to.deletingPathExtension().appendingPathExtension("DNG").path), 0)
+        pipeline.setFiles(try FolderScanner.scan(directory), index: 0, keepingDirection: true, renamed: again.renames)
+        XCTAssertEqual(Set(selected(pipeline).map(\.fileID)), Set(now.map(\.fileID)).subtracting([now[1].fileID]))
     }
 
     /// The pipeline looks at files itself: one that is another version than the listing's when it is decoded, or looked at
@@ -289,6 +340,11 @@ final class PipelineSelectionTests: PipelineTestCase {
                 guard !pipeline.files.isEmpty else { break }
                 pipeline.selection.toggle(number(0..<pipeline.files.count))
                 if number(0..<2) == 0 { pipeline.selection.extend(to: number(0..<pipeline.files.count)) }
+                if number(0..<4) == 0 {
+                    pipeline.selection.begin(at: number(0..<2) == 0 ? nil : number(0..<pipeline.files.count))
+                    let from = number(0..<pipeline.files.count)
+                    pipeline.selection.take([from..<from + number(1..<20)], toggling: number(0..<2) == 0)
+                }
                 if number(0..<9) == 0 { pipeline.selection.invert() }
                 if number(0..<9) == 0 { pipeline.selection.clear() }
             case 2:

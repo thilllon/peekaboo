@@ -2,7 +2,8 @@
 /// Shift-click or Select All among 100,000 photos takes a microsecond. Which photo is at a position is not its business:
 /// `ImagePipeline.selection` is the one of the set shown, and moves with it.
 ///
-/// Shift and a rectangle change what was selected as they began (`begin(at:)`) and take back what they no longer reach.
+/// Shift and a rectangle change what was selected as they began (`begin(at:)`) and take back what they no longer reach,
+/// until something else begins: that starts from what they left.
 public struct PhotoSelection: Sendable {
     /// Positions of the set.
     private var size: Int
@@ -11,6 +12,8 @@ public struct PhotoSelection: Sendable {
     private var words: [UInt64] = []
     /// What was selected when the extension or the rectangle began, in the same form.
     private var base: [UInt64] = []
+    /// A rectangle was drawn since `begin(at:)`: an extension after it begins anew.
+    private var hasRectangle = false
     /// Photos selected.
     public private(set) var count = 0
     /// The photo `extend(to:)` starts from. Nil before the first one, after `clear()`, and once it has left the set.
@@ -47,28 +50,30 @@ public struct PhotoSelection: Sendable {
         begin(at: photo)
     }
 
-    /// An extension or a rectangle starts from `photo`, on top of what is selected now. Selects nothing itself.
-    public mutating func begin(at photo: Int) {
-        guard photo >= 0, photo < size else { return }
-        anchor = photo
+    /// An extension or a rectangle begins, on top of what is selected now. `photo` becomes the anchor; a rectangle from the
+    /// ground (nil, or a position the set does not have) leaves the anchor as it is. Selects nothing itself.
+    public mutating func begin(at photo: Int?) {
+        if let photo, photo >= 0, photo < size { anchor = photo }
         base = words
+        hasRectangle = false
     }
 
-    /// Everything from the anchor to `photo`, on top of what was selected when the anchor was set: what the extension before
-    /// this one added and this one does not reach, goes. Without an anchor, `photo` becomes it.
+    /// Everything from the anchor to `photo`, on top of what was selected when the extensions from there began: what the one
+    /// before this added and this one does not reach, goes. A rectangle drawn since stays as it is. Without an anchor,
+    /// `photo` becomes it.
     public mutating func extend(to photo: Int) {
         guard photo >= 0, photo < size else { return }
-        if anchor == nil { begin(at: photo) }
+        if anchor == nil || hasRectangle { begin(at: anchor ?? photo) }
         let from = anchor ?? photo
-        take([min(from, photo)..<max(from, photo) + 1], toggling: false)
+        put([min(from, photo)..<max(from, photo) + 1], flipping: false)
     }
 
-    /// A rectangle holds `ranges` now (`TileLayout.ranges(in:)`: none twice), on top of what was selected when it began:
-    /// its photos are added, or with `toggling` those of them that were selected are taken out and the others added.
+    /// The rectangle that began last (`begin(at:)`) holds `ranges` now (`TileLayout.ranges(in:)`: none twice), on top of
+    /// what was selected then: its photos are added, or with `toggling` those of them that were selected are taken out and
+    /// the others added.
     public mutating func take(_ ranges: [Range<Int>], toggling: Bool) {
-        words = base.isEmpty ? blank : base
-        for range in ranges { mark(range, flipping: toggling) }
-        settle()
+        hasRectangle = true
+        put(ranges, flipping: toggling)
     }
 
     /// Every photo of the set.
@@ -151,6 +156,13 @@ public struct PhotoSelection: Sendable {
     private static func length(_ size: Int) -> Int { (size + 63) / 64 }
     private static func bit(_ photo: Int) -> UInt64 { 1 << UInt64(photo % 64) }
     private var blank: [UInt64] { [UInt64](repeating: 0, count: Self.length(size)) }
+
+    /// What was selected as the extension or the rectangle began, with the bits of `ranges` set, or flipped.
+    private mutating func put(_ ranges: [Range<Int>], flipping: Bool) {
+        words = base.isEmpty ? blank : base
+        for range in ranges { mark(range, flipping: flipping) }
+        settle()
+    }
 
     /// Set the bits of `range`, or flip them, as far as the set goes.
     private mutating func mark(_ range: Range<Int>, flipping: Bool) {
