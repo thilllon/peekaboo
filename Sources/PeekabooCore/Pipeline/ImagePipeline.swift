@@ -119,6 +119,23 @@ public final class ImagePipeline {
     /// every restamp copy the whole set, and free the replaced set where it is let go (the main thread).
     public private(set) var filesRevision = 0
     public private(set) var index = 0
+    /// The photos selected in the thumbnail grid (#115), by their positions in `files`. It moves along with the set; change
+    /// it in place, never put back a copy, which is of the set it was taken in. An action on it may be the Trash, so a
+    /// selected photo is always one the user picked: what cannot be told for sure is dropped.
+    /// - A photo stays while its URL lists the same version of the file (`FileStamp`: size, date, file ID). So photos of one
+    ///   name in several folders, and links to one file, are each their own. A file listed twice, which no listing does,
+    ///   is that photo at either place.
+    /// - Another version under its URL drops it, however it got there: another photo that has the name now, the photo saved
+    ///   anew, or written to in place. These look alike: `cp` over a file leaves its ID, and two cards may number their
+    ///   files the same.
+    /// - A rename by the app (`setFiles(renamed:)`) keeps it, also when two photos swap names; by another app it drops it.
+    /// - Of a RAW+JPEG pair (#107) the file listed is the one picked. When the other one is listed in its place, the photo
+    ///   is dropped, and so is a JPEG that has got its RAW since: an action would take that one along.
+    /// - A photo that leaves the set, by a filter too, is dropped, and comes back unselected. Another folder or set
+    ///   (`settingAside: false`) starts with nothing selected.
+    public var selection = PhotoSelection() { didSet { selectionRevision &+= 1 } }
+    /// Changes whenever `selection` may have: while it is the same, the same positions are selected.
+    public private(set) var selectionRevision = 0
     public private(set) var stats = PipelineStats()
     /// Navigation model (cursor, direction, velocity, A/B toggle).
     public private(set) var navigation = NavModel()
@@ -414,6 +431,11 @@ public final class ImagePipeline {
         listedAt = Trace.now()
         if !renamed.isEmpty { renamedAt = (listedAt, renamedAt.last) }
         rebuildPosition()
+        if settingAside {
+            moveSelection(from: oldFiles, renamed: renamed)
+        } else {
+            selection = PhotoSelection(size: files.count)
+        }
         slots = [Slot](repeating: Slot(), count: files.count)
         cachedIndices.removeAll(keepingCapacity: true)
         tierBytes = [0, 0, 0]
@@ -527,6 +549,35 @@ public final class ImagePipeline {
         }
     }
 
+    /// `setFiles`: the selection, made in the set `old`, goes along to `files`.
+    private func moveSelection(from old: [ImageFile], renamed: [URL: URL]) {
+        var shift = 0
+        selection.moved(count: files.count) { i in
+            let photo = old[i]
+            func isThere(_ j: Int) -> Bool { Self.isSame(files[j], as: photo, amongRenames: !renamed.isEmpty) }
+            // Most photos stay together: as many places on as the one before. A lookup costs twice as much.
+            let next = i + shift
+            if files.indices.contains(next), isThere(next),
+               files[next].url == photo.url || files[next].url == renamed[photo.url] { return next }
+            var place = position(of: photo.url, name: photo.name)
+            if place.map(isThere) != true, let to = renamed[photo.url] {
+                place = position(of: to, name: to.lastPathComponent)
+            }
+            guard let place, isThere(place) else { return nil }
+            shift = place - i
+            return place
+        }
+    }
+
+    /// Whether `now`, listed by the name `photo` had or was given, is that photo for sure (`selection`). `amongRenames`:
+    /// names have changed hands, so that only the file IDs say whose one is.
+    private static func isSame(_ now: ImageFile, as photo: ImageFile, amongRenames: Bool) -> Bool {
+        guard let stamp = FileStamp(now), stamp == FileStamp(photo),
+              !amongRenames || now.fileID != 0 && photo.fileID != 0 else { return false }
+        return now.companions == photo.companions || photo.companions.contains(where: ImageFile.isRAW)
+            || !now.companions.contains(where: ImageFile.isRAW)
+    }
+
     /// The same browsing set in another order: `files[k]` becomes the file at `order[k]` before, and the file on screen
     /// stays on screen at its new place (no navigation). `order` must name every position once; anything else changes
     /// nothing and returns false. Every slot moves with its file (tiers, metadata, running decodes; nothing is checked
@@ -579,6 +630,7 @@ public final class ImagePipeline {
         } else {
             rebuildPosition()  // files taken out in place meanwhile: the lookup counts positions, not places
         }
+        selection.moved(count: n) { inverse[$0] }
         releaser.retire(oldFiles)
         defer { flushReleases() }
         index = inverse[min(max(index, 0), n - 1)]
@@ -629,6 +681,7 @@ public final class ImagePipeline {
         let file = files.remove(at: i)
         let slot = slots.remove(at: i)
         filesRevision &+= 1
+        selection.removed(at: i)
         // Its position leaves the lookup and its name's chain (a name other folders share: a few positions compared).
         if !unlink(file, at: i) { rebuildPosition() }
         if !cachedIndices.isEmpty {
@@ -658,6 +711,7 @@ public final class ImagePipeline {
         let start = files.count
         files.append(contentsOf: added)
         filesRevision &+= 1
+        selection.appended(added.count)
         joinEnds()
         // Their stamps are this listing's: a decode or a `stat` from before it is older.
         var slot = Slot()
@@ -1376,9 +1430,7 @@ public final class ImagePipeline {
                     scheduleRecheck(key.url, afterMs: tuning.recheckMs)
                     return
                 }
-                files[i] = files[i].restamped(stamp)
-                filesRevision &+= 1
-                slots[i].stampedAt = outcome.stampedAt
+                restamp(i, stamp, seenAt: outcome.stampedAt)
             }
             if let decoded = slots[i].stamp, decoded != stamp { dropDecoded(i) }  // tiers of an older version
             slots[i].stamp = stamp
@@ -1561,9 +1613,7 @@ public final class ImagePipeline {
             return false
         }
         if FileStamp(files[i]) != observed {
-            files[i] = files[i].restamped(observed)
-            filesRevision &+= 1
-            slots[i].stampedAt = observedAt
+            restamp(i, observed, seenAt: observedAt)
         }
         if isOutdated {
             dropDecoded(i)
@@ -1586,6 +1636,15 @@ public final class ImagePipeline {
             }
         }
         return changed
+    }
+
+    /// File `i` is listed as `stat` saw it: another version than the one listed until now, which is what was selected
+    /// (`selection`).
+    private func restamp(_ i: Int, _ stamp: FileStamp, seenAt: UInt64) {
+        selection.replaced(at: i)
+        files[i] = files[i].restamped(stamp)
+        filesRevision &+= 1
+        slots[i].stampedAt = seenAt
     }
 
     /// Forget what was decoded from file `j` (it changed on disk); its read-ahead hint and family stay.
