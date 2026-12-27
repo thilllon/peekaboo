@@ -141,6 +141,30 @@ final class FolderTests: XCTestCase {
         XCTAssertEqual(nfd.files[nfd.index].name.precomposedStringWithCanonicalMapping, "Café 2.jpg")
     }
 
+    /// A link to a folder is that folder, also when its name is a photo's: not a file of the folder the link is in.
+    func testBrowseFollowsALinkToAFolder() throws {
+        let folder = directory.appendingPathComponent("Real", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["beside.jpg", "Real/a.jpg", "Real/b.jpg"] { try touch(name) }
+        for name in ["Link", "Link.RAW"] {
+            let link = directory.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: folder.path)
+            XCTAssertEqual(try FolderScanner.browse([link]).files.map(\.name), ["a.jpg", "b.jpg"], name)
+        }
+    }
+
+    /// A folder that is not there (its path ends in a slash) is an error: the folder it would be in is not browsed.
+    func testBrowseOfAFolderThatIsNotThereFails() throws {
+        for name in ["a.jpg", "b.jpg"] { try touch(name) }
+        XCTAssertThrowsError(try FolderScanner.browse([directory.appendingPathComponent("Weding", isDirectory: true)])) {
+            XCTAssertEqual(FolderScanner.posixCode($0), ENOENT)
+        }
+        let slash = try FolderScanner.browse([directory.appendingPathComponent("b.jpg", isDirectory: true)])
+        XCTAssertEqual(slash.files[slash.index].name, "b.jpg", "a file, whatever its path says")
+        let photo = try FolderScanner.browse([directory.appendingPathComponent("gone.jpg", isDirectory: false)])
+        XCTAssertEqual(photo.files.map(\.name), ["a.jpg", "b.jpg"])
+    }
+
     /// An opened file the listing leaves out (hidden) is browsed at its Finder position.
     func testBrowseKeepsAnOpenedHiddenFile() throws {
         for name in ["a.jpg", "m.jpg", "z.jpg"] { try touch(name) }

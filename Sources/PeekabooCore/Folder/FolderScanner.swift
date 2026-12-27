@@ -175,15 +175,16 @@ public enum FolderScanner {
     private static func isJPEG(_ ext: String) -> Bool { ext == "jpg" || ext == "jpeg" || ext == "jpe" }
 
     /// What to browse for an opened URL: a folder lists its images; a file lists its siblings
-    /// and returns its own index. Several URLs browse the images of every folder and file among them, in their order
+    /// and returns its own index. Where nothing is, the URL says which of the two it is (its slash), and the folder throws,
+    /// as a tree's root does. Several URLs browse the images of every folder and file among them, in their order
     /// (`BrowseSet`); that throws only when nothing is left to browse because a folder could not be listed.
     /// `unlisted`: the opened file is one its folder's listing leaves out (hidden), browsed at its Finder position: the
     /// folder's next listings leave it out too.
     public static func browse(_ urls: [URL]) throws -> (files: [ImageFile], index: Int, unlisted: Bool) {
         if urls.count == 1, let url = urls.first {
-            if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                return (try scan(url), 0, false)
-            }
+            var isDirectory: ObjCBool = false  // of a link, whether it leads to a folder
+            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            if exists ? isDirectory.boolValue : url.hasDirectoryPath { return (try scan(url), 0, false) }
             let order = order
             return opened(url, in: try scan(url.deletingLastPathComponent(), order: order), order: order)
         }

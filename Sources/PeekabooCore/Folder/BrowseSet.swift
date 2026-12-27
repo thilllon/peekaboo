@@ -30,8 +30,8 @@ public struct BrowseSet: Sendable {
     }
 
     public private(set) var items: [Item]
-    /// Folder items Peekaboo may not list (macOS privacy protection or the folder's permissions refused it): the viewer
-    /// lists them again when they may have been allowed.
+    /// Folder items that did not list (macOS privacy protection or the folder's permissions refused it, a card or a share
+    /// went away): the set has none of their images, and the viewer lists them again when they may list.
     public var refused: [Int]
     /// The images come from more than one folder: the viewer names the folder of the image on screen.
     public private(set) var spansFolders: Bool
@@ -544,14 +544,12 @@ extension BrowseSet {
                 guard case .folder(let url) = item else { continue }
                 for path in BrowseSet.resolvedPaths(url) where aliases[path] == nil { aliases[path] = k }
             }
-            var refused: [Int] = []
             var failures: [Failure] = []
             for (k, i) in sources.enumerated() {
                 guard case .failure(let error)? = listings[i] else { continue }
                 failures.append(Failure(item: k, folder: urls[i], error: error))
-                if let code = FolderScanner.posixCode(error), code == EPERM || code == EACCES { refused.append(k) }
             }
-            let set = BrowseSet(items: items, refused: refused, aliases: aliases)
+            let set = BrowseSet(items: items, refused: failures.map(\.item), aliases: aliases)
             var files: [ImageFile] = []
             files.reserveCapacity(sources.reduce(0) { total, i in
                 guard case .success(let listed)? = listings[i] else { return total + 1 }

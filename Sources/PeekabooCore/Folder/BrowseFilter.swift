@@ -52,6 +52,20 @@ public struct BrowseFilter: Hashable, Sendable {
         self.labels = labels
     }
 
+    /// The filter of `criteria`, those of `view.filter` joined by commas (`rating:4, label:red`); nil for an unknown or
+    /// an empty one (`picks,`: a script's variable had nothing in it), or when one turns another off (`picks,rejects`).
+    public init?(criteria: String) {
+        let parts = criteria.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var filter = BrowseFilter()
+        for part in parts where !filter.includes(part) {
+            guard let next = filter.toggling(part) else { return nil }
+            filter = next
+        }
+        guard parts.allSatisfy(filter.includes) else { return nil }
+        self = filter
+    }
+
     /// The picks-only view.
     public static let picks = BrowseFilter(flag: .picks)
 

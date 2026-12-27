@@ -153,7 +153,10 @@ public enum Action: Hashable, Sendable {
     ]
 
     /// Parse a config id. Returns nil for unknown ids or invalid arguments.
-    public init?(id raw: String) {
+    public init?(id raw: String) { self.init(id: raw, inBatch: false) }
+
+    /// `inBatch`: the action of a batch, which is no batch itself. An id another app sends (#134) may nest thousands.
+    private init?(id raw: String, inBatch: Bool) {
         // The config parses a hundred ids (and chords, which are not ids) at launch: trim only when there is something
         // to trim, and look for the colon only when the bytes have one.
         let id = Self.hasOuterWhitespace(raw) ? raw.trimmingCharacters(in: .whitespaces) : raw
@@ -203,7 +206,7 @@ public enum Action: Hashable, Sendable {
             guard ["pick", "reject", "none"].contains(arg) else { return nil }
             self = .flag(arg)
         case "batch.picks", "batch.filtered":
-            guard let action = Action(id: arg), action.isBatchable else { return nil }
+            guard !inBatch, let action = Action(id: arg, inBatch: true), action.isBatchable else { return nil }
             self = .batch(name == "batch.picks" ? .picks : .filtered, action)
         default: return nil
         }

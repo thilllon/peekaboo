@@ -651,5 +651,9 @@ final class FileOperationsSafetyTests: XCTestCase {
         XCTAssertNil(FileOperations.destination(for: "keep", slots: [:], imageURL: photo))
         XCTAssertNil(FileOperations.destination(for: "blank", slots: ["blank": "  "], imageURL: photo))
         XCTAssertNil(FileOperations.destination(for: "", slots: [:], imageURL: photo))
+        for slot in [" ../Selects ", "./_keep", "keep", "~nobody-of-this-name/x"] {
+            XCTAssertTrue(FileOperations.isRelative(slot: slot), slot)
+        }
+        for slot in [" /Volumes/Card ", "~/Keep", " ~"] { XCTAssertFalse(FileOperations.isRelative(slot: slot), slot) }
     }
 }

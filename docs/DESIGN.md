@@ -393,10 +393,10 @@ viewers score 21–26 dB and alias 10–25× more.
   moved by Finder to another folder of the set stays on screen (found by its file ID with `fsgetpath`, and that folder
   lists with the same rescan), as a rename within one folder keeps it; Finder opening a file of the set that it has not
   listed yet (new in a folder past the watched ones, or before the watcher's rescan) shows it within the set and lists
-  its folder again. A folder Peekaboo may not read shows its toast while the others are browsed (a set of nothing but
-  such folders says it in its message), is listed again when the window becomes key and joins once allowed; the HUD and
-  the title name the folder of the image on screen (`Trip › IMG_0042.jpg`) when the set spans folders. One file or one
-  folder never takes this path: their open is the same code as before.
+  its folder again. A folder that does not list, whatever the reason, shows its toast while the others are browsed (a
+  set of nothing but such folders says it in its message), is listed again when the window becomes key and joins once it
+  lists; the HUD and the title name the folder of the image on screen (`Trip › IMG_0042.jpg`) when the set spans
+  folders. One file or one folder never takes this path: their open is the same code as before.
 - RAW+JPEG pairs and sidecars (#107, `FolderScanner.images`, `[general] pair_raw_jpeg`): every listing (a folder, a
   tree's folders, a rescan) folds a RAW into the JPEG of the same name stem and each `.xmp` sidecar into its photo, as
   `ImageFile.companions` (names), by comparing names after the bulk listing, off the main thread (the first folder at
@@ -1162,6 +1162,56 @@ viewers score 21–26 dB and alias 10–25× more.
   installer that cannot start leaves the app running with a toast. Never in tests (headless; they answer
   `DiskImageUpdate.Hooks.ask`), `--selftest`, `PEEKABOO_ACTIONS`, an installing copy, an app that cannot replace itself,
   or once the app quits. Releases up to 20261126-6c7b06 cannot do this: quit them before opening a newer one.
+- Commands of other apps (#134): `run action "<id>"` and `list photos`, two Apple event commands for Shortcuts,
+  AppleScript and the launcher's `--run` and `--list` (`Resources/Peekaboo.sdef`, `Commands.swift`). Not App Intents:
+  linking the framework, weakly too, costs every launch 0.3–0.8 ms before `main`, and an extension is a second,
+  sandboxed program that would still need these commands to reach the app. Cocoa Scripting makes the classes the
+  dictionary names when an event arrives: a launch reads two more Info.plist keys, no more. macOS asks the user about
+  each app that sends one. A command runs the action through `perform`, as a key does, only where the menu's rules
+  allow it; an id or a filter longer than 4,096 bytes is refused unread. Never `exec:`, nor a folder or an app that the
+  config does not name: Peekaboo may read folders the other app may not, and would put their photos where it can, or
+  hand them to it. The names under `[slots]` and `[apps]` and `ask` are the user's choice. A slot with a relative path is
+  not, nor is `last`: both can be a folder of the other app's own, next to a photo it opened there or through a link.
+  `refusal(of:)` is the one check: whether the name is one of these, never whether it looks like a path or such an app
+  is installed, in the turn the command runs in, so that the action looks it up in the same config. No wall: the clipboard
+  (`file.copy_image`) and the files of a list, each with a read-write sandbox extension from macOS, still bring an app
+  the user allowed the photos themselves, as docs/CONFIG.md says. One rule says when a command runs (`missing(for:)`):
+  once nothing it needs is missing, looked at every 20 ms by a timer that runs only then. It needs the folder listed,
+  no rescan, zoom or burst step to come, the photo on screen shown, and the tags and subfolders unless the action is
+  about that photo's file alone. What the keys do with half the metadata sweep, and say `so far` or put right as it
+  goes on, needs the whole sweep: a rating filter with `[rating] xmp`, a list or a batch rename in capture-time order, a
+  burst step. A list also needs the rescan that a batch holds until it has moved its photos. What goes by the names of
+  files (`goesByNames`) waits where a key is refused (#125, `oldNames`): for a rename to end and be listed, and for the
+  undos that wait. An undo or redo waits for a rename in the line of the keys (`waitingUndos`), so that what the user does
+  next drops it, and says so. After a minute the command is refused
+  with what is missing and nothing runs, so none is ever about a photo or a set that is not known; the app's own
+  actions (`app.config`), which are about neither, wait for an open menu only. Commands keep their order. One means
+  what was open when it came (`openGeneration`) and, if it is about the photo on screen, the one there when its turn
+  came and the folder was listed (`seePhoto`: until then an open keeps the photo of the folder before, or the RAW of a
+  pair), which it follows through renames (`takeRenames`), so that it never takes another photo that got its name: when
+  the user has gone on by the time it could run, it is an error and nothing is done. While Peekaboo asks
+  something (an alert, a sheet, the open panel) they are refused, since a modal loop still delivers events, and they
+  are held while a menu is open, whose Move to Trash is about the photo it was opened on. A question that a command
+  raises comes unasked, so neither the button of an alert or of the rename sheet (`FileActions.question`) nor a folder in
+  the picker (`askDestination`) has a key. The answer is the toast, or an error with its text: a result says how it ended
+  (`FileActionResult.ending`), a refusal goes through `refuse`, and what the action leaves to end later is its `Work`,
+  so another copy's failure or the user's next toast is never its answer: background work, the open panel, and a zoom, a
+  burst step, an undo or a rename's sheet that waits (`Pending`, which tells its command when another action drops it).
+  The same ending says whether the undos that wait go too: not when half of a change was done or what failed is none that
+  they wait for (`incomplete`), which is an error for a script all the same. The files of a list are
+  sent off the main thread (5,000 cost macOS 0.2 s, a sandbox extension each). Past 25 MB macOS drops the reply and the
+  script gets a bare -1741, so a list that may come near is refused with the number that fits (`ViewerCommand.tooMany`);
+  a set with a folder that did not list or a tree past its bounds is refused too, never listed in part. Another open
+  ends what the folder before was waiting for, its rescans
+  included (`endTree`), so a share that sleeps or a tree still listing holds no command of the next one. A copy that
+  asks where to copies the set it asked about, whatever is opened while the question is up (`copy(_:count:to:)`). A
+  folder that comes without its slash is one, whatever its name (`Smith.RAW`): a single item costs one `fileExists` on
+  the main thread, a few microseconds for a file AppKit has looked at there already, unpacking the event; of several,
+  the listing tells. A path that is not there opens as a folder unless its name is a photo's: as a file either would
+  have its parent folder browsed, whose picks a batch then took. `asFolder` alone decides that, by the slash it puts:
+  every listing (a tree's, one folder's, a set's) goes by it where nothing is. Every open is one, the same again at
+  once too, since the command between may have changed what shows; only the files of the launch's arguments, which
+  AppKit may deliver as an event before the launch has ended, are not opened twice.
 
 ### Animation
 

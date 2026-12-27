@@ -182,7 +182,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 Every binding is configurable, and swipes, clicks and mouse buttons can be bound like keys (`swipe_left`, `mouse4`;
 none is by default); the full table is in [docs/CONFIG.md](docs/CONFIG.md#default-keymap).
 
-Command line: `peekaboo <image-or-folder> …`, `peekaboo --version` (linked by the Homebrew cask, or installed into `~/.local/bin` by `mise run install`).
+Command line: `peekaboo <image-or-folder> …`, `peekaboo --run <action> …`, `peekaboo --list [<filter>]`, `peekaboo --version`, `peekaboo --help` (linked by the Homebrew cask, or installed into `~/.local/bin` by `mise run install`). Shortcuts and AppleScript run the same actions, with folders and apps by their names in config.toml: [docs/CONFIG.md](docs/CONFIG.md#shortcuts-applescript-and-the-command-line).
 
 ## Configuration
 

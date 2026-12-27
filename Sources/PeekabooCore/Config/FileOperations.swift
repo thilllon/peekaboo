@@ -2550,13 +2550,19 @@ public final class FileOperations {
     public static func destination(for target: String, slots: [String: String], imageURL: URL) -> URL? {
         let raw: String
         if let slot = slots[target] { raw = slot } else if isPathLike(target) { raw = target } else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return nil }
-        let expanded = (trimmed as NSString).expandingTildeInPath
-        if expanded.hasPrefix("/") { return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL }
-        return URL(fileURLWithPath: expanded, isDirectory: true,
+        let path = expanded(raw)
+        guard !path.isEmpty else { return nil }
+        if path.hasPrefix("/") { return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL }
+        return URL(fileURLWithPath: path, isDirectory: true,
                    relativeTo: imageURL.deletingLastPathComponent()).absoluteURL.standardizedFileURL
     }
+
+    private static func expanded(_ raw: String) -> String {
+        (raw.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
+    }
+
+    /// `slot`'s folder depends on the photo: `destination` resolves it against the image's folder.
+    public static func isRelative(slot: String) -> Bool { !expanded(slot).hasPrefix("/") }
 
     /// `folder/name`, or the first free "stem 2.ext", "stem 3.ext", … (Finder's "Keep Both"). A dangling
     /// symbolic link counts as taken. Moves and copies re-check atomically, so this is only a forecast.

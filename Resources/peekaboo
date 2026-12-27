@@ -2,7 +2,29 @@
 # CLI launcher: `peekaboo <image-or-folder> ...` — hands paths to the (possibly
 # already running) app as open-document events, so a resident instance opens instantly.
 # `peekaboo --version` reads the version of the bundle this script ships in, without launching the app.
+# `peekaboo --run <action id> ...` runs actions in the app one after another, each once the one before it has ended, and
+# prints what it says about each; `peekaboo --list [<filter>]` prints the paths of the photos browsed. One that fails
+# ends the script with its error (docs/CONFIG.md, Shortcuts, AppleScript and the command line). `peekaboo --help` says so.
 set -euo pipefail
+usage() {
+  cat <<'EOT'
+usage: peekaboo [<image or folder> ...]
+       peekaboo --run <action id> ...
+       peekaboo --list [<filter>]
+       peekaboo --version
+
+  --run   run actions of Peekaboo, one after another, and print what it says about each:
+            peekaboo --run meta.rate:5 nav.next
+            peekaboo --run batch.picks:file.copy:album
+          album is a folder under [slots] in config.toml, by its full path there, or ask: any other is refused,
+          and so is an app that is not under [apps]
+  --list  print the paths of the photos browsed, or of those a filter keeps (picks, rating:4,label:red):
+            peekaboo --list picks | while IFS= read -r photo; do cp -n "$photo" <any folder>; done
+
+Every action and filter: https://github.com/thilllon/peekaboo/blob/main/docs/CONFIG.md
+EOT
+}
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then usage; exit 0; fi
 if [[ "${1:-}" == --version || "${1:-}" == -V ]]; then
   plist="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../Info.plist"
   version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
@@ -10,5 +32,25 @@ if [[ "${1:-}" == --version || "${1:-}" == -V ]]; then
   echo "Peekaboo $version${build:+ ($build)}"
   exit 0
 fi
+case "${1:-}" in
+  --run)
+    if [[ $# -lt 2 ]]; then usage >&2; exit 64; fi
+    for action in "${@:2}"; do
+      # The command by its code: osascript need not read the app's dictionary.
+      osascript -e 'on run {theAction}' -e 'with timeout of 86400 seconds' \
+        -e 'tell application id "com.thilllon.Peekaboo" to «event PkboRunA» theAction' -e 'end timeout' -e 'end run' \
+        -- "$action"
+    done
+    exit ;;
+  --list)
+    if [[ $# -gt 2 ]]; then usage >&2; exit 64; fi
+    # An empty filter is an error, never every photo; so is a path with a line break, which would read as two photos.
+    exec osascript -l JavaScript -e 'function run([filter]) {
+      const files = Application("com.thilllon.Peekaboo").listPhotos(filter === undefined ? {} : { filter }).map(String)
+      const broken = files.find((path) => path.includes("\n"))
+      if (broken) throw new Error("a line break in the path of a photo: " + JSON.stringify(broken))
+      return files.length ? files.join("\n") : undefined
+    }' -- "${@:2}" ;;
+esac
 if [[ $# -eq 0 ]]; then exec open -a Peekaboo; fi
 exec open -a Peekaboo "$@"

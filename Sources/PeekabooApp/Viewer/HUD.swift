@@ -98,7 +98,9 @@ final class HUD {
     private var laidOutBadge: String?
     /// The text the spare badge box holds (nil: none, or one measured for another size).
     private var spareBadgeText: String?
-    private var toastGeneration = 0
+    private(set) var toastGeneration = 0
+    /// The last toast's text: what a command of another app is answered with (#134).
+    private(set) var toastText = ""
     private var messageText: String?
     private var helpSections: [(title: String, lines: [(keys: String, title: String)])]?
 
@@ -447,6 +449,7 @@ final class HUD {
     func showToast(_ text: String, seconds: TimeInterval = 1.2) -> Int {
         Trace.log("toast: \(text)")
         toastGeneration += 1
+        toastText = text
         let generation = toastGeneration
         transaction {
             toast.box.removeAllAnimations()

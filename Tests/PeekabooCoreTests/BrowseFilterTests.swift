@@ -53,6 +53,22 @@ final class BrowseFilterTests: XCTestCase {
         XCTAssertEqual(kept(BrowseFilter(flag: .picks, rating: .unrated, labels: yellow)), [])
     }
 
+    /// A list of criteria, as a command of another app names them (#134), makes one filter; one that means none is nil,
+    /// never every photo: nothing, an unknown one, two flags or a criterion twice (`toggling` turns the first off again).
+    func testCriteriaMakeAFilter() {
+        XCTAssertEqual(BrowseFilter(criteria: "picks"), .picks)
+        XCTAssertEqual(BrowseFilter(criteria: "rating:4,label:red"), BrowseFilter(rating: .atLeast(4), labels: red))
+        XCTAssertEqual(BrowseFilter(criteria: " no_rejects , label:red, label:yellow "),
+                       BrowseFilter(flag: .noRejects, labels: [red, yellow]))
+        XCTAssertEqual(BrowseFilter(criteria: "unrated"), BrowseFilter(rating: .unrated))
+        XCTAssertEqual(BrowseFilter(criteria: "picks,label:red,picks,label:red"), BrowseFilter(flag: .picks, labels: red),
+                       "twice is once")
+        for criteria in ["", " ", ",", "picks,", ",picks", "picks, ", "picks,,label:red", "pick", "none", "same", "rating:6",
+                         "label:pink", "picks,rejects", "rating:3,rating:4", "picks;label:red"] {
+            XCTAssertNil(BrowseFilter(criteria: criteria), "\"\(criteria)\"")
+        }
+    }
+
     /// The HUD's and the toasts' names: flag, rating, colours (in Finder's order).
     func testTheNamesSayWhatTheFilterKeeps() {
         XCTAssertEqual(BrowseFilter.picks.name, "Picks")

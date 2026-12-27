@@ -6,10 +6,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Windows in front and the app active, or out of sight and never active for tests (`.headless`).
     var presentation = Presentation.interactive
     private var viewer: ViewerWindowController?
+    /// The viewer for commands of other apps (#134): none while Peekaboo installs itself or measures itself.
+    var commandedViewer: ViewerWindowController? { selfTest == nil ? viewer : nil }
     private let configStore = ConfigStore()
-    /// Paths opened recently; during launch AppKit may deliver argv paths *and* an
-    /// open-documents event for the same file, so dedupe for a short window.
-    private var recentlyOpened: [String: Date] = [:]
+    /// Every path opened (`ejectDiskImages`, `application(_:open:)`).
+    private var openedPaths: Set<String> = []
     private var openedSomething = false
     private var selfTest: SelfTest?
     private var lastKeymap: Keymap?
@@ -68,8 +69,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // Until launch finishes, `open` presents the first frame in its own turn (AppKit's launch keeps the main
         // queue waiting ~70 ms) — and the app must be active for that frame to be in front.
         viewer.presentsSynchronously = true
-        viewer.onOpenURLs = { [weak self] urls in self?.open(urls, dedupe: false) }
-        viewer.onOpenPanel = { [weak self] in self?.showOpenPanel() }
+        viewer.onOpenURLs = { [weak self] urls in self?.open(urls) }
+        viewer.onOpenPanel = { [weak self] ended in self?.showOpenPanel(ended: ended) }
+        viewer.isOpenPanelUp = { [weak self] in self?.openPanel != nil }
         viewer.onOpenSettings = { [weak self] in self?.showSettings() }
         configStore.onChange = { [weak self] config in
             self?.viewer?.apply(config)
@@ -119,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self.installation = nil
             self.launchViewer([])
             self.finishLaunchingViewer()
-            self.open(installation.urls, dedupe: false)
+            self.open(installation.urls)
             self.viewer?.toast(reason, seconds: 6)
         }
     }
@@ -185,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let installed = DiskImageEjector.installedText(version: BuildInfo.version, app: Bundle.main.bundleURL,
                                                        keptNewer: arguments.contains(AppInstall.keptNewerFlag))
         diskImageEjector.run(after: pid, keeping: { [weak self] in
-            self?.recentlyOpened.keys.map { URL(fileURLWithPath: $0) } ?? []
+            self?.openedPaths.map { URL(fileURLWithPath: $0) } ?? []
         }) { [weak self] failures in
             self?.viewer?.toast(DiskImageEjector.toast(installed, failures: failures), seconds: failures.isEmpty ? 2 : 6)
         }
@@ -258,8 +260,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// The photo on screen is remembered for its folder and written, the opens of the last moments are noted as recent
     /// items, and a ready update installs behind the quitting app (`[updates] auto_install`), or the copy staged from a
-    /// disk image (`DiskImageUpdate` decides between the two; nothing more after its hand-over).
+    /// disk image (`DiskImageUpdate` decides between the two; nothing more after its hand-over). A command of another app
+    /// that still waits is answered.
     func applicationWillTerminate(_ notification: Notification) {
+        ViewerCommand.quit()
         viewer?.rememberPosition()
         resumeStore?.flush()
         noteRecentItems()
@@ -278,7 +282,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func application(_ application: NSApplication, open urls: [URL]) {
         if let installation { return installation.collect(urls) }
         guard selfTest == nil else { return }
-        open(urls)
+        // Until the launch has ended, AppKit may deliver the files of its arguments as an event too: they are open. After
+        // that the same open again, however soon, brings back what a key or a script has changed since (#134).
+        if openedSomething, viewer?.presentsSynchronously == true,
+           urls.allSatisfy({ openedPaths.contains($0.standardizedFileURL.path) }) { return }
+        // AppleScript's `open POSIX file "/…/Wedding"` comes without the slash that says it is a folder, and one named as a
+        // photo is (`Smith.RAW`) is a folder too: one look at the file tells. Of several, the listing tells those apart:
+        // nothing here for each photo.
+        open(urls.count == 1 ? urls.map(Self.asFolder) : urls.map { FolderScanner.isSupported($0) ? $0 : Self.asFolder($0) })
     }
 
     /// Stay resident after the last window closes so the next open is instant.
@@ -293,22 +304,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return true
     }
 
-    private func open(_ urls: [URL], dedupe: Bool = true) {
-        let now = Date()
-        // A duplicate arrives while the window shows the file; opening it again after closing the window is not one.
-        let dedupe = dedupe && viewer?.window?.isVisible == true
-        let fresh = urls.filter { url in
-            let key = url.standardizedFileURL.path
-            if dedupe, let t = recentlyOpened[key], now.timeIntervalSince(t) < 1.5 { return false }
-            recentlyOpened[key] = now
-            return true
-        }
-        guard !fresh.isEmpty else { return }
+    private func open(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        openedPaths.formUnion(urls.map(\.standardizedFileURL.path))
         openedSomething = true
         if viewer == nil { viewer = makeViewer() }
         if viewer?.presentsSynchronously == true { activate() }
-        viewer?.open(fresh)
-        noteRecent(fresh)
+        viewer?.open(urls)
+        noteRecent(urls)
     }
 
     // MARK: Recent items
@@ -335,11 +338,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// File › Open Recent: open the item as an open from Finder would (a folder as a folder, also when its URL comes
     /// without the trailing slash that says so).
-    private func openRecent(_ url: URL) {
+    private func openRecent(_ url: URL) { open([Self.asFolder(url)]) }
+
+    /// `url` with the slash that says it is a folder, when it is one, or when nothing is there and its name is no photo's:
+    /// a folder that is gone or misspelt says so, where a file would browse the folder it is in. This alone decides that:
+    /// whatever lists the URL goes by its slash where nothing is.
+    private static func asFolder(_ url: URL) -> URL {
+        guard !url.hasDirectoryPath else { return url }
         var isDirectory: ObjCBool = false
-        let folder = !url.hasDirectoryPath && FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
-            && isDirectory.boolValue
-        open([folder ? URL(fileURLWithPath: url.path, isDirectory: true) : url], dedupe: false)
+        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+        let isFolder = exists ? isDirectory.boolValue : !FolderScanner.isSupported(url)
+        return isFolder ? URL(fileURLWithPath: url.path, isDirectory: true) : url
     }
 
     /// Bring the app to the front (never headless).
@@ -378,16 +387,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     // MARK: Open panel
 
-    func showOpenPanel() {
+    /// The open panel while it is up. ⌘O brings it forward then: there is never a second one.
+    private var openPanel: NSWindow?
+
+    /// Shows an open panel and gives what was chosen in it, nothing when it was closed. Tests put a window of their own in
+    /// its place.
+    var beginOpenPanel: (_ chosen: @escaping ([URL]) -> Void) -> NSWindow = { chosen in
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.image]
         panel.message = "Choose images or folders"
-        panel.begin { [weak self] response in
-            guard response == .OK, !panel.urls.isEmpty else { return }
-            self?.open(panel.urls, dedupe: false)
+        panel.begin { chosen($0 == .OK ? panel.urls : []) }
+        return panel
+    }
+
+    /// `ended`: the panel was closed, true once what the user chose in it is open.
+    func showOpenPanel(ended: @escaping (Bool) -> Void = { _ in }) {
+        if let openPanel {
+            openPanel.makeKeyAndOrderFront(nil)
+            return ended(false)
+        }
+        openPanel = beginOpenPanel { [weak self] urls in
+            self?.openPanel = nil
+            if !urls.isEmpty { self?.open(urls) }
+            ended(!urls.isEmpty)
         }
     }
 

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Peekaboo Terminology">
+  <suite name="Peekaboo Suite" code="Pkbo" description="Run Peekaboo's actions and list its photos.">
+    <command name="run action" code="PkboRunA" description="Run an action as a key does, and wait until it has ended. exec: is refused, and so are a folder that is not under [slots] in config.toml by its full path (ask aside) and an app that is not under [apps].">
+      <cocoa class="PeekabooRunAction"/>
+      <direct-parameter type="text" description="The action's id: meta.rate:5, batch.picks:file.copy:album (album: a folder under [slots] in config.toml)."/>
+      <result type="text" description="What Peekaboo says about it."/>
+    </command>
+    <command name="list photos" code="PkboList" description="The photos browsed, in their order: all of them, or an error that says why not.">
+      <cocoa class="PeekabooListPhotos"/>
+      <parameter name="filter" code="Filt" type="text" optional="yes" description="picks, rejects, rating:3, label:red">
+        <cocoa key="filter"/>
+      </parameter>
+      <result description="The files."><type type="file" list="yes"/></result>
+    </command>
+  </suite>
+</dictionary>
