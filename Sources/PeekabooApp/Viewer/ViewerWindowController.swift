@@ -5750,6 +5750,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if rescan.holdsFiles { Retired.release(rescan) }
         }
         guard let taken else { return }
+        pipeline.recheckShown()
         rescanStats.compared += 1
         if taken.replaced { rescanStats.changed += 1 }
         if taken.onMainThread { rescanStats.comparedOnMainThread += 1 }

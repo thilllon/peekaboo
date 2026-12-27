@@ -56,4 +56,25 @@ final class ReplacedFileTests: ViewerTestCase {
         XCTAssertTrue(reported, "no error for the broken new version")
         XCTAssertNil(renderer(viewer).image, "the old version is still on screen")
     }
+
+    /// The folder (a card, a share) was out of reach when the photo was to be decoded, and is back as it was: the next listing,
+    /// which finds nothing new, has the photo decoded.
+    func testAPhotoThatWasOutOfReachShowsWithTheNextListing() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(8)
+        openAndWait(viewer, [urls[0]])
+        chmod(folder.path, 0)
+        defer { chmod(folder.path, 0o755) }
+        viewer.perform(.last)
+        XCTAssertTrue(spin(10) { self.hudMessage(viewer)?.contains("Cannot open") == true })
+        spin(0.1)
+        XCTAssertTrue(spin(30) { viewer.pipeline.pendingRechecks == 0 })
+        spin(0.1)
+        chmod(folder.path, 0o755)
+        let changed = viewer.rescanStats.changed
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(10) { viewer.shownTierForTests == .screen && viewer.displayedFile?.name == urls[7].lastPathComponent })
+        XCTAssertNil(hudMessage(viewer))
+        XCTAssertEqual(viewer.rescanStats.changed, changed)
+    }
 }

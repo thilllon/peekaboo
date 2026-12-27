@@ -58,10 +58,12 @@ final class FirstByteDecoder: ImageDecoder, @unchecked Sendable {
     private let held: String
     private let before: @Sendable () -> Void, after: @Sendable () -> Void
     private let lock = NSLock()
-    private var names: [String] = []
+    private var calls: [(name: String, tier: Tier)] = []
+    /// The files that cannot be decoded, whatever they hold.
+    private let broken: String
 
-    init(holding held: String = "", before: @escaping @Sendable () -> Void = {}, after: @escaping @Sendable () -> Void = {}) {
-        (self.held, self.before, self.after) = (held, before, after)
+    init(holding held: String = "", broken: String = "", before: @escaping @Sendable () -> Void = {}, after: @escaping @Sendable () -> Void = {}) {
+        (self.held, self.broken, self.before, self.after) = (held, broken, before, after)
     }
 
     func probe(_ url: URL) throws -> ImageInfo { try base.probe(url) }
@@ -69,18 +71,19 @@ final class FirstByteDecoder: ImageDecoder, @unchecked Sendable {
     func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
         let name = url.lastPathComponent
         let isHeld = tier == .screen && name == held && screens(of: name) == 0
-        if tier == .screen { lock.withLock { names.append(name) } }
+        lock.withLock { calls.append((name, tier)) }
         if isHeld { before() }
         let byte = (try? Data(contentsOf: url))?.first
         if isHeld { after() }
         let image = try base.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool)
-        guard let byte else { throw DecodeError.unreadable(name) }
+        guard let byte, name != broken else { throw DecodeError.unreadable(name) }
         image.pixels.baseAddress.storeBytes(of: byte, as: UInt8.self)
         return image
     }
 
-    /// The screen-tier decodes of the file named `name` so far.
-    func screens(of name: String) -> Int { lock.withLock { names.filter { $0 == name }.count } }
+    /// The decodes of the file named `name` so far, and those of its screen tier.
+    func decodes(of name: String) -> Int { lock.withLock { calls.filter { $0.name == name }.count } }
+    func screens(of name: String) -> Int { lock.withLock { calls.filter { $0.name == name && $0.tier == .screen }.count } }
 }
 
 /// QuickLook as it is with a name that passes to another file while it makes the picture: it files the picture under the file
@@ -427,6 +430,215 @@ final class PipelineFileChangeTests: PipelineTestCase {
             spin(for: 0.4)
             XCTAssertEqual(decoder.screens(of: "a.jpg"), before + 1, "\(size): decoded again and again")
         }
+    }
+
+    /// An app saves a photo by deleting it and writing it anew, and a decode finds no file in between, or loses it half way:
+    /// the photo that is listed next under the name is decoded, on screen and beside it, and so is the old one if it comes
+    /// back as it was.
+    func testAPhotoThatWasNotThereWhileItWasDecodedShowsOnceItIsBack() throws {
+        for goesWhileDecoded in [false, true] {
+            for index in [0, 1] {
+                for isNew in [true, false] {
+                    let what = "gone \(goesWhileDecoded ? "while" : "before") it was decoded, photo \(index) on screen, back \(isNew ? "as another" : "as it was")"
+                    try writeFirst(1, "a.jpg")
+                    try writeFirst(3, "b.jpg")
+                    let photo = url("a.jpg"), away = url("away")
+                    let leave: @Sendable () -> Void = { Darwin.rename(photo.path, away.path) }
+                    let decoder = FirstByteDecoder(holding: goesWhileDecoded ? "a.jpg" : "", before: leave)
+                    let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+                    let listed = try FolderScanner.scan(directory)
+                    if !goesWhileDecoded { leave() }
+                    pipeline.setFiles(listed, index: index)
+                    XCTAssertTrue(spin(timeout: 10) { decoder.screens(of: "a.jpg") == 1 && self.has(pipeline, listed[1], .screen) }, what)
+                    looksInVain(pipeline)
+                    if isNew { try writeFirst(7, "a.jpg", count: 1300) } else { Darwin.rename(away.path, photo.path) }
+                    if isNew {
+                        pipeline.setFiles(try FolderScanner.scan(directory), index: index)
+                    } else {  // the listing is the one before: nothing is told of it
+                        pipeline.navigate(to: 1 - index, isRepeat: false)
+                        pipeline.navigate(to: 0, isRepeat: false)
+                    }
+                    XCTAssertTrue(spin(timeout: 5) { self.firstByte(pipeline, "a.jpg") == (isNew ? 7 : 1) && self.has(pipeline, pipeline.files[0], .screen) },
+                                  what)
+                    for name in ["a.jpg", "away"] { try? FileManager.default.removeItem(at: url(name)) }
+                }
+            }
+        }
+    }
+
+    /// The same with a preview decoded before the photo went: only its sharp tier found no file.
+    func testAPhotoThatWasNotThereForItsSharpTierIsSharpOnceItIsBack() throws {
+        for name in ["a.jpg", "b.jpg", "c.jpg"] { try writeFirst(3, name) }
+        try writeFirst(1, "d.jpg")
+        let decoder = FirstByteDecoder()
+        let pipeline = makePipeline(decoder) { config in
+            config.tuning.fullMaxCostMs = 0
+            config.tuning.previewHorizonMs = 60_000  // the photo is three steps ahead: its preview alone
+            config.tuning.screenMaxAhead = 2
+        }
+        pipeline.setFiles(try FolderScanner.scan(directory), index: 0)
+        let photo = pipeline.files[3]
+        XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, photo, .preview) && self.has(pipeline, pipeline.files[2], .screen) })
+        XCTAssertEqual(decoder.screens(of: "d.jpg"), 0)
+        XCTAssertEqual(Darwin.rename(url("d.jpg").path, url("away").path), 0)
+        pipeline.navigate(to: 3, isRepeat: false)
+        XCTAssertTrue(spin(timeout: 10) { decoder.screens(of: "d.jpg") == 1 })
+        looksInVain(pipeline)
+        XCTAssertEqual(firstByte(pipeline, "d.jpg"), 1, "the preview stays")
+        XCTAssertFalse(has(pipeline, photo, .screen))
+        XCTAssertEqual(Darwin.rename(url("away").path, url("d.jpg").path), 0)
+        pipeline.setFiles(try FolderScanner.scan(directory), index: 3)
+        XCTAssertTrue(spin(timeout: 5) { self.has(pipeline, photo, .screen) }, "not sharp")
+        XCTAssertEqual(decoder.screens(of: "d.jpg"), 2)
+    }
+
+    /// The looks at files that wait have been, and found nothing.
+    private func looksInVain(_ pipeline: ImagePipeline) {
+        spin(for: 0.1)  // the failure is told
+        XCTAssertTrue(spin(timeout: 30) { pipeline.pendingRechecks == 0 })
+        spin(for: 0.1)
+    }
+
+    /// The photo on screen, or in a pane of compare mode, went when it was to be decoded and is back as it was: no listing
+    /// differs, and nobody moves.
+    func testAPhotoOnScreenThatWasGoneForAMomentShows() throws {
+        enum Back { case atOnce, withAListing, inItsPane, inItsPaneAgain }
+        for back in [Back.atOnce, .withAListing, .inItsPane, .inItsPaneAgain] {
+            for name in ["a.jpg", "b.jpg", "c.jpg"] { try writeFirst(3, name) }
+            let decoder = FirstByteDecoder()
+            let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+            let files = try FolderScanner.scan(directory)
+            let isPane = back == .inItsPane || back == .inItsPaneAgain
+            let gone = files[isPane ? 1 : 0]
+            XCTAssertEqual(Darwin.rename(gone.url.path, url("away").path), 0)
+            pipeline.setFiles(files, index: 0)
+            if isPane { pipeline.setCompared([gone], full: false) }
+            XCTAssertTrue(spin(timeout: 10) { decoder.screens(of: gone.name) == 1 && self.has(pipeline, files[2], .screen) }, "\(back)")
+            if back == .withAListing || back == .inItsPaneAgain { looksInVain(pipeline) }
+            XCTAssertEqual(Darwin.rename(url("away").path, gone.url.path), 0)
+            switch back {
+            case .atOnce, .inItsPane: break
+            case .withAListing: pipeline.recheckShown()  // as the viewer does
+            case .inItsPaneAgain:
+                pipeline.setCompared([files[2]], full: false)
+                pipeline.setCompared([gone], full: false)
+            }
+            XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, gone, .screen) }, "\(back)")
+            spin(for: 0.1)
+            XCTAssertEqual(decoder.screens(of: gone.name), 2, "\(back): decoded again and again")
+        }
+    }
+
+    /// The listing with the photo comes while the decode that found no file waits for the main thread.
+    func testADecodeThatFoundNoFileAndIsTakenAfterTheListing() throws {
+        for isListed in [true, false] {  // false: opened before its folder was listed
+            for name in ["a.jpg", "b.jpg"] { try writeFirst(3, name) }
+            let decoder = FirstByteDecoder()
+            let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+            let files = try FolderScanner.scan(directory)
+            XCTAssertEqual(Darwin.rename(url("a.jpg").path, url("away").path), 0)
+            pipeline.setFiles(isListed ? files : [ImageFile(url: url("a.jpg"), name: "a.jpg", byteSize: 0, modified: 0, fileID: 0)], index: 0)
+            let end = Date().addingTimeInterval(30)
+            while decoder.screens(of: "a.jpg") == 0, Date() < end { usleep(1000) }
+            usleep(50_000)  // it has failed, and this thread has not heard of it
+            XCTAssertEqual(Darwin.rename(url("away").path, url("a.jpg").path), 0)
+            pipeline.setFiles(files, index: 1)
+            XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[0], .screen) }, "listed before: \(isListed)")
+        }
+    }
+
+    /// A photo that is there and cannot be decoded, or that stays away, is tried once and reported once, however often its
+    /// folder is listed and it is reached.
+    func testAPhotoThatCannotBeDecodedIsTriedAndReportedOnce() throws {
+        enum Photo: CaseIterable { case broken, unreadable, gone, inAFolderWithoutAccess }
+        defer { chmod(directory.path, 0o755) }
+        for photo in Photo.allCases {
+            for name in ["a.jpg", "b.jpg"] { try writeFirst(3, name) }
+            let decoder = FirstByteDecoder(broken: photo == .broken ? "a.jpg" : "")
+            let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+            var reports = 0
+            pipeline.onFailed = { file, _ in if file.name == "a.jpg" { reports += 1 } }
+            let files = try FolderScanner.scan(directory)
+            switch photo {
+            case .broken: break
+            case .unreadable: chmod(url("a.jpg").path, 0)
+            case .gone: unlink(url("a.jpg").path)
+            case .inAFolderWithoutAccess: chmod(directory.path, 0o444)
+            }
+            pipeline.setFiles(files, index: 0)
+            XCTAssertTrue(spin(timeout: 10) { reports == 1 }, "\(photo)")
+            looksInVain(pipeline)
+            let decodes = decoder.decodes(of: "a.jpg")
+            for _ in 0..<5 {
+                pipeline.setFiles(files, index: 0)
+                pipeline.recheckShown()
+                spin(for: 0.03)
+                pipeline.navigate(to: 1, isRepeat: false)
+                pipeline.navigate(to: 0, isRepeat: false)
+                spin(for: 0.03)
+            }
+            looksInVain(pipeline)
+            XCTAssertEqual(decoder.decodes(of: "a.jpg"), decodes, "\(photo): decoded again and again")
+            XCTAssertEqual(reports, 1, "\(photo)")
+            chmod(directory.path, 0o755)
+            unlink(url("a.jpg").path)
+        }
+    }
+
+    /// The RAW of a pair (#107) went when it was to be decoded: it is decoded once it is back, and the JPEG has a full tier of
+    /// its own again once the RAW has left the pair.
+    func testTheRAWOfAPairThatWasNotThereWhileItWasDecoded() throws {
+        for returns in [true, false] {
+            for name in ["a.jpg", "a.cr3", "b.jpg"] { try writeFirst(3, name) }
+            let decoder = FirstByteDecoder()
+            let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+            let files = try FolderScanner.scan(directory)
+            XCTAssertEqual(files.map { $0.pairedRAW?.lastPathComponent }, ["a.cr3", nil])
+            pipeline.setFiles(files, index: 0)
+            XCTAssertTrue(spin(timeout: 10) { files.allSatisfy { self.has(pipeline, $0, .screen) } })
+            XCTAssertEqual(Darwin.rename(url("a.cr3").path, url("away").path), 0)
+            pipeline.setDecodesRAW(true, for: files[0])
+            XCTAssertTrue(spin(timeout: 10) { decoder.decodes(of: "a.cr3") == 1 })
+            looksInVain(pipeline)
+            XCTAssertEqual(decoder.decodes(of: "a.cr3"), 1, "decoded again and again")
+            if returns { XCTAssertEqual(Darwin.rename(url("away").path, url("a.cr3").path), 0) }
+            pipeline.setFiles(try FolderScanner.scan(directory), index: 0)
+            XCTAssertEqual(pipeline.files[0].pairedRAW != nil, returns)
+            XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, pipeline.files[0], .full) }, "the RAW returns: \(returns)")
+            unlink(url("away").path)
+        }
+    }
+
+    /// A photo that is reached is looked at now, though a look at another one is due much later.
+    func testALookDueNowDoesNotWaitForALaterOne() throws {
+        try writeFirst(1, "a.jpg")
+        try write("b.jpg", bytes: 1000)  // written just now: it is looked at again after `recheckMs`
+        let pipeline = makePipeline(FirstByteDecoder()) {
+            $0.tuning.fullMaxCostMs = 0
+            $0.tuning.recheckMs = 60_000
+        }
+        pipeline.setFiles(try FolderScanner.scan(directory), index: 1)
+        XCTAssertTrue(spin(timeout: 10) { pipeline.files.allSatisfy { self.has(pipeline, $0, .screen) } })
+        XCTAssertEqual(pipeline.pendingRechecks, 1)
+        try writeFirst(7, "a.jpg", count: 1300)
+        pipeline.navigate(to: 0, isRepeat: false)
+        XCTAssertTrue(spin(timeout: 10) { self.firstByte(pipeline, "a.jpg") == 7 })
+    }
+
+    /// The app renames a photo that is still being copied: the look that is due asks for the name it had.
+    func testAPartialFileRenamedWhileItIsCopiedIsDecodedAgain() throws {
+        try write("a.jpg", bytes: 1000, age: 3600)
+        try write("b.jpg", bytes: 400)
+        let pipeline = makePipeline(FileContentDecoder()) {
+            $0.tuning.recheckMs = 1500
+            $0.tuning.fullMaxCostMs = 0  // it would read the file again and hide a stale screen tier
+        }
+        pipeline.setFiles(try FolderScanner.scan(directory), index: 0)
+        XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, pipeline.files[1], .screen) })
+        try rename("b.jpg", to: "c.jpg", in: pipeline)
+        XCTAssertEqual(decodedBytes(pipeline, pipeline.files[1]), 400, "it keeps its tiers")
+        try append("c.jpg", bytes: 600)  // no directory event
+        XCTAssertTrue(spin(timeout: 10) { self.decodedBytes(pipeline, pipeline.files[1]) == 1000 }, "still the partial decode")
     }
 
     /// Files whose modification time is far ahead of the clock (a camera with a wrong clock) are not rechecked.

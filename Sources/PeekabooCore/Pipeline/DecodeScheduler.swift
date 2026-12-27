@@ -53,6 +53,8 @@ struct DecodeOutcome: Sendable {
     var partial = false
     /// The worker probed the file for this job (`info` is the probe's): its capture metadata goes to the metadata sweep.
     var probed = false
+    /// The decode failed and there was no file to read: neither the entry's, nor (`DecodeJob.source`) the pair's RAW.
+    var foundNoFile = false
 }
 
 /// Lane limits (docs/DESIGN.md §3 "Lanes").
@@ -508,9 +510,11 @@ final class DecodeScheduler: @unchecked Sendable {
         let wallMs = Trace.ms(since: start)
         let stampedAt = Trace.now()
         let after = FileStamp.read(job.key.url)
+        var foundNoFile = false
+        if case .failure = result { foundNoFile = after == nil || job.source != nil && FileStamp.read(url) == nil }
         return DecodeOutcome(job: job, result: result, info: job.info, stamp: before == after ? after : nil,
                              changedDuringDecode: before != after, stampedAt: stampedAt, started: began, wallMs: wallMs,
-                             concurrency: concurrency, probed: probed)
+                             concurrency: concurrency, probed: probed, foundNoFile: foundNoFile)
     }
 
     /// The visible image's own decodes are queued or running. A QuickLook probe does not count: it waits on
