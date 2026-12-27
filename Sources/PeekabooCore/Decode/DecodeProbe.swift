@@ -151,7 +151,8 @@ struct DecodeProbe {
             return DecodeProbe(source: source, facts: facts)
         }
         let probe = try DecodeProbe(url: url)
-        if let key { cache[key] = probe.facts }
+        // The name may be another file's since (#125), or the file written: what was read belongs to no key then.
+        if let key, key == DecodeProbeCache.key(url) { cache[key] = probe.facts }
         return probe
     }
 

@@ -233,6 +233,12 @@ final class DecodeScheduler: @unchecked Sendable {
         condition.unlock()
     }
 
+    /// The files QuickLook makes a preview of now, as they were listed.
+    var quickLookFiles: [ImageFile] {
+        condition.lock(); defer { condition.unlock() }
+        return active.values.filter(\.job.quickLook).map(\.job.file)
+    }
+
     var queuedCount: Int { condition.lock(); defer { condition.unlock() }; return queued.count }
 
     /// Nothing is queued or running (decodes, the preview sweep, idle work other than deferred jobs that wait) and the plan

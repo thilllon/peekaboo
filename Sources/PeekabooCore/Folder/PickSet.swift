@@ -345,7 +345,7 @@ public struct PickSet: Equatable, Sendable {
         while i < all.count, positions.count < view.count {
             let entry = view[positions.count]
             if all[i].name == entry.name, all[i] == entry {
-                if all[i].byteSize != entry.byteSize || all[i].modified != entry.modified { all[i] = entry }
+                if FileStamp(all[i]) != FileStamp(entry) { all[i] = entry }
                 positions.append(i)
             }
             i += 1

@@ -290,6 +290,10 @@ public final class ImagePipeline {
     private var listedAt: UInt64 = 0
     /// When the last set after renames of the app's (`setFiles(renamed:)`) was given, and the one before that.
     private var renamedAt = (last: UInt64(0), before: UInt64(0))
+    /// The photos (file IDs) whose name was left while QuickLook made their previews: it is not asked for them again. It opens
+    /// the name a moment after it was asked and keeps the picture for the file that had the name then, so another photo that
+    /// got the name in between (#125) would be the preview of this one, also under its own name.
+    private var leftQuickLook: Set<UInt64> = []
     /// The last `redecode(where:)`: when it ran, and which tiers it made stale.
     private var staleRendition: (since: UInt64, matches: (ImageInfo, Tier) -> Bool)?
     /// Files to `stat` again and when (`Trace.now()` nanos): recently written ones, and the image navigated to.
@@ -389,6 +393,14 @@ public final class ImagePipeline {
                          settingAside: Bool = true, renamed: [URL: URL] = [:]) {
         let previous = currentFile
         let previousIndex = self.index
+        if !renamed.isEmpty {
+            // Before any other photo gets one of the names: that takes another rename. (One opened before its folder was
+            // listed was asked for without its file ID.)
+            for file in scheduler.quickLookFiles {
+                let i = file.fileID == 0 ? position(of: file.url, name: file.name) : nil
+                leftQuickLook.insert(i.map { self.files[$0].fileID } ?? file.fileID)
+            }
+        }
         var oldFiles = self.files
         var oldSlots = self.slots
         self.files = files
@@ -1199,7 +1211,9 @@ public final class ImagePipeline {
             },
             estimate: { [unowned self] j, tier in self.estimate(j, tier) },
             cheapPreview: { [unowned self] j in self.isCheapPreview(j) },
-            quickLookSweep: { [unowned self] j in self.config.quickLookSweep && !self.slots[j].quickLookMissed },
+            quickLookSweep: { [unowned self] j in
+                self.config.quickLookSweep && !self.slots[j].quickLookMissed && !self.leftQuickLook.contains(self.files[j].fileID)
+            },
             fullRequested: fullRequested == files[index].url,
             runningWorkMs: snapshot.runningWorkMs, decodeBacklog: snapshot.decodeBacklog,
             sweepSlots: sweepSlots, sweepPaused: underPressure,

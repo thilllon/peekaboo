@@ -14,7 +14,7 @@ final class DecodeProbeCache: @unchecked Sendable {
     }
 
     private var entries: [Key: DecodeProbe.Facts] = [:]
-    private let lock = NSLock()
+    let lock = NSLock()  // tests hold it
     private let capacity: Int
 
     init(capacity: Int = 2048) {

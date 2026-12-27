@@ -214,17 +214,19 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertLessThanOrEqual(viewer.rescanStats.compared - compared, 4)
     }
 
-    /// Decodes nothing but `first` and the previews of the photos after `second` until `release`, then what it is asked
+    /// Decodes nothing but `first` and the previews of the photos other than `second` until `release`, then what it is asked
     /// for, and counts what is no longer there.
     private final class HeldDecoder: ImageDecoder, @unchecked Sendable {
         private let lock = NSCondition()
         private var held = true
         private var missing = 0
         private var screens: [String] = []
-        private let first: String, second: String
+        private let isHeld: (_ name: String, _ tier: Tier) -> Bool
         private let decoder = ImageIODecoder()
 
-        init(first: String, second: String) { (self.first, self.second) = (first, second) }
+        init(first: String, second: String) { isHeld = { $0 != first && ($1 != .preview || $0 == second) } }
+        /// Or decodes everything but `name` until then.
+        init(holding name: String) { isHeld = { held, _ in held == name } }
 
         var missed: Int { lock.withLock { missing } }
         /// The names whose screen tier it was asked for.
@@ -236,7 +238,7 @@ final class RenameViewerTests: ViewerTestCase {
         func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
             lock.lock()
             let name = url.lastPathComponent
-            while held, name != first, tier != .preview || name == second { lock.wait() }
+            while held, isHeld(name, tier) { lock.wait() }
             if !FileManager.default.fileExists(atPath: url.path) { missing += 1 }
             if tier == .screen { screens.append(name) }
             lock.unlock()
@@ -385,28 +387,35 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertEqual(shown.count, 3, "the photo jumped: \(shown)")
     }
 
+    /// An uncompressed TIFF of one gray, taken at 03:04:0`second`: all of one size and date.
+    @discardableResult
+    private func writeTwin(_ name: String, gray: CGFloat, second: Int = 0) throws -> URL {
+        let context = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.setFillColor(CGColor(srgbRed: gray, green: gray, blue: gray, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 320, height: 200))
+        let url = folder.appendingPathComponent(name)
+        let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, context.makeImage()!, [
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:01:02 03:04:0\(second)"],
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 1],
+        ] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: url.path)
+        return url
+    }
+
+    private func isLight(_ image: DecodedImage?) -> Bool? {
+        (image?.pixels.baseAddress.assumingMemoryBound(to: UInt8.self)).map { $0[1] > 128 }
+    }
+
     /// Two photos of one size and date (a burst of uncompressed RAWs on a card), told apart by their files alone: what is
     /// decoded, read and remembered of each stays its own when one gets the name the other had, and when both go back before
     /// one listing.
     func testPhotosOfOneSizeAndDateStayApartWhenOneGetsTheOthersName() throws {
         let viewer = try makeViewer()
-        for (name, gray, second) in [("A.tif", 0.2, 5), ("B.tif", 0.8, 9)] {
-            let context = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
-                                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-            context.setFillColor(CGColor(srgbRed: gray, green: gray, blue: gray, alpha: 1))
-            context.fill(CGRect(x: 0, y: 0, width: 320, height: 200))
-            let url = folder.appendingPathComponent(name)
-            let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, 1, nil)!
-            CGImageDestinationAddImage(destination, context.makeImage()!, [
-                kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:01:02 03:04:0\(second)"],
-                kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 1],
-            ] as CFDictionary)
-            XCTAssertTrue(CGImageDestinationFinalize(destination))
-            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: url.path)
-        }
-        func isLight(_ image: DecodedImage?) -> Bool? {
-            (image?.pixels.baseAddress.assumingMemoryBound(to: UInt8.self)).map { $0[1] > 128 }
-        }
+        try writeTwin("A.tif", gray: 0.2, second: 5)
+        try writeTwin("B.tif", gray: 0.8, second: 9)
         /// The photos listed: light or not on screen, and the second they were taken.
         func photos() -> [String] {
             viewer.pipeline.files.indices.map { i in
@@ -457,6 +466,51 @@ final class RenameViewerTests: ViewerTestCase {
             XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.names(viewer) == undone }, "\(names(viewer))")
         }
         XCTAssertEqual(photos(), ["A.tif dark 5", "B.tif light 9"])
+    }
+
+    /// Three undos swap the names of two photos of one size and date while the first of them is still on screen, as the photo
+    /// stepped to has no pixels yet. Back at that name, the screen shows the photo that has it now, and a move takes the
+    /// photo on screen.
+    func testAStepBackToANameThatAnotherPhotoGotShowsThatPhoto() throws {
+        let decoder = HeldDecoder(holding: "C.tif")
+        let viewer = try makeViewer(decoder: decoder)
+        defer { decoder.release() }
+        try writeTwin("A.tif", gray: 0.2)
+        let light = FileOperations.imageFile(at: try writeTwin("B.tif", gray: 0.8)).fileID
+        try writeTwin("C.tif", gray: 0.5)
+        openAndWait(viewer, [folder.appendingPathComponent("A.tif")])
+        for (name, new) in [("A.tif", "X"), ("B.tif", "A"), ("X.tif", "B")] { rename(viewer, name, as: new) }
+        show(viewer, "A.tif")
+        XCTAssertTrue(spin(10) { self.isLight(self.renderer(viewer).image) == true })
+        show(viewer, "C.tif")
+        for _ in 0..<3 {
+            viewer.perform(.undo)
+            XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation && FileActions.renamesInFlight.isEmpty }, "no listing")
+        }
+        XCTAssertEqual(viewer.pipeline.files.first { $0.fileID == light }?.name, "B.tif")
+        XCTAssertEqual(isLight(renderer(viewer).image), true, "C.tif has pixels: the photo before it left the screen")
+        show(viewer, "A.tif")
+        XCTAssertTrue(spin(10) { self.isLight(self.renderer(viewer).image) == false }, "A.tif shows the photo that is B.tif now")
+        let out = root.appendingPathComponent("out", isDirectory: true)
+        viewer.perform(.move(out.path))
+        XCTAssertTrue(spin(10) { self.names(viewer) == ["B.tif", "C.tif"] && !viewer.isRunningFileOperation }, "\(names(viewer))")
+        XCTAssertEqual(listing(out), ["A.tif"])
+        XCTAssertNotEqual(FileOperations.imageFile(at: out.appendingPathComponent("A.tif")).fileID, light)
+    }
+
+    /// Another app swaps the names of two photos of one size and date: one listing tells, and the screen shows the photo that
+    /// has the name now.
+    func testNamesThatAnotherAppSwapsShowThePhotosTheyHaveNow() throws {
+        let viewer = try makeViewer()
+        let a = try writeTwin("A.tif", gray: 0.2), b = try writeTwin("B.tif", gray: 0.8)
+        openAndWait(viewer, [a])
+        XCTAssertTrue(spin(10) { self.isLight(self.renderer(viewer).image) == false && self.names(viewer) == ["A.tif", "B.tif"] })
+        let x = root.appendingPathComponent("x.tif")
+        for (from, to) in [(a, x), (b, a), (x, b)] { XCTAssertEqual(Darwin.rename(from.path, to.path), 0) }
+        XCTAssertTrue(spin(10) { self.isLight(self.renderer(viewer).image) == true }, "A.tif shows the photo that is B.tif now")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "A.tif")
+        viewer.perform(.next)
+        XCTAssertTrue(spin(10) { self.isLight(self.renderer(viewer).image) == false })
     }
 
     // MARK: Marks and sidecars
@@ -897,7 +951,8 @@ final class RenameViewerTests: ViewerTestCase {
         show(viewer, name, line: line)
         viewer.perform(.rename(text))
         settle(viewer, since: compared, line: line)
-        XCTAssertTrue(names(viewer).contains(text + ".JPG"), "\(names(viewer)), \(toastText(viewer) ?? "")", line: line)
+        let new = text + "." + (name as NSString).pathExtension
+        XCTAssertTrue(names(viewer).contains(new), "\(names(viewer)), \(toastText(viewer) ?? "")", line: line)
     }
 
     /// Goes to the photo listed as `name`.

@@ -83,6 +83,46 @@ final class FirstByteDecoder: ImageDecoder, @unchecked Sendable {
     func screens(of name: String) -> Int { lock.withLock { names.filter { $0 == name }.count } }
 }
 
+/// QuickLook as it is with a name that passes to another file while it makes the picture: it files the picture under the file
+/// that had the name when it was asked, and opens the name later (that of `held`, once let go).
+private final class LateQuickLook: @unchecked Sendable {
+    private let held: String
+    private let lock = NSCondition()
+    private var isHeld = true
+    private var pictures: [UInt64: UInt8] = [:], making: Set<UInt64> = []
+    private var names: [String] = []
+
+    init(holding held: String) { self.held = held }
+
+    /// The names it was asked for so far.
+    var asked: [String] { lock.withLock { names } }
+    var isHolding: Bool { lock.withLock { isHeld && !making.isEmpty } }
+    func letGo() { lock.withLock { isHeld = false; lock.broadcast() } }
+
+    func preview(_ url: URL, _ pool: PixelBufferPool) -> DecodedImage? {
+        guard let id = FileStamp.read(url)?.fileID else { return nil }
+        lock.lock()
+        names.append(url.lastPathComponent)
+        while making.contains(id) { lock.wait() }
+        if pictures[id] == nil {
+            if url.lastPathComponent == held, isHeld {
+                making.insert(id)
+                while isHeld { lock.wait() }
+                making.remove(id)
+                lock.broadcast()
+            }
+            pictures[id] = (try? Data(contentsOf: url))?.first
+        }
+        let picture = pictures[id]
+        lock.unlock()
+        guard let picture, let pixels = pool.make(width: 64, height: 48, layout: .bgra8, alpha: .opaque,
+                                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) else { return nil }
+        pixels.baseAddress.storeBytes(of: picture, as: UInt8.self)
+        return DecodedImage(pixels: pixels, tier: .preview, fullWidth: 4000, fullHeight: 3000, orientation: .up, isHDR: false,
+                            decodeNanos: 0)
+    }
+}
+
 /// The cache follows the file on disk, not the listing: a file being copied in, or rewritten in place, raises no
 /// event on its directory once it exists.
 final class PipelineFileChangeTests: PipelineTestCase {
@@ -273,6 +313,47 @@ final class PipelineFileChangeTests: PipelineTestCase {
                 spin(for: 0.15)
                 XCTAssertEqual(firstByte(pipeline, name), expected[name], "\(hold): \(name) has the pixels of the other")
             }
+        }
+    }
+
+    /// QuickLook is making the preview of a photo when renames give its name to another one, whose picture it then keeps for
+    /// the first: that is never shown as the first one's, neither far from the photo on screen nor of the one opened, asked
+    /// for before its folder was listed.
+    func testThePictureQuickLookMakesOfThePhotoThatGotTheNameIsNotTheOthers() throws {
+        for isOpened in [false, true] {
+            try? FileManager.default.removeItem(at: directory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for i in 0..<12 { try writeFirst(UInt8(10 + i), String(format: "f%02d.jpg", i), count: 1000 + i) }
+            try writeFirst(1, "m.jpg", count: 1100)
+            try writeFirst(2, "n.jpg", count: 1200)
+            let quickLook = LateQuickLook(holding: "m.jpg"), go = DispatchSemaphore(value: 0)
+            let decoder = FirstByteDecoder(holding: isOpened ? "m.jpg" : "", before: { _ = go.wait(timeout: .now() + 20) })
+            let pipeline = makePipeline(decoder, quickLook: { url, _, _, pool, _ in quickLook.preview(url, pool) }) {
+                $0.sweepLanes = 4
+                $0.quickLookSweep = true
+                $0.tuning.cheapPreviewMs = 0
+                $0.tuning.cheapPreviewRatio = 0
+                $0.tuning.fullMaxCostMs = 0
+            }
+            let m = url("m.jpg"), photo = try XCTUnwrap(FileStamp.read(m)).fileID
+            var shown: [UInt8] = []
+            pipeline.onDecoded = { if $0.fileID == photo { shown.append($1.pixels.baseAddress.load(as: UInt8.self)) } }
+            if isOpened {
+                pipeline.setFiles([ImageFile(url: m, name: "m.jpg", byteSize: 0, modified: 0, fileID: 0)], index: 0)
+                XCTAssertTrue(spin(timeout: 10) { quickLook.isHolding })
+            }
+            let files = try FolderScanner.scan(directory)
+            pipeline.setFiles(files, index: isOpened ? try XCTUnwrap(files.firstIndex { $0.url == m }) : 0)
+            XCTAssertTrue(spin(timeout: 10) { quickLook.isHolding }, "QuickLook was not asked for the photo")
+            try rename("m.jpg", to: "o.jpg", in: pipeline)
+            try rename("n.jpg", to: "m.jpg", in: pipeline)
+            quickLook.letGo()
+            spin(for: 0.3)
+            go.signal()
+            pipeline.navigate(to: try XCTUnwrap(pipeline.files.firstIndex { $0.name == "o.jpg" }), isRepeat: false)
+            XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, pipeline.currentFile!, .screen) }, "opened: \(isOpened)")
+            XCTAssertEqual(Set(shown), [1], "opened: \(isOpened), the photo had the picture of the one that got its name")
+            XCTAssertFalse(quickLook.asked.contains("o.jpg"), "opened: \(isOpened)")
         }
     }
 

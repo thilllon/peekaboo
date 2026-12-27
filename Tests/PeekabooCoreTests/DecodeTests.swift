@@ -477,6 +477,24 @@ final class DecodeTests: XCTestCase {
         XCTAssertEqual(try urls.map { try decoder.probe($0).pixelWidth }, [200, 320])
     }
 
+    /// A name that another file gets while it is probed: what was read is not kept for the file that had the name before.
+    func testAProbeOfANameThatPassesOnIsNotKept() throws {
+        let a = try write(try quadrants(320, 240), "a.jpg", type: .jpeg), b = try write(try quadrants(200, 300), "b.jpg", type: .jpeg)
+        func swap() { XCTAssertEqual(renamex_np(a.path, b.path, UInt32(RENAME_SWAP)), 0) }
+        let cache = DecodeProbeCache(), done = DispatchSemaphore(value: 0)
+        cache.lock.lock()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? DecodeProbe.make(url: a, cache: cache)
+            done.signal()
+        }
+        usleep(100_000)  // it has looked at the file, and waits for the cache
+        swap()
+        cache.lock.unlock()
+        XCTAssertEqual(done.wait(timeout: .now() + 20), .success)
+        swap()
+        XCTAssertEqual(try [a, b].map { try DecodeProbe.make(url: $0, cache: cache).info.pixelWidth }, [320, 200])
+    }
+
     func testUnreadableFileThrows() throws {
         let url = dir.appendingPathComponent("garbage.jpg")
         try Data("not an image".utf8).write(to: url)

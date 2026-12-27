@@ -4,8 +4,9 @@ import Foundation
 /// Size, content modification time and file ID of a file as `stat` reports them: what the folder listing records, what
 /// every write changes, and which file it is: a rename (#125) can give a name to another one of the same size and date.
 /// Decodes are checked against the file on disk with it rather than against the listing, which goes stale while a file is
-/// written in place (that raises no event on the directory).
-struct FileStamp: Equatable, Sendable {
+/// written in place (that raises no event on the directory), and so is what the viewer shows against the file listed now.
+/// Numbers, compared as such: the viewer does so several times a navigation, where a string made at each call cost more (#147).
+public struct FileStamp: Equatable, Sendable {
     let size: Int64
     /// Seconds since 1970, like `ImageFile.modified`.
     let modified: Double
@@ -18,12 +19,12 @@ struct FileStamp: Equatable, Sendable {
         self.fileID = fileID
     }
 
-    static func == (a: FileStamp, b: FileStamp) -> Bool {
+    public static func == (a: FileStamp, b: FileStamp) -> Bool {
         a.size == b.size && a.modified == b.modified && (a.fileID == b.fileID || a.fileID == 0 || b.fileID == 0)
     }
 
     /// The stamp the listing recorded; nil when it did not stat the file (opened before its folder was listed).
-    init?(_ file: ImageFile) {
+    public init?(_ file: ImageFile) {
         guard file.byteSize != 0 || file.modified != 0 else { return nil }
         self.init(size: file.byteSize, modified: file.modified, fileID: file.fileID)
     }

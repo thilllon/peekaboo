@@ -188,7 +188,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// What the shown tier of a camera RAW was made from: a full tier of the other kind replaces it (`view.raw`).
     private var shownRAWSource: RAWSource?
     /// Version of the shown file's contents (nil = not known: opened before its folder was listed).
-    private var shownVersion: ContentVersion?
+    private var shownVersion: FileStamp?
     /// Bumped when the shown file's contents change on disk, so the renderer treats the new version as another image.
     private var contentRevision = 0
     /// Neighbours not prepared while skimming are prepared when the skim ends.
@@ -213,14 +213,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Files without pixels whose decode failed (the pipeline never retries them), for the version that failed.
     private var failures: [URL: Failure] = [:]
     private struct Failure {
-        let version: ContentVersion?
+        let version: FileStamp?
         let reason: String
-    }
-    /// The size and modification time of a file's contents, compared as numbers (`isShowing` runs several times a
-    /// navigation: a version string made at each call cost more, #147).
-    private struct ContentVersion: Equatable {
-        let size: Int64
-        let modified: Double
     }
     private var tags: [URL: FileTags] = [:]
     private var tagSummaries: [URL: String] = [:]
@@ -1208,7 +1202,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .notThere: holdsPosition = true  // its position stays for that folder, until the user browses this one
         case .none: break
         }
-        if let file = pipeline.currentFile, let version = Self.knownVersion(file) {
+        if let file = pipeline.currentFile, let version = FileStamp(file) {
             // The opened file was shown (or failed) before its version was known; the pipeline keeps its tiers as
             // that version, and so does the view.
             if shownFile == file, shownVersion == nil { shownVersion = version }
@@ -1445,16 +1439,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             || (image.tier == .full && tier == .full && image.rawSource != rawSource)
     }
 
-    /// Version of `file`'s contents; nil when not known (a file opened before its folder was listed).
-    private static func knownVersion(_ file: ImageFile) -> ContentVersion? {
-        file.byteSize == 0 && file.modified == 0 ? nil : ContentVersion(size: file.byteSize, modified: file.modified)
-    }
-
     /// The screen shows `file` as it is now: that file (its pixels, or its error), and no other version of its
-    /// contents was listed since (an edit saved in another app replaces the file under the same URL).
+    /// contents was listed since (an edit saved in another app replaces the file under the same URL), nor another photo
+    /// that has the name now (#125).
     private func isShowing(_ file: ImageFile) -> Bool {
         guard shownFile == file else { return false }
-        guard let shownVersion, let version = Self.knownVersion(file) else { return true }
+        guard let shownVersion, let version = FileStamp(file) else { return true }
         return shownVersion == version
     }
 
@@ -1473,7 +1463,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         shownTier = image?.tier
         shownApproximate = image?.isApproximate ?? false
         shownRAWSource = image?.rawSource
-        shownVersion = Self.knownVersion(file)
+        shownVersion = FileStamp(file)
     }
 
     // Both fields are read by the synthesized Hashable conformance (periphery reports them as assign-only).
@@ -1574,7 +1564,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Recorded for every file, current or prefetched: the pipeline never retries it (and never reports it again),
         // so reaching it later must show this error.
         let reason = Self.failureReason(error, file: file)
-        failures[file.url] = Failure(version: Self.knownVersion(file), reason: reason)
+        failures[file.url] = Failure(version: FileStamp(file), reason: reason)
         guard file == pipeline.currentFile else {
             neighbourInfoChanged(file)   // its line says it cannot be opened
             if compare?.failed(file, reason: reason) == true { setNeedsRender() }
@@ -1598,7 +1588,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Why `file` (as it is now) cannot be shown, if its decode failed.
     private func failureReason(for file: ImageFile) -> String? {
         guard let failure = failures[file.url] else { return nil }
-        if let failed = failure.version, let version = Self.knownVersion(file), failed != version { return nil }
+        if let failed = failure.version, let version = FileStamp(file), failed != version { return nil }
         return failure.reason
     }
 
