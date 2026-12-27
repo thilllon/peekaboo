@@ -275,18 +275,14 @@ final class ComparePanes {
         let wanted: [ImageFile?] = (0..<count).map { files.indices.contains(first + $0) ? files[first + $0] : nil }
         var free = panes
         var placed: [Pane?] = Array(repeating: nil, count: count)
-        var changed = false
         for (k, file) in wanted.enumerated() {
             guard let file, let i = free.firstIndex(where: { $0.file?.url == file.url }) else { continue }
             let pane = free.remove(at: i)
             placed[k] = pane
-            if !pane.showsOldVersion(of: file) {
-                pane.listed(as: file)
-            } else if let pixels = image(file), pixels.pixels !== pane.renderer.image?.pixels {
-                pane.show(pixels, of: file, key: key(file))  // else the old picture stays until the new one is decoded (`offer`)
-                changed = true
-            }
+            // Of a new version the old picture stays until that is decoded (`offer`).
+            if !pane.showsOldVersion(of: file) { pane.listed(as: file) }
         }
+        var changed = false
         for k in 0..<count where placed[k] == nil {
             let pane = free.removeFirst()
             if pane.file != wanted[k] || wanted[k] == nil && pane.renderer.image != nil {

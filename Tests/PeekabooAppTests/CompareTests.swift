@@ -323,6 +323,35 @@ final class CompareTests: ViewerTestCase {
         }
     }
 
+    /// Another app writes into the file of the next photo, and the user goes there, or compare mode puts it in a pane, before
+    /// it is quiet: the picture it had shows, and then the new one, though that is of the same tier.
+    func testAPhotoGoneToWhileItIsSavedShowsItsNewContents() throws {
+        let viewer = try makeViewer()
+        var config = viewer.pipeline.config
+        config.tuning.settleMs = 60_000  // looked at all along
+        config.tuning.recheckMs = 40
+        config.tuning.quietMs = 1500
+        config.tuning.fullMaxCostMs = 0  // as for a large photo: a full tier would hide it
+        viewer.pipeline.updateConfig(config)
+        for (name, action) in [("step", Action.next), ("compare", .compare(2))] {
+            let urls = writeSequence(3, in: folder.appendingPathComponent(name))
+            openAndWait(viewer, [urls[0]])
+            XCTAssertTrue(spin(10) { (viewer.pipeline.best(for: viewer.pipeline.files[1])?.tier ?? .preview) >= .screen }, name)
+            let new = try Data(contentsOf: writeImage(root.appendingPathComponent("\(name).jpg"), width: 900, height: 900, gray: 0.95))
+            let file = try FileHandle(forWritingTo: urls[1])
+            try file.truncate(atOffset: 0)
+            try file.write(contentsOf: new)
+            try file.close()
+            spin(0.3)
+            viewer.perform(action)
+            XCTAssertTrue(spin(10) {
+                let shown = action == .next ? self.renderer(viewer).image : viewer.comparePanesForTests?.panes[1].renderer.image
+                return shown.map { $0.pixels.width == $0.pixels.height && $0.tier >= .screen } ?? false
+            }, "\(name): the old picture stayed")
+        }
+        viewer.perform(.escape)
+    }
+
     /// Four panes settling at once (entering, a zoom settling, a resize) make at most `Renderer.canvasesPerFrame`
     /// canvases in a frame, the selected pane's first; the others draw the gesture path, and their canvases come in the
     /// frame after. Two panes make both at once.
