@@ -1048,19 +1048,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// The photo of `position` (its path under `folder`) as it is on disk, if it is still that photo: at its path with
-    /// the file ID, size and date remembered (one `stat`), else as `ResumePosition.index(in:)` finds it in a listing of its
-    /// own folder. Nil when its folder no longer holds it as it was (edited, removed, moved away): the folders up to it are
-    /// not listed for it then.
+    /// the size and date remembered (one `stat`), else renamed in its own folder (one listing of that folder: its file
+    /// ID, size and date), as `ResumePosition.index(in:)` finds it in a listing. Nil when its folder no longer holds it
+    /// as it was (edited, removed, moved away): the folders up to it are not listed for it then. (Another file of its size and
+    /// date that got its name shows until the listing is there, which tells them apart: no folder is listed for that.)
     private static func photo(_ position: ResumePosition, under folder: URL) -> ImageFile? {
         let url = URL(fileURLWithPath: folder.path + "/" + position.name, isDirectory: false)
         guard FolderScanner.isSupported(url) else { return nil }
         let file = FileOperations.imageFile(at: url)
-        let isThere = file.byteSize == position.byteSize && file.modified == position.modified && file.fileID != 0
-        if isThere, file.fileID == position.fileID { return file }
-        let files = position.fileID == 0 ? nil : try? FolderScanner.scan(url.deletingLastPathComponent())
-        return files?.first {
+        if file.byteSize == position.byteSize, file.modified == position.modified, file.fileID != 0 { return file }
+        guard position.fileID != 0, let files = try? FolderScanner.scan(url.deletingLastPathComponent()) else { return nil }
+        return files.first {
             $0.fileID == position.fileID && $0.byteSize == position.byteSize && $0.modified == position.modified
-        } ?? (isThere ? file : nil)
+        }
     }
 
     /// What is still to list before a tree's first images (`pending`, #120), and the listing they make: the folders up to

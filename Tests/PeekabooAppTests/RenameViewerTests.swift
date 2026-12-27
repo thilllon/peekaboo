@@ -1718,11 +1718,14 @@ final class RenameViewerTests: ViewerTestCase {
         return id
     }
 
-    /// Three times `action` (an undo, a redo), after which the light photo is listed as `name`.
+    /// Three times `action` (an undo, a redo), each with its listing, after which the light photo is listed as `name`.
     private func threeTimes(_ action: Action, _ viewer: ViewerWindowController, _ light: UInt64, is name: String, line: UInt = #line) {
-        for _ in 0..<3 { viewer.perform(action); if action == .redo { idle(viewer, line: line) } }
-        XCTAssertTrue(spin(30) { viewer.pipeline.files.first { $0.fileID == light }?.name == name && !viewer.isRunningFileOperation },
-                      "\(names(viewer)), \(toastText(viewer) ?? "")", line: line)
+        for _ in 0..<3 {
+            viewer.perform(action)
+            XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation && FileActions.renamesInFlight.isEmpty }, "no listing", line: line)
+        }
+        XCTAssertEqual(names(viewer), ["A.JPG", "B.JPG"], toastText(viewer) ?? "", line: line)
+        XCTAssertEqual(viewer.pipeline.files.first { $0.fileID == light }?.name, name, line: line)
     }
 
     /// The image list decodes a photo for its row once nothing else runs, and undone renames can be listed until then: that
@@ -1809,10 +1812,18 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertFalse(shown.contains("dark"), "the window showed the other photo's: \(shown)")
         XCTAssertEqual(begun.value, 2)
         threeTimes(.redo, viewer, light, is: "A.JPG")
+        viewer.perform(.next)
+        viewer.perform(.flag("pick"))
+        viewer.perform(.previous)
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "A.JPG")
-        viewer.perform(.zoomAFPoint)
-        XCTAssertTrue(spin(20) { ["AF point", "AF point, the whole photo in view", "No AF point recorded"].contains(self.toastText(viewer)) })
-        XCTAssertNotEqual(toastText(viewer), "No AF point recorded", "the other photo's answer was remembered")
+        // And one that ends after a listing with the new name of another photo is read again for the zoom that waits for it.
+        isHeld.mutate { $0 = true }
+        beforeTheListing(viewer, [.batch(.picks, .rename("P"))]) { viewer.perform(.zoomAFPoint) }
+        XCTAssertEqual(names(viewer), ["A.JPG", "P.JPG"])
+        XCTAssertTrue(spin(10) { begun.value == 3 }, "the other photo's answer was remembered: \(toastText(viewer) ?? "")")
+        isHeld.mutate { $0 = false }
+        go.signal()
+        XCTAssertTrue(spin(20) { self.toastText(viewer)?.hasPrefix("AF point") == true }, toastText(viewer) ?? "no toast")
         viewer.perform(.metadata)
     }
 

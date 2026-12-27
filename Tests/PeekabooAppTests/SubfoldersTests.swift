@@ -725,19 +725,24 @@ final class SubfoldersTests: ViewerTestCase {
             XCTAssertTrue(spin(3) { self.toastText(next)?.hasPrefix("Resumed at 4/") == true }, toastText(next) ?? "no toast")
             next.window?.close()
         }
-        // Renamed since (Finder): found in its folder's listing by its file ID, size and date.
+        // Renamed since (Finder): found in its folder's listing by its file ID, size and date, also when another file with this
+        // size and date has its name.
         let c01 = sub("Ceremony").appendingPathComponent("c01.jpg")
         let renamed = sub("Ceremony").appendingPathComponent("c01 renamed.jpg")
         try FileManager.default.moveItem(at: c01, to: renamed)
-        store = memory.store()
-        let moved = try makeViewer(resumeStore: store)
-        moved.open([folder])
-        XCTAssertTrue(spin(10) {
-            moved.displayedFile?.name == "c01 renamed.jpg" && !moved.isListingPendingForTests && !moved.isListingTree
-        }, "renamed: \(moved.displayedFile?.name ?? "nothing")")
-        XCTAssertEqual(moved.pipeline.index, 3)
-        moved.window?.close()
-        store.flush()
+        for isTaken in [false, true] {
+            if isTaken { try FileManager.default.copyItem(at: renamed, to: c01) }
+            store = memory.store()
+            let moved = try makeViewer(resumeStore: store)
+            moved.open([folder])
+            XCTAssertTrue(spin(10) {
+                moved.displayedFile?.name == "c01 renamed.jpg" && !moved.isListingPendingForTests && !moved.isListingTree
+            }, "renamed, \(isTaken): \(moved.displayedFile?.name ?? "nothing")")
+            if !isTaken { XCTAssertEqual(moved.pipeline.index, 3) }
+            moved.window?.close()
+            store.flush()
+        }
+        try FileManager.default.removeItem(at: c01)
         let before = try XCTUnwrap(memory.position(of: folder))
         XCTAssertEqual(before.name, "Ceremony/c01.jpg", "the photo resumed at is the one remembered")
         // Edited since: not the photo it was left on; the folder opens at its first photo and keeps the position.

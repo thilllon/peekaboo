@@ -220,10 +220,11 @@ final class PipelineFileChangeTests: PipelineTestCase {
     }
 
     /// Two photos of exactly the same size and date (uncompressed RAWs of a burst), and a decode of the first is under way, or
-    /// has ended and not landed, when the second gets its name: neither has the pixels of the other then. Nor when a decode
-    /// opened the second under a name that is the first one's again by its end, whatever their sizes and dates.
+    /// has ended and not landed, when the second gets its name, by the app's renames or by another app's (one listing then has
+    /// both): neither has the pixels of the other. Nor when a decode opened the second under a name that is the first one's
+    /// again by its end, whatever their sizes and dates.
     func testADecodeIsNotTakenForThePhotoThatGotTheName() throws {
-        enum Hold: CaseIterable { case whileItDecodes, untilItHasEnded, whileTheNameIsAnothers }
+        enum Hold: CaseIterable { case whileItDecodes, untilItHasEnded, whileAnotherAppSwaps, untilAnotherAppSwapped, whileTheNameIsAnothers }
         for hold in Hold.allCases {
             try? FileManager.default.removeItem(at: directory)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -245,12 +246,17 @@ final class PipelineFileChangeTests: PipelineTestCase {
                 open.signal()
                 XCTAssertEqual(opened.wait(timeout: .now() + 10), .success)
             }
-            if hold == .untilItHasEnded {
+            if hold == .untilItHasEnded || hold == .untilAnotherAppSwapped {
                 end.signal()
                 Thread.sleep(forTimeInterval: 0.2)  // its outcome waits for this thread
             }
-            try rename("a.jpg", to: "x.jpg", in: pipeline)
-            try rename("b.jpg", to: "a.jpg", in: pipeline)
+            if hold == .whileAnotherAppSwaps || hold == .untilAnotherAppSwapped {
+                for (from, to) in [("a.jpg", "x.jpg"), ("b.jpg", "a.jpg")] { try FileManager.default.moveItem(at: url(from), to: url(to)) }
+                pipeline.setFiles(try FolderScanner.scan(directory), index: 0, keepingDirection: true)
+            } else {
+                try rename("a.jpg", to: "x.jpg", in: pipeline)
+                try rename("b.jpg", to: "a.jpg", in: pipeline)
+            }
             var expected: [String: UInt8] = ["a.jpg": 2, "x.jpg": 1]
             if hold == .whileTheNameIsAnothers {
                 open.signal()
