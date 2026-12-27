@@ -391,12 +391,15 @@ final class CompareTests: ViewerTestCase {
             XCTAssertTrue(spin(5) { !compare.renderers.contains(where: \.deferredRaster) })
             viewer.perform(.next)
             spin(0.2)
-            // (A pane that gets no drawable in time, on a slow machine, skips the frame: only one that all of them drew counts.)
+            // Only a frame that every pane drew counts, with its canvas or without it for the limit's sake: on a slow machine
+            // a pane may get no drawable in time, or draw the gesture path while its photo's pyramid level is still made.
             XCTAssertTrue(spin(10) {
                 let before = compare.renderers.map(\.frames)
                 for r in compare.renderers { r.discardCanvas() }
                 viewer.redraw()
-                return zip(compare.renderers, before).allSatisfy { $0.frames > $1 }
+                return zip(compare.renderers, before).allSatisfy {
+                    $0.frames > $1 && ($0.lastFrameRasterised || $0.deferredRaster)
+                }
             }, "\(count) panes: no frame")
             let rasterised = compare.renderers.filter(\.lastFrameRasterised)
             XCTAssertEqual(rasterised.count, min(count, Renderer.canvasesPerFrame), "\(count) panes")
