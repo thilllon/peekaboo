@@ -28,8 +28,9 @@ public struct Rescan: Sendable {
     /// in item order. Empty for one folder.
     public let replaced: [Int]
     public let readable: [Int]
-    /// A tree whose folders changed (#120, `init(tree:)`), or a set whose own files were renamed (#125): its set now, which
-    /// the viewer takes with the outcome. Nil otherwise.
+    /// A tree whose folders changed (#120, `init(tree:)`): its set now, which the viewer takes with the outcome (the
+    /// items it lists by have moved); so is a set whose own files were renamed (#125), and one whose images were merged into
+    /// one timeline (#205), or are no longer. Nil otherwise.
     public let set: BrowseSet?
     /// The comparison ran on the main thread, which it must not (#148): the viewer counts it, and tests check.
     public let comparedOnMainThread: Bool
@@ -66,12 +67,16 @@ public struct Rescan: Sendable {
     /// unlisted file is a file of its folder only once that folder's listing has it: until then it stays among its
     /// folder's files (a listing of that folder is compared with it there), whichever folders this batch lists.
     /// `renamed`: files `set` opened on their own were renamed since the viewer's set (`BrowseSet.following`), and
-    /// `browsing` names them as `set` does: a new set, whatever the listings say. `always`: as for one folder.
+    /// `browsing` names them as `set` does: a new set, whatever the listings say. `always`: as for one folder. `merges`: the
+    /// new set is one timeline (#205), sorted anew by the capture times known now; the images of a set merged before are
+    /// taken apart by item first.
     public init(set listed: [(item: Int, result: Result<[ImageFile], Error>)], browsing: [ImageFile], in set: BrowseSet,
-                unlisted: ImageFile?, shown: ImageFile?, renamed: Bool = false, always: Bool = false) {
+                unlisted: ImageFile?, shown: ImageFile?, renamed: Bool = false, always: Bool = false, merges: Bool = false) {
         comparedOnMainThread = Thread.isMainThread
         let own = unlisted.flatMap { set.item(of: $0.url) }
-        var files = browsing
+        let wasMerged = set.isMerged
+        var set = set.merged(false)
+        var files = wasMerged ? set.apart(browsing) : browsing
         var replaced: [Int] = []
         var readable: [Int] = []
         var listsUnlisted = false
@@ -93,8 +98,18 @@ public struct Rescan: Sendable {
         self.replaced = replaced
         self.readable = readable
         self.listsUnlisted = listsUnlisted
-        self.set = renamed ? set : nil
-        let changed = renamed || always || !replaced.isEmpty || readable.contains(where: set.refused.contains)
+        var changed = !replaced.isEmpty
+        if merges {
+            let timeline = set.timeline(files)
+            files = timeline.files
+            set = set.merged(true)
+            let spans = set.tree == nil ? set.spansFolders : timeline.spansItems
+            self.set = renamed || !wasMerged || spans != set.spansFolders ? set.spanning(spans) : nil
+        } else {
+            self.set = renamed || wasMerged ? set : nil
+        }
+        if merges || wasMerged { changed = !BrowseSet.sameFiles(browsing[...], files) }
+        changed = changed || renamed || always || readable.contains(where: set.refused.contains)
         outcome = changed ? .changed(files: files, shown: Self.place(of: shown, in: files)) : .unchanged
         // Taking it out is a new set even when nothing else changed, as for one folder.
         guard !listsUnlisted, let unlisted, let i = set.index(of: unlisted.url, in: files) else {

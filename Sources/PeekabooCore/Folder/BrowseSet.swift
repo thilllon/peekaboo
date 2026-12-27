@@ -13,7 +13,8 @@ import Foundation
 /// again.
 ///
 /// A folder opened with its subfolders (#120, `FolderTree`) is a set too, of its folders depth first: `tree` holds the
-/// folder opened and each item's place under it.
+/// folder opened and each item's place under it. With a capture-time order the images may be merged into one timeline
+/// instead of lying item after item (#205, `isMerged`, MergedSet.swift).
 public struct BrowseSet: Sendable {
     /// One opened URL.
     public enum Item: Sendable, Equatable {
@@ -37,6 +38,8 @@ public struct BrowseSet: Sendable {
     public private(set) var spansFolders: Bool
     /// A folder and its subfolders (#120): nil for a set opened from several URLs.
     public let tree: Tree?
+    /// The images are one timeline by capture time (#205, `merged(_:)`), not item after item.
+    public internal(set) var isMerged = false
     /// The item of each folder and of each file item, by path (`URL.path`, as the URLs of the set spell it). A folder is
     /// also found under the other paths the listing met it by (`aliases`).
     private let folderItems: [String: Int]
@@ -247,7 +250,7 @@ public struct BrowseSet: Sendable {
 
     /// Where the files of tree item `k` and of all its subfolders are in `files` (#120): two binary searches. Item `k`'s
     /// own for a set that is no tree.
-    public func subtreeRange(of k: Int, in files: [ImageFile]) -> Range<Int> {
+    func subtreeRange(of k: Int, in files: [ImageFile]) -> Range<Int> {
         guard let tree else { return range(of: k, in: files) }
         return first(atOrAfter: k, in: files)..<first(atOrAfter: tree.end[k], in: files)
     }
@@ -268,21 +271,25 @@ public struct BrowseSet: Sendable {
     public func index(of url: URL, in files: [ImageFile]) -> Int? {
         guard !url.hasDirectoryPath, let k = item(of: url) else { return nil }
         let name = url.lastPathComponent
+        if isMerged { return files.firstIndex { $0.name == name && item(of: $0.url) == k } }
         return files[range(of: k, in: files)].firstIndex { $0.name == name }
     }
 
     /// Where `file` (not in `files`) goes back: among its folder's files in `order` (`[general] sort`, #118), or at its
-    /// own item's place; nil when it is not part of the set.
+    /// own item's place, or in a merged set (#205) at its place in the timeline; nil when it is not part of the set.
     public func insertionIndex(for file: ImageFile, in files: [ImageFile],
                                order: FileOrder = FolderScanner.order) -> Int? {
         guard let k = item(of: file.url) else { return nil }
-        let range = range(of: k, in: files)
-        guard case .folder = items[k] else { return range.lowerBound }
+        let range = isMerged ? files.indices : range(of: k, in: files)
+        if !isMerged, case .file = items[k] { return range.lowerBound }
+        let captures = isMerged ? FolderScanner.captures : nil
         var low = range.lowerBound
         var high = range.upperBound
         while low < high {
             let mid = (low + high) / 2
-            if order.precedes(files[mid], file) { low = mid + 1 } else { high = mid }
+            let before = isMerged ? precedes(files[mid], file, order: order, captures: captures)
+                : order.precedes(files[mid], file)
+            if before { low = mid + 1 } else { high = mid }
         }
         return low
     }
@@ -321,7 +328,7 @@ public struct BrowseSet: Sendable {
     }
 
     /// The folder of item `k`: the folder itself, or the one an image file opened on its own is in.
-    private func folder(of k: Int) -> String {
+    func folder(of k: Int) -> String {
         switch items[k] {
         case .folder(let url): return url.path
         case .file(let url): return Self.parent(url.path)

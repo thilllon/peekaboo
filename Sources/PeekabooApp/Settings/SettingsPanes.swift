@@ -131,6 +131,9 @@ final class ViewerPane: SettingsForm, SettingsPane {
                                ("Size, smallest first", "size"), ("Size, largest first", "size-desc"),
                                ("Capture time, oldest first", "captured"), ("Capture time, newest first", "captured-desc")],
                               "general", "sort", default: "name"))
+        row("", checkbox("Merge the folders into one timeline when sorted by capture time", "general", "merge_folders",
+                         default: false))
+        note("For cards in subfolders of their own (CamA, CamB); ⇧O lines up their cameras' clocks.")
         row("", checkbox("Go from the last photo to the first", "general", "wrap", default: false))
         note("Next on the last photo shows the first, previous on the first the last.")
         row("", checkbox("Open a folder at the photo last shown in it", "view", "resume", default: true))

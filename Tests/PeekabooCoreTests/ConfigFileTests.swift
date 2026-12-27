@@ -1276,6 +1276,32 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(kept.contains(keys[1]), kept)
     }
 
+    /// The generation of `[general] merge_folders` (#205), read from the setting: a full file of the generation before
+    /// keeps the folders in place and gets the setting once, off, at the end of `[general]` after `wrap`; nothing changes in
+    /// effect. A value the file sets already is kept.
+    func testAFileOfTheGenerationBeforeGetsTheMergedFolders() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["general", "merge_folders"] })
+        let wrap = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["general", "wrap"] })
+        XCTAssertLessThanOrEqual(setting.generation, ConfigFile.generation)
+        let line = ConfigFile.commented("merge_folders = false", setting.comment) + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(ConfigFile.commented("wrap = false", wrap.comment) + "\n" + line))
+        let before = ConfigFile.text(.current, generation: setting.generation - 1)
+        XCTAssertFalse(before.contains("merge_folders"))
+        let reading = try AppConfig.read(toml: before)
+        XCTAssertFalse(reading.config.mergeFolders)
+        let (upgraded, _) = try XCTUnwrap(ConfigStore.upgraded(before))
+        XCTAssertEqual(upgraded.components(separatedBy: line).count, 2, upgraded)
+        XCTAssertLessThan(upgraded.range(of: line)!.lowerBound, upgraded.range(of: "\n[view]")!.lowerBound)
+        XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        var editor = ConfigEditor(text: before)
+        try editor.set("merge_folders", in: "general", to: .bool(true))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(editor.text))
+        XCTAssertEqual(kept.components(separatedBy: "\nmerge_folders = ").count, 2, kept)
+        XCTAssertTrue(try AppConfig.read(toml: kept).config.mergeFolders)
+        XCTAssertThrowsError(try AppConfig(toml: "[general]\nmerge_folders = \"yes\"\n"))
+    }
+
     /// The slideshow's generation (#123: `[slideshow] interval`, `loop`, `shuffle` and `cmd+shift+f`), read from the
     /// settings: a full file of the generation before, as the version before wrote it, plays at the defaults and has
     /// the key at once, and gets them once: `[slideshow]` as a new table at the end of the file, the key at the end of

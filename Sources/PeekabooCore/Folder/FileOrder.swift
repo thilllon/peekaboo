@@ -6,7 +6,8 @@ import Foundation
 /// is the ascending one reversed. The listing already holds every date and size (`getattrlistbulk`): no file is read for
 /// it. The capture times come from the metadata sweep (`CaptureTimes`, `FolderScanner.captures`): until it has read the
 /// whole set a capture-time order is name order, and photos without a capture time follow the others, in name order,
-/// either way. The set of several folders and a tree keep their folders where they are and arrange each folder's images.
+/// either way. The set of several folders and a tree keep their folders where they are and arrange each folder's images,
+/// unless a capture-time order merges them (`BrowseSet.isMerged`, #205).
 public enum FileOrder: String, Sendable, CaseIterable {
     case name
     case nameDescending = "name-desc"

@@ -57,7 +57,7 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 
 - Opens one file and browses its whole folder in Finder order (or by date, size or capture time, either way:
   `[general] sort`; by capture time two photographers' cards copied into one folder play as one shoot once the background metadata
-  read has them (cards in separate subfolders are not merged), and ⇧O lines up a camera whose clock was off; `wrap` goes from the last photo to the first), or a folder with
+  read has them (cards in subfolders of their own too, with `merge_folders`), and ⇧O lines up a camera whose clock was off; `wrap` goes from the last photo to the first), or a folder with
   every photo of its subfolders (camera cards, parts of the day), its own first: the first photo shows as soon as its
   folder is listed, and ⌥↓ / ⌥↑ go to the next and previous folder; JPEG, HEIC / HEIF (10-bit and HDR PQ / HLG camera files,
   grids, sequences, depth and Live Photo stills, `.hif`), AVIF, PNG, WebP, TIFF, GIF, JPEG XL, PSD, EXR and camera RAW

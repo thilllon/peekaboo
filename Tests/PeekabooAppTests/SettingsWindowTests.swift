@@ -687,6 +687,29 @@ final class SettingsWindowTests: ViewerTestCase {
         }
     }
 
+    /// Viewer › Folders: merging the folders by capture time (#205), off by default, next to the order; turned on it is
+    /// written in place in the full file, and a file of the generation before gets it at the end of `[general]`.
+    func testTheMergeFoldersCheckboxWritesItsSetting() throws {
+        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["general", "merge_folders"] }).generation
+        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: generation - 1)] {
+            let controller = try makeController(toml: text)
+            controller.select(.viewer)
+            let merge = try checkbox("Merge the folders into one timeline when sorted by capture time",
+                                     in: controller.pane(.viewer).view)
+            XCTAssertEqual(merge.state, .off)
+            merge.performClick(nil)
+            XCTAssertTrue(spin(3) { self.store.config.mergeFolders }, "the click was written and applied")
+            let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix("merge_folders = ") }
+            XCTAssertEqual(lines.count, 1, fileText())
+            XCTAssertTrue(lines.first?.hasPrefix("merge_folders = true ") ?? false, "\(lines)")
+            let file = fileText()
+            XCTAssertTrue(file.range(of: "\nwrap = ")!.lowerBound < file.range(of: "\nmerge_folders = ")!.lowerBound
+                          && file.range(of: "\nmerge_folders = ")!.upperBound < file.range(of: "\n[view]")!.lowerBound,
+                          "in [general], after wrap")
+            controller.window?.close()
+        }
+    }
+
     /// The face zoom's action (#105) is listed under Zoom with its built-in key.
     func testTheFaceZoomActionIsListedWithItsKey() throws {
         let controller = try makeController(toml: "")

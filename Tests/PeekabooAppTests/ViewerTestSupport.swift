@@ -67,6 +67,9 @@ class ViewerTestCase: XCTestCase {
         store.load()
         let viewer = ViewerWindowController(configStore: store, presentation: .headless, uiState: uiState,
                                             resumeStore: resumeStore, thumbnailMaker: thumbnailMaker, decoder: decoder)
+        // A machine short of memory warns the pipeline, which then pauses its sweeps for a minute: no test waits that long
+        // for a folder's capture times.
+        viewer.pipeline.pressureHold = 0
         self.viewer = viewer
         objc_setAssociatedObject(viewer, &Self.storeKey, store, .OBJC_ASSOCIATION_RETAIN)
         return viewer
@@ -91,9 +94,10 @@ class ViewerTestCase: XCTestCase {
 
     // MARK: Images
 
-    /// Writes a solid image (`gray` 0…1) of the given size and type.
+    /// Writes a solid image (`gray` 0…1) of the given size and type, with `properties` (EXIF, TIFF, …).
     @discardableResult
-    func writeImage(_ url: URL, width: Int, height: Int, gray: CGFloat, type: UTType = .jpeg) -> URL {
+    func writeImage(_ url: URL, width: Int, height: Int, gray: CGFloat, type: UTType = .jpeg,
+                    properties: [CFString: Any]? = nil) -> URL {
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
@@ -103,7 +107,7 @@ class ViewerTestCase: XCTestCase {
         context.setFillColor(CGColor(colorSpace: space, components: [1 - gray, 0.5, gray, 1])!)
         context.fill(CGRect(x: width / 3, y: height / 3, width: max(width / 8, 1), height: max(height / 8, 1)))
         let destination = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+        CGImageDestinationAddImage(destination, context.makeImage()!, properties as CFDictionary?)
         XCTAssertTrue(CGImageDestinationFinalize(destination), "cannot write \(url.lastPathComponent)")
         return url
     }
@@ -282,6 +286,25 @@ final class ResumeMemory: @unchecked Sendable {
             }
         })
     }
+}
+
+/// Holds a rename (#125) as it is about to give the file of a name its new one (`FileOperations.beforeRenaming`, which the
+/// test clears as it ends), on the renaming thread.
+final class RenameHold: @unchecked Sendable {
+    private let reached = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+
+    init(before name: String) {
+        FileOperations.beforeRenaming = { [self] url, _ in
+            guard url.lastPathComponent == name else { return }
+            FileOperations.beforeRenaming = nil
+            reached.signal()
+            _ = go.wait(timeout: .now() + 30)
+        }
+    }
+
+    var isReached: Bool { reached.wait(timeout: .now()) == .success }
+    func wait() { _ = reached.wait(timeout: .now() + 30) }
+    func release() { go.signal() }
 }
 
 /// Counts the system's memory-pressure events from its creation on. A headless viewer's pipeline trims its cache on each

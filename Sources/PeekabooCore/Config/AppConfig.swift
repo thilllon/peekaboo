@@ -64,6 +64,9 @@ public struct AppConfig: Sendable, Equatable {
     /// `general.sort` (#118): the order a folder's images are browsed in (`FileOrder`): by name, modification date or
     /// size, ascending or descending.
     public var sort: FileOrder = .name
+    /// `general.merge_folders` (#205): with a capture-time order, the photos of a folder and its subfolders, or of several
+    /// folders opened together, are browsed as one timeline instead of folder after folder.
+    public var mergeFolders = false
     /// `general.wrap` (#118): `nav.next` on the last photo goes to the first, `nav.prev` on the first to the last, and
     /// the photos across the ends are prefetched like any neighbour.
     public var wrap = false

@@ -74,6 +74,64 @@ final class BurstsTests: XCTestCase {
         XCTAssertEqual(Bursts(files, index: index(files, times, cameras: cameras), gap: 2).starts, [0, 2, 3, 5])
     }
 
+    /// Two cameras in one timeline (folders merged by capture time, #205): each burst is one camera's, whatever the other
+    /// took meanwhile, in the order of their first photos. A photo without a time, or not read yet, is in no burst and
+    /// ends none; the burst view's steps count the burst's own photos.
+    func testInterleavedCamerasKeepTheirBursts() {
+        let files = (0..<11).map(file)
+        let times: [Double?] = [0, 0.2, 0.4, 0.6, 1, 1.2, 20, 20.5, 21, nil, 21.5]
+        let cameras: [String?] = ["A", "B", "A", "B", "A", "B", "B", "A", "B", "A", "A"]
+        let index = index(files, times, cameras: cameras, unknown: [10])
+        XCTAssertEqual(Bursts(files, index: index, gap: 2).count, 11, "runs of neighbours: every photo on its own")
+        let bursts = Bursts(files, index: index, gap: 2, interleaved: true)
+        XCTAssertTrue(bursts.isInterleaved)
+        // A: 0 2 4 | B: 1 3 5 | B: 6 8 | A: 7 | 9 no time | 10 not read
+        XCTAssertEqual(bursts.count, 6)
+        XCTAssertEqual((0..<11).map { bursts.burst(containing: $0) }, [0, 1, 0, 1, 0, 1, 2, 3, 2, 4, 5])
+        XCTAssertEqual((0..<9).map { "\(bursts.number(of: $0))" },
+                       ["(number: 1, count: 3)", "(number: 1, count: 3)", "(number: 2, count: 3)", "(number: 2, count: 3)",
+                        "(number: 3, count: 3)", "(number: 3, count: 3)", "(number: 1, count: 2)", "(number: 1, count: 1)",
+                        "(number: 2, count: 2)"])
+        XCTAssertEqual((0..<11).map { bursts.start(after: $0) }, [1, 6, 1, 6, 1, 6, 7, 9, 7, 10, nil])
+        XCTAssertEqual((0..<11).map { bursts.start(before: $0) }, [nil, 0, nil, 0, nil, 0, 1, 6, 1, 7, 9])
+        XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 0) }, [2, nil, 4, nil])
+        XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 2) }, [4, 0, nil, nil])
+        XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 5) }, [6, 3, nil, 1], "past the end, the next burst")
+        XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 7) }, [9, 6, nil, nil], "a burst of one")
+        XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 10) }, [nil, 9, nil, 8], "in no burst: next to it")
+        XCTAssertEqual(bursts.step(from: 0, to: 1, toEnd: false), .go(2))
+        XCTAssertEqual(bursts.step(from: 4, to: 3, toEnd: false), .go(2))
+        XCTAssertEqual(bursts.step(from: 4, to: 5, toEnd: false), .stay(backward: false, soFar: false))
+        XCTAssertEqual(bursts.step(from: 1, to: 0, toEnd: false), .stay(backward: true, soFar: false))
+        XCTAssertEqual(bursts.step(from: 0, to: -1, toEnd: false), .stay(backward: true, soFar: false))
+        XCTAssertEqual(bursts.step(from: 3, to: 10, toEnd: true), .go(5), "End")
+        XCTAssertEqual(bursts.step(from: 3, to: 0, toEnd: true), .go(1), "Home")
+        XCTAssertEqual(bursts.step(from: 0, to: 10, toEnd: true), .go(4), "a jump")
+        XCTAssertEqual(bursts.step(from: 5, to: 10, toEnd: true), .stay(backward: false, soFar: false))
+        XCTAssertEqual(bursts.step(from: 9, to: 8, toEnd: false), .go(8), "in no burst: anywhere")
+        XCTAssertFalse(bursts.isSame(as: Bursts(files, index: index, gap: 2)))
+        XCTAssertTrue(bursts.isSame(as: Bursts(files, index: index, gap: 2, interleaved: true)))
+        // A photo that leaves gives way to its burst's next (previous) one that stays, past its end to the next burst.
+        func next(_ i: Int, backward: Bool = false, with gone: Set<Int> = []) -> Int? {
+            bursts.next(from: i, backward: backward) { gone.contains($0) }
+        }
+        XCTAssertEqual((0..<11).map { next($0) }, [2, 3, 4, 5, 1, 6, 8, 9, 7, nil, nil])
+        XCTAssertEqual((0..<11).map { next($0, backward: true) }, [2, 0, 0, 1, 2, 3, 1, 6, 6, nil, nil])
+        XCTAssertEqual(next(0, with: [0, 2, 3]), 4)
+        XCTAssertEqual(next(4, with: [1, 4]), 3, "past the end, the next burst's first that stays")
+        XCTAssertEqual(next(5, backward: true, with: [0, 1, 3]), 2, "the burst before, past its first")
+        XCTAssertEqual(next(6, backward: true, with: [1, 3, 5, 6]), 0, "a burst that leaves whole")
+        XCTAssertEqual(next(7, with: [7, 9, 10]), 6, "none after it: the other way")
+        XCTAssertNil(next(0, with: Set(0..<11)))
+        // One camera: the same bursts either way.
+        let one = self.index(files, [0, 0.1, 9, 9.1, 9.2, 30, 40, 41, 42, 90, 91])
+        let runs = Bursts(files, index: one, gap: 2), same = Bursts(files, index: one, gap: 2, interleaved: true)
+        XCTAssertEqual(runs.starts, same.starts)
+        XCTAssertEqual((0..<11).map { runs.step(from: $0, to: $0 + 1, toEnd: false) },
+                       (0..<11).map { same.step(from: $0, to: $0 + 1, toEnd: false) })
+        XCTAssertEqual(Bursts([], index: one, gap: 2, interleaved: true).count, 0)
+    }
+
     /// The burst view's steps: within the burst they go, past its ends they stay, and Home, End and the jumps go as far as
     /// its ends. A photo in no burst (not read yet, or without a capture time) keeps nothing, and a neighbour not read
     /// yet lets a step through, since it may join: only with Home, End or a jump does it stop, at the end known so far.

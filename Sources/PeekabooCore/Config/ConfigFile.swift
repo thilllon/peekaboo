@@ -55,6 +55,12 @@ public enum ConfigFile {
                 generation: 18) {
             .bool($0.wrap)
         },
+        // Generation 26 (#205): full files written before get it appended once, at the end of [general].
+        Setting("general", "merge_folders",
+                "with sort = \"captured\", the photos of all the folders opened are one timeline, not folder after folder",
+                generation: 26) {
+            .bool($0.mergeFolders)
+        },
         Setting("view", "background", "black | gray | checker   (cycle with b)") { .string($0.background) },
         Setting("view", "keep_zoom", "keep zoom and pan when moving to another image (toggle: shift+z)") { .bool($0.keepZoom) },
         Setting("view", "zoom_step", "factor of one zoom.in / zoom.out step") { .float($0.zoomStep) },
@@ -187,7 +193,8 @@ public enum ConfigFile {
     /// 23: the metadata window's `cmd+i` (`view.metadata`, #121).
     /// 24: the AF point zoom's `shift+a` (`zoom.af_point`, #117).
     /// 25: renaming's `f2` (`file.rename`) and `shift+f2` (`batch.picks:file.rename`, #125).
-    public static let generation = 25
+    /// 26: `general.merge_folders` (#205).
+    public static let generation = 26
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

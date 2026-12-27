@@ -394,6 +394,29 @@ final class SeveralFoldersTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.index, folders.count, "\(places(viewer).suffix(3))")
     }
 
+    /// Finder opens a photo saved into a folder of the set a moment ago. It is decoded, with its size and date, before its
+    /// folder is listed again (a large one), which then finds nothing new: its tags and its metadata are read all the same.
+    func testAPhotoOpenedBeforeItsFolderListsItIsRead() throws {
+        let viewer = try makeViewer()
+        writeSequence(2, in: directory("A"), prefix: "a")
+        let seed = writeSequence(1, in: directory("B"), prefix: "b", width: 32, height: 32)[0]
+        for i in 0..<2_500 {
+            try FileManager.default.copyItem(at: seed, to: directory("B").appendingPathComponent(String(format: "x%04d.jpg", i)))
+        }
+        openAndWait(viewer, [directory("A"), directory("B")], file: "a00.jpg")
+        XCTAssertTrue(spin(60) { viewer.pipeline.files.count == 2_503 && viewer.pipeline.isMetadataComplete })
+        spin(1)
+        let new = writeImage(directory("B").appendingPathComponent("b01.jpg"), width: 600, height: 400, gray: 0.4)
+        try pick([new])
+        let replaced = viewer.rescanStats.changed
+        viewer.open([new])
+        waitForPicks(viewer, 1)
+        XCTAssertTrue(spin(20) { viewer.pipeline.currentFile.map { viewer.pipeline.captureIndex.metadata(of: $0) != nil } ?? false },
+                      "its metadata was not read")
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        if viewer.rescanStats.changed > replaced { print("its folder was listed before it was decoded: nothing shown") }
+    }
+
     /// A hidden file of the set stays while it is on screen, whichever folder changes: a change in another folder leaves
     /// it apart from the listed files, so the next listing of its own folder keeps it, and an event there that changes
     /// no image replaces nothing. Once the user has moved on, the next rescan takes it out, as in one folder.

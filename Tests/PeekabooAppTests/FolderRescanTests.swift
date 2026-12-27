@@ -70,6 +70,74 @@ final class FolderRescanTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.index, 3)
     }
 
+    /// Photos come in next to the one on screen after a look at that longer than the prefetch horizon (2.5 s): none of
+    /// them is decoded before the last has come, and then the one that stays next to it is, as after a key press, so
+    /// that → finds it sharp.
+    func testAfterALongLookThePhotoThatStaysNextIsPrefetchedOnceTheFolderIsQuiet() throws {
+        let viewer = try makeViewer()
+        var config = viewer.pipeline.config
+        config.tuning.quietMs = 3000  // the listings of a busy machine come far apart
+        viewer.pipeline.updateConfig(config)
+        let urls = writeSequence(4)
+        openAndWait(viewer, [urls[1]])
+        spin(3)
+        func isSharp(_ name: String) -> Bool {
+            viewer.pipeline.files.first { $0.name == name }.map { viewer.pipeline.cachedTiers(for: $0).contains(.screen) } ?? false
+        }
+        // Each sorts right after the photo on screen, before the one that came last. They go on coming for longer than
+        // `quietMs`: the wait starts again with each.
+        let names = "lkjihgfedcba".map { "img01\($0).jpg" }
+        for name in names {
+            writeImage(folder.appendingPathComponent(name), width: 900, height: 600, gray: 0.3)
+            XCTAssertTrue(spin(30) { viewer.pipeline.files.count > 2 && viewer.pipeline.files[2].name == name }, "no rescan")
+            spin(0.35)
+            XCTAssertEqual(names.filter(isSharp), [], "decoded while photos come in")
+        }
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img01.jpg")
+        XCTAssertTrue(spin(20) { isSharp("img01a.jpg") }, "not prefetched")
+    }
+
+    /// An import that brings another photo next to the one on screen every 250 ms: the full resolution of the photo on
+    /// screen is decoded after the usual look at it (0.4 s), before the import ends, so that a 1:1 zoom has it at once.
+    func testAnImportNextToThePhotoOnScreenLeavesItsFullTierOnTime() throws {
+        let viewer = try makeViewer()
+        var config = viewer.pipeline.config
+        config.screenLongSide = 600  // half the photo's: its full tier is another decode
+        config.tuning.fullMaxCostMs = .infinity  // on any machine
+        viewer.pipeline.updateConfig(config)
+        viewer.window?.setContentSize(NSSize(width: 280, height: 190))  // the fit view asks for no more than that
+        let urls = writeSequence(3)
+        openAndWait(viewer, [urls[0]])
+        let shown = try XCTUnwrap(viewer.pipeline.currentFile)
+        let before = viewer.rescanStats.changed
+        var hadFull = false
+        for i in 0..<12 where !hadFull {
+            writeImage(folder.appendingPathComponent(String(format: "aa%02d.jpg", i)), width: 900, height: 600, gray: 0.3)
+            hadFull = spin(0.25) { viewer.pipeline.cachedTiers(for: shown).contains(.full) }
+        }
+        XCTAssertTrue(hadFull, "held back until the import ends")
+        XCTAssertTrue(spin(30) { viewer.rescanStats.changed > before }, "no rescan")
+        XCTAssertEqual(viewer.pipeline.currentFile?.url, shown.url)
+    }
+
+    /// A photo that comes in soon after a key press is planned with the listing: the look at the photo on screen goes on
+    /// as if nothing had come.
+    func testAPhotoThatComesInSoonAfterAKeyPressLeavesTheClockAlone() throws {
+        let viewer = try makeViewer()
+        var config = viewer.pipeline.config
+        config.tuning.quietMs = 100
+        config.tuning.fullDwellMaxMs = 60_000  // still soon on a busy machine
+        viewer.pipeline.updateConfig(config)
+        let urls = writeSequence(4)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.next)
+        let pressed = viewer.pipeline.navigation.lastNav
+        writeImage(folder.appendingPathComponent("img01b.jpg"), width: 900, height: 600, gray: 0.3)
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 5 }, "no rescan")
+        spin(0.5)
+        XCTAssertEqual(viewer.pipeline.navigation.lastNav, pressed)
+    }
+
     /// A listing that started before a file action must not put the moved file back into the browsing set.
     func testFileMovedWhileTheFolderIsListedStaysOut() throws {
         let viewer = try makeViewer()
