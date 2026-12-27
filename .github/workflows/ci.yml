@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 # The release build and the tests share no build products (release vs debug), so they run as parallel jobs:
-# the wall-clock is the slower of the two, not their sum.
+# the wall-clock is that of the slowest, not their sum.
 jobs:
   secrets:
     name: Secret scan
@@ -51,10 +51,20 @@ jobs:
           if grep "built for newer" "$RUNNER_TEMP/build.log"; then exit 1; fi
           vtool -show-build "$(swift build -c release --show-bin-path)/Peekaboo" | tr -s ' \n' ' ' | grep -q "minos 14.0 sdk 26.0"
 
+  # The app's tests take as long as all others together: two jobs side by side. The second takes whatever the first leaves
+  # out, so a new test target runs without being named here.
   test:
-    name: Build & test
+    name: Build & test (${{ matrix.part }})
     runs-on: xcode-27
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: app
+            tests: --filter PeekabooAppTests
+          - part: the rest
+            tests: --skip PeekabooAppTests
     steps:
       - uses: actions/checkout@v7
       - run: sudo xcode-select -s /Applications/Xcode_27.2.app
@@ -64,4 +74,4 @@ jobs:
           path: .deps
           key: deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mise/tasks/deps') }}
       - run: mise run deps
-      - run: swift test
+      - run: swift test ${{ matrix.tests }}
