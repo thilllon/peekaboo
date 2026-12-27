@@ -1307,11 +1307,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// `files` of the open's listing without those the app has taken away since (`takenWhileListing`): by name and folder, as
-    /// only what exists loses its `/private` (`standardizedFileURL`).
+    /// only what exists loses its `/private` (`standardizedFileURL`). A RAW opened by its name that the listing did not find went
+    /// with its JPEG, which is all that a redo names.
     private func withoutTaken(_ files: ArraySlice<ImageFile>) -> [ImageFile] {
-        let taken = Dictionary(grouping: takenWhileListing, by: \.name)
         func folder(_ file: ImageFile) -> URL { file.url.deletingLastPathComponent().standardizedFileURL }
-        return files.filter { file in taken[file.name]?.contains { folder($0) == folder(file) } != true }
+        func stem(_ file: ImageFile) -> String { (file.name as NSString).deletingPathExtension }
+        let taken = Dictionary(grouping: takenWhileListing, by: \.name)
+        lazy var stems = Dictionary(grouping: takenWhileListing, by: stem)
+        return files.filter { file in
+            let gone = taken[file.name] ?? (file.fileID == 0 ? stems[stem(file)] : nil)
+            return gone?.contains { folder($0) == folder(file) } != true
+        }
     }
 
     /// The opened file before its folder is listed (size, date and inode not known yet).

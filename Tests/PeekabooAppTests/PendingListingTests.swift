@@ -1687,6 +1687,58 @@ final class PendingListingTests: ViewerTestCase {
         }
     }
 
+    /// A pair opened by its RAW that a redo takes before its folder is read: the listing has neither file, and the RAW is no
+    /// hidden one, which would stay on screen. One that nobody took stays, with why it cannot be shown.
+    func testAPairOpenedByItsRAWThatARedoTakesBeforeTheListingIsGone() throws {
+        let jpegs = try ["A", "B", "C"].map { try writePair($0) }
+        let others = ["A", "C"].map { "\($0).JPG + \($0).CR3 + \($0).xmp" }, raw = folder.appendingPathComponent("B.CR3")
+        let aside = root.appendingPathComponent("aside", isDirectory: true)
+        try FileManager.default.createDirectory(at: aside, withIntermediateDirectories: true)
+        func move(from: URL, to: URL) {
+            for ext in ["JPG", "CR3", "xmp"] { XCTAssertEqual(rename(from.path + "/B." + ext, to.path + "/B." + ext), 0) }
+        }
+        let viewer = try makeHoldingViewer()
+        for byTheRedo in [true, false] {
+            openAndWait(viewer, [jpegs[1]])
+            viewer.perform(.trash)
+            XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation })
+            viewer.perform(.undo)
+            XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.listing(self.trash) == [] })
+            openAndWait(viewer, [other], file: "o00.jpg")
+            move(from: folder, to: aside)  // read without them, as after the redo
+            let held = openHeld(viewer, raw)
+            if byTheRedo {
+                move(from: aside, to: folder)
+                viewer.perform(.redo)
+                XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.listing(self.trash).count == 3 })
+            }
+            held.land()
+            settles(viewer, byTheRedo ? others : [others[0], "B.CR3", others[1]])
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, byTheRedo ? "C.JPG" : "B.CR3")
+            if byTheRedo {
+                viewer.perform(.undo)
+                settles(viewer, [others[0], "B.JPG + B.CR3 + B.xmp", others[1]])
+            }
+        }
+    }
+
+    /// Without pairs the RAW is a photo of its own: it is there after a redo took the JPEG of its name.
+    func testARAWOnItsOwnStaysWhenARedoTakesItsJPEGMeanwhile() throws {
+        let jpeg = try writePair("B"), viewer = try makeHoldingViewer(toml: "[general]\npair_raw_jpeg = false\n")
+        openAndWait(viewer, [jpeg])
+        viewer.perform(.trash)
+        XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation })
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.listing(self.trash) == [] })
+        openAndWait(viewer, [other], file: "o00.jpg")
+        let held = openHeld(viewer, folder.appendingPathComponent("B.CR3"))
+        viewer.perform(.redo)
+        XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.listing(self.trash).contains("B.JPG") })
+        land(held, viewer) { XCTAssertEqual(viewer.pipeline.files.map(\.name), ["B.CR3"]) }
+        XCTAssertTrue(spin(20) { !viewer.isListingAgainForTests })
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), ["B.CR3"])
+    }
+
     /// What an undo brings back while its folder is listed stays on screen: at its place in a tree, beside a photo of its name
     /// in a subfolder; in a folder that has a position; and a hidden photo, which no listing has. The next open starts anew.
     func testAPhotoBroughtBackMeanwhileShowsAtItsPlace() throws {
