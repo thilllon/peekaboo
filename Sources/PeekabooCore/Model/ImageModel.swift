@@ -63,6 +63,12 @@ public struct ImageFile: Hashable, Sendable {
         return companions.map { folder.appendingPathComponent($0, isDirectory: false) }
     }
 
+    /// Whether `name` is this file's or a companion's, in any letter case, which most volumes ignore in a path typed in a shell.
+    public func goes(by name: String) -> Bool {
+        let name = name.lowercased()  // (for a camera's names a tenth of what `compare(_:options:)` takes)
+        return self.name.lowercased() == name || companions.contains { $0.lowercased() == name }
+    }
+
     /// Whether the file is a camera RAW, by its name: nothing is read.
     public var isRAW: Bool { Self.isRAW(name) }
 

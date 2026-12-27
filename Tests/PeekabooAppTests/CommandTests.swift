@@ -1382,13 +1382,21 @@ final class CommandTests: ViewerTestCase {
         XCTAssertTrue(viewer.isListingTree)
         XCTAssertEqual(names(wait(list(viewer))), ["img00.jpg", "img01.jpg", "s00.jpg"])
 
+        // One gone before its folder is opened: the Trash waits for the folder now (#217), an undo does not.
+        openAndWait(viewer, [others[1]])
+        viewer.perform(.trash)
+        XCTAssertEqual(names(wait(list(viewer))), ["o00.jpg"])
+        openAndWait(viewer, [folder], file: "img00.jpg")
         viewer.volumeIdentifier = .init { _ in
             _ = listed.wait(timeout: .now() + 20)
             return nil
         }
-        viewer.open([others[1]])
+        viewer.open([others[0]])
         XCTAssertTrue(viewer.isListingPendingForTests)
-        try bringBack("o01.jpg")
+        viewer.perform(.undo)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "o01.jpg")
+        let picks: PickSet = try XCTUnwrap(property(viewer, "picks"))
+        XCTAssertFalse(picks.isReading)
         XCTAssertTrue(viewer.isListingPendingForTests)
         listed.signal()
         XCTAssertEqual(names(wait(list(viewer))), ["o00.jpg", "o01.jpg"])

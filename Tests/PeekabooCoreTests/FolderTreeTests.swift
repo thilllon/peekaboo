@@ -420,7 +420,7 @@ final class FolderTreeTests: XCTestCase {
         let kept = try XCTUnwrap(FolderTree.regrown(set, listed: [(0, set.listTree(0))], browsing: withHidden, skips: skips,
                                                     unlisted: hidden))
         XCTAssertEqual(kept.files.map(\.name), [".b2.jpg", "a.jpg", "b.jpg", "c.jpg", "inner.jpg", "d.jpg"])
-        XCTAssertFalse(kept.listsUnlisted)
+        XCTAssertNil(kept.unlistedNow)
         let keptRescan = Rescan(tree: kept, browsing: withHidden, unlisted: hidden, shown: hidden)
         XCTAssertEqual(keptRescan.outcome, .changed(files: kept.files, shown: 0))
         XCTAssertEqual(keptRescan.withoutUnlisted, .changed(files: grown.files, shown: nil))

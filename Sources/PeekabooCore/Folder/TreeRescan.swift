@@ -15,12 +15,12 @@ extension FolderTree {
         }
     }
 
-    /// A tree regrown by a rescan (`regrown`): its set and files now, and whether the listing of the unlisted file's own
-    /// folder has that file now.
+    /// A tree regrown by a rescan (`regrown`): its set and files now, and the unlisted file as the listing of its own folder
+    /// has it now.
     public struct Regrown: Sendable {
         public let set: BrowseSet
         public let files: [ImageFile]
-        public let listsUnlisted: Bool
+        public let unlistedNow: ImageFile?
     }
 
     /// The tree of `set` after new listings of some of its folders (`listed`, by item), when the subfolders of any of
@@ -97,7 +97,7 @@ extension FolderTree {
         }
         let own = unlisted.flatMap { set.item(of: $0.url) }
         let order = FolderScanner.order
-        var listsUnlisted = false
+        var unlistedNow: ImageFile?
         var places: [Place] = []
         var files: [ImageFile] = []
         places.reserveCapacity(tree.places.count)
@@ -115,8 +115,8 @@ extension FolderTree {
             let change = changes[k]
             if var listing = change?.files {
                 if k == own, let unlisted {
-                    if listing.contains(unlisted) {
-                        listsUnlisted = true
+                    if let i = Rescan.named(unlisted, in: listing) {
+                        unlistedNow = listing[i]
                     } else {
                         // Until its folder's listing has it, among its folder's files, with the stamps the set has.
                         let i = listing.firstIndex { order.precedes(unlisted, $0) } ?? listing.count
@@ -152,7 +152,7 @@ extension FolderTree {
         grow(0)
         let regrownSet = BrowseSet(tree: places, rootPaths: tree.rootPaths, spansFolders: withImages > 1,
                                    beyond: beyond)
-        return Regrown(set: regrownSet, files: files, listsUnlisted: listsUnlisted)
+        return Regrown(set: regrownSet, files: files, unlistedNow: unlistedNow)
     }
 
     /// A folder opened with its subfolders that browses as one folder (it has none the tree lists), listed again: its
@@ -210,11 +210,11 @@ extension Rescan {
         readable = []
         let set = regrown.set.merged(merges)
         self.set = set
-        listsUnlisted = regrown.listsUnlisted
+        unlistedNow = regrown.unlistedNow
         let files = merges ? set.timeline(regrown.files).files : regrown.files
         outcome = !always && BrowseSet.sameFiles(browsing[...], files)
             ? .unchanged : .changed(files: files, shown: Self.place(of: shown, in: files))
-        guard !listsUnlisted, let unlisted, let i = set.index(of: unlisted.url, in: files) else {
+        guard unlistedNow == nil, let unlisted, let i = set.index(of: unlisted.url, in: files) else {
             withoutUnlisted = nil
             return
         }

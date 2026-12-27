@@ -60,8 +60,7 @@ final class BatchTests: ViewerTestCase {
         let compared = viewer.rescanStats.compared
         viewer.perform(action)
         meanwhile()
-        XCTAssertTrue(spin(60) { !viewer.isRunningFileOperation }, "\(action.id) did not end", line: line)
-        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > compared }, "no listing after \(action.id)", line: line)
+        waitForListing(after: action.id, in: viewer, since: compared, line: line)
     }
 
     /// Eight photos, 1, 2, 4, 6 and 7 picked; open on 0, tags read.

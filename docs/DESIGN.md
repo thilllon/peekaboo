@@ -405,9 +405,12 @@ viewers score 21–26 dB and alias 10–25× more.
 - RAW+JPEG pairs and sidecars (#107, `FolderScanner.images`, `[general] pair_raw_jpeg`): every listing (a folder, a
   tree's folders, a rescan) folds a RAW into the JPEG of the same name stem and each `.xmp` sidecar into its photo, as
   `ImageFile.companions` (names), by comparing names after the bulk listing, off the main thread (the first folder at
-  launch in the launch's turn, as its listing is). Finder order puts the files of one stem next to each other, so the
-  pairs come from comparing each sorted name's stem with the one before it, without a table (one is built for the
-  sidecars only when the folder has some). A folder without both RAWs and JPEGs and without sidecars pays one extension
+  launch in the launch's turn, as its listing is). Finder order puts the files of one stem next to each other but for a
+  few (`01.CR3`, `1.JPG`, `01.JPG`; `IMG.CR3`, `IMG.edit.jpg`, `IMG.JPG`; `Cafe` and `Café` with both files each, #219), so
+  the pairs come from comparing each sorted name's stem with the one before it, without a table (one is built for the
+  sidecars only when the folder has some). Only when that leaves both a RAW and a JPEG alone are those matched by stem:
+  0.2 ms more for 5,000 names of which half are single, of both kinds, nothing for a folder whose files are all paired or
+  of one kind. A folder without both RAWs and JPEGs and without sidecars pays one extension
   test per file (a string comparison for a JPEG, a set lookup only for other extensions). The JPEG is the entry: it decodes at the screen's size at once,
   where the RAW's embedded preview is the same JPEG behind a container or a smaller one. Navigation, the scheduler,
   the picks, the filters and the metadata sweep see one entry per pair, at no cost; a rescan compares the companions
@@ -416,16 +419,27 @@ viewers score 21–26 dB and alias 10–25× more.
   / `transfer(_:companions:…)`: the companions follow the photo's new name, only ever to the Trash, and one undo puts
   them all back, off the main thread); the batches (every reject, copying the picks) take each photo's along. While it
   runs, the folder's rescans are held (`FileActions.isChangingFolders`), so that no listing shows the RAW alone; the
-  folders they named are listed when it ends. A move or a copy picks one name stem free for the photo and every
-  companion in the destination (`FileOperations.freeName`, a few `lstat`s off the main thread), so a moved JPEG never
-  pairs with another shot's RAW there. A redo goes through the same two functions, and the undo of a move or of the Trash
-  (`putBack`) picks one free stem in the photo's own folder (#215); the undo of a copy names nothing, so each copy goes on
-  its own. The sidecars written since the change go along: those beside the photo that were not there when it came
-  (`Entry.beside`), under its very stem, since a volume that ignores letter case finds another shot's `img_1.xmp` for
-  `IMG_1.xmp`. `view.raw` on a pair switches its slot (`pairRAW`): its full-tier job decodes the
-  RAW (`DecodeJob.source`) under the JPEG entry's key and stamp, kept out of the cost model and the sweep; the entry,
-  its tags and its moves stay the JPEG's. File items of a set (files opened on their own) are not paired: pairing them
-  would mean listing each one's folder.
+  folders they named are listed when it ends. A photo opened from Finder shows before its folder is listed, without
+  companions: until then what would leave them behind is refused (`waitsForCompanions`, #217). The open's own listing
+  cannot be held, and may have read a folder before the app changed it (an undo, a redo, a sidecar made, a move that ends)
+  or halfway. Every file operation but an `exec:` names its folders (`ChangedFolders`), so wherever that listing lands, a
+  folder, the first folder of a set, the whole set, a tree's later subfolders, one question is asked of the folders it
+  brings: those the app changed since the open, or changes now, are listed once more, when nothing has photos halfway
+  there, and until then their photos wait (`outdated`). So do those of a folder of a set into which Finder opened a photo
+  the set had not listed, and of one whose photo came back because a redo, or the move or the trash of a photo with
+  companions, failed. The photos of the other folders do not. A photo opened by its name in another letter case is the
+  one its folder lists (`ImageFile.goes(by:)`); in a folder browsed alone what is decoded of it is kept, or why it cannot
+  be, and the decodes that run go on (`ImagePipeline.openedAs`). Its tags are read again by the name it is listed by
+  (`readTagsAgain`), so that a mark set before counts, and once, and the undo of one finds the photo (`listed`). A move or
+  a copy picks one name stem free for the photo and every companion in the destination (`FileOperations.freeName`, a few
+  `lstat`s off the main thread), so a moved JPEG never pairs with another shot's RAW there. A redo goes through the same
+  two functions, and the undo of a move or of the Trash (`putBack`) picks one free stem in the photo's own folder (#215);
+  the undo of a copy names nothing, so each copy goes on its own. The sidecars written since the change go along: those
+  beside the photo that were not there when it came (`Entry.beside`), under its very stem, since a volume that ignores
+  letter case finds another shot's `img_1.xmp` for `IMG_1.xmp`. `view.raw` on a pair switches its slot (`pairRAW`): its
+  full-tier job decodes the RAW (`DecodeJob.source`) under the JPEG entry's key and stamp, kept out of the cost model
+  and the sweep; the entry, its tags and its moves stay the JPEG's. File items of a set (files opened on their own) are
+  not paired: pairing them would mean listing each one's folder.
 - Order and wrap (#118, `FileOrder`, `[general] sort` and `wrap`): every listing sorts by name first (the pairs are
   found in Finder order), then `FileOrder.arrange` orders the folder by modification date or size, a sort of indices by
   the date or size the bulk listing already returned (no file is read; ties keep Finder order), reversed for `-desc`;

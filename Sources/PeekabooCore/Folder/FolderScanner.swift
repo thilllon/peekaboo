@@ -68,10 +68,11 @@ public enum FolderScanner {
     /// one, behind its container), with the RAW as its companion. An `.xmp` sidecar (`IMG_0042.xmp`, or
     /// `IMG_0042.CR3.xmp`) is a companion of the photo it describes: the pair, else the RAW of its stem, else the one
     /// image of that stem. Only names are compared, with the listing, off the main thread (except the first folder at
-    /// launch, as for the listing). Finder order puts the files of one stem next to each other, so a pair is found by
-    /// comparing each name's stem with the one before it, after the sort and without a table: a folder without RAWs or
-    /// without JPEGs, and without sidecars, pays one extension test per file more than before. The images are then
-    /// arranged in `order` (`[general] sort`, #118): nothing more for the default, Finder order.
+    /// launch, as for the listing). Finder order puts the files of one stem next to each other but for a few (#219), so a
+    /// pair is found by comparing each name's stem with the one before it, after the sort and without a table; one is made
+    /// only when that leaves both a RAW and a JPEG alone. A folder without RAWs or without JPEGs, and without sidecars,
+    /// pays one extension test per file more than before. The images are then arranged in `order` (`[general] sort`, #118):
+    /// nothing more for the default, Finder order.
     static func images(_ entries: [ImageFile], pairs: Bool = pairsRawJPEG, order: FileOrder = order) -> [ImageFile] {
         order.arrange(finderOrdered(entries, pairs: pairs))
     }
@@ -100,11 +101,14 @@ public enum FolderScanner {
     /// `images` (in Finder order) with each companion folded into the entry it goes with, in the same order.
     private static func companioned(_ images: [ImageFile], sidecars: [String], pairs: Bool) -> [ImageFile] {
         var companions = [[String]](repeating: [], count: images.count)
-        var folded = [Bool](repeating: false, count: images.count)
+        // The JPEG each RAW of a pair is folded into; -1: an entry of its own.
+        var holder = [Int](repeating: -1, count: images.count)
         // The entry each stem's sidecars go with, by stem (only when there are sidecars).
         var heads: [Substring: Int] = [:]
         if !sidecars.isEmpty { heads.reserveCapacity(images.count) }
-        // Runs of names with one stem: Finder order puts them next to each other.
+        // The runs without a pair, by their JPEG, their RAW or their one image (only when `pairs`).
+        var alone: [Int] = []
+        // Runs of names with one stem: Finder order puts nearly all of them next to each other.
         var start = 0
         var next = images.isEmpty ? ""[...] : Self.stem(images[0].name)
         while start < images.count {
@@ -122,21 +126,43 @@ public enum FolderScanner {
                     if jpeg < 0, isJPEG(ext) { jpeg = i } else if raw < 0, CostModel.rawExtensions.contains(ext) { raw = i }
                 }
             }
-            if pairs, jpeg >= 0, raw >= 0 {
-                folded[raw] = true
+            let paired = pairs && jpeg >= 0 && raw >= 0
+            // The pair, else the stem's RAW, else its one image.
+            let head = paired ? jpeg : raw >= 0 ? raw : end - start == 1 ? start : -1
+            if paired {
+                holder[raw] = jpeg
                 companions[jpeg].append(images[raw].name)
+            } else if pairs, jpeg >= 0 || head >= 0 {
+                alone.append(jpeg >= 0 ? jpeg : head)
             }
-            if !sidecars.isEmpty {
-                // The pair, else the stem's RAW, else its one image.
-                let head = pairs && jpeg >= 0 && raw >= 0 ? jpeg : raw >= 0 ? raw : end - start == 1 ? start : -1
-                if head >= 0 { heads[stem] = head }
+            if !sidecars.isEmpty, let before = heads.updateValue(head, forKey: stem) {
+                // The same stem again, after another one: its pair, else its first RAW, else neither of its images.
+                let both = [before, head].filter { $0 >= 0 }
+                heads[stem] = both.first { !companions[$0].isEmpty } ?? both.first { images[$0].isRAW } ?? -1
             }
             start = end
+        }
+        // Another stem may sort between a RAW and its JPEG (`01.CR3`, `1.JPG`, `01.JPG`; `か.CR3`, `が.CR3`, `か.JPG`;
+        // `IMG.CR3`, `IMG.edit.jpg`, `IMG.JPG`, #219): what the neighbours leave alone is matched by its stem.
+        var jpegs: [Int] = [], raws: [Int] = []
+        for i in alone {
+            let ext = lowercasedExtension(images[i].name) ?? ""
+            if isJPEG(ext) { jpegs.append(i) } else if CostModel.rawExtensions.contains(ext) { raws.append(i) }
+        }
+        if !jpegs.isEmpty, !raws.isEmpty {
+            var byStem = Dictionary(raws.map { (Self.stem(images[$0].name), $0) }, uniquingKeysWith: { first, _ in first })
+            for jpeg in jpegs {
+                let stem = Self.stem(images[jpeg].name)
+                guard let raw = byStem.removeValue(forKey: stem) else { continue }
+                holder[raw] = jpeg
+                companions[jpeg].append(images[raw].name)
+                if let head = heads[stem], head < 0 || companions[head].isEmpty { heads[stem] = jpeg }
+            }
         }
         var byName: [Substring: Int]?
         for name in sidecars.sorted() {
             let described = name.dropLast(4)  // without ".xmp"
-            if let head = heads[described] {
+            if let head = heads[described], head >= 0 {
                 companions[head].append(name)
                 continue
             }
@@ -148,12 +174,12 @@ public enum FolderScanner {
                 byName = names
             }
             guard var i = byName?[described] else { continue }
-            if folded[i], let head = heads[Self.stem(images[i].name)] { i = head }
+            if holder[i] >= 0 { i = holder[i] }
             companions[i].append(name)
         }
         var out: [ImageFile] = []
         out.reserveCapacity(images.count)
-        for (i, image) in images.enumerated() where !folded[i] {
+        for (i, image) in images.enumerated() where holder[i] < 0 {
             out.append(companions[i].isEmpty ? image : image.with(companions: companions[i]))
         }
         return out
@@ -211,7 +237,7 @@ public enum FolderScanner {
         let name = target.lastPathComponent
         let same = files.indices.filter { files[$0].fileID == id }
         if let index = same.first(where: { files[$0].name.compare(name, options: .caseInsensitive) == .orderedSame })
-            ?? same.first {
+            ?? same.first ?? files.firstIndex(where: { $0.goes(by: name) }) {
             return (files, index, false)
         }
         guard isSupported(target) else { return (files, 0, false) }
