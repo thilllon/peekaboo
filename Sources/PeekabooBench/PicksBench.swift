@@ -4,15 +4,16 @@ import PeekabooCore
 
 /// `peekaboo-bench picks [folder] [--files N]`
 ///
-/// The cost of the picks (#76) on a folder: reading which files carry the Pick tag (off the main thread, at the
-/// utility QoS the viewer reads them at; first and warm reads, and the re-read after a rescan, which reads only new and
-/// changed files), the main-thread cost of entering and leaving the picks-only view (finding the picks, the pipeline's
+/// The cost of the picks (#76) on a folder: reading which files carry the Pick tag (off the main thread, at the utility
+/// QoS the viewer reads them at; first and warm reads, and the re-read after a rescan, which reads only new and changed
+/// files), the main-thread cost of entering and leaving the picks-only view (finding the picks, the pipeline's
 /// `setFiles`, putting the view back into the folder) and other filters (#98), also on a pipeline that has swept as the
-/// viewer's does, of a photo leaving a filtered set as the user moves on, and of dropping a replaced listing, and,
-/// on a folder of photos, how long after the view (or the filter Yellow) ends the photo next to the one on screen is
-/// sharp again (the view's browsing set is the picks: the pipeline sets the others aside, #149, and before that let them
-/// go), after a short and a long look at the photo. Without a folder, `--files N` (default 5000) empty files in a
-/// temporary directory, one in 50 tagged Pick. A folder is only read: its tags are never written.
+/// viewer's does, of a photo leaving a filtered set as the user moves on, of taking a selection of every photo along to
+/// a new set (#115), and of dropping a replaced listing, and, on a folder of photos, how long after the view (or the
+/// filter Yellow) ends the photo next to the one on screen is sharp again (the view's browsing set is the picks: the
+/// pipeline sets the others aside, #149, and before that let them go), after a short and a long look at the photo.
+/// Without a folder, `--files N` (default 5000) empty files in a temporary directory, one in 50 tagged Pick. A folder
+/// is only read: its tags are never written.
 func runPicksBench(_ args: ArraySlice<String>) throws {
     var folder: URL?
     var count = 5000
@@ -208,6 +209,18 @@ func runPicksBench(_ args: ArraySlice<String>) throws {
         _ = spin(0.1) { false }
     }
     print("main thread: Yellow → Not rejected, Yellow (merge, walk, setFiles) \(timing(change)) ms")
+    // The whole folder again: what the grid's selection (#115) adds as it goes along.
+    var unselected: [Double] = [], selected: [Double] = []
+    for round in 0..<18 {
+        if round % 2 == 0 { pipeline.selection.clear() } else { pipeline.selection.selectAll() }
+        let started = Trace.now()
+        pipeline.setFiles(files, index: k)
+        if round % 2 == 0 { unselected.append(Trace.ms(since: started)) } else { selected.append(Trace.ms(since: started)) }
+        _ = spin(0.1) { false }
+    }
+    pipeline.selection.clear()
+    print("main thread: setFiles of the same \(files.count) files, none selected \(timing(unselected)) ms, all selected "
+          + "\(timing(selected)) ms")
     var lookups: [Double] = []
     let rejectsHidden = BrowseFilter(flag: .noRejects)
     var kept = 0
