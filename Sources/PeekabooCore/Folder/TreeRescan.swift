@@ -31,6 +31,7 @@ extension FolderTree {
     /// (one the listing leaves out, which the set keeps while it is on screen) stays among its folder's files until that
     /// folder's listing has it, as in `Rescan(set:)`. Nil when no listed folder's subfolders changed: the set stays, and
     /// `Rescan(set:)` compares the files. File-system access for the new folders: off the main thread.
+    /// A merged set's images (#205) are taken apart by folder first; the regrown ones lie folder after folder.
     public static func regrown(_ set: BrowseSet, listed: [(item: Int, result: Result<Listing, Error>)],
                                browsing: [ImageFile], skips: Skips, unlisted: ImageFile? = nil) -> Regrown? {
         guard let tree = set.tree else { return nil }
@@ -51,6 +52,7 @@ extension FolderTree {
             changes[k] = (listing.files, children)
         }
         guard regrows else { return nil }
+        let browsing = set.isMerged ? set.apart(browsing) : browsing
         let own = unlisted.flatMap { set.item(of: $0.url) }
         let order = FolderScanner.order
         var listsUnlisted = false
@@ -150,18 +152,19 @@ extension Rescan {
     /// A tree whose folders changed (`FolderTree.regrown`): its new set and files, against `browsing`, the files when
     /// the listing began. The outcome is a new set of files when they differ (`unchanged` when only the folders did, an
     /// empty folder made, say); `set` is the tree's new set either way. Taking the unlisted file out is a new set, as for
-    /// one folder. Off the main thread.
+    /// one folder. `always`: as there. `merges`: its images are merged into one timeline (#205). Off the main thread.
     public init(tree regrown: FolderTree.Regrown, browsing: [ImageFile], unlisted: ImageFile?, shown: ImageFile?,
-                always: Bool = false) {
+                always: Bool = false, merges: Bool = false) {
         comparedOnMainThread = Thread.isMainThread
         replaced = []
         readable = []
-        set = regrown.set
+        let set = regrown.set.merged(merges)
+        self.set = set
         listsUnlisted = regrown.listsUnlisted
-        let files = regrown.files
+        let files = merges ? set.timeline(regrown.files).files : regrown.files
         outcome = !always && BrowseSet.sameFiles(browsing[...], files)
             ? .unchanged : .changed(files: files, shown: Self.place(of: shown, in: files))
-        guard !listsUnlisted, let unlisted, let i = regrown.set.index(of: unlisted.url, in: files) else {
+        guard !listsUnlisted, let unlisted, let i = set.index(of: unlisted.url, in: files) else {
             withoutUnlisted = nil
             return
         }

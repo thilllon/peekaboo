@@ -142,6 +142,7 @@ private struct ConfigReader {
             case "general.pair_raw_jpeg": if let v = bool(entry) { config.pairRawJPEG = v }
             case "general.sort":
                 if let v = choice(entry, FileOrder.allCases.map(\.rawValue)) { config.sort = FileOrder(rawValue: v)! }
+            case "general.merge_folders": if let v = bool(entry) { config.mergeFolders = v }
             case "general.wrap": if let v = bool(entry) { config.wrap = v }
             case "view.background":
                 if let v = choice(entry, ["black", "gray", "checker"]) { config.background = v }

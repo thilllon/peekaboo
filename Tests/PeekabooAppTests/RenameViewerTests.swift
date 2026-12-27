@@ -25,24 +25,6 @@ final class RenameViewerTests: ViewerTestCase {
         FolderScanner.captures = nil
     }
 
-    /// Holds a batch as it is about to rename the photo of a name (`FileOperations.beforeRenaming`), on its thread.
-    private final class Hold: @unchecked Sendable {
-        private let reached = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
-
-        init(before name: String) {
-            FileOperations.beforeRenaming = { [self] url, _ in
-                guard url.lastPathComponent == name else { return }
-                FileOperations.beforeRenaming = nil
-                reached.signal()
-                _ = go.wait(timeout: .now() + 30)
-            }
-        }
-
-        var isReached: Bool { reached.wait(timeout: .now()) == .success }
-        func wait() { _ = reached.wait(timeout: .now() + 30) }
-        func release() { go.signal() }
-    }
-
     private func names(_ viewer: ViewerWindowController) -> [String] { viewer.pipeline.files.map(\.name) }
 
     /// The photos listed, each with its companions: `A.JPG + A.CR3 + A.xmp`.
@@ -262,7 +244,7 @@ final class RenameViewerTests: ViewerTestCase {
         defer { decoder.release() }
         waitForTags(viewer)
         XCTAssertTrue(spin(10) { viewer.pipeline.best(for: viewer.pipeline.files[2]) != nil }, "no preview")
-        let hold = Hold(before: "img05.jpg")
+        let hold = RenameHold(before: "img05.jpg")
         defer { hold.release() }
         let compared = viewer.rescanStats.compared
         viewer.perform(.batch(.picks, .rename("W{index:2}")))
@@ -572,7 +554,7 @@ final class RenameViewerTests: ViewerTestCase {
     /// file and its sidecar, the picks stay picks, and undone they are undone, before the batch.
     func testMarksSetWhileABatchRunsReachTheFilesAndUndoFirst() throws {
         let (viewer, raws) = try makeRAWViewer(["a.nef", "b.nef", "c.nef"])
-        let hold = Hold(before: "b.nef")
+        let hold = RenameHold(before: "b.nef")
         defer { hold.release() }
         let compared = viewer.rescanStats.compared
         viewer.perform(.batch(.picks, .rename("W{index}")))
@@ -647,7 +629,7 @@ final class RenameViewerTests: ViewerTestCase {
         let before = listing()
         openAndWait(viewer, [folder.appendingPathComponent("A.JPG")])
         waitForTags(viewer)
-        let hold = Hold(before: "A.CR3")
+        let hold = RenameHold(before: "A.CR3")
         defer { hold.release() }
         viewer.perform(.rename("W2"))
         XCTAssertTrue(spin(20) { hold.isReached })
@@ -674,7 +656,7 @@ final class RenameViewerTests: ViewerTestCase {
         openAndWait(viewer, [try writePair("A")])
         /// Renames the photo and opens it again before its RAW follows. Signal the semaphore for the listing of that open.
         func openAgainWhileRenaming(_ stem: String, to new: String) -> DispatchSemaphore {
-            let hold = Hold(before: stem + ".CR3")
+            let hold = RenameHold(before: stem + ".CR3")
             defer { hold.release() }
             viewer.perform(.rename(new))
             XCTAssertTrue(spin(20) { hold.isReached })
@@ -755,7 +737,7 @@ final class RenameViewerTests: ViewerTestCase {
         reads.suspend()
         viewer.perform(.rename("V"))
         let listed = spin(20) { self.names(viewer) == ["B.JPG", "V.JPG"] }
-        let hold = Hold(before: "V.CR3")
+        let hold = RenameHold(before: "V.CR3")
         defer { hold.release() }
         viewer.perform(.undo)
         let undoing = spin(20) { hold.isReached }
@@ -937,7 +919,7 @@ final class RenameViewerTests: ViewerTestCase {
             openAndWait(viewer, how == "tree" ? [base] : [one, two], file: "A.JPG")
             XCTAssertTrue(spin(20) { self.names(viewer) == ["A.JPG", "B.JPG", "C.JPG", "D.JPG"] && !viewer.isListingTree }, how)
             waitForTags(viewer)
-            let hold = Hold(before: "C.JPG")
+            let hold = RenameHold(before: "C.JPG")
             defer { hold.release() }
             let compared = viewer.rescanStats.compared
             viewer.perform(.batch(.picks, .rename("W{index}")))
@@ -1118,7 +1100,7 @@ final class RenameViewerTests: ViewerTestCase {
             openAndWait(viewer, how == "tree" ? [base] : [one, two], file: "A.JPG")
             XCTAssertTrue(spin(20) { self.names(viewer) == ["A.JPG", "B.JPG", "C.JPG", "D.JPG"] && !viewer.isListingTree }, how)
             waitForTags(viewer)
-            let hold = Hold(before: "C.JPG")
+            let hold = RenameHold(before: "C.JPG")
             defer { hold.release() }
             let compared = viewer.rescanStats.compared
             viewer.perform(.batch(.picks, .rename("W{index}")))
@@ -1148,10 +1130,10 @@ final class RenameViewerTests: ViewerTestCase {
         openAndWait(viewer, [folder], file: "A.JPG")
         XCTAssertTrue(spin(20) { self.names(viewer) == ["A.JPG", "B.JPG", "C.JPG"] && !viewer.isListingTree })
         waitForTags(viewer)
-        let first = Hold(before: "B.JPG")
+        let first = RenameHold(before: "B.JPG")
         viewer.perform(.batch(.picks, .rename("W{index}")))
         XCTAssertTrue(spin(20) { first.isReached })
-        let second = Hold(before: "C.JPG")
+        let second = RenameHold(before: "C.JPG")
         defer { second.release() }
         viewer.volumeIdentifier = .init { _ in  // asked for once the tree's own folder is listed, before `one` is
             first.release()
@@ -1423,7 +1405,7 @@ final class RenameViewerTests: ViewerTestCase {
             try pick(urls)
             openAndWait(viewer, [urls[0]])
             waitForTags(viewer)
-            let hold = Hold(before: "A.JPG")
+            let hold = RenameHold(before: "A.JPG")
             defer { hold.release() }
             viewer.perform(action)
             XCTAssertTrue(spin(20) { hold.isReached })
@@ -1460,7 +1442,7 @@ final class RenameViewerTests: ViewerTestCase {
         }
         for action in [Action.move("7"), .move("ask"), .copy("last"), .reloadConfig, .delete] {
             show(viewer, "A.JPG")
-            let hold = Hold(before: "A.JPG")
+            let hold = RenameHold(before: "A.JPG")
             defer { hold.release() }
             viewer.perform(.rename("W"))
             viewer.perform(.undo)
@@ -1477,7 +1459,7 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertEqual(asked, 1)
 
         show(viewer, "A.JPG")
-        let hold = Hold(before: "A.JPG")
+        let hold = RenameHold(before: "A.JPG")
         defer { hold.release() }
         viewer.perform(.rename("W"))
         viewer.perform(.undo)
@@ -1555,7 +1537,7 @@ final class RenameViewerTests: ViewerTestCase {
         try pick(["A", "B", "C"].map { try writePair($0) })
         openAndWait(viewer, [folder.appendingPathComponent("A.JPG")])
         waitForTags(viewer)
-        let hold = Hold(before: "B.CR3")
+        let hold = RenameHold(before: "B.CR3")
         defer { hold.release() }
         let compared = viewer.rescanStats.compared
         viewer.perform(.batch(.picks, .rename("W{index}")))
@@ -1583,12 +1565,12 @@ final class RenameViewerTests: ViewerTestCase {
         viewer.perform(.undo)  // nothing: makes the file actions
         let actions: FileActions = try XCTUnwrap(property(viewer, "$__lazy_storage_$_fileActions"))
         /// What happens while the question is up: a rename that had begun ends and is listed, and the name is used again.
-        func meanwhile(_ hold: Hold, _ name: String, _ new: String) {
+        func meanwhile(_ hold: RenameHold, _ name: String, _ new: String) {
             hold.release()
             XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && viewer.pipeline.currentFile?.name == new })
             XCTAssertNoThrow(try Data("another".utf8).write(to: folder.appendingPathComponent(name)))
         }
-        var hold = Hold(before: "A.JPG")
+        var hold = RenameHold(before: "A.JPG")
         viewer.confirm = { _, _, _ in meanwhile(hold, "A.JPG", "V.JPG"); return true }
         viewer.perform(.rename("V"))
         XCTAssertTrue(spin(20) { hold.isReached })
@@ -1597,7 +1579,7 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertEqual(listing(), ["A.JPG", "V.JPG"])
 
         XCTAssertTrue(spin(20) { self.names(viewer) == ["A.JPG", "V.JPG"] && viewer.pipeline.currentFile?.name == "V.JPG" })
-        hold = Hold(before: "V.JPG")
+        hold = RenameHold(before: "V.JPG")
         actions.pickDestination = { menu in
             meanwhile(hold, "V.JPG", "W.JPG")
             return menu.items.first { $0.title.hasPrefix("out ") }?.tag
@@ -1620,7 +1602,7 @@ final class RenameViewerTests: ViewerTestCase {
         for (mark, step, writes, names, label) in [(Action.rate(3), 1, 2, ["Pick", "★★★"], 0),
                                                    (.label("red"), 1, 3, ["Pick", "Red"], 6),
                                                    (.label("red"), 2, 4, ["Pick", "Red"], 6)] {
-            let hold = Hold(before: "A.JPG")
+            let hold = RenameHold(before: "A.JPG")
             defer { hold.release() }
             var steps = 0
             FileOperations.beforeTagging = { _ in
@@ -1646,7 +1628,7 @@ final class RenameViewerTests: ViewerTestCase {
         // Written once the file has its new name, which nothing knows for some microseconds more.
         for i in 0..<100 {
             let from = i % 2 == 0 ? "A" : "Y", to = i % 2 == 0 ? "Y" : "A"
-            let hold = Hold(before: from + ".JPG")
+            let hold = RenameHold(before: from + ".JPG")
             defer { hold.release() }
             let path = folder.appendingPathComponent(to + ".JPG").path
             FileOperations.beforeTagging = { _ in
@@ -1675,7 +1657,7 @@ final class RenameViewerTests: ViewerTestCase {
         viewer.showSharePicker = { urls, _, _ in handed += urls.map(\.lastPathComponent) }
         viewer.openedInApp = { urls, _ in handed += urls.map(\.lastPathComponent) }
         let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
-        let hold = Hold(before: "B.CR3")
+        let hold = RenameHold(before: "B.CR3")
         defer { hold.release() }
         let compared = viewer.rescanStats.compared
         viewer.perform(.batch(.picks, .rename("W{index}")))
@@ -1743,7 +1725,7 @@ final class RenameViewerTests: ViewerTestCase {
             }
             return rows
         }
-        let hold = Hold(before: "img04.jpg")
+        let hold = RenameHold(before: "img04.jpg")
         defer { hold.release() }
         var compared = viewer.rescanStats.compared
         viewer.perform(.batch(.picks, .rename("W{index}")))
@@ -1956,6 +1938,35 @@ final class RenameViewerTests: ViewerTestCase {
         viewer.perform(.rename("W"))
         XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.name == "W.jpg" && viewer.pipeline.files.count == 3007 && !inFlight() })
         XCTAssertEqual(viewer.lastSetRescan.listed.count, 1, "listed \(viewer.lastSetRescan.listed)")
+    }
+
+    /// The order changes while a photo is renamed, and a folder of the set is being listed as the rename begins: every folder
+    /// is listed in the new order once it ends, not the photo's alone.
+    func testAnOrderChangedDuringARenameReachesEveryFolder() throws {
+        let viewer = try makeViewer(toml: "[general]\nsort = \"name-desc\"\n")
+        let cards = ["Card A", "Card B"].map { folder.appendingPathComponent($0, isDirectory: true) }
+        for (card, prefix) in zip(cards, ["a", "b"]) { writeSequence(3, in: card, prefix: prefix) }
+        openAndWait(viewer, [folder], file: "a02.jpg")
+        XCTAssertTrue(spin(20) { self.names(viewer) == ["a02.jpg", "a01.jpg", "a00.jpg", "b02.jpg", "b01.jpg", "b00.jpg"] })
+        spin(0.5)
+        // Finder opens a photo saved into card B a moment ago: that card is listed again.
+        viewer.open([writeImage(cards[1].appendingPathComponent("b03.jpg"), width: 600, height: 400, gray: 0.5)])
+        viewer.perform(.next)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "b02.jpg")
+        func inFlight() -> Bool { property(viewer, "rescanInFlight") ?? false }
+        XCTAssertTrue(inFlight())
+        let hold = RenameHold(before: "b02.jpg")
+        defer { hold.release() }
+        viewer.perform(.rename("W"))
+        var config = AppConfig.default
+        config.sort = .name
+        viewer.apply(config)
+        XCTAssertTrue(spin(20) { hold.isReached })
+        XCTAssertTrue(spin(20) { !inFlight() }, "listed again while the photo is renamed")
+        hold.release()
+        let expected = ["a00.jpg", "a01.jpg", "a02.jpg", "b00.jpg", "b01.jpg", "b03.jpg", "W.jpg"]
+        XCTAssertTrue(spin(20) { self.names(viewer) == expected }, "\(names(viewer))")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "W.jpg")
     }
 
     // MARK: What stays on screen

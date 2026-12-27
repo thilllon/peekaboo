@@ -79,6 +79,7 @@ value it lists is the one in effect.
 | 23 | `"view.metadata" = "cmd+i"`, the key of the [metadata window](#metadata-window) |
 | 24 | `"zoom.af_point" = "shift+a"`, the key of the [AF point zoom](#af-point-zoom) |
 | 25 | `"file.rename" = "f2"` and `"batch.picks:file.rename" = "shift+f2"`, the keys of [renaming](#rename) |
+| 26 | `[general] merge_folders = false` ([one timeline](#one-timeline-from-several-folders)) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -179,6 +180,7 @@ shown and can be removed, but are written in the file.
 | `[general]` `pair_raw_jpeg` | `true` | a RAW and a JPEG of the same name are one photo, shown as the JPEG (`j`: the RAW's decode); a move, a copy or the Trash takes the RAW along (see [RAW+JPEG pairs](#rawjpeg-pairs-and-sidecars)); `false`: two photos |
 | `[general]` `sort` | `"name"` | the order a folder's photos are browsed in (see [order and wrap](#order-and-wrap)): `"name"` (as Finder sorts names), `"modified"` (modification date, oldest first), `"size"` (smallest first) or `"captured"` ([capture time](#capture-time-order), oldest first); each with `-desc` for the reverse: `"name-desc"`, `"modified-desc"` (newest first), `"size-desc"`, `"captured-desc"` |
 | `[general]` `wrap` | `false` | `true`: `nav.next` on the last photo goes to the first and `nav.prev` on the first to the last (see [order and wrap](#order-and-wrap)) |
+| `[general]` `merge_folders` | `false` | `true`: with `sort = "captured"` or `"captured-desc"`, the photos of a folder and its subfolders, or of several folders opened together, are browsed as [one timeline](#one-timeline-from-several-folders) instead of folder after folder; nothing changes in the other orders |
 | `[view]` `background` | `"black"` | `"black"`, `"gray"`, `"checker"` (cycle with `b`) |
 | `[view]` `keep_zoom` | `false` | keep zoom and pan when moving to another image (toggle with `shift+z`) |
 | `[view]` `zoom_step` | `1.25` | factor of one `zoom.in` / `zoom.out` step, 1.01–8 |
@@ -207,7 +209,7 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`25` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`26` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -253,7 +255,8 @@ that cannot be read says why in a toast while the others show, and joins them on
 
 `opt+down` (`nav.next_folder`) and `opt+up` (`nav.prev_folder`) go to the first photo of the next and previous folder
 that has any (with a [filter](#filters) on, the first photo it keeps there: in the picks-only view, its first pick);
-they also go through several folders opened together.
+they also go through several folders opened together. In folders merged into
+[one timeline](#one-timeline-from-several-folders) they go to the nearest photo of another folder.
 
 The rest works across the tree as in one folder: picks and the cull counter, the filters and copying the picks,
 file operations and their undo (which puts a photo back at its place in its folder), the image list, [resume](#resume)
@@ -304,7 +307,8 @@ size keep their name order, and a descending order is exactly the ascending one 
 goes by its JPEG's date and size. Changing the order lists the folder again in the background and keeps the photo on
 screen; the [picks-only view](#picks), the [filters](#filters), [bursts](#bursts) (photos next to each other in the
 new order) and [compare](#compare) follow it. Several folders, or a folder with its [subfolders](#subfolders), keep
-their folders in place and order the photos within each.
+their folders in place and order the photos within each, unless a capture-time order
+[merges them](#one-timeline-from-several-folders).
 
 #### Capture-time order
 
@@ -312,7 +316,8 @@ their folders in place and order the photos within each.
 were taken, by `DateTimeOriginal` with its fraction of a second (`SubSecTimeOriginal`): a wedding shot by two
 photographers, both cards copied into one folder, plays as one shoot. The order applies within each folder: a folder
 opened with its subfolders (`recursive`) or several folders opened together keep their folders where they are, so two
-cards in two subfolders (`Wedding/CamA`, `Wedding/CamB`) are not merged. When every photo with a capture time gives its
+cards in two subfolders (`Wedding/CamA`, `Wedding/CamB`) are merged only with [`merge_folders`](#one-timeline-from-several-folders).
+When every photo with a capture time gives its
 offset from UTC (`OffsetTimeOriginal`) they are compared in UTC (cameras set to different time zones line up), otherwise
 by the cameras' clocks (a body that writes no offset beside one that does, both on the local time). Photos without a
 capture time (screenshots, exports without EXIF) come after the others, in name order; `"captured-desc"` is newest
@@ -333,6 +338,32 @@ serial number share an offset and cannot be lined up with each other. `shift+o` 
 clock back as it was. An offset is kept both on the cameras' clocks and in UTC, so it stays right when a photo without
 an offset from UTC turns the folder to clock time. Offsets live in memory only: nothing is written to the files or the
 config, and they are gone when Peekaboo quits.
+
+#### One timeline from several folders
+
+`[general] merge_folders = true` (Settings › Viewer › Folders › Merge the folders into one timeline when sorted by capture
+time) browses a folder with its [subfolders](#subfolders), or several folders and files opened together, as one set
+sorted by capture time: opening `Wedding` plays `Wedding/CamA` and `Wedding/CamB` as one shoot, and `shift+o` on a photo
+of each lines up their cameras. It applies to `"captured"` and `"captured-desc"` only.
+
+- The photos show folder after folder at once, as without it, and become one timeline once the capture times of all of
+  them are read. The merge runs in the background and lists no folder again; the photo on screen stays, with every photo
+  decoded around it.
+- Photos taken at the same moment go in the order of their folders, then by name. Photos without a capture time come
+  after the others, folder after folder, and so does a photo that joins later, until its time is read.
+- Every photo names its own folder, in the HUD, the title and on its row of the image list (`CamB › IMG_0042.jpg`).
+- `opt+down` and `opt+up` go to the nearest photo of another folder, after or before the one on screen: what the other
+  photographer took next, or last. At an end a toast says so (`No photo of another folder after this one`).
+- A [burst](#bursts) is one camera's, whatever the other cameras took between its photos.
+- [Compare](#compare) shows the photo on screen and those after it in the timeline, in the burst view too: a pane may show
+  another camera's photo.
+- An undo puts a photo back at its place in the timeline, and a change in one folder lists that folder alone. A
+  [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) is found within its folder, as before. The picks, the filters, compare, the
+  slideshow and `wrap` go by the timeline, and [resume](#resume) by the photo.
+- A photo [renamed](#rename) keeps its place, and a batch counts `{index}` along the timeline, across the folders. A new
+  name counts only where names decide: among photos taken at the same moment, and among those without a capture time.
+
+#### Wrap
 
 With `[general] wrap = true`, → (`nav.next`) on the last photo goes on at the first one and ← (`nav.prev`) on the first
 at the last, and a toast says so (`Wrapped to the first image`); in the picks-only view and with a filter, at the ends of
@@ -617,7 +648,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `nav.next`, `nav.prev` | next / previous image |
 | `nav.first`, `nav.last` | first / last image |
 | `nav.jump:±N` | jump N images, e.g. `nav.jump:+10`, `nav.jump:-10` |
-| `nav.next_folder`, `nav.prev_folder` | the first image of the next / previous folder: a [subfolder](#subfolders), or another folder opened with it |
+| `nav.next_folder`, `nav.prev_folder` | the first image of the next / previous folder: a [subfolder](#subfolders), or another folder opened with it; in [one timeline](#one-timeline-from-several-folders), the nearest photo of another folder |
 | `nav.next_burst`, `nav.prev_burst` | the first photo of the next / previous [burst](#bursts) |
 | `zoom.fit`, `zoom.fill` | fit the window (as `[view]` `fit` says) / fill it |
 | `zoom.actual` | 100 %: one image pixel per device pixel |
@@ -1053,7 +1084,9 @@ copied under a number.
   going on (`shift+` a culling key, or a plain one with auto-advance), the photo shown next is the neighbour in the
   direction you were browsing: the previous one while you go backwards (after ← or ↑, End, or a jump back with `[`),
   else the next one (after → or ↓, Home, or a jump ahead with `]`). At an end of the set it is the other neighbour, and
-  the direction stays. A change of the set itself is no step: after an undo brings a photo back, or a move empties the
+  the direction stays. In the burst view of [one timeline](#one-timeline-from-several-folders) it is the neighbour in the
+  burst, and past the burst's end (or its beginning) the first photo of the next (or previous) burst, not what another
+  camera took in between. A change of the set itself is no step: after an undo brings a photo back, or a move empties the
   picks-only view, you go on the way you went. Either neighbour is prefetched, so it is on screen at once. A key of
   your own that runs another action and then `nav.next` (`"k" = ["file.copy:3", "nav.next"]`) goes to the next image
   as written.
@@ -1105,7 +1138,9 @@ A burst is a run of photos next to each other in the browsing set that one camer
 (`SubSecTimeOriginal`), compared in UTC when both photos give their offset (`OffsetTimeOriginal`), else on the camera's
 clock. Another camera (another make, model or serial number) starts a burst of its own, and so does a photo without a
 capture time (a screenshot, an export without EXIF) belongs to no burst. Bursts follow the order you browse in, so a shoot of one camera,
-named in its order, groups as it was taken; with a [filter](#filters) on, they are bursts of the photos it keeps.
+named in its order, groups as it was taken; with a [filter](#filters) on, they are bursts of the photos it keeps. In folders
+merged into [one timeline](#one-timeline-from-several-folders), a burst is what one camera took close together also when
+another camera's photos lie between: the burst view steps over those, and the next burst is the one that starts next.
 
 - **Between bursts**: `opt+right` (`nav.next_burst`, Go › Next Burst) goes to the first photo of the next burst,
   `opt+left` (`nav.prev_burst`) to the first photo of the one before; at an end a toast says `Last burst` or
@@ -1215,8 +1250,8 @@ sidecars take the new name along: `IMG_0042.JPG` → `Wedding-001.JPG` renames `
 `IMG_0042.xmp` to `Wedding-001.xmp`. A RAW that another app added since the folder was listed keeps its name, and the toast says so. The
 photo stays on screen under its new name, decoded as it was. `batch.picks:file.rename` (`shift+f2`, File › All Picks:
 Rename…) and `batch.filtered:file.rename` rename every pick, or every photo the [filter](#filters) keeps, with one
-template, in the folder's order, in the background (see [batches](#batches)); the sheet starts from the template used
-last. `file.rename:<template>` renames without asking.
+template, in the order they are browsed, in the background (see [batches](#batches)); the sheet starts from the template
+used last. `file.rename:<template>` renames without asking.
 
 The name is a template of text and placeholders:
 
@@ -1285,9 +1320,9 @@ known yet.
 - **Quitting stops the batch** after the photo it is at, as Esc does. The photos it has not reached keep their names; the
   others keep the new ones, as ⌘Z reaches back only to when Peekaboo was opened.
 - The photo on screen stays as it is, zoomed, turned and at its frame, and so do the panes of [compare](#compare). The
-  picks stay picks, the [filter](#filters) keeps what it kept, a [capture-time order](#capture-time-order) its places, and
-  the folder is listed once at the end. A photo opened on its own together with other files or folders stays in the set, at
-  its place.
+  picks stay picks, the [filter](#filters) keeps what it kept, a [capture-time order](#capture-time-order) its places (in
+  [one timeline from several folders](#one-timeline-from-several-folders) too), and the folder is listed once at the end. A
+  photo opened on its own together with other files or folders stays in the set, at its place.
 
 ### Shortcuts, AppleScript and the command line
 

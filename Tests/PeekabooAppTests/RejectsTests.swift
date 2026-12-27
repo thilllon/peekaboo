@@ -260,9 +260,12 @@ final class RejectsTests: ViewerTestCase {
 
     /// The photo on screen stays (it is no reject) after a look at it longer than the prefetch horizon (2.5 s): its new
     /// neighbours after the batch, and after its undo, are prefetched as after a key press, so that → finds the next
-    /// photo sharp.
+    /// photo sharp. At once: neither waits until the folder is quiet, as an import does.
     func testAfterALongLookTheBatchAndItsUndoPrefetchTheNextPhoto() throws {
         let viewer = try makeViewer()
+        var config = viewer.pipeline.config
+        config.tuning.quietMs = 60_000
+        viewer.pipeline.updateConfig(config)
         _ = answering(viewer, true)
         let urls = writeSequence(40)
         try reject(urls.indices.filter { $0 % 5 != 0 }.map { urls[$0] })
@@ -274,13 +277,14 @@ final class RejectsTests: ViewerTestCase {
         let next = viewer.pipeline.files[viewer.pipeline.index + 1]
         XCTAssertEqual(next.name, "img10.jpg")
         XCTAssertTrue(spin(2) { viewer.pipeline.cachedTiers(for: next).contains(.screen) }, "img10 was not prefetched")
+        viewer.perform(.last)  // the photos that come back next to this one were never decoded
         spin(3)
         runBatch(viewer, .undo)
         XCTAssertTrue(spin(10) { viewer.pipeline.files.count == 40 }, "\(viewer.pipeline.files.count) files")
-        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img05.jpg")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img35.jpg")
         let back = viewer.pipeline.files[viewer.pipeline.index + 1]
-        XCTAssertEqual(back.name, "img06.jpg")
-        XCTAssertTrue(spin(2) { viewer.pipeline.cachedTiers(for: back).contains(.screen) }, "img06 was not prefetched")
+        XCTAssertEqual(back.name, "img36.jpg")
+        XCTAssertTrue(spin(2) { viewer.pipeline.cachedTiers(for: back).contains(.screen) }, "img36 was not prefetched")
     }
 
     /// The Rejects filter begun on a photo that is no reject keeps that photo until the user moves on: with every reject

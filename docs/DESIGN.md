@@ -265,7 +265,9 @@ time-to-sharp equal to no-prefetch.
   self-test's steps (40 at 3 Hz, 20 at 30 Hz) through a 5,000-file folder of fresh clones while it reads all along
   (~2,100 files in 17 s, 28 batches), interleaved with runs without it, take 0.21 ms of main thread per step (median of
   runs; 0.22 ms without), 2.0 ms of main-thread CPU from one step to the next (2.1 ms without), no step is stale and the
-  hit rate is 96 % (95 % without); a batch costs the main thread 20–80 µs, in a turn of its own.
+  hit rate is 96 % (95 % without); a batch costs the main thread 20–80 µs, in a turn of its own. From the start of a
+  rename (#125) until the set has the new names it reads nothing, and a file that is gone gets no entry: an empty one
+  would follow the photo to its new name and leave it without a capture time.
 - **XMP ratings** (#108, `[rating] xmp`, off by default): a file's own rating joins its marks (`CullMarks.fileRating`,
   in the 16 bytes the marks already took), and counts, filters and shows (`★★★★ XMP`, `★★★★ in file`) wherever a
   Finder tag's rating would when the file has none; a Finder tag's rating wins. A proprietary RAW's sidecar
@@ -451,7 +453,26 @@ viewers score 21–26 dB and alias 10–25× more.
   since a photo read later can switch the index from one to the other); photos without a time follow, in
   Finder order. `FileOrder.precedes` agrees with it, so a file put back finds its place. Bursts are made from the
   browsing set as it is, so they follow the new order with the batch after it. A tree or several folders order each
-  folder in place, as for the other orders.
+  folder in place, as for the other orders, unless they are merged.
+- Folders merged by capture time (#205, `[general] merge_folders`, off by default; `BrowseSet.isMerged`, MergedSet.swift):
+  the images of a tree or of several folders in one order across its items. The listing is the same (folder after folder,
+  names first); the batch that completes the sweep's pass asks for a rescan that lists nothing (`setReorders`), which
+  sorts the set off the main thread (`BrowseSet.timeline`: one lookup of each photo's folder and time, Finder order
+  within a folder, one sort) and lands as one `setFiles`, or as nothing when the order is unchanged. A rescan under way as
+  the last capture times arrive has the folders sorted by them but not merged: it is dropped and made again. Everything a
+  rescan does for a set laid out item after item stays as it is: `Rescan(set:)` and `FolderTree.regrown` take a merged
+  set's images apart by item first (`BrowseSet.apart`), replace the listed folders' images and merge again, so a change of one
+  folder lists that folder alone. The main thread's questions branch on `isMerged`: a photo is found by its name, then its
+  folder; an undo's place is a binary search by time, folder and name (`BrowseSet.precedes`, which agrees with the sort);
+  `nav.next_folder` / `nav.prev_folder` walk to the nearest photo of another folder, comparing the folder part of the URLs
+  as stored. The rescan hands over the set with its images, so `isMerged` always says how they lie. A set already merged
+  stays so while the sweep reads a photo that joined it. Resume remembers any photo of a merged set, its first one too,
+  which is not where the tree opens. The photos are named after their folders while they come from more than one
+  (`spansFolders`); a rescan says so with its set even when the files are as the viewer has them (a folder's only photo
+  moved out, or back by an undo), and the HUD, the lines drawn ahead (`HUDState.folders`) and the list's rows follow. A
+  rename (#125) in a merged set lands as one `setFiles` too: the listing at its end takes the set's own files under their
+  new names, sorts by the capture times that followed them and hands both over; a merge asked for but not taken as the
+  rename began is part of it.
 - A folder with its subfolders (#120, `FolderTree`, `[general] recursive`, on by default): its own images, then each
   subfolder's, depth first, Finder order at every level. It is a `BrowseSet` whose items are its folders (`tree`: each
   item's path under the root and its depth), so picks, the picks-only view, copying the picks, file operations with
@@ -658,9 +679,17 @@ viewers score 21–26 dB and alias 10–25× more.
   set (its key's turn 0.4–0.6 ms). A set of files opened together (#91) has no folder listing for them: the batch hands
   over the files it left in place or put back, and the listing looks at each (one `stat`, on its queue). A redo names
   its files on its own queue and takes them out in one turn too (2.3 ms). When the photo on screen stays, the batch's
-  turn and the listing that ends it restart the prefetch, as a filter change does: `setFiles` keeps the navigation
-  clock, so after a look past the 2.5 s horizon the new neighbours waited for the next key (24 MP, → sharp 35–59 ms
-  after a batch and 32–45 ms after its undo; now 0.3–0.7 ms, the turn's 3.1 ms unchanged).
+  turn restarts the prefetch, as a filter change does, and so does the listing that ends it when that brings other photos
+  next to the one on screen: `setFiles` keeps the navigation clock, so after a look past the 2.5 s horizon the new
+  neighbours waited for the next key (24 MP, → sharp 35–59 ms after a batch and 32–45 ms after its undo; now 0.3–0.7 ms,
+  the turn's 3.1 ms unchanged).
+  Any other listing that does (an import, folders merged by capture time) may be one of many: it restarts the prefetch
+  once none has for 0.5 s (`quietMs`), and only when the last navigation is more than 1.5 s ago (`fullDwellMaxMs`; before
+  that the listing's own plan has the new neighbours, which are within the horizon). Meanwhile the photo on screen keeps
+  its clock: a restart at every listing held back its full tier as long as an import went on (a photo of 70 MP, another
+  neighbour every 250 ms for 3 s: decoded after 3.3 s, now 0.44 s; 1:1 two seconds into it: 82–85 ms, now at once) and
+  decoded each photo as it came (ten of 5 MB, 0.4 s apart: ten screen tiers, now the last one's alone). Photos that come
+  more than 0.5 s apart are still decoded one by one.
   The batch runner (#124, `batch.picks:` / `batch.filtered:`) is the same machinery for any photos: a trash or a move
   goes through the rejects' batch (`FileActions.removeAll`, none skipped), a copy through the picks' copy, an open with
   is one request with every file, and an `exec:` runs its command once per photo at utility QoS
@@ -758,7 +787,16 @@ viewers score 21–26 dB and alias 10–25× more.
   their screen tiers are planned after everything else, only once the photo on screen is sharp, the windows have
   nothing left and no decode runs, and kept while hinted, so `opt+right` lands sharp from anywhere in a burst without
   delaying a step. Its neighbours' HUD lines are drawn again only when a landing changes the bursts (`Bursts.isSame`,
-  compared off the main thread).
+  compared off the main thread) or is the first for another set.
+  In folders merged by capture time (#205) a photo joins the last one its camera took,
+  whatever other cameras took between them (`interleaved`: one more hash per photo, in the same walk): the bursts then keep
+  their photos' positions burst after burst (`members`) and every question is asked of a photo's place there, and in the
+  burst view the neighbours are the burst's own (`Bursts.neighbour`: the next, the previous and the next but one, however
+  many photos of other cameras lie between): they are hinted, prepared on the GPU with their fit canvases and have their
+  HUD lines drawn ahead, as the photos at ±1 and +2 are elsewhere, so a step costs what an ordinary one does. A photo
+  that leaves the set in that view gives way to its burst's neighbour (`Bursts.next`), one of those prepared. A merge that
+  moves no photo sets no files, so its landing asks for the bursts itself; until they are made, those of the other kind
+  count as none (`burstsAsMade`).
 - Slideshow (#123, `view.slideshow`): a main-queue work item every `[slideshow] interval` seconds runs an ordinary
   step to the next photo (`navigate`: the burst view's clamp, the filter's set and the prefetch as for →), so each step
   is a prefetch hit: at a step the rhythm the plan sees is at most 2 s (`NavModel` caps the interval it learns), within
