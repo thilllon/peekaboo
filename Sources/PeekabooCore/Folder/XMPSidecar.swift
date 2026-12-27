@@ -171,7 +171,8 @@ public enum XMPSidecar {
     /// Apply `edit` to the sidecar of the photo at `image`, made when it has none: written to a hidden file in the same
     /// folder, then renamed over the sidecar, so another app never reads half a file. A sidecar it makes always holds a
     /// rating, the edit's or else the one the photo carries (`CaptureMetadata.rating`, 0 for none), since Lightroom and
-    /// Capture One read the sidecar instead of the photo; a photo that is gone (renamed or moved meanwhile) gets none.
+    /// Capture One read the sidecar instead of the photo; a photo that is gone (renamed or moved meanwhile) gets none. It has
+    /// the photo's name letter for letter, and one that is there keeps its own (#216).
     @discardableResult
     public static func write(_ edit: Edit, for image: URL) throws -> Written {
         let sidecar = url(for: image)
@@ -234,17 +235,19 @@ public enum XMPSidecar {
             throw Failure(description: "Cannot write \(name)")
         }
         // A name no other writer uses (another window's, another process's), made with `O_EXCL`.
-        let folder = sidecar.deletingLastPathComponent()
-        var temporary = folder
+        let stem = (FileOperations.letters(of: image) as NSString).deletingPathExtension
+        let target = FileOperations.Item(sidecar) ?? FileOperations.Item(sidecar, name: stem + ".xmp")
+        var temporary = target
         var fd: Int32 = -1
         for _ in 0..<4 where fd < 0 {
-            temporary = folder.appendingPathComponent(".\(name).peekaboo-\(getpid())-\(UInt32.random(in: 0...UInt32.max))")
+            temporary = FileOperations.Item(".\(name).peekaboo-\(getpid())-\(UInt32.random(in: 0...UInt32.max))",
+                                            in: sidecar.deletingLastPathComponent())
             fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o644)
         }
         guard fd >= 0 else { throw Failure(description: "Cannot write \(name): \(String(cString: strerror(errno)))") }
         let wrote = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
         let closed = close(fd)
-        guard wrote == data.count, closed == 0, rename(temporary.path, sidecar.path) == 0 else {
+        guard wrote == data.count, closed == 0, rename(temporary.path, target.path) == 0 else {
             let reason = String(cString: strerror(errno))
             unlink(temporary.path)
             throw Failure(description: "Cannot write \(name): \(reason)")

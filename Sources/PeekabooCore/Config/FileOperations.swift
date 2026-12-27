@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// The file-system half of the file actions, free of AppKit so it can be tested on temp dirs:
 /// trash / move / copy / Finder tags with a session-long undo stack, destination resolution
@@ -53,10 +54,13 @@ public final class FileOperations {
         public let message: String
         /// Trying again cannot succeed (the file is gone, or was replaced or edited): undo and redo drop the change.
         let permanent: Bool
+        /// The file got where it was to go all the same, and is in both places now: that its disk is gone changes nothing.
+        let isInBoth: Bool
         public init(_ message: String) { self.init(message, permanent: false) }
-        init(_ message: String, permanent: Bool) {
+        init(_ message: String, permanent: Bool, isInBoth: Bool = false) {
             self.message = message
             self.permanent = permanent
+            self.isInBoth = isInBoth
         }
         public var description: String { message }
     }
@@ -69,15 +73,19 @@ public final class FileOperations {
     public var trashesUndoneCopies = true
     /// How undo puts a copy in the Trash (tests stand in a volume without one).
     var trashCopy: (URL) throws -> Void = { url in
+        let copy = try FileOperations.requireItem(url)
         if FileOperations.trashFolder != nil {
-            _ = try FileOperations.performTrash(url)
+            _ = try FileOperations.performTrash(copy)
         } else {
-            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            _ = try FileOperations.trashItem(copy)
         }
     }
     /// Tests: runs right after a move across volumes copied `source`, before the original is checked and
     /// removed (stands in for another app saving the file meanwhile).
     nonisolated(unsafe) static var afterCopyingForMove: ((_ source: URL) -> Void)?
+    /// Tests: runs right after the bytes of `source` were copied, before the copy is taken for whole (stands in for what
+    /// happens to a photo while a slow card is being copied).
+    nonisolated(unsafe) static var whileCopying: ((_ source: URL) -> Void)?
     /// Tests: every move, undo and redo included, copies and then deletes, as across volumes.
     nonisolated(unsafe) static var movesByCopying = false
     /// Tests: trashing moves the item into this folder instead of the Trash (under a free name, as the Trash keeps it),
@@ -92,6 +100,8 @@ public final class FileOperations {
     /// Tests: runs right before the tags of a file are written, and again before its label (stands in for a rename that comes
     /// in between).
     nonisolated(unsafe) static var beforeTagging: ((_ url: URL) -> Void)?
+    /// Tests: the folder below which other disks are mounted, for a disk image of a test's own (`Disks`).
+    nonisolated(unsafe) static var mounts = "/Volumes/"
     /// Tests: false renames as on a volume without exclusive renames.
     nonisolated(unsafe) static var renamesExclusively = true
 
@@ -111,6 +121,9 @@ public final class FileOperations {
         /// What its file was before the change (nil: the same, only elsewhere): a move to another volume makes it a new file
         /// there. Undone (redone), the change gives that file back as a new one again (`NewFiles`).
         let was: Stamp?
+        /// The name that undoing the change (redoing it, for a rename) gives its file, letter for letter: the URLs of `change`
+        /// hold it decomposed (#216). nil: as they have it, for a change made elsewhere (`record(_:)`).
+        let name: String?
         /// A batch's changes, each with its stamp (`change` is `.batch` of theirs).
         private(set) var parts: [Entry] = []
         /// What the change did to the file's companions (#107: a pair's RAW, the `.xmp` sidecars): undone and redone with
@@ -118,27 +131,61 @@ public final class FileOperations {
         var companions: [Entry] = []
         /// A rename's (#125): the other files that were around the photo where it was (`StemIndex.files(around:)`: the RAW of
         /// a JPEG browsed apart, say), name to file ID. On its way back there it meets them again; any other file is told.
+        /// Else (#215): the sidecars that were there when the photo came, by a move or an undo, or that a copy left out (the
+        /// photo was opened on its own, say). They are not its own: the undo of the move, or the redo, leaves them.
         var beside: [String: UInt64] = [:]
         /// A rename's that failed halfway and could not be taken back whole (`Split`): these files kept the new name. Its
         /// undo puts them back with the rest of their photo, and there is nothing to redo then. A batch's: all of its parts'.
         var rejoins = false
+        /// A rest's (`Work.rest`), and its undo's: where the photo that it goes with is back.
+        var photo: URL?
+        /// The disks it was made on, when there are any but the startup disk: one for the whole change, on its stack.
+        var disks: Disks?
 
-        init(change: Change, stamp: Stamp?, was: Stamp? = nil) {
+        init(change: Change, stamp: Stamp?, was: Stamp? = nil, name: String? = nil) {
             self.change = change
             self.stamp = stamp
             self.was = was
+            self.name = name
         }
 
         init(batch parts: [Entry]) {
             change = .batch(parts.map(\.change))
             stamp = nil
             was = nil
+            name = nil
             self.parts = parts
             rejoins = !parts.isEmpty && parts.allSatisfy(\.rejoins)
         }
 
         var isBatch: Bool { change.isBatch }
         var isRename: Bool { renamed(back: false) != nil }
+
+        /// The URL that the file of a trash, a move, a copy or a rename had.
+        var origin: URL? {
+            switch change {
+            case .trashed(let url, _), .moved(let url, _), .copied(let url, _), .renamed(let url, _): return url
+            case .tagged, .batch: return nil
+            }
+        }
+
+        /// The URL that the file of a move or a copy got.
+        var destination: URL? {
+            switch change {
+            case .moved(_, let url), .copied(_, let url): return url
+            case .trashed, .tagged, .renamed, .batch: return nil
+            }
+        }
+
+        /// What its undo, or its redo, looks up and where it puts it. None for a batch: its parts have them.
+        func places(undo: Bool) -> [URL] {
+            switch change {
+            case .trashed(let url, _), .tagged(let url, _, _): return [url]
+            case .moved(let from, let to), .renamed(let from, let to): return undo ? [to, from] : [from, to]
+            case .copied(let from, let to): return undo ? [to] : [from, to]
+            case .batch: return []
+            }
+        }
 
         /// A rename's file: the URL it leaves and the one it gets (`back`: undone).
         func renamed(back: Bool) -> (from: URL, to: URL)? {
@@ -158,8 +205,8 @@ public final class FileOperations {
         /// This entry for files renamed since it was made (old URL to new): a mark set, or a copy made, while a batch
         /// renamed them.
         func following(_ renames: [URL: URL]) -> Entry {
-            guard !isBatch else { return Entry(batch: parts.map { $0.following(renames) }) }
-            var entry = self
+            var entry = isBatch ? Entry(batch: parts.map { $0.following(renames) }) : self
+            entry.disks = disks
             switch change {
             case .tagged(let url, let before, let after):
                 entry.change = .tagged(renames[url] ?? url, before: before, after: after)
@@ -168,6 +215,17 @@ public final class FileOperations {
             }
             entry.companions = companions.map { $0.following(renames) }
             return entry
+        }
+
+        /// Take in `rest`, files of the photo that is back at `photo`, as if they had come back with it; false when this change put
+        /// none back there.
+        mutating func take(_ rest: Entry, of photo: URL) -> Bool {
+            guard !isBatch else { return parts.firstIndex { $0.origin == photo }.map { parts[$0].take(rest, of: photo) } ?? false }
+            guard origin == photo else { return false }
+            var file = rest
+            (file.companions, file.beside, file.photo) = ([], [:], nil)
+            companions += [file] + rest.companions
+            return true
         }
 
         /// It goes by what its files are now, those of `files` among them: they are the files they were.
@@ -199,11 +257,87 @@ public final class FileOperations {
         /// gives the ID of a photo that was moved away to the next one that comes back. An undo is refused then, for good.)
         func now(_ stamp: Stamp, renamed: Bool) -> Stamp? {
             files[stamp.inode]?.first {
-                renamed ? stamp.isSameItem(as: $0.was) && stamp.isSameFile(as: $0.was) : stamp == $0.was
+                stamp.isSameItem(as: $0.was) && (renamed ? stamp.isSameFile(as: $0.was) : stamp == $0.was)
             }?.now
         }
 
         func now(_ id: UInt64, on device: Int64) -> UInt64? { files[id]?.first { $0.was.device == device }?.now.inode }
+    }
+
+    /// The disks that the files of a change are on, by where each is really mounted (a share can be some folders below
+    /// `/Volumes`, and that can hold plain folders and links too), and the identity (UUID) of each: a card can be out when the
+    /// change is undone, or another one be in its place, with the same photos under the same file IDs and the same device
+    /// number (#216). Read once for a change, off the thread that records it.
+    fileprivate final class Disks: Equatable, Sendable {
+        private struct Found {
+            /// Until they are read.
+            var entry: Entry?
+            /// By folder of the change, where its disk is mounted.
+            var folders: [String: String] = [:]
+            var identities: [String: String?] = [:]
+        }
+
+        /// The main thread may wait for it (an undo right after the change): a lock that lends its priority.
+        private let found: OSAllocatedUnfairLock<Found>
+
+        init(of entry: Entry) {
+            found = OSAllocatedUnfairLock(initialState: Found(entry: entry))
+            DispatchQueue.global(qos: .utility).async { _ = self.read() }
+        }
+
+        private func read() -> Found {
+            found.withLock { found in
+                guard let entry = found.entry else { return found }
+                found.entry = nil
+                for part in entry.isBatch ? entry.parts : [entry] {
+                    for place in part.places(undo: false) where FileOperations.isBelowVolumes(place) {
+                        let folder = place.deletingLastPathComponent().path
+                        guard found.folders[folder] == nil, let disk = FileOperations.mountPoint(of: folder) else { continue }
+                        found.folders[folder] = disk
+                        if found.identities[disk] == nil {
+                            found.identities[disk] = .some(ResumePositions.uuid(ofVolumeAt: disk))
+                        }
+                    }
+                }
+                return found
+            }
+        }
+
+        /// Why the disk of each folder of the change is not there now, for those of which it is not: one look at each disk, for
+        /// a change of thousands of files too.
+        func missing() -> [String: String] {
+            let found = read()
+            var missing: [String: String] = [:]
+            for (disk, identity) in found.identities {
+                let name = (disk as NSString).lastPathComponent
+                if FileOperations.mountPoint(of: disk) != disk {
+                    missing[disk] = "the disk \(name) is not connected"
+                } else if let identity, ResumePositions.uuid(ofVolumeAt: disk) != identity {
+                    missing[disk] = "the disk \(name) that is connected is another one"
+                }
+            }
+            return missing.isEmpty ? missing : found.folders.compactMapValues { missing[$0] }
+        }
+
+        static func == (a: Disks, b: Disks) -> Bool { a === b }
+    }
+
+    /// `url` is below `/Volumes`: on another disk than the startup one, most likely.
+    private static func isBelowVolumes(_ url: URL) -> Bool { url.path.hasPrefix(mounts) }
+
+    /// Where the disk that the item at `path` is on is mounted (`/Volumes/EOS_DIGITAL`); nil when nothing is there. One
+    /// `getattrlist`, answered from memory.
+    private static func mountPoint(of path: String) -> String? {
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_MOUNTPOINT)
+        // The length of what is returned (UInt32), where the path is, then the path.
+        return withUnsafeTemporaryAllocation(byteCount: 12 + Int(PATH_MAX), alignment: 4) { buffer in
+            let start = buffer.baseAddress!
+            guard getattrlist(path, &request, start, buffer.count, 0) == 0 else { return nil }
+            let offset = 4 + Int(start.loadUnaligned(fromByteOffset: 4, as: attrreference_t.self).attr_dataoffset)
+            return String(cString: (start + offset).assumingMemoryBound(to: CChar.self))
+        }
     }
 
     private var undoEntries: [Entry] = []
@@ -218,9 +352,9 @@ public final class FileOperations {
     /// Move to the Trash (undo moves it back). A symbolic link is trashed itself, never its target.
     @discardableResult
     public func trash(_ url: URL) throws -> Change {
-        let change = try Self.performTrash(url)
-        record(change)
-        return change
+        let trashed = try Self.performTrash(Self.requireItem(url))
+        push(trashed)
+        return trashed.change
     }
 
     /// Move into `folder` (created if missing); a name collision becomes "name 2.ext".
@@ -234,9 +368,9 @@ public final class FileOperations {
     /// Copy into `folder` (created if missing); a name collision becomes "name 2.ext".
     @discardableResult
     public func copy(_ url: URL, toFolder folder: URL) throws -> Change {
-        let change = try Self.transfer(url, toFolder: folder, copy: true)
-        record(change)
-        return change
+        let copied = try Self.transfer(url, companions: [], toFolder: folder, copy: true)
+        record(copied)
+        return copied.change
     }
 
     /// Replace the Finder tags and colour label. `before`: those just read, which its undo writes back (nil: read here).
@@ -253,35 +387,22 @@ public final class FileOperations {
     /// restored location (a "name 2.ext" if the old name was taken meanwhile); nil when there is nothing
     /// to undo. Throws when it cannot: a change whose item is gone (e.g. the Trash was emptied) or was
     /// replaced or edited since the action is dropped, so that the next undo reaches the older changes;
-    /// any other failure (a read-only folder, a full disk) keeps it for another try. A batch is undone here too, file
-    /// after file (`takeSlowUndo` runs it off the owning thread instead): each file follows those rules, and the batch
-    /// throws only when it put none back (`SlowResult.failures` says why for each file).
+    /// any other failure (a card that is out, a read-only folder, a full disk) keeps it for another try. A batch is undone
+    /// here too, file after file, as is what `takeSlowUndo` would run off the owning thread: each file follows those rules,
+    /// and the batch throws only when it put none back (`SlowResult.failures` says why for each file).
     public func undo() throws -> Change? {
-        if let entry = undoEntries.last, entry.isBatch || entry.isRename, let slow = takeSlowUndo() {
-            return try settleNow(slow)
-        }
         guard let entry = undoEntries.popLast() else { return nil }
-        let removal = copyRemoval
-        var files = NewFiles(), failures: [String] = []
-        let result = Result { try Self.undone(entry, removal, &files, failures: &failures) }
-        follow(files)
-        return try settle(entry, undo: true, result)
+        return try settleNow(slow(entry, undo: true))
     }
 
     /// Redo the most recently undone change; returns the change as redone. Throws when it cannot, dropping
     /// the change when its file is gone or was replaced or edited since it was put back (as `undo()` does).
     public func redo() throws -> Change? {
-        if let entry = redoEntries.last, entry.isBatch || entry.isRename, let slow = takeSlowRedo() {
-            return try settleNow(slow)
-        }
         guard let entry = redoEntries.popLast() else { return nil }
-        var files = NewFiles(), failures: [String] = []
-        let result = Result { try Self.redone(entry, &files, failures: &failures) }
-        follow(files)
-        return try settle(entry, undo: false, result)
+        return try settleNow(slow(entry, undo: false))
     }
 
-    /// A batch or a rename taken off its stack, undone or redone on this thread.
+    /// A change taken off its stack, undone or redone on this thread.
     private func settleNow(_ slow: SlowChange) throws -> Change {
         let result = Self.perform(slow)
         let change = try finish(slow, with: result)
@@ -289,60 +410,268 @@ public final class FileOperations {
         return change
     }
 
+    /// The file work of one undo or redo (`perform`): what it goes by, and what comes of it besides the entries for the other
+    /// stack.
+    private struct Work {
+        let isUndo: Bool
+        let removal: CopyRemoval
+        let disks: Disks?
+        /// Listed for the sidecars written since.
+        let folders = StemIndex()
+        /// The files it gave back as new ones.
+        var files = NewFiles()
+        /// Why each companion that could not follow its photo failed (#107).
+        var failures: [String] = []
+        /// The companions that an undo could not put back beside their photo as their disk went meanwhile: a change of their own,
+        /// for when it is there again.
+        var rest: Entry?
+
+        init(_ slow: SlowChange) {
+            isUndo = slow.isUndo
+            removal = slow.removal
+            disks = slow.entry.disks
+        }
+
+        /// Why `entry` waits: a disk that it needs is not there now, or was `missing` as they were looked at.
+        func away(_ entry: Entry, _ missing: [String: String]? = nil) -> Failure? {
+            let missing = missing ?? disks?.missing() ?? [:]
+            guard !missing.isEmpty else { return nil }
+            let places = entry.places(undo: isUndo)
+            let why = places.lazy.compactMap { missing[$0.deletingLastPathComponent().path] }.first
+            return why.map { Failure("\(places[0].lastPathComponent): \($0)") }
+        }
+
+        /// The same once it failed: its disk may have gone since they were looked at, and what failed for that may pass.
+        func away(_ entry: Entry, after error: Error) -> Failure? {
+            (error as? Failure)?.isInBoth == false ? away(entry) : nil
+        }
+
+        /// The undo of `companion`, one of the files of `entry`, failed.
+        mutating func failed(_ companion: Entry, of entry: Entry, _ error: Error) {
+            guard let away = away(companion, after: error) else { return failures.append("\(error)") }
+            failures.append("\(away)")
+            guard rest == nil else { return rest!.companions.append(companion) }
+            rest = companion
+            rest!.beside = entry.beside
+        }
+
+        /// `done`, the undo of `entry`, and the rest that is left of it, with the photo they go with: none for a rest that came
+        /// back under another name than its photo's.
+        mutating func linked(_ done: Entry, of entry: Entry) -> Entry {
+            var done = done
+            if let photo = entry.photo, done.origin == entry.origin { done.photo = photo }
+            rest?.photo = done.photo ?? done.origin
+            return done
+        }
+    }
+
     /// The file work of undoing one change (thread-safe: no stacks): the entry of its redo, with the identity of the item
-    /// the redo acts on. `files`: those it gave back as new ones. `failures`: why each of its companions that could not
-    /// follow it failed (#107).
-    private static func undone(_ entry: Entry, _ removal: CopyRemoval, _ files: inout NewFiles, failures: inout [String]) throws -> Entry {
-        let redo: Change
+    /// the redo acts on.
+    private static func undone(_ entry: Entry, _ work: inout Work) throws -> Entry {
+        var done: Entry
         switch entry.change {
-        case .trashed(let original, let trashed):
-            try check(entry.stamp, at: trashed, name: original.lastPathComponent,
-                      missing: "is no longer in the Trash", since: "trashed")
-            let restored = try restore(trashed, to: original)
-            redo = .trashed(original: restored, trashed: trashed)
-        case .moved(let from, let to):
-            redo = try undoMove(from: from, to: to, stamp: entry.stamp)
-        case .copied(let from, let to):
-            try removeCopy(to, stamp: entry.stamp, removal)
-            redo = .copied(from: from, to: to)
-        case .tagged(let url, let before, let after):
-            try requireItem(url)
+        case .trashed, .moved:
+            return try putBack(entry, &work)
+        case .copied(_, let to):
+            // The copies go, each on its own: no file gets a name, and a sidecar made beside them since is no copy.
+            // One that is not there (moved on by another change, say) may be elsewhere: the copy that a redo makes is not it.
+            let removed = try removeCopy(to, stamp: entry.stamp, work.removal)
+            if !removed, let away = work.away(entry) { throw away }
+            done = Entry(change: entry.change, stamp: nil, was: removed ? entry.stamp : nil)
+            done.beside = entry.beside
+        case .tagged(let url, let before, _):
+            _ = try requireItem(url)
             try write(before, to: url)
-            redo = .tagged(url, before: before, after: after)
+            done = Entry(change: entry.change, stamp: nil)
         case .renamed, .batch:
             throw Failure("Cannot undo this change here")
         }
-        var done = Entry(change: redo, stamp: stamp(redoing: redo), was: entry.stamp)
-        files.add(entry.was ?? entry.stamp, done.stamp)
-        // The companions follow the file; one that cannot (gone from the Trash, say) stays where it is, and says why.
         for companion in entry.companions {
-            do { done.companions.append(try undone(companion, removal, &files, failures: &failures)) } catch { failures.append("\(error)") }
+            do {
+                done.companions.append(try undone(companion, &work))
+            } catch {
+                work.failed(companion, of: entry, error)
+            }
         }
         return done
     }
 
-    /// The file work of redoing one change (thread-safe: no stacks): the entry of its undo. The rest as `undone`'s.
-    private static func redone(_ entry: Entry, _ files: inout NewFiles, failures: inout [String]) throws -> Entry {
-        let redone: Change
+    /// Put the photo that `entry` trashed or moved back in its folder, and its companions with it (#107), under one name stem
+    /// that is free for all of them there, as the change took one (#215): the photo's own, unless another file has one of
+    /// their names now. The sidecars it got where it was moved to come along, and each as it is now. A companion that
+    /// cannot follow (gone from the Trash, edited since) stays where it is, and `work.failures` says why.
+    private static func putBack(_ entry: Entry, _ work: inout Work) throws -> Entry {
+        guard let original = entry.origin else { throw Failure("Cannot undo this change here") }
+        let folder = original.deletingLastPathComponent()
+        let (photo, isSame) = try item(of: entry), own = entry.name ?? original.lastPathComponent
+        var others: [(file: Item, name: String, entry: Entry?)] = [], copies: [Entry] = []
+        /// The sidecars written since: they go along, but the changes before this one know them as they were.
+        var written: Set<URL> = isSame ? [] : [photo.url]
+        for companion in entry.companions {
+            // One that changed while it was moved to another volume was copied, and is where it was.
+            if case .copied = companion.change {
+                copies.append(companion)
+                continue
+            }
+            do {
+                let (file, isSame) = try item(of: companion)
+                others.append((file, companion.name ?? companion.origin!.lastPathComponent, companion))
+                if !isSame { written.insert(file.url) }
+            } catch {
+                work.failures.append("\(error)")
+            }
+        }
+        // Never those that were there before it; of a change made elsewhere (`record(_:)`), nothing says which were.
+        if case .moved(_, let to) = entry.change, entry.name != nil {
+            let known = Set(entry.companions.compactMap { $0.destination?.lastPathComponent }).union(entry.beside.keys)
+            for sidecar in sidecars(of: [photo] + others.map(\.file), besides: known, in: to.deletingLastPathComponent(), work.folders) {
+                others.append((sidecar, follow(sidecar.name, photo.name, to: own), nil))
+            }
+        }
+        /// The change that took `file` from `place`.
+        func change(_ file: Item, from place: Item) -> Change {
+            if case .trashed = entry.change { return .trashed(original: place.url, trashed: file.url) }
+            return .moved(from: place.url, to: file.url)
+        }
+        func back(_ file: Item, as name: String, _ companion: Entry?) throws -> Entry {
+            // To the changes before this one a file that was written to stays another one, through every redo and undo of this.
+            let isSame = !written.contains(file.url), was = isSame ? companion?.stamp : Stamp(file.path)
+            let there = try restore(file, in: folder, as: name) { work.away(entry) != nil }
+            let done = Entry(change: change(file, from: there), stamp: Stamp(there.path), was: was, name: there.name)
+            if isSame { work.files.add(companion?.was ?? companion?.stamp, done.stamp) }
+            return done
+        }
+        var done = try back(photo, as: freeName(for: own, companions: others.map(\.name), in: folder) ?? own, entry)
+        done.beside = sidecars(beside: [done.name!] + others.map { follow($0.name, own, to: done.name!) }, in: folder)
+        for (file, name, companion) in others {
+            let name = follow(name, own, to: done.name!)
+            do {
+                done.companions.append(try back(file, as: name, companion))
+            } catch {
+                work.failed(Entry(change: change(file, from: Item(name, in: folder)), stamp: companion?.stamp, was: companion?.was,
+                                  name: name), of: entry, error)
+            }
+        }
+        for copy in copies {
+            do {
+                done.companions.append(try undone(copy, &work))
+            } catch {
+                work.failed(copy, of: entry, error)
+            }
+        }
+        return done
+    }
+
+    /// The file that `entry` trashed or moved, where it put it; throws unless it is still that file, or a moved sidecar that was
+    /// written since (`companion`).
+    private static func item(of entry: Entry) throws -> (file: Item, isSame: Bool) {
+        switch entry.change {
+        case .trashed(let original, let trashed):
+            return (try check(entry.stamp, at: trashed, from: original, missing: "is no longer in the Trash", since: "trashed"), true)
+        case .moved(_, let to):
+            return try companion(entry.stamp, at: to, missing: "is no longer in \(to.deletingLastPathComponent().lastPathComponent)",
+                                 since: "moved")
+        default: throw Failure("Cannot undo this change here")
+        }
+    }
+
+    /// The file of a change at `url`, as `check` finds it. A sidecar that a rating or another app has written since is the
+    /// photo's all the same (`isSame` false), under its very stem (`sidecar(_:in:)`).
+    private static func companion(_ stamp: Stamp?, at url: URL, missing: String, since verb: String) throws -> (file: Item, isSame: Bool) {
+        guard isSidecar(url.lastPathComponent) else { return (try check(stamp, at: url, missing: missing, since: verb), true) }
+        let file = try check(nil, at: url, missing: missing, since: verb)
+        if let stamp, Stamp(file.path) == stamp { return (file, true) }
+        guard stem(file.name) == stem(url.lastPathComponent) else {
+            throw Failure("\(url.lastPathComponent) \(missing)", permanent: true)
+        }
+        return (file, stamp == nil)
+    }
+
+    /// The file work of redoing one change (thread-safe: no stacks): the entry of its undo. A trash, a move and a copy are
+    /// done as the first time (#215), with the companions that came back and the sidecars written since.
+    private static func redone(_ entry: Entry, _ work: inout Work) throws -> Entry {
+        let done: Grouped
+        /// The sidecars written since, as in `putBack`.
+        var written: Set<URL> = []
+        /// The companions that go along with `photo`: each only if it is the file it was, but for a sidecar.
+        func companions(of photo: Item, since verb: String) -> [URL] {
+            var there = [photo]
+            for companion in entry.companions {
+                guard let url = companion.origin else { continue }
+                do {
+                    let (file, isSame) = try Self.companion(companion.stamp, at: url, missing: "is no longer there", since: verb)
+                    there.append(file)
+                    if !isSame { written.insert(url) }
+                } catch {
+                    work.failures.append("\(error)")
+                }
+            }
+            let known = Set(entry.companions.compactMap { $0.origin?.lastPathComponent }).union(entry.beside.keys)
+            there += sidecars(of: there, besides: known, in: photo.url.deletingLastPathComponent(), work.folders)
+            return there.dropFirst().map(\.url)
+        }
         switch entry.change {
         case .trashed(let original, _):
-            try check(entry.stamp, at: original, missing: "is no longer there", since: "put back")
-            redone = try performTrash(original)
-        case .moved, .copied:
-            redone = try redoTransfer(entry.change, stamp: entry.stamp)
-        case .tagged(let url, let before, let after):
-            try requireItem(url)
+            let photo = try check(entry.stamp, at: original, missing: "is no longer there", since: "put back")
+            done = try trash(original, companions: companions(of: photo, since: "put back"))
+        case .moved(let from, let to):
+            let photo = try check(entry.stamp, at: from, missing: "is no longer there", since: "moved back")
+            done = try transfer(from, companions: companions(of: photo, since: "moved back"),
+                                toFolder: to.deletingLastPathComponent(), copy: false)
+        case .copied(let from, let to):
+            done = try transfer(from, companions: companions(of: requireItem(from), since: "copied"),
+                                toFolder: to.deletingLastPathComponent(), copy: true)
+        case .tagged(let url, _, let after):
+            _ = try requireItem(url)
             try write(after, to: url)
-            redone = .tagged(url, before: before, after: after)
+            return Entry(change: entry.change, stamp: nil)
         case .renamed, .batch:
             throw Failure("Cannot redo this change here")
         }
-        var done = Entry(change: redone, stamp: stamp(undoing: redone), was: entry.stamp)
-        files.add(entry.was ?? entry.stamp, done.stamp)
-        for companion in entry.companions {
-            do { done.companions.append(try Self.redone(companion, &files, failures: &failures)) } catch { failures.append("\(error)") }
+        work.failures += done.failures
+        for file in [entry] + entry.companions where file.origin.map(written.contains) != true {
+            work.files.add(file.was ?? file.stamp, ([done.entry] + done.entry.companions).first { $0.origin == file.origin }?.stamp)
         }
-        return done
+        return done.entry
+    }
+
+    /// The `.xmp` sidecars in `folder` that belong to the photo of `files` now (its images, the sidecars it has), but for
+    /// `known` ones: another app or a rating wrote them since. The folder is listed only when there may be one. None when
+    /// it cannot be: they stay.
+    private static func sidecars(of files: [Item], besides known: Set<String>, in folder: URL, _ folders: StemIndex) -> [Item] {
+        let images = Set(files.map(\.name).filter { !isSidecar($0) })
+        guard !sidecarsThere(of: images, in: folder).isEmpty,
+              let found = try? sidecars(of: images, in: folder, folders) else { return [] }
+        let known = Set((known.union(files.map(\.name))).map(folded))
+        return found.filter { !known.contains(folded($0)) }.compactMap { sidecar($0, in: folder) }
+    }
+
+    /// The items in `folder` that a sidecar of one of `images` would be: `<stem>.xmp` and `<image>.xmp`. A lookup each.
+    private static func sidecarsThere(of images: Set<String>, in folder: URL) -> [Item] {
+        let path = folder.path + "/"
+        return Set(images.flatMap { [stem($0) + ".xmp", $0 + ".xmp"] }).filter { itemExists(path + $0) }.compactMap {
+            sidecar($0, in: folder)
+        }
+    }
+
+    /// The sidecar `name` in `folder`, whose stem on disk must be this very one: a volume that ignores letter case finds another
+    /// shot's `img_1.xmp` for `IMG_1.xmp` too.
+    private static func sidecar(_ name: String, in folder: URL) -> Item? {
+        Item(folder.appendingPathComponent(name, isDirectory: false)).flatMap { stem($0.name) == stem(name) ? $0 : nil }
+    }
+
+    /// Those of the images among `names`, name to file ID (`Entry.beside`).
+    private static func sidecars(beside names: [String], in folder: URL) -> [String: UInt64] {
+        var beside: [String: UInt64] = [:]
+        for sidecar in sidecarsThere(of: Set(names.filter { !isSidecar($0) }), in: folder) {
+            beside[sidecar.name] = Stamp(sidecar.path)?.inode
+        }
+        return beside
+    }
+
+    /// The photo at `url` may have a sidecar: undoing or redoing its move changes several files.
+    private static func hasSidecar(_ url: URL) -> Bool {
+        !sidecarsThere(of: [url.lastPathComponent], in: url.deletingLastPathComponent()).isEmpty
     }
 
     /// Push a change made elsewhere (e.g. a cross-volume move finished on a background queue) onto the
@@ -397,6 +726,8 @@ public final class FileOperations {
 
     /// Push `entry` onto the undo stack, below the `recordedSince` changes on top of it.
     private func push(_ entry: Entry, below recordedSince: Int = 0) {
+        var entry = entry
+        if entry.isBatch || entry.places(undo: false).contains(where: Self.isBelowVolumes) { entry.disks = Disks(of: entry) }
         undoEntries.insert(entry, at: max(0, undoEntries.count - recordedSince))
         if !redoEntries.isEmpty {
             // The changes that can no longer be redone may hold thousands of files (a batch): freed off this thread.
@@ -407,48 +738,42 @@ public final class FileOperations {
         recordedCount += 1
     }
 
-    /// The file work of undoing a move (thread-safe: no stacks).
-    private static func undoMove(from: URL, to: URL, stamp: Stamp?) throws -> Change {
-        try check(stamp, at: to, missing: "is no longer in \(to.deletingLastPathComponent().lastPathComponent)", since: "moved")
-        let back = try restore(to, to: from)
-        return .moved(from: back, to: to)
-    }
-
-    /// The file work of redoing a move or a copy (thread-safe: no stacks).
-    private static func redoTransfer(_ change: Change, stamp: Stamp?) throws -> Change {
-        switch change {
-        case .moved(let from, let to):
-            try check(stamp, at: from, missing: "is no longer there", since: "moved back")
-            return try transfer(from, toFolder: to.deletingLastPathComponent(), copy: false)
-        case .copied(let from, let to):
-            return try transfer(from, toFolder: to.deletingLastPathComponent(), copy: true)
-        case .trashed, .tagged, .renamed, .batch:
-            throw Failure("Cannot redo this change here")
-        }
-    }
-
     /// Put the result of undoing (or redoing) `entry` where it belongs: the resulting entry on the other
     /// stack, or `entry` back on its own after a failure that may pass. A change that can never be undone
     /// (its file is gone, or was replaced or edited) is dropped instead, so that the next undo reaches the
     /// older changes rather than failing on it for the rest of the session. `recordedSince` changes were
     /// recorded while the work ran (`finish(_:with:)`): they stay above it, and an undone change can no
     /// longer be redone.
-    private func settle(_ entry: Entry, undo: Bool, _ result: Result<Entry, Error>, recordedSince: Int = 0) throws -> Change {
+    private func settle(_ entry: Entry, undo: Bool, _ result: Result<Entry, Error>, recordedSince: Int) throws -> Change {
         switch result {
         case .success(let done):
-            place(done, done: true, undo: undo, recordedSince: recordedSince)
+            guard let own = joining(done, of: entry) else { return redoEntries.last?.change ?? done.change }
+            place(own, of: entry, done: true, undo: undo, recordedSince: recordedSince)
             return done.change
         case .failure(let error):
             if let failure = error as? Failure, failure.permanent { throw failure }
-            place(entry, done: false, undo: undo, recordedSince: recordedSince)
+            place(entry, of: entry, done: false, undo: undo, recordedSince: recordedSince)
             throw error
         }
+    }
+
+    /// What of `done`, the undo of `change`, is to be redone on its own: the rest of a photo that came back to it is of the photo's
+    /// change again, so that one redo takes them all under one stem (#215). Unless that is no longer the next one to redo.
+    private func joining(_ done: Entry, of change: Entry) -> Entry? {
+        guard let disks = change.disks, let photos = redoEntries.indices.last, redoEntries[photos].disks == disks else { return done }
+        func isOwn(_ entry: Entry) -> Bool { entry.photo.map { !redoEntries[photos].take(entry, of: $0) } ?? true }
+        guard done.isBatch else { return isOwn(done) ? done : nil }
+        let own = done.parts.filter(isOwn)
+        return own.isEmpty ? nil : own.count == done.parts.count ? done : Entry(batch: own)
     }
 
     /// Put an entry after its undo (`undo`) or redo: the result of the work (`done`) on the other stack, else the entry
     /// back on its own, below the `recordedSince` changes recorded while the work ran. An undo then can no longer be
     /// redone, nor a redo that failed be tried again. A photo put together again (`Entry.rejoins`) is never split by a redo.
-    private func place(_ entry: Entry, done: Bool, undo: Bool, recordedSince: Int) {
+    /// `change`: the change it is (the rest) of, made on the same disks.
+    private func place(_ entry: Entry, of change: Entry, done: Bool, undo: Bool, recordedSince: Int) {
+        var entry = entry
+        entry.disks = change.disks
         if done != undo {
             undoEntries.insert(entry, at: max(0, undoEntries.count - recordedSince))
         } else if recordedSince == 0, !entry.rejoins {
@@ -471,37 +796,45 @@ public final class FileOperations {
         public var change: Change { entry.change }
         /// It changes files of a folder one after another (a photo's companions too, #107, or a rename's, #125): no
         /// listing should see it halfway.
-        public var changesFolder: Bool { entry.isBatch || entry.isRename || !entry.companions.isEmpty }
+        public let changesFolder: Bool
     }
 
-    /// Take the next undo off the stack if it copies the file back across volumes, or if it is a batch; nil when the
-    /// next undo is quick (use `undo()`) or there is none.
+    private func slow(_ entry: Entry, undo: Bool, changesFolder: Bool = false) -> SlowChange {
+        SlowChange(entry: entry, isUndo: undo, recordedBefore: recordedCount, removal: copyRemoval, changesFolder: changesFolder)
+    }
+
+    /// Take the next undo off the stack if it copies the file back across volumes, or if it is of several files (a batch, a
+    /// photo with companions or, by now, a sidecar); nil when the next undo is quick (use `undo()`) or there is none.
     public func takeSlowUndo() -> SlowChange? {
         guard let entry = undoEntries.last else { return nil }
-        switch entry.change {
-        case _ where !entry.companions.isEmpty: break  // several files (#107)
-        case .moved(let from, let to):
-            guard Self.crossesVolumes(to, from.deletingLastPathComponent()) else { return nil }
-        case .batch, .renamed: break  // a rename: with the sidecars its photo has by now
-        case .trashed, .copied, .tagged: return nil
+        var several = entry.isBatch || entry.isRename || !entry.companions.isEmpty, copies = false
+        if !several, case .moved(let from, let to) = entry.change {
+            several = Self.hasSidecar(to)
+            copies = !several && Self.crossesVolumes(to, from.deletingLastPathComponent())
         }
+        guard several || copies else { return nil }
         undoEntries.removeLast()
-        return SlowChange(entry: entry, isUndo: true, recordedBefore: recordedCount, removal: copyRemoval)
+        return slow(entry, undo: true, changesFolder: several)
     }
 
-    /// Take the next redo off the stack if it copies (a move across volumes, or a copy), or if it is a batch; nil
+    /// Take the next redo off the stack if it copies (a move across volumes, or a copy), or if it is of several files; nil
     /// otherwise.
     public func takeSlowRedo() -> SlowChange? {
         guard let entry = redoEntries.last else { return nil }
-        switch entry.change {
-        case _ where !entry.companions.isEmpty: break  // several files (#107)
-        case .moved(let from, let to):
-            guard Self.crossesVolumes(from, to.deletingLastPathComponent()) else { return nil }
-        case .copied, .batch, .renamed: break
-        case .trashed, .tagged: return nil
+        var several = entry.isBatch || entry.isRename || !entry.companions.isEmpty, copies = false
+        if !several {
+            switch entry.change {
+            case .trashed(let original, _): several = Self.hasSidecar(original)
+            case .moved(let from, let to):
+                several = Self.hasSidecar(from)
+                copies = !several && Self.crossesVolumes(from, to.deletingLastPathComponent())
+            case .copied: copies = true
+            case .tagged, .renamed, .batch: break
+            }
         }
+        guard several || copies else { return nil }
         redoEntries.removeLast()
-        return SlowChange(entry: entry, isUndo: false, recordedBefore: recordedCount, removal: copyRemoval)
+        return slow(entry, undo: false, changesFolder: several)
     }
 
     /// What `perform(_:)` did, for `finish(_:with:)`.
@@ -510,8 +843,8 @@ public final class FileOperations {
         /// read off the main thread too (a lookup on a card or a share can take milliseconds). A batch's holds the files
         /// it did.
         fileprivate let result: Result<Entry, Error>
-        /// A batch's files that failed in a way that may pass (a read-only folder, a full disk): they stay on their
-        /// stack, for another try.
+        /// A batch's files that failed in a way that may pass (a read-only folder, a full disk), and the companions whose disk
+        /// went after an undo had put their photo back: they stay on their stack, for another try.
         fileprivate var kept: [Entry] = []
         /// A batch's: why each file it did not do failed (`IMG_0042.jpg is no longer in the Trash`), in its order.
         /// Also, for one change or a batch, why each companion (#107) that could not follow its photo failed.
@@ -565,39 +898,42 @@ public final class FileOperations {
     /// through `guarding`.
     public static func perform(_ slow: SlowChange, stop: () -> Bool = { false }, guarding: RenameGuard = { $0 { _, _ in } },
                                progress: (Int) -> Void = { _ in }) -> SlowResult {
-        let folders = StemIndex()
-        folders.makeComing = {
+        var work = Work(slow)
+        work.folders.makeComing = {
             var renames: [URL: URL] = [:]
             slow.entry.addRenames(back: slow.isUndo, to: &renames)
             return Dictionary(renames.map { ($0.value.path, $0.key) }, uniquingKeysWith: { first, _ in first })
         }
-        var files = NewFiles()
-        func work(_ entry: Entry, _ failures: inout [String]) -> Result<Entry, Error> {
-            var why: [String] = []
-            defer { failures += why }
-            guard entry.isRename else {
-                return Result {
-                    slow.isUndo ? try undone(entry, slow.removal, &files, failures: &why) : try redone(entry, &files, failures: &why)
-                }
-            }
+        let missing = work.disks?.missing() ?? [:]
+        func attempt(_ entry: Entry) -> Result<Entry, Error> {
+            if let away = work.away(entry, missing) { return .failure(away) }
+            let told = work.failures.count
             var result: Result<Entry, Error> = .failure(Failure("Not renamed"))
-            guarding { report in
-                result = Result { try renamedAgain(entry, back: slow.isUndo, in: folders, failures: &why, report) }
+            if entry.isRename {
+                guarding { report in
+                    result = Result {
+                        try renamedAgain(entry, back: slow.isUndo, in: work.folders, failures: &work.failures, report)
+                    }
+                }
+            } else {
+                result = Result { slow.isUndo ? try undone(entry, &work) : try redone(entry, &work) }
             }
-            return result
+            guard case .failure(let error) = result else { return slow.isUndo ? result.map { work.linked($0, of: entry) } : result }
+            work.failures.removeSubrange(told...)  // its companions are as they were too
+            return work.away(entry, after: error).map { .failure($0) } ?? result
         }
         guard slow.entry.isBatch else {
-            var failures: [String] = []
-            let result = work(slow.entry, &failures)
-            var done = SlowResult(result: result, failures: failures, files: files, isUndo: slow.isUndo)
+            let result = attempt(slow.entry)
+            var done = SlowResult(result: result, kept: work.rest.map { [$0] } ?? [], failures: work.failures, files: work.files,
+                                  isUndo: slow.isUndo)
             switch result {
-            case .success(let entry): done.noteRenames([entry], in: folders, listing: false)
+            case .success(let entry): done.noteRenames([entry], in: work.folders, listing: false)
             case .failure(let error):
-                done.noteRenames([], stuck: (error as? Split).map { [$0.entry] } ?? [], in: folders, listing: false)
+                done.noteRenames([], stuck: (error as? Split).map { [$0.entry] } ?? [], in: work.folders, listing: false)
             }
             return done
         }
-        var done: [Entry] = [], kept: [Entry] = [], failures: [String] = [], inPlace: [URL] = []
+        var done: [Entry] = [], kept: [Entry] = [], inPlace: [URL] = []
         done.reserveCapacity(slow.entry.parts.count)
         var splits: [Split] = []  // told first
         let parts = slow.isUndo ? Array(slow.entry.parts.reversed()) : slow.entry.parts
@@ -609,12 +945,16 @@ public final class FileOperations {
             }
             defer { progress(i + 1) }
             do {
-                let entry = try work(part, &failures).get()
+                let entry = try attempt(part).get()
                 done.append(entry)
+                if let rest = work.rest {
+                    kept.append(rest)
+                    work.rest = nil
+                }
                 // Put back: the redo's change names where.
                 if slow.isUndo, let url = ownPlace(entry.change) { inPlace.append(url) }
             } catch {
-                if let split = error as? Split { splits.append(split) } else { failures.append("\(error)") }
+                if let split = error as? Split { splits.append(split) } else { work.failures.append("\(error)") }
                 // Left where it was, for a redo.
                 if !slow.isUndo, let url = ownPlace(part.change) { inPlace.append(url) }
                 // Gone, or replaced or edited since: dropped, as one change would be.
@@ -625,12 +965,12 @@ public final class FileOperations {
         if slow.isUndo {
             done.reverse()
             kept.reverse()
-            failures.reverse()
+            work.failures.reverse()
             inPlace.reverse()
         }
-        var result = SlowResult(result: .success(Entry(batch: done)), kept: kept, failures: splits.map(\.message) + failures,
-                                inPlace: inPlace, files: files, isUndo: slow.isUndo)
-        result.noteRenames(done, stuck: splits.map(\.entry), in: folders, listing: true)
+        var result = SlowResult(result: .success(Entry(batch: done)), kept: kept, failures: splits.map(\.message) + work.failures,
+                                inPlace: inPlace, files: work.files, isUndo: slow.isUndo)
+        result.noteRenames(done, stuck: splits.map(\.entry), in: work.folders, listing: true)
         return result
     }
 
@@ -654,40 +994,72 @@ public final class FileOperations {
         follow(done.files)
         // On top of what failed: the next undo puts the photos it split together again.
         defer {
-            for entry in Self.rejoining(done.stuck) { place(entry, done: true, undo: false, recordedSince: recordedSince) }
+            for entry in Self.rejoining(done.stuck) {
+                place(entry, of: slow.entry, done: true, undo: false, recordedSince: recordedSince)
+            }
         }
         guard slow.entry.isBatch, case .success(let entry) = done.result else {
-            return try settle(slow.entry, undo: slow.isUndo, done.result, recordedSince: recordedSince)
+            let change = try settle(slow.entry, undo: slow.isUndo, done.result, recordedSince: recordedSince)
+            for rest in done.kept { place(rest, of: slow.entry, done: false, undo: slow.isUndo, recordedSince: recordedSince) }
+            return change
         }
-        if !entry.parts.isEmpty { place(entry, done: true, undo: slow.isUndo, recordedSince: recordedSince) }
-        if !done.kept.isEmpty { place(Entry(batch: done.kept), done: false, undo: slow.isUndo, recordedSince: recordedSince) }
+        if !entry.parts.isEmpty, let own = joining(entry, of: slow.entry) {
+            place(own, of: slow.entry, done: true, undo: slow.isUndo, recordedSince: recordedSince)
+        }
+        if !done.kept.isEmpty {
+            place(Entry(batch: done.kept), of: slow.entry, done: false, undo: slow.isUndo, recordedSince: recordedSince)
+        }
         return entry.change
     }
 
-    /// Move `url` to the Trash without recording it (thread-safe).
-    private static func performTrash(_ url: URL) throws -> Change {
-        try requireItem(url)
+    /// Move `item` to the Trash without recording it (thread-safe).
+    private static func performTrash(_ item: Item) throws -> Entry {
+        let trashed: URL
         if let folder = trashFolder {
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                guard case .moved(let trashed) = try place(url, as: url.lastPathComponent, in: folder, mode: .move) else {
+                guard case .moved(let place) = try place(item, as: item.name, in: folder, mode: .move) else {
                     throw Failure("The Trash did not return a location")
                 }
-                afterTrashing?(url)
-                return .trashed(original: url, trashed: trashed)
+                trashed = place.url
+                afterTrashing?(item.url)
             } catch let failure as PlaceFailure {
-                throw Failure("Cannot move \(url.lastPathComponent) to the Trash: \(failure.reason)")
+                throw Failure("Cannot move \(item.name) to the Trash: \(failure.reason)")
+            }
+        } else {
+            do {
+                trashed = try trashItem(item)
+            } catch let failure as Failure {
+                throw failure
+            } catch {
+                throw Failure("Cannot move \(item.name) to the Trash: \(reason(error))")
             }
         }
-        var resulting: NSURL?
+        let change = Change.trashed(original: item.url, trashed: trashed)
+        return Entry(change: change, stamp: stamp(undoing: change), name: item.name)
+    }
+
+    /// Move `item` to the Trash and return where it is there: the directory entry itself, so that a symbolic link goes and its
+    /// target stays. The Trash keeps the letters of the name.
+    private static func trashItem(_ item: Item) throws -> URL {
+        var trashed: NSURL?
         do {
-            // Moves the directory entry itself: a symbolic link goes to the Trash, its target stays.
-            try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+            try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashed)
         } catch {
-            throw Failure("Cannot move \(url.lastPathComponent) to the Trash: \(reason(error))")
+            // A FAT card moves an item only by the letters it has stored, and the Trash is asked by URL: composed ones (`é` in
+            // one piece) take the form a URL has on the way there. The undo gives them back (`Entry.name`).
+            let spelled = Item(item.url.lastPathComponent, in: item.url.deletingLastPathComponent())
+            guard (error as NSError).code == NSFileNoSuchFileError, !spelled.name.utf8.elementsEqual(item.name.utf8),
+                  Darwin.rename(item.path, spelled.path) == 0 else { throw error }
+            do {
+                try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashed)
+            } catch {
+                Darwin.rename(spelled.path, item.path)
+                throw error
+            }
         }
-        guard let trashed = resulting as URL? else { throw Failure("The Trash did not return a location") }
-        return .trashed(original: url, trashed: trashed)
+        guard let trashed else { throw Failure("The Trash did not return a location") }
+        return trashed as URL
     }
 
     /// Move or copy into `folder` without recording it (thread-safe; `record(_:)` it on the owning thread).
@@ -709,28 +1081,37 @@ public final class FileOperations {
         case moveByCopying
     }
 
+    static func transfer(_ url: URL, toFolder folder: URL, mode: Mode) throws -> Change {
+        try transfer(requireItem(url), toFolder: folder, mode: mode).change
+    }
+
     /// `name`: the name to give it there (a companion that follows its photo's new name, #107); its own by default.
-    static func transfer(_ url: URL, toFolder folder: URL, mode: Mode, as newName: String? = nil) throws -> Change {
+    /// `opened`: the item as it was opened before (`copyWhole`).
+    private static func transfer(_ item: Item, toFolder folder: URL, mode: Mode, as newName: String? = nil,
+                                 opened: Opened? = nil) throws -> Entry {
         let copy = mode == .copy
         let verb = copy ? "copy" : "move"
-        let name = url.lastPathComponent
         let folder = folder.standardizedFileURL
-        try requireItem(url)
-        if !copy, isSameDirectory(folder, url.deletingLastPathComponent()) {
-            throw Failure("\(name) is already in \(folder.lastPathComponent)")
+        if !copy, isSameDirectory(folder, item.url.deletingLastPathComponent()) {
+            throw Failure("\(item.name) is already in \(folder.lastPathComponent)")
         }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
-            throw Failure("Cannot \(verb) \(name): cannot create the folder \(folder.lastPathComponent) (\(reason(error)))")
+            throw Failure("Cannot \(verb) \(item.name): cannot create the folder \(folder.lastPathComponent) (\(reason(error)))")
         }
+        let was = Stamp(item.path)
         do {
-            switch try place(url, as: newName ?? name, in: folder, mode: mode) {
-            case .moved(let target): return .moved(from: url, to: target)
-            case .copied(let target): return .copied(from: url, to: target)
+            switch try place(item, as: newName ?? item.name, in: folder, mode: mode, opened: opened) {
+            case .moved(let there):
+                return Entry(change: .moved(from: item.url, to: there.url), stamp: Stamp(there.path), was: was, name: item.name)
+            case .copied(let there):
+                return Entry(change: .copied(from: item.url, to: there.url), stamp: Stamp(there.path), was: was, name: item.name)
             }
         } catch let failure as PlaceFailure {
-            throw Failure("Cannot \(verb) \(name): \(failure.reason)", permanent: failure.changed)
+            // Gone since it was looked up: another app took it, or another action.
+            if failure.code == ENOENT { _ = try requireItem(item.url) }
+            throw Failure("Cannot \(verb) \(item.name): \(failure.reason)", permanent: failure.changed && !copy)
         }
     }
 
@@ -762,9 +1143,10 @@ public final class FileOperations {
     /// Move `url` to the Trash, then its `companions` (thread-safe, not recorded). Only ever the Trash: no companion is
     /// deleted. Throws when the photo itself cannot go, leaving the companions as they are.
     public static func trash(_ url: URL, companions: [URL]) throws -> Grouped {
-        let change = try performTrash(url)
+        let photo = try requireItem(url)
         var failures: [String] = []
-        let entry = grouped(change, of: url, companions: companions, failures: &failures) { companion, _ in
+        let (companions, _) = present(companions)
+        let entry = grouped(try performTrash(photo), of: photo, companions: companions, failures: &failures) { companion, _ in
             try performTrash(companion)
         }
         return Grouped(entry: entry, failures: failures)
@@ -775,13 +1157,36 @@ public final class FileOperations {
     /// photo got (`IMG_0042 2.JPG` takes `IMG_0042 2.CR3` along). Throws when the photo itself cannot go, leaving the
     /// companions as they are.
     public static func transfer(_ url: URL, companions: [URL], toFolder folder: URL, copy: Bool) throws -> Grouped {
-        let mode: Mode = copy ? .copy : .move
-        let name = freeName(for: url, companions: companions, in: folder, copy: copy)
-        let was = Stamp(url)
-        let change = try transfer(url, toFolder: folder, mode: mode, as: name)
-        var failures: [String] = []
-        let entry = grouped(change, of: url, was: was, companions: companions, failures: &failures) { companion, name in
-            try transfer(companion, toFolder: folder, mode: mode, as: name)
+        let photo = try requireItem(url)
+        if copy { return try copyWhole(photo, companions: companions, toFolder: folder) }
+        let (companions, gone) = present(companions)
+        let done = try transfer(photo, toFolder: folder, mode: .move,
+                                as: freeName(for: photo.name, companions: companions.map(\.name), in: folder))
+        var failures = gone
+        let entry = grouped(done, of: photo, companions: companions, failures: &failures) { companion, name in
+            try transfer(companion, toFolder: folder, mode: .move, as: name)
+        }
+        return Grouped(entry: entry, failures: failures)
+    }
+
+    /// Copy `photo` into `folder` with its `companions`, all of them opened before the first is copied (#218): seconds may
+    /// pass before the RAW's turn on a card, and a Trash, a move or a rename of the photo meanwhile takes none of them
+    /// away. A companion whose copy is there already, under the name this one would get, is not copied again; which ones, only
+    /// a look at the photo's own files can tell, so that comes first too.
+    private static func copyWhole(_ photo: Item, companions: [URL], toFolder folder: URL) throws -> Grouped {
+        let (companions, gone) = present(companions)
+        let opened = Dictionary(([photo] + companions).map { ($0.name, Opened($0)) }, uniquingKeysWith: { first, _ in first })
+        let name = freeName(for: photo.name, companions: companions.map(\.name), in: folder) { isCopy(of: companions[$0], at: $1) }
+        let held = Set(companions.compactMap { companion in
+            let target = Item(follow(companion.name, photo.name, to: name ?? photo.name), in: folder)
+            return isCopy(of: companion, at: target) ? target.path : nil
+        })
+        let done = try transfer(photo, toFolder: folder, mode: .copy, as: name, opened: opened[photo.name])
+        var failures = gone
+        let entry = grouped(done, of: photo, companions: companions, failures: &failures) { companion, name in
+            let target = Item(name, in: folder).path
+            return held.contains(target) && itemExists(target) ? nil
+                : try transfer(companion, toFolder: folder, mode: .copy, as: name, opened: opened[companion.name])
         }
         return Grouped(entry: entry, failures: failures)
     }
@@ -791,33 +1196,41 @@ public final class FileOperations {
         push([grouped.entry], renamed: grouped.renames, since: since)
     }
 
-    /// `change`, done to `url`, as an entry with what `work` then did to each of `companions`, under the name it follows
-    /// (`url`'s new stem, when the change gave the photo another name). A companion that fails stays where it is: `failures`
-    /// says why, and so of one that is gone, unless it was to go to the Trash. `work` returns nil to leave one as it is.
-    /// `was`: as `Entry.was`.
-    private static func grouped(_ change: Change, of url: URL, was: Stamp? = nil, companions: [URL], failures: inout [String],
-                                _ work: (_ companion: URL, _ name: String) throws -> Change?) -> Entry {
-        var entry = Entry(change: change, stamp: stamp(undoing: change), was: was)
+    /// Those of `companions` that are there, and what to say of the others: nothing for the Trash, where they were going.
+    private static func present(_ companions: [URL]) -> (there: [Item], gone: [String]) {
+        var gone: [String] = []
+        let there = companions.compactMap { url in
+            let item = Item(url)
+            if item == nil { gone.append("\(url.lastPathComponent) is no longer there") }
+            return item
+        }
+        return (there, gone)
+    }
+
+    /// `done`, the entry of what was done to `photo`, with what `work` then did to each of `companions`, under the name it
+    /// follows (the photo's new stem, when the change gave it another name). A companion that fails stays where it is:
+    /// `failures` says why. `work` returns nil to leave one as it is.
+    private static func grouped(_ done: Entry, of photo: Item, companions: [Item], failures: inout [String],
+                                _ work: (_ companion: Item, _ name: String) throws -> Entry?) -> Entry {
+        var entry = done
+        switch done.change {
+        case .moved(_, let to):
+            let names = companions.map { follow($0.name, photo.name, to: to.lastPathComponent) }
+            entry.beside = sidecars(beside: [to.lastPathComponent] + names, in: to.deletingLastPathComponent())
+        case .copied:
+            let own = Set(companions.map(\.name))
+            entry.beside = sidecars(beside: [photo.name] + own, in: photo.url.deletingLastPathComponent()).filter { !own.contains($0.key) }
+        default: break
+        }
         guard !companions.isEmpty else { return entry }
-        let stem = Self.stem(url.lastPathComponent)
-        var newStem = stem
-        var isTrash = true
-        switch change {
-        case .moved(_, let to), .copied(_, let to):
-            newStem = Self.stem(to.lastPathComponent)
-            isTrash = false
+        var name = photo.name
+        switch done.change {
+        case .moved(_, let to), .copied(_, let to): name = storedName(of: to) ?? to.lastPathComponent
         default: break
         }
         for companion in companions {
-            var name = companion.lastPathComponent
-            guard let was = Stamp(companion) else {
-                if !isTrash { failures.append("\(name) is no longer there") }
-                continue
-            }
-            if newStem != stem, name.hasPrefix(stem) { name = newStem + name.dropFirst(stem.count) }
             do {
-                guard let done = try work(companion, name) else { continue }
-                entry.companions.append(Entry(change: done, stamp: Self.stamp(undoing: done), was: was))
+                if let done = try work(companion, follow(companion.name, photo.name, to: name)) { entry.companions.append(done) }
             } catch {
                 failures.append("\(error)")
             }
@@ -825,39 +1238,44 @@ public final class FileOperations {
         return entry
     }
 
-    /// The name to give `url` in `folder` so that it and each of its `companions`, under the name that follows the
-    /// photo's, are free there (#107): its own, else "stem 2.ext", "stem 3.ext", …; nil without companions (the photo's
+    /// The name of the companion `name` when its photo `photo` is called `new`: the photo's new stem and the rest as it is; its
+    /// own when the photo keeps its stem, or when it does not have it.
+    private static func follow(_ name: String, _ photo: String, to new: String) -> String {
+        let old = stem(photo), new = stem(new)
+        return new != old && name.hasPrefix(old) ? new + name.dropFirst(old.count) : name
+    }
+
+    /// The name to give a photo in `folder` so that it and each of its `companions`, under the name that follows the
+    /// photo's, are free there (#107): `photo`, its own, else "stem 2.ext", "stem 3.ext", …; nil without companions (the photo's
     /// own rules). The photo's name alone being free is not enough: its RAW would become "IMG_0001 2.CR3" beside another
-    /// shot's "IMG_0001.CR3", which the listing would pair with the photo. For a copy, a companion's name held by a copy
-    /// of it made earlier counts as free (`copyAll` skips that companion). A few `lstat`s, off the main thread; `place`
-    /// still never replaces anything, should a name be taken meanwhile.
-    static func freeName(for url: URL, companions: [URL], in folder: URL, copy: Bool) -> String? {
+    /// shot's "IMG_0001.CR3", which the listing would pair with the photo. `ignoring`: what has the name of the companion at
+    /// this index counts for none (its copy, which `copyWhole` does not make again). A few `lstat`s, off the main thread;
+    /// `place` still never replaces anything, should a name be taken meanwhile.
+    private static func freeName(for photo: String, companions: [String], in folder: URL,
+                                 ignoring: (_ companion: Int, _ target: Item) -> Bool = { _, _ in false }) -> String? {
         guard !companions.isEmpty else { return nil }
-        let name = url.lastPathComponent
-        let stem = Self.stem(name)
-        let followers = companions.filter { $0.lastPathComponent.hasPrefix(stem) }
+        let stem = Self.stem(photo)
+        let followers = companions.indices.filter { companions[$0].hasPrefix(stem) }
         var n = 1
         while true {
-            let photo = numberedURL(name, n, in: folder)
+            let name = numbered(photo, n)
             n += 1
-            guard !itemExists(photo) else { continue }
-            let newStem = Self.stem(photo.lastPathComponent)
-            let free = followers.allSatisfy { companion in
-                let target = folder.appendingPathComponent(newStem + companion.lastPathComponent.dropFirst(stem.count))
-                guard itemExists(target) else { return true }
-                return copy && isCopy(of: companion, at: target)
+            guard !itemExists(Item(name, in: folder).path) else { continue }
+            let free = followers.allSatisfy { i in
+                let target = Item(follow(companions[i], photo, to: name), in: folder)
+                return !itemExists(target.path) || ignoring(i, target)
             }
-            if free { return photo.lastPathComponent }
+            if free { return name }
         }
     }
 
-    /// The item at `target` is a copy of `url` (`copyMatch`, as `holdsCopy` decides).
-    private static func isCopy(of url: URL, at target: URL) -> Bool {
+    /// The item at `target` is a copy of `item` (`copyMatch`, as `holdsCopy` decides).
+    private static func isCopy(of item: Item, at target: Item) -> Bool {
         var source = stat(), st = stat()
-        guard lstat(url.path, &source) == 0, lstat(target.path, &st) == 0 else { return false }
+        guard lstat(item.path, &source) == 0, lstat(target.path, &st) == 0 else { return false }
         switch copyMatch(source: source, candidate: st) {
         case .same: return true
-        case .likely: return sameSamples(url, target, size: Int(source.st_size))
+        case .likely: return sameSamples(item, target, size: Int(source.st_size))
         case .different: return false
         }
     }
@@ -985,55 +1403,48 @@ public final class FileOperations {
     /// since) and the listing gives to one of its images (`listed`: the RAW of the stem, else its one image). A few lookups;
     /// each file goes by the name it has on disk, whose stem must be the one looked up, to the letter: a volume that ignores
     /// letter case finds another shot's `img_1.xmp` for `IMG_1.xmp` too.
-    private static func group(_ url: URL, to name: String, companions: [URL], in folders: StemIndex) throws -> [(url: URL, name: String)] {
+    private static func group(_ url: URL, to name: String, companions: [URL], in folders: StemIndex) throws -> [(file: Item, name: String)] {
         let folder = url.deletingLastPathComponent()
-        let own = url.lastPathComponent
-        let stem = Self.stem(own), newStem = Self.stem(name)
-        var files = [(url: url, name: own)]
+        let photo = Item(url, name: letters(of: url))
+        let stem = Self.stem(photo.name)
+        var files = [photo]
         func take(_ file: URL) {
-            let asked = file.lastPathComponent
-            guard let found = nameOnDisk(file), Self.stem(found) == Self.stem(asked),
+            guard let found = storedName(of: file), Self.stem(found) == Self.stem(file.lastPathComponent),
                   !files.contains(where: { $0.name == found }) else { return }
-            let file = found == asked ? file : folder.appendingPathComponent(found, isDirectory: false)
-            if !folders.given.contains(file.path) { files.append((file, found)) }
+            let file = Item(found, in: folder)
+            if !folders.given.contains(file.url.path) { files.append(file) }
         }
         for companion in companions where companion.lastPathComponent.hasPrefix(stem) { take(companion) }
-        let photos = Set(files.map(\.name).filter { !isSidecar($0) })
-        let around = Set(try folders.files(around: photos, in: folder).map(\.name))
-        // `.xmp` as looked up now, and as the index has it, for a volume that tells `.XMP` from it.
-        let sidecars = Set(([stem] + photos).map { $0 + ".xmp" }).union(around.filter(isSidecar))
-            .filter { isFile(folder.appendingPathComponent($0, isDirectory: false)) }
-        for sidecar in listed(with: photos, among: around.filter { !isSidecar($0) }.union(sidecars), pairs: false).sorted()
-            where isSidecar(sidecar) {
+        for sidecar in try sidecars(of: Set(files.map(\.name).filter { !isSidecar($0) }), in: folder, folders) {
             take(folder.appendingPathComponent(sidecar, isDirectory: false))
         }
-        return inOrder(files.map { ($0.url, $0.name == own ? name : newStem + $0.name.dropFirst(stem.count)) })
+        return inOrder(files.map { ($0, $0 == photo ? name : follow($0.name, photo.name, to: name)) })
+    }
+
+    /// The sidecars on disk now that the listing gives to one of `images`, a photo's (`listed`), by name.
+    private static func sidecars(of images: Set<String>, in folder: URL, _ folders: StemIndex) throws -> [String] {
+        let around = Set(try folders.files(around: images, in: folder).map(\.name))
+        // `.xmp` as looked up now, and as the index has it, for a volume that tells `.XMP` from it.
+        let sidecars = Set(images.flatMap { [stem($0), $0] }.map { $0 + ".xmp" }).union(around.filter(isSidecar))
+            .filter { isFile(folder.appendingPathComponent($0, isDirectory: false)) }
+        return listed(with: images, among: around.filter { !isSidecar($0) }.union(sidecars), pairs: false).filter(isSidecar).sorted()
     }
 
     /// The `files` of a photo in the order in which each finds its new name free, though another of them has it now: `a.CR3`
     /// with the extension typed into its name is `a.CR3.CR3`, and its rating `a.CR3.xmp` where `a.CR3.CR3.xmp` goes back to.
     /// To a longer stem the longest names go first, else the shortest. The photo itself stays the first.
-    private static func inOrder(_ files: [(url: URL, name: String)]) -> [(url: URL, name: String)] {
-        let longer = files[0].name.count > files[0].url.lastPathComponent.count
+    private static func inOrder(_ files: [(file: Item, name: String)]) -> [(file: Item, name: String)] {
+        let longer = files[0].name.count > files[0].file.name.count
         return [files[0]] + files.dropFirst().sorted {
             longer ? $0.name.count > $1.name.count : $0.name.count < $1.name.count
         }
     }
 
-    /// `name` is another item's: not in another letter case the file's own (`url`), nor that of one of its photo's `files`,
-    /// which leaves it first (`inOrder`).
-    private static func isTaken(_ name: String, for url: URL, of files: [(url: URL, name: String)]) -> Bool {
-        let target = url.deletingLastPathComponent().appendingPathComponent(name, isDirectory: false)
-        return itemExists(target) && !isOwnName(url, target)
-            && !files.contains { folded($0.url.lastPathComponent) == folded(name) }
-    }
-
-    /// The name that the item at `url` has in its folder; nil when there is none.
-    private static func nameOnDisk(_ url: URL) -> String? {
-        guard itemExists(url) else { return nil }
-        // A URL of its own: one asked before answers from its cache.
-        let name = (try? URL(fileURLWithPath: url.path, isDirectory: false).resourceValues(forKeys: [.nameKey]))?.name
-        return name ?? url.lastPathComponent
+    /// `name` is another item's: not in another letter case the `file`'s own, nor that of one of its photo's `files`, which
+    /// leaves it first (`inOrder`).
+    private static func isTaken(_ name: String, for file: Item, of files: [(file: Item, name: String)]) -> Bool {
+        let target = Item(name, in: file.url.deletingLastPathComponent())
+        return itemExists(target.path) && !isOwnName(file, target) && !files.contains { folded($0.file.name) == folded(name) }
     }
 
     /// A regular file or a link to one is at `url`: what a listing shows.
@@ -1043,9 +1454,9 @@ public final class FileOperations {
     }
 
     /// The companions that `files`, the ones that go along, leave out: gone since they were listed.
-    private static func gone(_ companions: [URL], from files: [(url: URL, name: String)]) -> [String] {
+    private static func gone(_ companions: [URL], from files: [(file: Item, name: String)]) -> [String] {
         guard !companions.isEmpty else { return [] }
-        let there = Set(files.map { folded($0.url.lastPathComponent) })
+        let there = Set(files.map { folded($0.file.name) })
         return companions.map(\.lastPathComponent).filter { !there.contains(folded($0)) }.map { "\($0) is no longer there" }
     }
 
@@ -1053,11 +1464,11 @@ public final class FileOperations {
     /// `files`, each with its new name); nil when there is none. Not the names its own files have and get (each of those is
     /// looked up); nor, when only the stem's letter case changes, the files that have it as it is. A new name is taken in any
     /// letter case, and by a sidecar without its image.
-    private static func stranger(to files: [(url: URL, name: String)], in folders: StemIndex) throws -> (name: String, stem: String)? {
-        let folder = files[0].url.deletingLastPathComponent()
-        let old = stem(files[0].url.lastPathComponent), new = stem(files[0].name)
+    private static func stranger(to files: [(file: Item, name: String)], in folders: StemIndex) throws -> (name: String, stem: String)? {
+        let folder = files[0].file.url.deletingLastPathComponent()
+        let old = stem(files[0].file.name), new = stem(files[0].name)
         guard new != old else { return nil }
-        let own = Set(files.flatMap { [$0.url.lastPathComponent, $0.name] })
+        let own = Set(files.flatMap { [$0.file.name, $0.name] })
         let onlyCase = folded(new) == folded(old)
         for shared in sharedStems(files.map(\.name)) {
             for name in try folders.files(ofStem: shared, in: folder).map(\.name) where !own.contains(name) {
@@ -1091,7 +1502,7 @@ public final class FileOperations {
             let folder = rename.url.deletingLastPathComponent()
             let files = try group(rename.url, to: rename.name, companions: rename.companions, in: folders)
             let stem = Self.stem(photo)
-            var reason = files.first { isTaken($0.name, for: $0.url, of: files) }.map { "\($0.url.lastPathComponent): \($0.name) is taken" }
+            var reason = files.first { isTaken($0.name, for: $0.file, of: files) }.map { "\($0.file.name): \($0.name) is taken" }
             // Another photo of the batch may get one of its stems only when the two share theirs now, or keep two that differ
             // in letter case alone.
             for new in sharedStems(files.map(\.name)) {
@@ -1114,7 +1525,9 @@ public final class FileOperations {
     }
 
     /// APFS and HFS+ hold 255 UTF-16 units of a name's decomposed form (three for `한`, two for `é`), whatever its bytes.
-    static func isTooLong(_ name: String) -> Bool { name.decomposedStringWithCanonicalMapping.utf16.count > 255 }
+    static func isTooLong(_ name: String) -> Bool {
+        name.utf8.count > 127 && name.decomposedStringWithCanonicalMapping.utf16.count > 255  // two at most for a byte
+    }
 
     /// A rename that failed halfway and could not be taken back whole (a card pulled, a file locked meanwhile): `entry` holds
     /// the files that kept the new name, so that the next undo puts them back with the rest of the photo.
@@ -1192,32 +1605,35 @@ public final class FileOperations {
     private static func renamedAgain(_ entry: Entry, back: Bool, in folders: StemIndex, failures: inout [String],
                                      _ report: RenameReport) throws -> Entry {
         guard let photo = entry.renamed(back: back) else { throw Failure("Not a rename") }
-        guard let now = Stamp(photo.from) else {
-            throw Failure("\(photo.from.lastPathComponent) is no longer there", permanent: true)
-        }
-        if let stamp = entry.stamp, !now.isSameFile(as: stamp) {
+        let item = try requireItem(photo.from)
+        if let stamp = entry.stamp, Stamp(item.path)?.isSameFile(as: stamp) != true {
             throw Failure("\(photo.from.lastPathComponent) was replaced since it was renamed\(back ? "" : " back"): left as it is",
                           permanent: true)
         }
         let own = entry.files(back: back)
+        // Each file gets the letters it had (#216), a sidecar's stem in another form than the photo's too.
+        let names = Dictionary(([entry] + entry.companions).compactMap { file in
+            file.renamed(back: back).map { ($0.from, file.name ?? $0.to.lastPathComponent) }
+        }, uniquingKeysWith: { first, _ in first })
         // The files of a photo that was split go back as they are: the rest of it has its names already.
         var files = entry.rejoins
-            ? inOrder(own.filter { $0.from == photo.from || itemExists($0.from) }.map { ($0.from, $0.to.lastPathComponent) })
-            : try group(photo.from, to: photo.to.lastPathComponent, companions: own.dropFirst().map(\.from), in: folders)
+            ? inOrder(own.compactMap { file in Item(file.from).map { ($0, names[file.from]!) } })
+            : try group(photo.from, to: names[photo.from]!, companions: own.dropFirst().map(\.from), in: folders)
+                .map { ($0.file, names[$0.file.url] ?? $0.name) }
         let known = Set(own.map { folded($0.from.lastPathComponent) })
-        let since = files.filter { !known.contains(folded($0.url.lastPathComponent)) }  // sidecars
+        let since = files.filter { !known.contains(folded($0.file.name)) }  // sidecars
         if !since.isEmpty {
             // Whose they would be there, beside the files that the photo left: those there now, and those yet to go back.
             let names = Set(files.map(\.name)), folder = photo.to.deletingLastPathComponent()
             let beside = entry.beside.keys.filter { name in
                 let url = folder.appendingPathComponent(name, isDirectory: false)
-                return nameOnDisk(url) == name || folders.coming[url.path].map(itemExists) == true
+                return storedName(of: url) == name || folders.coming[url.path].map { itemExists($0) } == true
             }
             let there = Set(try folders.files(around: names, in: folder).map(\.name))
-                .subtracting(files.map(\.url.lastPathComponent)).union(names).union(beside)
+                .subtracting(files.map(\.file.name)).union(names).union(beside)
             let mine = listed(with: names.filter { !isSidecar($0) }, among: there, pairs: false)
-            for (url, name) in since where !mine.contains(name) || isTooLong(name) || isTaken(name, for: url, of: files) {
-                files.removeAll { $0.url == url }
+            for (file, name) in since where !mine.contains(name) || isTooLong(name) || isTaken(name, for: file, of: files) {
+                files.removeAll { $0.file == file }
             }
         }
         folders.company[photo.to.path] = company(of: entry, back: !back)
@@ -1230,53 +1646,56 @@ public final class FileOperations {
     /// Give each of `files` (a photo and its companions, `inOrder`) its new name, all of them or none: what can be known is
     /// checked first (a locked file, a taken name), and when one still fails, those renamed before it get their old names
     /// back; it throws a `Split` with the ones that do not. The entry of its undo, or (`back`: this is the undo) of its redo.
-    private static func renameGroup(_ files: [(url: URL, name: String)], back: Bool, in folders: StemIndex,
+    private static func renameGroup(_ files: [(file: Item, name: String)], back: Bool, in folders: StemIndex,
                                     _ report: RenameReport) throws -> Entry {
-        let photo = files[0].url.lastPathComponent
-        func failure(_ error: Error, _ url: URL) -> Error {
-            url == files[0].url ? error : Failure("\(error) (\(photo) left as it is)")
+        let photo = files[0].file
+        func failure(_ error: Error, _ file: Item) -> Error {
+            file == photo ? error : Failure("\(error) (\(photo.name) left as it is)")
         }
-        for (url, name) in files {
-            if isLocked(url) {
-                throw failure(Failure("Cannot rename \(url.lastPathComponent): \(renameFailure(EPERM, url).reason)"), url)
-            } else if isTaken(name, for: url, of: files) {
-                throw failure(Failure("Cannot rename \(url.lastPathComponent): \(name) is taken"), url)
+        for (file, name) in files {
+            if isLocked(file.path) {
+                throw failure(Failure("Cannot rename \(file.name): \(renameFailure(EPERM, file.path).reason)"), file)
+            } else if isTaken(name, for: file, of: files) {
+                throw failure(Failure("Cannot rename \(file.name): \(name) is taken"), file)
             }
         }
         // As it is on disk: another app may have changed its letter case since it was listed.
-        let onDisk = nameOnDisk(files[0].url) ?? photo
-        let around = try folders.files(around: Set(files.map(\.url.lastPathComponent)), in: files[0].url.deletingLastPathComponent())
+        let onDisk = storedName(of: photo.url) ?? photo.name
+        let around = try folders.files(around: Set(files.map(\.file.name)), in: photo.url.deletingLastPathComponent())
         /// The files `done` as one entry; what else was around them stays beside them, the rest of a split photo included.
-        func entry(_ done: [(from: URL, to: URL)], back: Bool) -> Entry {
+        func entry(_ done: [(from: Item, to: Item)], back: Bool) -> Entry {
             let entries = done.map { from, to in
-                Entry(change: back ? .renamed(from: to, to: from) : .renamed(from: from, to: to), stamp: Stamp(to))
+                Entry(change: back ? .renamed(from: to.url, to: from.url) : .renamed(from: from.url, to: to.url),
+                      stamp: Stamp(to.path), name: from.name)
             }
             var entry = entries[0]
             entry.companions = Array(entries.dropFirst())
-            let own = Set(done.map(\.from.lastPathComponent))
+            let own = Set(done.map(\.from.name))
             for file in around where !own.contains(file.name) { entry.beside[file.name] = file.fileID }
             return entry
         }
-        var done: [(from: URL, to: URL)] = []
-        for (url, name) in files {
+        var done: [(from: Item, to: Item)] = []
+        for (file, name) in files {
             do {
-                done.append((url, try renameItem(url, as: name)))
-                folders.given.insert(done[done.count - 1].to.path)
-                report(url, done[done.count - 1].to)
+                let to = Item(name, in: file.url.deletingLastPathComponent())
+                _ = try renameItem(file.url, as: name)
+                done.append((file, to))
+                folders.given.insert(to.url.path)
+                report(file.url, to.url)
             } catch {
-                var stuck: [(from: URL, to: URL)] = []
+                var stuck: [(from: Item, to: Item)] = []
                 for (from, to) in done.reversed() {
-                    guard (try? renameItem(to, as: from == files[0].url ? onDisk : from.lastPathComponent)) != nil else {
+                    guard (try? renameItem(to.url, as: from == photo ? onDisk : from.name)) != nil else {
                         stuck.insert((from, to), at: 0)
                         continue
                     }
-                    folders.given.remove(to.path)
-                    report(to, from)
+                    folders.given.remove(to.url.path)
+                    report(to.url, from.url)
                 }
-                guard !stuck.isEmpty else { throw failure(error, url) }
+                guard !stuck.isEmpty else { throw failure(error, file) }
                 var split = entry(stuck, back: false)
                 split.rejoins = true
-                throw Split(message: "\(error) (\(photo) is split: \(stuck.map(\.to.lastPathComponent).joined(separator: ", ")) "
+                throw Split(message: "\(error) (\(photo.name) is split: \(stuck.map(\.to.name).joined(separator: ", ")) "
                             + "could not be renamed back, undo tries again)", entry: split)
             }
         }
@@ -1318,7 +1737,7 @@ public final class FileOperations {
             others = others.subtracting(old).filter { !folders.given.contains(folder.appendingPathComponent($0, isDirectory: false).path) }
             tell(others.filter {
                 !listed(with: [$0], among: others.union(old)).isDisjoint(with: old)
-                    && nameOnDisk(folder.appendingPathComponent($0, isDirectory: false)) == $0
+                    && storedName(of: folder.appendingPathComponent($0, isDirectory: false)) == $0
             }, " keeps its name")
 
             let there = ((try? now.files(around: new, in: folder)) ?? []).filter { !old.contains($0.name) && !new.contains($0.name) }
@@ -1339,42 +1758,40 @@ public final class FileOperations {
     /// volume without exclusive renames (an exFAT card, some network shares) the name is looked up first, and only one that is
     /// certainly free is taken; that is not atomic, so an item made there in between could be replaced.
     static func renameItem(_ url: URL, as name: String) throws -> URL {
-        let target = url.deletingLastPathComponent().appendingPathComponent(name, isDirectory: false)
-        try requireItem(url)
+        let file = try requireItem(url), target = Item(name, in: url.deletingLastPathComponent())
         beforeRenaming?(url, name)
         var code = ENOTSUP
         if renamesExclusively {
-            if renamex_np(url.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+            if renamex_np(file.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target.url }
             code = errno
         }
-        if code == EEXIST ? isOwnName(url, target) : (code == ENOTSUP || code == EINVAL) {
-            if isOwnName(url, target) || isFree(target) {
-                if Darwin.rename(url.path, target.path) == 0 { return target }
+        if code == EEXIST ? isOwnName(file, target) : (code == ENOTSUP || code == EINVAL) {
+            if isOwnName(file, target) || isFree(target) {
+                if Darwin.rename(file.path, target.path) == 0 { return target.url }
                 code = errno
             } else {
                 code = EEXIST
             }
         }
         if code == EEXIST { throw Failure("Cannot rename \(url.lastPathComponent): \(name) is taken") }
-        throw Failure("Cannot rename \(url.lastPathComponent): \(renameFailure(code, url).reason)")
+        throw Failure("Cannot rename \(url.lastPathComponent): \(renameFailure(code, file.path).reason)")
     }
 
-    /// Nothing has the name `url` for certain: the lookup found none, rather than failed.
-    private static func isFree(_ url: URL) -> Bool {
+    /// Nothing has the name of `item` for certain: the lookup found none, rather than failed.
+    private static func isFree(_ item: Item) -> Bool {
         var st = stat()
-        return lstat(url.path, &st) != 0 && errno == ENOENT
+        return lstat(item.path, &st) != 0 && errno == ENOENT
     }
 
-    /// `target` is `url`'s own name in another letter case, on a volume that ignores case: the same item (volume and
+    /// `target` is `file`'s own name in another letter case, on a volume that ignores case: the same item (volume and
     /// inode, not following symbolic links) under a name that differs only in case. Another hard link to it is another
     /// name, also one that differs only in case (on a volume that tells them apart).
-    private static func isOwnName(_ url: URL, _ target: URL) -> Bool {
-        let name = url.lastPathComponent, other = target.lastPathComponent
-        guard folded(name) == folded(other) else { return false }
+    private static func isOwnName(_ file: Item, _ target: Item) -> Bool {
+        guard folded(file.name) == folded(target.name) else { return false }
         var sa = stat(), sb = stat()
-        guard lstat(url.path, &sa) == 0, lstat(target.path, &sb) == 0 else { return false }
+        guard lstat(file.path, &sa) == 0, lstat(target.path, &sb) == 0 else { return false }
         guard sa.st_dev == sb.st_dev, sa.st_ino == sb.st_ino else { return false }
-        return name == other || pathconf(url.deletingLastPathComponent().path, _PC_CASE_SENSITIVE) != 1
+        return file.name == target.name || pathconf(file.url.deletingLastPathComponent().path, _PC_CASE_SENSITIVE) != 1
     }
 
     // MARK: Many files at once
@@ -1434,8 +1851,8 @@ public final class FileOperations {
     /// asked before each file: true ends the batch there, leaving the rest as they are (`Batch.stopped`).
     public static func trashAll(_ urls: [URL], companions: [[URL]] = [], skipping: (URL) -> Bool = { _ in false },
                                 stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in }) -> Batch {
-        batch(urls, companions: companions, skipping: skipping, stop: stop, progress: progress) { url, _ in
-            try performTrash(url)
+        batch(urls, companions: companions, skipping: skipping, stop: stop, progress: progress) { file, _ in
+            try performTrash(file)
         }
     }
 
@@ -1445,19 +1862,19 @@ public final class FileOperations {
     public static func moveAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: (URL) -> URL,
                                skipping: (URL) -> Bool = { _ in false }, stop: () -> Bool = { false },
                                progress: (Int) -> Void = { _ in }) -> Batch {
-        batch(urls, companions: companions, skipping: skipping, stop: stop, progress: progress, photoName: { url, together in
-            freeName(for: url, companions: together, in: folder(url), copy: false)
-        }) { url, name in
-            try transfer(url, toFolder: folder(url), mode: .move, as: name)
+        batch(urls, companions: companions, skipping: skipping, stop: stop, progress: progress, photoName: { photo, companions in
+            freeName(for: photo.name, companions: companions.map(\.name), in: folder(photo.url))
+        }) { file, name in
+            try transfer(file, toFolder: folder(file.url), mode: .move, as: name)
         }
     }
 
-    /// `work(url, name)` done to each of `urls`, then to its companions (`name`: the one to give it, nil for the file's
+    /// `work(file, name)` done to each of `urls`, then to its companions (`name`: the one to give it, nil for the file's
     /// own; `photoName` gives each file's, from its companions).
     private static func batch(_ urls: [URL], companions: [[URL]], skipping: (URL) -> Bool, stop: () -> Bool,
                               progress: (Int) -> Void,
-                              photoName: (_ url: URL, _ companions: [URL]) -> String? = { _, _ in nil },
-                              _ work: (_ url: URL, _ name: String?) throws -> Change) -> Batch {
+                              photoName: (_ photo: Item, _ companions: [Item]) -> String? = { _, _ in nil },
+                              _ work: (_ file: Item, _ name: String?) throws -> Entry) -> Batch {
         var batch = Batch()
         batch.parts.reserveCapacity(urls.count)
         for (i, url) in urls.enumerated() {
@@ -1467,19 +1884,18 @@ public final class FileOperations {
                 break
             }
             defer { progress(i + 1) }
-            if itemExists(url), skipping(url) {
+            let photo = Item(url)
+            if photo != nil, skipping(url) {
                 batch.skipped += 1
                 batch.inPlace.append(url)
                 continue
             }
             do {
-                let together = i < companions.count ? companions[i] : []
-                let name = together.isEmpty ? nil : photoName(url, together)
-                let was = Stamp(url)
-                let change = try work(url, name)
-                batch.append(grouped(change, of: url, was: was, companions: together, failures: &batch.failures) {
-                    companion, name in try work(companion, name)
-                })
+                let photo = try photo ?? requireItem(url)
+                let (together, gone) = present(i < companions.count ? companions[i] : [])
+                let done = try work(photo, photoName(photo, together))
+                if case .trashed = done.change {} else { batch.failures += gone }  // else they are where they were going
+                batch.append(grouped(done, of: photo, companions: together, failures: &batch.failures) { try work($0, $1) })
             } catch {
                 batch.failures.append("\(error)")
                 batch.inPlace.append(url)
@@ -1525,20 +1941,17 @@ public final class FileOperations {
                 break
             }
             defer { progress(i + 1) }
-            if isSameDirectory(folder, url.deletingLastPathComponent()) || holdsCopy(of: url, in: folder) {
-                result.alreadyThere += 1
-                continue
-            }
             do {
-                // Its companions too (#107), under one free stem, each unless the folder holds a copy of it already.
-                let together = i < companions.count ? companions[i] : []
-                let change = try transfer(url, toFolder: folder, mode: .copy,
-                                          as: freeName(for: url, companions: together, in: folder, copy: true))
-                result.batch.append(grouped(change, of: url, companions: together, failures: &result.failures) {
-                    companion, name in
-                    holdsCopy(of: companion, in: folder) ? nil : try transfer(companion, toFolder: folder, mode: .copy, as: name)
-                })
-                switch change {
+                let photo = try requireItem(url)
+                if isSameDirectory(folder, url.deletingLastPathComponent()) || holdsCopy(of: photo, in: folder) {
+                    result.alreadyThere += 1
+                    continue
+                }
+                // Its companions too (#107), under one free stem.
+                let done = try copyWhole(photo, companions: i < companions.count ? companions[i] : [], toFolder: folder)
+                result.failures += done.failures
+                result.batch.append(done.entry)
+                switch done.change {
                 case .copied(_, let to) where to.lastPathComponent != url.lastPathComponent:
                     result.renamed += 1
                     if result.firstRenamed == nil { result.firstRenamed = to.lastPathComponent }
@@ -1552,21 +1965,20 @@ public final class FileOperations {
         return result
     }
 
-    /// `folder` already holds a copy of `url`, under its name or a numbered one ("name 2.ext", what a copy is called
+    /// `folder` already holds a copy of `item`, under its name or a numbered one ("name 2.ext", what a copy is called
     /// when the name was taken): see `copyMatch`. A likely copy (on a volume that keeps file times coarser than the
     /// source's) counts once its first and last 64 KB are the same (`sameSamples`).
-    static func holdsCopy(of url: URL, in folder: URL) -> Bool {
+    private static func holdsCopy(of item: Item, in folder: URL) -> Bool {
         var source = stat()
-        guard lstat(url.path, &source) == 0 else { return false }
-        let name = url.lastPathComponent
+        guard lstat(item.path, &source) == 0 else { return false }
         var n = 1
         while true {
-            let candidate = numberedURL(name, n, in: folder)
+            let candidate = Item(numbered(item.name, n), in: folder)
             var st = stat()
             guard lstat(candidate.path, &st) == 0 else { return false }
             switch copyMatch(source: source, candidate: st) {
             case .same: return true
-            case .likely where sameSamples(url, candidate, size: Int(source.st_size)): return true
+            case .likely where sameSamples(item, candidate, size: Int(source.st_size)): return true
             case .likely, .different: n += 1
             }
         }
@@ -1598,7 +2010,7 @@ public final class FileOperations {
 
     /// The first and the last 64 KB of two files of `size` bytes are the same: what tells a copy from another photo of
     /// the same name and size, without reading both whole.
-    static func sameSamples(_ a: URL, _ b: URL, size: Int) -> Bool {
+    private static func sameSamples(_ a: Item, _ b: Item, size: Int) -> Bool {
         let fa = open(a.path, O_RDONLY | O_NOFOLLOW), fb = open(b.path, O_RDONLY | O_NOFOLLOW)
         defer {
             if fa >= 0 { close(fa) }
@@ -1615,14 +2027,18 @@ public final class FileOperations {
         return true
     }
 
-    /// Put `url` back at `original` (or "name 2.ext" next to it if that name was taken meanwhile).
-    private static func restore(_ url: URL, to original: URL) throws -> URL {
-        let folder = original.deletingLastPathComponent()
-        let name = original.lastPathComponent
+    /// Put `item` back in `folder` as `name` (or "name 2.ext" if that name was taken meanwhile). A folder that is gone is made
+    /// anew, unless its disk `isAway`.
+    private static func restore(_ item: Item, in folder: URL, as name: String, isAway: () -> Bool) throws -> Item {
+        func put() throws -> Placed { try place(item, as: name, in: folder, mode: .move, back: true) }
         let placed: Placed
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            placed = try place(url, as: name, in: folder, mode: .move)
+            do {
+                placed = try put()
+            } catch let failure as PlaceFailure where failure.code == ENOENT && !isAway() {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                placed = try put()
+            }
         } catch let failure as PlaceFailure {
             throw Failure("Cannot restore \(name): \(failure.reason)", permanent: failure.changed)
         } catch {
@@ -1632,19 +2048,19 @@ public final class FileOperations {
         case .moved(let back): return back
         case .copied:
             // Changed by another app while it was copied back across volumes: both versions are kept.
-            throw Failure("\(name) changed while it was being moved back: both versions kept", permanent: true)
+            throw Failure("\(name) changed while it was being moved back: both versions kept", permanent: true, isInBoth: true)
         }
     }
 
-    /// Put away the copy at `url` as `removal` says (thread-safe).
-    private static func removeCopy(_ url: URL, stamp: Stamp?, _ removal: CopyRemoval) throws {
-        guard itemExists(url) else { return }
+    /// Put away the copy at `url` as `removal` says (thread-safe); false when there is none any more.
+    private static func removeCopy(_ url: URL, stamp: Stamp?, _ removal: CopyRemoval) throws -> Bool {
+        guard Item(url) != nil else { return false }
         // Never trash or delete a file that replaced the copy, or the copy after it was edited.
-        try check(stamp, at: url, missing: "is no longer there", since: "copied")
+        let copy = try check(stamp, at: url, missing: "is no longer there", since: "copied")
         // The copy of a locked file is locked too: unlock it to remove it, and lock it again if that fails.
-        let flags = flags(url) ?? 0
+        let flags = flags(copy.path) ?? 0
         let locked = flags & lockFlags != 0
-        if locked { lchflags(url.path, flags & ~lockFlags) }
+        if locked { lchflags(copy.path, flags & ~lockFlags) }
         do {
             if removal.trashes {
                 do {
@@ -1659,15 +2075,12 @@ public final class FileOperations {
                     throw Failure("Cannot move the copy \(url.lastPathComponent) to the Trash (its volume has none): left "
                                   + "as it is", permanent: true)
                 }
-            } else {
-                do {
-                    try FileManager.default.removeItem(at: url)
-                } catch {
-                    throw Failure("Cannot remove the copy: \(reason(error))")
-                }
+            } else if unlink(copy.path) != 0 {
+                throw Failure("Cannot remove the copy: \(String(cString: strerror(errno)))")
             }
+            return true
         } catch {
-            if locked { lchflags(url.path, flags) }
+            if locked { lchflags(copy.path, flags) }
             throw error
         }
     }
@@ -1695,9 +2108,13 @@ public final class FileOperations {
 
     private struct PlaceFailure: Error {
         let reason: String
+        var code: Int32 = 0
         /// The item changed while it was being moved: trying again cannot move the version that was meant.
         var changed = false
-        init(_ code: Int32, hint: String = "") { reason = String(cString: strerror(code)) + hint }
+        init(_ code: Int32, hint: String = "") {
+            reason = String(cString: strerror(code)) + hint
+            self.code = code
+        }
         init(changed reason: String) {
             self.reason = reason
             changed = true
@@ -1706,86 +2123,178 @@ public final class FileOperations {
 
     /// Where `place` put the item.
     private enum Placed {
-        case moved(URL)
+        case moved(Item)
         /// Copied (a copy, or a move across volumes whose original changed meanwhile and was left as it is).
-        case copied(URL)
+        case copied(Item)
     }
 
-    /// Move or copy `source` to `folder/name`, or to the first free "stem N.ext". Exclusive: an existing item
-    /// (a dangling symbolic link included) is never replaced, not even one that appears while this runs.
-    private static func place(_ source: URL, as name: String, in folder: URL, mode requested: Mode) throws -> Placed {
-        let mode = requested == .move && movesByCopying ? .moveByCopying : requested
-        if mode == .move {
-            var n = 1
-            while true {
-                let target = numberedURL(name, n, in: folder)
-                n += 1
-                if itemExists(target) { continue }
-                if renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) == 0 { return .moved(target) }
-                let code = errno
-                switch code {
-                case EEXIST: continue
-                case EXDEV: return try place(source, as: name, in: folder, mode: .moveByCopying)
-                case ENOTSUP, EINVAL:
-                    // A file system without exclusive renames (some network volumes): check, then rename.
-                    if itemExists(target) { continue }
-                    if Darwin.rename(source.path, target.path) == 0 { return .moved(target) }
-                    throw renameFailure(errno, source)
-                default: throw renameFailure(code, source)
+    /// An item to copy, opened as it is found: what becomes of its name meanwhile does not matter to the copy (#218).
+    private final class Opened {
+        private let item: Item
+        private let source: Int32
+        /// Why it could not be opened, else 0.
+        private let code: Int32
+        /// What its extended attributes (tags, Finder info, resource fork) are read from: `source`, or a file that holds them
+        /// (`attributesApart`); nil: it has none.
+        private let attributes: Int32?
+
+        /// Opens a symbolic link itself, and waits for nothing.
+        init(_ item: Item) {
+            self.item = item
+            source = open(item.path, O_RDONLY | O_SYMLINK | O_NONBLOCK | O_CLOEXEC)
+            code = source < 0 ? errno : 0
+            attributes = source < 0 ? nil : Self.attributesApart(from: source)
+        }
+
+        deinit {
+            if source >= 0 { close(source) }
+            if let attributes, attributes != source { close(attributes) }
+        }
+
+        /// A volume without extended attributes of its own (exFAT, FAT, some shares) has those of `IMG_1.CR3` in the file
+        /// `._IMG_1.CR3`, which goes with the name: a descriptor of the photo loses them when it is deleted or moved to another
+        /// disk, and gets another file's when one is saved in its place. They are taken along at once, in a file of no name;
+        /// nil when there are none. On any other volume, and when no such file can be made, the item's own (`source`).
+        private static func attributesApart(from source: Int32) -> Int32? {
+            var request = attrlist()
+            request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+            request.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_CAPABILITIES)
+            // The length of what is returned (UInt32), then the capabilities, in sets of four bytes.
+            var volume: (length: UInt32, can: vol_capabilities_attr_t) = (0, vol_capabilities_attr_t())
+            guard fgetattrlist(source, &request, &volume, MemoryLayout.size(ofValue: volume), 0) == 0,
+                  volume.can.valid.1 & ~volume.can.capabilities.1 & UInt32(VOL_CAP_INT_EXTENDED_ATTR) != 0 else { return source }
+            guard flistxattr(source, nil, 0, 0) > 0 else { return nil }
+            var path = Array((NSTemporaryDirectory() + "peekaboo-XXXXXX").utf8CString)
+            let file = mkostemp(&path, O_CLOEXEC)
+            guard file >= 0 else { return source }
+            unlink(path)
+            if fcopyfile(source, file, nil, copyfile_flags_t(COPYFILE_XATTR)) == 0 { return file }
+            close(file)
+            return source
+        }
+
+        /// Make its copy at `path`, where nothing is: an instant clone on its own APFS volume, else its data with what
+        /// `copyfile(COPYFILE_CLONE)` keeps of the rest (dates, permissions, flags, extended attributes); of a link, a link.
+        func copy(to path: String) throws {
+            guard source >= 0 else { throw PlaceFailure(code) }
+            if fclonefileat(source, AT_FDCWD, path, UInt32(CLONE_NOFOLLOW)) == 0 {
+                FileOperations.whileCopying?(item.url)
+                return
+            }
+            var before = stat(), after = stat()
+            guard fstat(source, &before) == 0 else { throw PlaceFailure(errno) }
+            let isLink = before.st_mode & S_IFMT == S_IFLNK
+            guard isLink || before.st_mode & S_IFMT == S_IFREG else { throw PlaceFailure(ENOTSUP) }
+            if isLink {
+                let made = withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(PATH_MAX) + 1) { target in
+                    let length = freadlink(source, target.baseAddress!, Int(PATH_MAX))
+                    guard length >= 0 else { return false }
+                    target[length] = 0
+                    return symlink(target.baseAddress!, path) == 0
                 }
+                guard made else { throw PlaceFailure(errno) }
+            }
+            let target = open(path, isLink ? O_RDONLY | O_SYMLINK | O_CLOEXEC : O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard target >= 0 else { throw PlaceFailure(errno) }
+            // The rest after attributes from elsewhere: a lock comes last, and so do the dates.
+            let kept = COPYFILE_STAT | (isLink ? 0 : COPYFILE_DATA) | (attributes == source ? COPYFILE_XATTR : 0)
+            guard attributes.map({ $0 == source || fcopyfile($0, target, nil, copyfile_flags_t(COPYFILE_XATTR)) == 0 }) ?? true,
+                  fcopyfile(source, target, nil, copyfile_flags_t(kept)) == 0 else {
+                let code = errno
+                close(target)
+                throw PlaceFailure(code)
+            }
+            // A network share may say only now that the last bytes had no room.
+            guard close(target) == 0 else { throw PlaceFailure(errno) }
+            FileOperations.whileCopying?(item.url)
+            // Written to meanwhile: the copy may hold parts of two versions.
+            guard fstat(source, &after) == 0 else { throw PlaceFailure(errno) }
+            if Stamp(before) != Stamp(after) { throw PlaceFailure(changed: "it changed while it was being copied") }
+        }
+    }
+
+    /// Rename the item at `path` to `folder/name`, or to the first free "stem N.ext". Exclusive: an existing item (a dangling
+    /// symbolic link included) is never replaced, not even one that appears while this runs. `reachable`: refuse a name
+    /// that no URL could reach there (`isOutOfReach`).
+    private static func give(_ name: String, in folder: URL, to path: String, reachable: Bool) throws -> Item {
+        var n = 1
+        while true {
+            let target = Item(numbered(name, n), in: folder)
+            n += 1
+            if reachable, isOutOfReach(target) { throw PlaceFailure(ENAMETOOLONG) }
+            if itemExists(target.path) { continue }
+            if renamex_np(path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+            var code = errno
+            if code == EEXIST { continue }
+            if code == ENOTSUP || code == EINVAL {
+                // A file system without exclusive renames (exFAT, some network volumes): check, then rename.
+                if itemExists(target.path) { continue }
+                if Darwin.rename(path, target.path) == 0 { return target }
+                code = errno
+            }
+            throw PlaceFailure(code)
+        }
+    }
+
+    /// Move or copy `source` to `folder/name`, or to the first free "stem N.ext", which is never an existing item (`give`).
+    /// `back`: an undo, which gives a file the name it had whatever that is.
+    private static func place(_ source: Item, as name: String, in folder: URL, mode requested: Mode, back: Bool = false,
+                              opened: Opened? = nil) throws -> Placed {
+        let mode = requested == .move && movesByCopying ? .moveByCopying : requested
+        // A name longer than any URL may have it (stored composed by another app) can stay so: refused is only a new one.
+        let reachable = !back && !isOutOfReach(source)
+        if mode == .move {
+            do {
+                return .moved(try give(name, in: folder, to: source.path, reachable: reachable))
+            } catch let failure as PlaceFailure {
+                guard failure.code == EXDEV else { throw failure.code == 0 ? failure : renameFailure(failure.code, source.path) }
+                return try place(source, as: name, in: folder, mode: .moveByCopying, back: back)
             }
         }
         // What a move must find again after the copy before it may remove the original.
-        let original = mode == .moveByCopying ? Snapshot(source) : nil
+        let original = mode == .moveByCopying ? Snapshot(source.path) : nil
         // A locked file cannot be removed, so it cannot be moved (as it cannot be renamed): say so before copying.
         if let original, original.flags & (lockFlags | systemLockFlags) != 0 {
             throw PlaceFailure(EPERM, hint: " (it is locked)")
         }
         // Copy to a private name in the destination folder, then rename that exclusively into place: a failed
         // copy leaves nothing behind, and no existing file is ever written to.
-        let temporary = folder.appendingPathComponent(".peekaboo-\(UUID().uuidString).tmp")
-        // COPYFILE_CLONE: an instant clone on APFS, else a full copy with metadata; a link is copied as a link.
-        // (It is not exclusive by itself, hence the private name.)
-        if copyfile(source.path, temporary.path, nil, copyfile_flags_t(COPYFILE_CLONE)) != 0 {
-            let code = errno
+        let temporary = Item(".peekaboo-\(UUID().uuidString).tmp", in: folder).path
+        do {
+            try (opened ?? Opened(source)).copy(to: temporary)
+        } catch {
             discard(temporary)
-            throw PlaceFailure(code)
+            throw error
         }
-        if mode == .moveByCopying { afterCopyingForMove?(source) }
+        if mode == .moveByCopying { afterCopyingForMove?(source.url) }
         // The copy of a locked file is locked too, and could be neither renamed into place nor removed:
         // unlock it until it is in place, then lock it like the original.
         let copiedFlags = flags(temporary) ?? 0
         let locked = copiedFlags & lockFlags != 0
-        if locked { lchflags(temporary.path, copiedFlags & ~lockFlags) }
-        var n = 1
-        var target: URL
-        while true {
-            target = numberedURL(name, n, in: folder)
-            n += 1
-            if itemExists(target) { continue }
-            if renamex_np(temporary.path, target.path, UInt32(RENAME_EXCL)) == 0 { break }
-            let code = errno
-            if code == EEXIST { continue }
-            if code == ENOTSUP || code == EINVAL, !itemExists(target), Darwin.rename(temporary.path, target.path) == 0 { break }
+        if locked { lchflags(temporary, copiedFlags & ~lockFlags) }
+        let target: Item
+        do {
+            target = try give(name, in: folder, to: temporary, reachable: reachable)
+        } catch {
             discard(temporary)
-            throw PlaceFailure(code)
+            throw error
         }
         if locked { lchflags(target.path, copiedFlags) }
         guard mode == .moveByCopying else { return .copied(target) }
         // The copy is complete. Remove the original only if it is still the item that was copied, unchanged:
         // another app may have saved a new version meanwhile (a temporary file renamed over it), and removing
         // that would lose it. (`unlink` removes a link, never its target.)
-        let now = Snapshot(source)
+        let now = Snapshot(source.path)
         if let original, now == original {
             if unlink(source.path) == 0 { return .moved(target) }
             let code = errno
-            discard(target)
+            discard(target.path)
             let readOnly = code == EACCES || code == EPERM || code == EROFS
             throw PlaceFailure(code, hint: readOnly ? " (its folder is read-only: copy it instead)" : "")
         }
         if let original, let now, now.isSameItem(as: original) {
             // Written to while it was copied: the copy may hold parts of two versions. Keep only the original.
-            discard(target)
+            discard(target.path)
             throw PlaceFailure(changed: "it changed while it was being copied (left as it is)")
         }
         // Replaced, renamed or removed meanwhile: the copy holds the version that was copied; leave the rest alone.
@@ -1797,38 +2306,105 @@ public final class FileOperations {
     /// The same set by the system, which no app can clear.
     private static let systemLockFlags = UInt32(SF_IMMUTABLE | SF_APPEND)
 
-    /// The BSD flags of the item at `url` (not following a symbolic link).
-    private static func flags(_ url: URL) -> UInt32? {
+    /// The BSD flags of the item at `path` (not following a symbolic link).
+    private static func flags(_ path: String) -> UInt32? {
         var st = stat()
-        return lstat(url.path, &st) == 0 ? st.st_flags : nil
+        return lstat(path, &st) == 0 ? st.st_flags : nil
     }
 
-    private static func isLocked(_ url: URL) -> Bool { (flags(url) ?? 0) & (lockFlags | systemLockFlags) != 0 }
+    private static func isLocked(_ path: String) -> Bool { (flags(path) ?? 0) & (lockFlags | systemLockFlags) != 0 }
 
     /// Remove an item this code made (a temporary file, a copy), unlocking it first: the copy of a locked
     /// file is locked too, and `unlink` alone would leave it behind.
-    private static func discard(_ url: URL) {
-        if let flags = flags(url), flags & lockFlags != 0 { lchflags(url.path, flags & ~lockFlags) }
-        unlink(url.path)
+    private static func discard(_ path: String) {
+        if let flags = flags(path), flags & lockFlags != 0 { lchflags(path, flags & ~lockFlags) }
+        unlink(path)
     }
 
-    /// The failure of renaming `source`, saying so when it is locked.
-    private static func renameFailure(_ code: Int32, _ source: URL) -> PlaceFailure {
-        PlaceFailure(code, hint: code == EPERM && isLocked(source) ? " (it is locked)" : "")
+    /// The failure of renaming the item at `path`, saying so when it is locked.
+    private static func renameFailure(_ code: Int32, _ path: String) -> PlaceFailure {
+        PlaceFailure(code, hint: code == EPERM && isLocked(path) ? " (it is locked)" : "")
     }
 
-    /// `folder/name` for n = 1, else "stem n.ext".
-    private static func numberedURL(_ name: String, _ n: Int, in folder: URL) -> URL {
-        guard n > 1 else { return folder.appendingPathComponent(name) }
+    // MARK: Names as stored (#216)
+
+    /// An item by its folder and its name, letter for letter as the folder stores it (or is to). `url` names it for everything
+    /// else but cannot say that: a file URL holds every name decomposed (`e` and its accent), and what is made or renamed by
+    /// its path is stored so. What makes, moves or removes an item here goes by `path`.
+    struct Item: Equatable, Sendable {
+        let url: URL
+        let name: String
+        /// Folder and name for a C call.
+        let path: String
+
+        /// The item `name` of `folder`, there or not.
+        init(_ name: String, in folder: URL) { self.init(folder.appendingPathComponent(name, isDirectory: false), name: name) }
+
+        /// The item at `url`, nil when there is none. One `getattrlist`.
+        init?(_ url: URL) {
+            guard let name = FileOperations.storedName(of: url) else { return nil }
+            self.init(url, name: name)
+        }
+
+        init(_ url: URL, name: String) {
+            self.url = url
+            self.name = name
+            path = url.deletingLastPathComponent().path + "/" + name
+        }
+    }
+
+    /// The name that the item at `url` has in its folder, in the letters stored there (and the letter case); nil when there is
+    /// none.
+    static func storedName(of url: URL) -> String? {
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.commonattr = attrgroup_t(ATTR_CMN_NAME)
+        // The length of what is returned (UInt32), where the name is, then the name: at most 255 UTF-16 units.
+        let (name, code) = withUnsafeTemporaryAllocation(byteCount: 1024, alignment: 4) { buffer -> (String?, Int32) in
+            let start = buffer.baseAddress!
+            guard getattrlist(url.path, &request, start, buffer.count, UInt32(FSOPT_NOFOLLOW)) == 0 else { return (nil, errno) }
+            let offset = 4 + Int(start.loadUnaligned(fromByteOffset: 4, as: attrreference_t.self).attr_dataoffset)
+            return (String(cString: (start + offset).assumingMemoryBound(to: CChar.self)), 0)
+        }
+        let asked = url.lastPathComponent
+        // What some server or driver might call it by another name altogether goes by the one that found it.
+        if let name { return name == asked || folded(name) == folded(asked) ? name : asked }
+        if code == ENAMETOOLONG {
+            // It fits its folder composed, but no path made of a URL: only the folder's list has it.
+            let folder = url.deletingLastPathComponent().path
+            return (try? FileManager.default.contentsOfDirectory(atPath: folder))?.first { $0 == asked }
+        }
+        return code != ENOENT && itemExists(url) ? asked : nil
+    }
+
+    /// The name of `url` in the letters its folder stores; as `url` has it when nothing is there, or when another app changed
+    /// more of it since it was listed (its letter case).
+    public static func letters(of url: URL) -> String {
+        let asked = url.lastPathComponent
+        guard let stored = storedName(of: url), stored == asked else { return asked }
+        return stored
+    }
+
+    /// No URL reaches `item`, there or not: composed its name fits the volume, decomposed it is too long.
+    private static func isOutOfReach(_ item: Item) -> Bool {
+        var st = stat()
+        return isTooLong(item.name) && lstat(item.url.path, &st) != 0 && errno == ENAMETOOLONG
+    }
+
+    /// `name` for n = 1, else "stem n.ext".
+    private static func numbered(_ name: String, _ n: Int) -> String {
+        guard n > 1 else { return name }
         let ext = (name as NSString).pathExtension
         let stem = (name as NSString).deletingPathExtension
-        return folder.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
+        return ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)"
     }
 
     /// Whether anything has this name, without following a symbolic link (a dangling link counts).
-    static func itemExists(_ url: URL) -> Bool {
+    static func itemExists(_ url: URL) -> Bool { itemExists(url.path) }
+
+    private static func itemExists(_ path: String) -> Bool {
         var st = stat()
-        return lstat(url.path, &st) == 0
+        return lstat(path, &st) == 0
     }
 
     /// Whether two paths name the same directory (also through symbolic links or a different letter case).
@@ -1851,9 +2427,9 @@ public final class FileOperations {
         /// When the file was made (`isSameFile`).
         private let born: timespec
 
-        init?(_ url: URL) {
+        init?(_ path: String) {
             var st = stat()
-            guard lstat(url.path, &st) == 0 else { return nil }
+            guard lstat(path, &st) == 0 else { return nil }
             self.init(st)
         }
 
@@ -1866,7 +2442,8 @@ public final class FileOperations {
             born = st.st_birthtimespec
         }
 
-        static func == (a: Stamp, b: Stamp) -> Bool { a.isSameItem(as: b) && a.size == b.size && a.isSameAge(as: b) }
+        /// Whatever the device number: a card that is put in again gets another one. (`Disks` tells its card from another.)
+        static func == (a: Stamp, b: Stamp) -> Bool { a.inode == b.inode && a.size == b.size && a.isSameAge(as: b) }
 
         /// The same file (volume and inode), edited since or not.
         func isSameItem(as other: Stamp) -> Bool { device == other.device && inode == other.inode }
@@ -1878,7 +2455,7 @@ public final class FileOperations {
         /// place may have its number, and a photo with that inode: made at another instant, and of another size (the size counts
         /// too, as APFS moves the birth back when the file is given a date before it).
         func isSameFile(as other: Stamp) -> Bool {
-            guard isSameItem(as: other) else { return inode == other.inode && size == other.size && isSameAge(as: other) }
+            guard isSameItem(as: other) else { return self == other }
             return size == other.size || (born.tv_sec == other.born.tv_sec && born.tv_nsec == other.born.tv_nsec)
         }
     }
@@ -1893,9 +2470,9 @@ public final class FileOperations {
         /// BSD file flags (`UF_IMMUTABLE` is Finder's "Locked").
         let flags: UInt32
 
-        init?(_ url: URL) {
+        init?(_ path: String) {
             var st = stat()
-            guard lstat(url.path, &st) == 0 else { return nil }
+            guard lstat(path, &st) == 0 else { return nil }
             stamp = Stamp(st)
             changeSeconds = st.st_ctimespec.tv_sec
             changeNanoseconds = st.st_ctimespec.tv_nsec
@@ -1911,35 +2488,27 @@ public final class FileOperations {
     /// The item an undo of `change` acts on (a batch's are its files').
     private static func stamp(undoing change: Change) -> Stamp? {
         switch change {
-        case .trashed(_, let trashed): return Stamp(trashed)
-        case .moved(_, let to), .copied(_, let to), .renamed(_, let to): return Stamp(to)
+        case .trashed(_, let trashed): return Stamp(trashed.path)
+        case .moved(_, let to), .copied(_, let to), .renamed(_, let to): return Stamp(to.path)
         case .tagged, .batch: return nil
         }
     }
 
-    /// The item a redo of `change` acts on (a redone copy copies the original as it is then).
-    private static func stamp(redoing change: Change) -> Stamp? {
-        switch change {
-        case .trashed(let original, _): return Stamp(original)
-        case .moved(let from, _), .renamed(let from, _): return Stamp(from)
-        case .copied, .tagged, .batch: return nil
-        }
-    }
-
-    /// Throws unless the item at `url` is the one `stamp` describes. Messages say `name`, never a path.
-    /// The failures are permanent: that item cannot come back.
-    private static func check(_ stamp: Stamp?, at url: URL, name: String? = nil, missing: String, since verb: String) throws {
-        guard let stamp else { return }
-        let name = name ?? url.lastPathComponent
-        guard let now = Stamp(url) else { throw Failure("\(name) \(missing)", permanent: true) }
-        if now != stamp {
+    /// The item at `url`, in the Trash with the URL it is `from`; throws unless it is the one `stamp` describes. Messages say
+    /// its name, never a path. The failures are permanent: that item cannot come back (but for `Work.away`).
+    private static func check(_ stamp: Stamp?, at url: URL, from original: URL? = nil, missing: String, since verb: String) throws -> Item {
+        let name = (original ?? url).lastPathComponent
+        guard let item = Item(url) else { throw Failure("\(name) \(missing)", permanent: true) }
+        if let stamp, Stamp(item.path) != stamp {
             throw Failure("\(name) was replaced or edited since it was \(verb): left as it is", permanent: true)
         }
+        return item
     }
 
-    /// Throws (permanently) when nothing has the name `url` any more, e.g. before tagging it.
-    private static func requireItem(_ url: URL) throws {
-        guard itemExists(url) else { throw Failure("\(url.lastPathComponent) is no longer there", permanent: true) }
+    /// The item at `url`; throws (permanently) when nothing has that name any more, e.g. before tagging it.
+    private static func requireItem(_ url: URL) throws -> Item {
+        guard let item = Item(url) else { throw Failure("\(url.lastPathComponent) is no longer there", permanent: true) }
+        return item
     }
 
     // MARK: Destinations
@@ -1994,8 +2563,8 @@ public final class FileOperations {
     public static func availableURL(for name: String, in folder: URL) -> URL {
         var n = 1
         while true {
-            let candidate = numberedURL(name, n, in: folder)
-            if !itemExists(candidate) { return candidate }
+            let candidate = Item(numbered(name, n), in: folder)
+            if !itemExists(candidate.path) { return candidate.url }
             n += 1
         }
     }
@@ -2342,11 +2911,12 @@ public final class FileOperations {
 
     /// The values of the placeholders for the image `file` (the `index`-th, 0-based, of `count`), keyed by
     /// environment variable: `PEEKABOO_PATH`, `_DIR`, `_NAME`, `_STEM`, `_EXT`, `_INDEX` (1-based), `_COUNT`.
+    /// The name is the one the folder stores, letter for letter (#216).
     public static func execEnvironment(file: URL, index: Int, count: Int) -> [String: String] {
-        let name = file.lastPathComponent
+        let item = Item(file, name: letters(of: file)), name = item.name as NSString
         return [
-            "PEEKABOO_PATH": file.path, "PEEKABOO_DIR": file.deletingLastPathComponent().path, "PEEKABOO_NAME": name,
-            "PEEKABOO_STEM": (name as NSString).deletingPathExtension, "PEEKABOO_EXT": file.pathExtension,
+            "PEEKABOO_PATH": item.path, "PEEKABOO_DIR": file.deletingLastPathComponent().path, "PEEKABOO_NAME": item.name,
+            "PEEKABOO_STEM": name.deletingPathExtension, "PEEKABOO_EXT": name.pathExtension,
             "PEEKABOO_INDEX": String(index + 1), "PEEKABOO_COUNT": String(count),
         ]
     }
@@ -2485,7 +3055,15 @@ public final class FileOperations {
         let process = Process()
         process.qualityOfService = qos
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", command]
+        // A `Process` decomposes the command and the environment it hands on. What is not ASCII goes there spelled in ASCII, and
+        // the shell gives it its letters (#216).
+        func spelled(_ text: String) -> String {
+            "$(printf %b '" + text.utf8.map { "\\0" + String($0 >> 6) + String($0 >> 3 & 7) + String($0 & 7) }.joined() + "')"
+        }
+        func isASCII(_ text: String) -> Bool { text.utf8.allSatisfy { $0 < 0x80 } }
+        // The `x` keeps a line break at the end of a value, which `$(…)` drops.
+        let letters = environment.filter { !isASCII($0.value) }.map { "\($0)=\(spelled($1 + "x")); \($0)=${\($0)%x}; " }.joined()
+        process.arguments = ["-c", letters + (isASCII(command) ? command : "eval \"\(spelled(command))\"")]
         process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice

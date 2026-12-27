@@ -280,8 +280,10 @@ alone meanwhile), and one ⌘Z puts them all back. They go to the Trash only, ne
 photo on screen (its alert names the companions) and moves its RAW and sidecars to the Trash, and ⌘Z puts those back.
 A move or a copy keeps the photo and its companions under one name stem: when the destination has any of their names
 already, all of them take the first free one (`IMG_0042 2.JPG` with `IMG_0042 2.CR3`), so that the photo never pairs
-with another shot's RAW there. A companion that cannot follow (it is locked, say) stays where it is, and the toast says
-why; an undo or a redo says so too. Pairs are matched by name at listing time, off the main thread: navigation sees one
+with another shot's RAW there. ⌘Z and ⇧⌘Z do the same: should another shot's RAW have the name by then, the photo comes
+back as `IMG_0042 2.JPG` with `IMG_0042 2.CR3`, and the sidecars that a rating or another app wrote since go along. A
+companion that cannot follow (it is locked, say) stays where it is, and the toast says why; an undo or a redo says so
+too. Pairs are matched by name at listing time, off the main thread: navigation sees one
 entry per pair, and a folder of pairs lists half as many photos.
 
 Only folder listings pair files. Files opened on their own (several selected in Finder, or dropped together) are each a
@@ -737,7 +739,7 @@ pin.
 | `file.rename`, `file.rename:<template>` | rename the photo on screen in a sheet, or to what a template makes of it without asking (see [rename](#rename)); undoable |
 | `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
-| `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text |
+| `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text, the name [letter for letter](#move-and-copy) |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
 | `file.open_with:<app>` | open with an `[apps]` name, a bundle id, an app name or an app path |
 | `file.open_with_chooser` | pick from the apps that can open the file |
@@ -888,7 +890,7 @@ the next ⌘Z goes on to the change before it; so it does after undoing a copy o
 leaves the copy as it is (`Cannot move the copy IMG_0042.jpg to the Trash (its volume has none): left as it is`). An
 action on many files ([every reject](#picks), copying the picks, a [batch](#batches)'s trash, move, copy or rename) is
 one step of undo: ⌘Z puts all of its files back in the background, each with these checks, and names the ones it could
-not put back; those that may still come back (a read-only folder, say) stay for the next ⌘Z.
+not put back; those that may still come back (a read-only folder, a card that is out) stay for the next ⌘Z.
 
 ### Move and copy
 
@@ -906,6 +908,11 @@ until the one in progress has finished.
 Safety rules:
 
 - A symbolic link is moved, copied or trashed as the link; its target is never touched.
+- A file keeps its name letter for letter, also where a letter can be stored in two ways (`é` as one character, as
+  Windows and the web write it, or as `e` and an accent; `한` whole or in its parts), and gets it back so with ⌘Z. A [new
+  name](#rename) is stored as it is typed. Some disks have one way for all names: HFS+ stores the second. exFAT and FAT
+  cards store the first, but macOS reports their names in the second, so a photo from a card reaches the Mac with that.
+  (The folders that a move, a copy or their undo makes are stored in the second way too.)
 - A move to another volume copies first and removes the original only once the copy is complete. If
   the original cannot be removed (a read-only folder or card), the copy is removed again and the toast
   suggests copying instead.
@@ -914,11 +921,22 @@ Safety rules:
   is left as it is (`IMG_0042.jpg changed during the move: copied to Card, original left as it is`).
   If the file was written to during the copy, the copy may be torn: it is removed again and nothing
   moves. Undo and redo of a move across volumes follow the same rule.
-- Undo and redo leave a file alone if it was replaced or edited since the action (`IMG_0042.jpg was
-  replaced or edited since it was copied: left as it is`). Renames and tag changes do not count as edits.
-  A change that can never be undone (its file was replaced, edited or removed) is dropped after that
-  message, so the next ⌘Z undoes the change before it. A failure that may pass, such as a read-only
-  folder, keeps the change for another try.
+- A copy holds the whole photo, Finder tags included, also when that goes to the Trash, is moved, renamed or deleted
+  while its RAW still waits to be copied to a card. A file that another app writes to while it is copied is not copied
+  (`Cannot copy IMG_0042.CR3: it changed while it was being copied`): copy it again.
+- Undo and redo leave a file alone if it was replaced or edited since the action (`IMG_0042.jpg was replaced or edited
+  since it was copied: left as it is`). Renames and tag changes do not count as edits. (An `.xmp` sidecar that was
+  edited still goes along with its photo when a move is undone or redone, but the undo of a copy leaves it.) A change
+  that can never be undone (its file was replaced, edited or removed) is dropped after that message, so the next ⌘Z
+  undoes the change before it. A failure that may pass, such as a read-only folder, keeps the change for another try.
+- A card that is out keeps the change too, of whatever kind it is: `IMG_0042.jpg: the disk EOS_DIGITAL is not connected`.
+  Put it in again and press ⌘Z again. When it is pulled while a photo and its RAW are put back, what is not back yet
+  waits for that ⌘Z, and one ⇧⌘Z then takes the photo whole again. (A redo that is cut short leaves the RAW where it is,
+  as a first move does, and ⌘Z puts the photo back beside it.) Another card of the same name in its place is left alone
+  (`the disk EOS_DIGITAL that is connected is another one`), whatever photos are on it. (This is for what is mounted in
+  `/Volumes`, at any depth. Disks are told apart by their UUID: a network share may have none.)
+- A folder that was deleted meanwhile keeps nothing: ⌘Z makes it anew for the photos that go back into it, and what was in
+  it is gone (`IMG_0042.jpg is no longer in Selects`), so the next ⌘Z undoes the change before.
 - A read-only source or destination folder fails with a message such as `Cannot move IMG_0042.jpg:
   Permission denied`; nothing is moved or recorded. Messages name files and folders, not full paths.
 - A file locked in Finder (Get Info › Locked) is copied with its lock, and cannot be moved, on the same
@@ -1115,7 +1133,8 @@ grouping runs off the main thread (a walk of the set, one lookup per photo) when
 `exec:<command>` runs the command with `/bin/sh -c`, in the background; its output is discarded and a
 toast reports a non-zero exit status. The file's values are passed in the command's **environment**,
 never pasted into the command text, so no file name can run code (a photo named `$(rm -rf ~).jpg` is
-just a name). Each placeholder becomes a reference to its variable:
+just a name). The command gets the name [letter for letter](#move-and-copy), as the folder has it, and its own text as you
+wrote it, so what it makes from `{stem}` is spelled like the photo. Each placeholder becomes a reference to its variable:
 
 | Placeholder | Variable | Example for `/Photos/Trip/IMG_0042.HEIC`, 42nd of 120 |
 |---|---|---|

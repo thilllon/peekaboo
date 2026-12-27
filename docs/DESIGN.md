@@ -413,7 +413,11 @@ viewers score 21–26 dB and alias 10–25× more.
   runs, the folder's rescans are held (`FileActions.isChangingFolders`), so that no listing shows the RAW alone; the
   folders they named are listed when it ends. A move or a copy picks one name stem free for the photo and every
   companion in the destination (`FileOperations.freeName`, a few `lstat`s off the main thread), so a moved JPEG never
-  pairs with another shot's RAW there. `view.raw` on a pair switches its slot (`pairRAW`): its full-tier job decodes the
+  pairs with another shot's RAW there. A redo goes through the same two functions, and the undo of a move or of the Trash
+  (`putBack`) picks one free stem in the photo's own folder (#215); the undo of a copy names nothing, so each copy goes on
+  its own. The sidecars written since the change go along: those beside the photo that were not there when it came
+  (`Entry.beside`), under its very stem, since a volume that ignores letter case finds another shot's `img_1.xmp` for
+  `IMG_1.xmp`. `view.raw` on a pair switches its slot (`pairRAW`): its full-tier job decodes the
   RAW (`DecodeJob.source`) under the JPEG entry's key and stamp, kept out of the cost model and the sweep; the entry,
   its tags and its moves stay the JPEG's. File items of a set (files opened on their own) are not paired: pairing them
   would mean listing each one's folder.
@@ -574,9 +578,45 @@ viewers score 21–26 dB and alias 10–25× more.
   volume without a Trash can never be put away: its undo leaves it and drops the change, which would otherwise stay on
   top and fail every ⌘Z after it. An undo or a redo that gives a file back as a new one (copied from another volume, or
   copied once more) hands its new identity to the other changes on both stacks that are about that very file
-  (`NewFiles`, by volume and file ID): the rename before the move can be undone too (#125). Not always on a nearly full
-  card, which can give the ID of a photo that was moved away to the next one that comes back: of two photos of exactly
-  one size that had one ID in turn, the undo of one's rename is refused as if the photo had been replaced.
+  (`NewFiles`, by volume and file ID): the rename before the move can be undone too (#125). Not that of a sidecar that was
+  written since: it goes along with its photo, but to the copy before the move it is no longer the file that copy made,
+  however often the move is undone and redone. Nor that of a copy made once more while the first one is still there, moved
+  on by a later change. And not always on a nearly full card, which can give the ID of a photo that was moved away to the
+  next one that comes back: of two photos of exactly one size that had one ID in turn, the undo of one's rename is refused
+  as if the photo had been replaced.
+- A copy opens all of a photo's files before it copies the first (`FileOperations.copyWhole`, #218) and copies from the
+  descriptors: to a card the RAW waits seconds for its turn, and a Trash, a move or a rename of the photo meanwhile
+  would take it away from a copy by path. On one APFS volume it is `fclonefileat`, the instant clone it was; across
+  volumes `fcopyfile` keeps what `copyfile(COPYFILE_CLONE)` keeps (a test compares the two on APFS, HFS+ and exFAT), and
+  a file whose size or date changed meanwhile is thrown away rather than left as half of two versions. exFAT, FAT and
+  some shares have no extended attributes: macOS keeps the tags of `IMG_1.CR3` in a file `._IMG_1.CR3`, which goes with
+  the name and not with the descriptor. Those are copied to an unlinked temporary file as the photo is opened
+  (`Opened.attributesApart`; asked of the volume, and made only for a file that has any).
+- Names as stored (#216): a file URL holds every name decomposed (`e` and its accent), and what is made or renamed by
+  `url.path` is stored so. A URL stays the identity of a file everywhere (sets, dictionaries, the watchers), as Swift
+  and the file systems find it by either form; what makes, moves or removes an item goes by `FileOperations.Item`, its
+  folder's path and its name as the folder stores it (`storedName`, one `getattrlist` in place of the `lstat` that asked
+  whether it is there), and an entry of the undo stack keeps the name that its undo gives back. APFS does not even find
+  a name of more than 255 UTF-16 units decomposed by a URL's path (it takes them composed from other apps, and no URL
+  opens them; Peekaboo makes none). On exFAT and FAT every name is stored composed, and macOS lists it decomposed and
+  calls the item by the form it was made or first looked up by since the card was put in: by the other one FAT renames
+  nothing and exFAT deletes nothing. From a card that was just put in, a name so reaches the Mac decomposed. `Process`
+  decomposes the environment and the arguments, so an `exec:` command's go there spelled in ASCII for the shell's
+  `printf`.
+- The disks of a change (`FileOperations.Disks`): an entry with a file below `/Volumes` notes where the disk of each of
+  its folders is really mounted (`ATTR_VOL_MOUNTPOINT`: `/Volumes/nas/photos` as well, while a plain folder or a link
+  there is no disk) and the UUID of each disk, read once on a utility queue when it is recorded (one `getattrlist` a
+  folder and one a disk, not a file). Its undo and redo look once whether that disk is there (two `getattrlist`, under
+  10 µs), on the main thread for a change that is made there: a key pressed right after ⌘Z must find the photo as the
+  undo left it. They look again when a file fails, or a copy to put away is not found: with the card pulled halfway, the
+  rest waits for it. So does a RAW that an undo could not put back beside its JPEG for that (`Work.rest`): a change of its
+  own on the undo stack, under the stem the JPEG got. Once its own undo has brought it there, it is of the JPEG's
+  change again (`Entry.photo`): one redo takes both, under one free stem (#215). A redo has no such rest: it is made
+  as the first time, and its undo puts the photo back beside what stayed. A device number and a file ID are not
+  enough: a card put in again gets another number, so a `Stamp` compares without it, and two cards mounted in turn
+  share theirs, with the same IDs for the same photos. Only a disk keeps a change so. A folder that is gone from a
+  disk that is there does not, or the ⌘Z after a deleted folder of copies would never reach the change before: an undo
+  makes the folder anew to put files into (`restore`, never where a disk was), and what was in it is gone for good.
 - Picks (no database: the Finder tag `Pick` on the file): the folder's tags are read once per listing on a utility
   queue after the first frame (one `getxattr` per file, four lanes: ~40 ms for 5,000 files; a rescan reads only the
   files that are new, changed in size, date or inode, or back after the viewer moved them out) and kept current from
