@@ -95,9 +95,10 @@ public struct RenameTemplate: Equatable, Sendable {
 
     /// The new name of `url` (its extension kept), the `index`-th (0-based) of `count` renamed together. `capture`: its
     /// capture metadata (nil: none known); `modified`: its modification time (seconds since 1970), for a photo without a
-    /// capture time. Throws `Invalid` when the result is no name a file can have.
+    /// capture time. What it takes from the old name keeps its letters (#216). Throws `Invalid` when the result is no name a
+    /// file can have.
     public func name(for url: URL, index: Int, count: Int, capture: CaptureMetadata?, modified: Double) throws -> String {
-        let name = url.lastPathComponent
+        let name = FileOperations.letters(of: url)
         let ext = (name as NSString).pathExtension
         let stem = (name as NSString).deletingPathExtension
         var clock: Clock?

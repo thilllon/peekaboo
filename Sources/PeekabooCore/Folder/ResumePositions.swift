@@ -124,6 +124,11 @@ public struct ResumePositions: Sendable, Equatable {
     public static func volumeIdentity(of folder: URL) -> String? {
         let path = folder.path
         guard path.hasPrefix("/Volumes/") else { return nil }
+        return uuid(ofVolumeAt: path)
+    }
+
+    /// The UUID of the volume that the item at `path` is on; nil when it has none.
+    static func uuid(ofVolumeAt path: String) -> String? {
         var request = attrlist()
         request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
         request.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_UUID)

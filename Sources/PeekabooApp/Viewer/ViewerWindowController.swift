@@ -3986,8 +3986,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// An undo (or a move that failed) brought `file` back: it shows again.
     private func restore(_ file: ImageFile) {
         // Back where it was, but only into the set it belongs to: an undo after opening another folder (or a
-        // background move failing after the user moved on) must not inject a file of another folder.
-        guard isInBrowsingSet(file) else { return }
+        // background move failing after the user moved on) must not inject a file of another folder. Nor a sidecar, which an
+        // undo of its own puts back when a card was pulled in the photo's (#216).
+        guard isInBrowsingSet(file), file.url.pathExtension.lowercased() != "xmp" else { return }
         if filter != nil { mergeViewIntoAllFiles() }
         var files = browsingSet
         listingEpoch &+= 1

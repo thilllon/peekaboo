@@ -482,10 +482,10 @@ final class FileActions {
             leaving = file
             started = FileActionResult(outcome: .removed(file),
                                        toast: "\(verb): moving to \(to.deletingLastPathComponent().lastPathComponent)…")
-        case .copied(_, let to):
+        case .copied(_, let to) where !slow.isUndo:
             leaving = nil
             started = FileActionResult(toast: "\(verb): copying to \(to.deletingLastPathComponent().lastPathComponent)…")
-        case .trashed, .tagged, .renamed, .batch:
+        case .trashed, .copied, .tagged, .renamed, .batch:
             leaving = nil
             started = FileActionResult()
         }
@@ -688,10 +688,10 @@ final class FileActions {
             NSWorkspace.shared.activateFileViewerSelecting([place])
             return FileActionResult(toast: "Shown in Finder")
         case .copyPath:
-            copyString(place.path)
+            copyString(place.deletingLastPathComponent().path + "/" + FileOperations.letters(of: place))
             return FileActionResult(toast: "Copied path")
         case .copyName:
-            copyString(place.lastPathComponent)
+            copyString(FileOperations.letters(of: place))
             return FileActionResult(toast: "Copied name")
         case .copyImage:
             copyImage(place)
@@ -1597,8 +1597,11 @@ final class FileActions {
 
     // MARK: Pasteboard
 
+    /// Tests copy to one of their own: the user's stays as it is.
+    var pasteboard: () -> NSPasteboard = { .general }
+
     private func copyString(_ string: String) {
-        let pasteboard = NSPasteboard.general
+        let pasteboard = pasteboard()
         pasteboard.clearContents()
         pasteboard.setString(string, forType: .string)
     }
