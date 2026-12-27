@@ -204,6 +204,12 @@ public final class ImagePipeline {
         /// Tiers waiting for the file to stop changing (it was written during their decode, or they failed while it
         /// was being written): not planned until a recheck finds it quiet.
         var deferred: UInt8 = 0
+        /// A tier in `failed` found no file (an app deletes a photo and writes it anew, say): that tells nothing of the file
+        /// that is there once a recheck sees one.
+        var failedWithoutFile = false
+        /// It waits for a look at the file (`asksForFile`) and none is due: the last one found no file, or was asked for under
+        /// another name (#125) or while the file was set aside. The next listing looks.
+        var lacksLook = false
         /// The file was written shortly before it was decoded: it is rechecked until it is unchanged and settled.
         var unsettled = false
         /// Read-ahead issued: 1 = head, 2 = whole file.
@@ -237,6 +243,12 @@ public final class ImagePipeline {
         /// Something was decoded from the file (that a change on disk makes stale).
         var hasDecoded: Bool { hasPixels || failed != 0 || deferred != 0 }
         var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 || raw != nil || pairRAW != nil }
+        /// Something waits for the next `stat` of the file (`revalidate`).
+        var asksForFile: Bool { unsettled || deferred != 0 || failedWithoutFile }
+
+        mutating func forgetFailure() {
+            (failed, failedWithoutFile, quickLookMissed) = (0, false, false)
+        }
     }
 
     private var slots: [Slot] = []
@@ -256,6 +268,7 @@ public final class ImagePipeline {
             self.file = file
             self.slot = slot
             if self.slot.stamp == nil { self.slot.stamp = FileStamp(file) }
+            self.slot.lacksLook = self.slot.asksForFile
         }
     }
 
@@ -323,6 +336,8 @@ public final class ImagePipeline {
     /// Files to `stat` again and when (`Trace.now()` nanos): recently written ones, and the image navigated to.
     private var rechecks: [URL: UInt64] = [:]
     private var recheckTimer: DispatchSourceTimer?
+    /// What `recheckTimer` is set to: no recheck is due before.
+    private var recheckTimerDue = UInt64.max
     private static let statQueue = DispatchQueue(label: "peekaboo.recheck", qos: .userInitiated)
     /// Reaches the pipeline from other threads without keeping it alive.
     private let weakSelf = WeakPipeline()
@@ -445,20 +460,20 @@ public final class ImagePipeline {
         // The files that leave with pixels: how far each was from the file on screen, and where (their slots stay in
         // `oldSlots` until they are set aside below, in that order).
         var leaving: [(distance: Int, i: Int)] = []
+        var looks: [URL] = []
         for i in oldSlots.indices where oldSlots[i].hasState {
             var j = position(of: oldFiles[i].url, name: oldFiles[i].name)
             // Renamed: nothing has its old name now, or another file has.
             if !renamed.isEmpty, j.map({ files[$0].fileID != oldFiles[i].fileID }) ?? true {
                 if let to = renamed[oldFiles[i].url] {
                     j = position(of: to, name: to.lastPathComponent)
-                    // Its recheck asks for the old name.
-                    if let j, oldSlots[i].unsettled || oldSlots[i].deferred != 0 { scheduleRecheck(files[j].url, afterMs: 0) }
+                    oldSlots[i].lacksLook = oldSlots[i].asksForFile
                 } else if oldFiles[i].fileID != 0, !oldSlots[i].hasPixels {
                     j = nil  // gone (`isGone`): what waits for it says nothing of the photo that has its name now
                 }
             }
             if let j, !slots[j].hasState {
-                take(&oldSlots[i], at: j)
+                take(&oldSlots[i], at: j, looks: &looks)
             } else if settingAside, oldSlots[i].hasPixels {
                 leaving.append((distance(i, previousIndex, count: oldFiles.count), i))
             } else {
@@ -490,11 +505,7 @@ public final class ImagePipeline {
             emptied = true
             let id = files[j].fileID
             if !slots[j].hasState, setAside[k].file.fileID == id || setAside[k].file.fileID == 0 || id == 0 {
-                take(&setAside[k].slot, at: j)
-                // Still being written when it left: its recheck went meanwhile (`revalidate` looks in the set alone).
-                // It is looked at again now, so that a partial decode goes once the file is quiet, and the tiers
-                // deferred until then are planned again.
-                if slots[j].unsettled || slots[j].deferred != 0 { scheduleRecheck(files[j].url, afterMs: 0) }
+                take(&setAside[k].slot, at: j, looks: &looks)
                 back += 1
                 continue
             }
@@ -518,6 +529,7 @@ public final class ImagePipeline {
             Self.count(slot, in: &setAsideBytes)
             setAside.append(SetAside(oldFiles[i], consume slot))
         }
+        look(at: looks)
         for tier in Tier.allCases { tierBytes[tier.rawValue] += setAsideBytes[tier.rawValue] }
         if let url = fullRequested, position(of: url, name: url.lastPathComponent) == nil { fullRequested = nil }
         recountBytes()
@@ -669,7 +681,7 @@ public final class ImagePipeline {
 
     /// `setFiles`: move `source`, the slot of a file of the set before or set aside, to `j` in the new set (it is left
     /// empty); its tiers are dropped if the listing says the file changed since they were decoded.
-    private func take(_ source: inout Slot, at j: Int) {
+    private func take(_ source: inout Slot, at j: Int, looks: inout [URL]) {
         var slot = Slot()
         swap(&slot, &source)
         if let listed = FileStamp(files[j]) {
@@ -680,6 +692,12 @@ public final class ImagePipeline {
             } else if slot.stamp == nil, slot.hasPixels {
                 slot.stamp = listed  // decoded where `stat` failed: the listing is all there is
             }
+        }
+        // It is looked at again now, so that a partial decode goes once the file is quiet, and tiers deferred until then, or not
+        // decoded for want of a file, are planned. (All in one go: a folder just copied has hundreds that wait.)
+        if slot.lacksLook {
+            slot.lacksLook = false
+            looks.append(files[j].url)
         }
         if slot.hasPixels {
             cachedIndices.insert(j)
@@ -799,6 +817,10 @@ public final class ImagePipeline {
     public func setCompared(_ files: [ImageFile], full: Bool, replans: Bool = true) {
         let wantsFull = full && !files.isEmpty
         guard files != comparedFiles || wantsFull != comparedWantsFull else { return }
+        for file in files where !comparedFiles.contains(file) {
+            // As a photo that is navigated to (`arrive`).
+            if let j = position(of: file.url, name: file.name), slots[j].asksForFile { scheduleRecheck(file.url, afterMs: 0) }
+        }
         comparedFiles = files
         comparedWantsFull = wantsFull
         guard replans else { return }
@@ -1117,14 +1139,8 @@ public final class ImagePipeline {
     /// Every tier that failed is tried again, once the next set is given: the app renamed files (#125), and a decode that began
     /// meanwhile found nothing under a name that a file had left, for good or until an undo.
     public func forgetFailures() {
-        for i in slots.indices where slots[i].failed != 0 || slots[i].quickLookMissed {
-            slots[i].failed = 0
-            slots[i].quickLookMissed = false
-        }
-        for k in setAside.indices {
-            setAside[k].slot.failed = 0
-            setAside[k].slot.quickLookMissed = false
-        }
+        for i in slots.indices where slots[i].failed != 0 || slots[i].quickLookMissed { slots[i].forgetFailure() }
+        for k in setAside.indices { setAside[k].slot.forgetFailure() }
     }
 
     /// The app renamed files (#125; `old`: new URL to old): what is known of their metadata counts under their new names at
@@ -1508,6 +1524,12 @@ public final class ImagePipeline {
             stats.failures += 1
             slots[i].failed |= bit
             if key.tier == .screen { slots[i].failed |= 1 << Tier.full.rawValue }
+            if outcome.foundNoFile { (slots[i].failedWithoutFile, slots[i].lacksLook) = (true, true) }
+            // The photo on screen may be back before anything tells of it, and a listing that came while this waited for the
+            // main thread has told already: one more look. (Not for a pair's RAW: that look sees the JPEG, again and again.)
+            if outcome.stamp == nil, i == index || comparedIndices.contains(i) || outcome.stampedAt < listedAt {
+                scheduleRecheck(key.url, afterMs: tuning.recheckMs)
+            }
             Trace.log("decode failed \(file.name) tier=\(key.tier): \(error)")
             // A failed preview is silent: the screen tier may still succeed.
             if key.tier != .preview { onFailed?(file, error) }
@@ -1567,11 +1589,21 @@ public final class ImagePipeline {
         let due = Trace.now() &+ UInt64(max(ms, 0) * 1e6)
         if let pending = rechecks[url], pending <= due { return }
         rechecks[url] = due
-        armRecheckTimer()
+        if due < recheckTimerDue { armRecheckTimer() }
+    }
+
+    /// A listing found the set as it was, so that no `setFiles` follows: a photo on screen that went when it was to be decoded
+    /// may be back.
+    public func recheckShown() {
+        for j in [index] + comparedIndices where slots.indices.contains(j) && slots[j].asksForFile {
+            scheduleRecheck(files[j].url, afterMs: 0)
+        }
     }
 
     private func armRecheckTimer() {
-        guard let next = rechecks.values.min() else {
+        let next = rechecks.values.min()
+        recheckTimerDue = next ?? .max
+        guard let next else {
             recheckTimer?.schedule(deadline: .distantFuture)
             return
         }
@@ -1590,13 +1622,18 @@ public final class ImagePipeline {
         let due = rechecks.compactMap { $0.value <= now ? $0.key : nil }
         for url in due { rechecks[url] = nil }
         armRecheckTimer()
-        guard !due.isEmpty else { return }
+        look(at: due)
+    }
+
+    /// `stat` the files off the main thread, and act on what they are now.
+    private func look(at urls: [URL]) {
+        guard !urls.isEmpty else { return }
         let box = weakSelf
         Self.statQueue.async {
             let observedAt = Trace.now()
-            let stamps = due.map { FileStamp.read($0) }
+            let stamps = urls.map { FileStamp.read($0) }
             let wall = Date().timeIntervalSince1970
-            DispatchQueue.main.async { box.pipeline?.applyRechecks(due, stamps, observedAt: observedAt, wall: wall) }
+            DispatchQueue.main.async { box.pipeline?.applyRechecks(urls, stamps, observedAt: observedAt, wall: wall) }
         }
     }
 
@@ -1617,13 +1654,17 @@ public final class ImagePipeline {
         guard let i = position(of: url, name: url.lastPathComponent) else { return false }
         guard observedAt >= max(listedAt, slots[i].stampedAt) else {
             // Seen before a newer listing or decode arrived: look again rather than act on it.
-            if slots[i].unsettled || slots[i].deferred != 0 { scheduleRecheck(url, afterMs: 0) }
+            if slots[i].asksForFile { scheduleRecheck(url, afterMs: 0) }
             return false
         }
-        guard let observed else { return false }  // gone: the folder watcher reports removals
+        guard let observed else {  // gone: the folder watcher reports removals
+            slots[i].lacksLook = slots[i].asksForFile
+            return false
+        }
+        slots[i].lacksLook = false
         let tuning = config.tuning
         if isAnothers(observed, i) {
-            if slots[i].unsettled || slots[i].deferred != 0 { scheduleRecheck(url, afterMs: tuning.recheckMs) }
+            if slots[i].asksForFile { scheduleRecheck(url, afterMs: tuning.recheckMs) }
             return false
         }
         let writing = observed.written(within: tuning.quietMs / 1000, now: wall)
@@ -1640,6 +1681,10 @@ public final class ImagePipeline {
             return true
         }
         var changed = false
+        if slots[i].failedWithoutFile {
+            slots[i].forgetFailure()
+            changed = true
+        }
         if slots[i].deferred != 0 {
             if writing {
                 scheduleRecheck(url, afterMs: tuning.recheckMs)

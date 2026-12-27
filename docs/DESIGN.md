@@ -218,7 +218,10 @@ time-to-sharp equal to no-prefetch.
   file of the set (the oldest change first, and of one change the files farthest from the photo on screen); the sweep
   counts its previews as room, memory pressure drops it all, and another folder or set (`settingAside: false`) keeps
   none of it. A file still being written when it left (a copy in progress) comes back unsettled and is rechecked at
-  once: its recheck went while it was set aside. The slots of the files that held pixels, a few hundred at most:
+  once: its recheck went while it was set aside. So is one that was gone when it was to be decoded, or went meanwhile
+  (another app deletes a photo and writes it anew, #238), with the next listing and when it is reached: what failed then
+  tells nothing of the file that is there now. On screen it is also looked at 500 ms after it failed, and after a listing
+  that finds nothing new. The slots of the files that held pixels, a few hundred at most:
   setting them aside and taking them back are a sort and a name lookup each. Evictions take them from the front, and
   the entries they leave without pixels stay in place until they are half: taken out one by one, each would move
   every entry after it (the sweep's landings, whose previews take the place of those set aside, empty one each).
