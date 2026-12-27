@@ -134,6 +134,21 @@ off by default, 10–15× the SDR decode): `kCGImageSourceDecodeRequest = Decode
 displayed through the EDR path of the renderer. SDR otherwise (PQ / HLG: ImageIO's SDR rendition). Switching it decodes those
 images again (`ImagePipeline.redecode(where:)`, `ImageInfo.hasHDRRendition`); the one on screen swaps in place.
 
+One photo in the other range (`view.hdr`, #130): `ImagePipeline.switchRange` decodes the photo on screen again in HDR, or in
+SDR with the setting on. The choice is part of the decode's key (`JobKey.hdr`), so no other decode sees it, running at the
+same moment or not, and an SDR and an HDR decode of one tier are two jobs. Its tiers are held beside the photo's slot, not
+in it: the slot keeps what the way back, a thumbnail and the face search take. One at a time, once the photo's own sharp
+tier is there: the screen tier, or the full tier alone where the view shows more than a screen tier holds (a screen tier
+would blur what is on screen: one that lands after the view was zoomed in over the photo's own full tier is dropped), in HDR
+on the general lane: it is ~0.7 s of one core for 24 MP, no engine's work. The photo's own full tier follows the HDR one, for
+the way back. They count against the budgets, and leaving the photo, the key again, a decode that fails, a new version of the
+file (written in place, or listed after a rename over it) and a change of the setting free them, to the system and not to the
+pool; so does a decode that lands after that. The renderer draws the image without a place among its prepared ones
+(`setImage(_:key:kept:)`), so the neighbours and the photo's own tier stay ready, and one of its own that lands meanwhile is
+prepared. An HDR image that an SDR one takes the place of is drawn until the pyramid level the view reads of that one is
+built, as any previous tier, and the layer stays in HDR as long (`updateDynamicRange`): in an SDR layer it would be cut off
+at white. Off, a step only asks whether there is a switch.
+
 A camera RAW's full tier (#97) is the full-size JPEG the camera embedded when the file has one (`[decode] embedded_jpeg`,
 on by default): the decode lane decides, from the file properties (above) or a CR3's container, and decodes it as the
 RAW's lower tiers decode the same JPEG (ImageIO's embedded thumbnail at native size; a CR3's track 1 on the IOSurface

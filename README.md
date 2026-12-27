@@ -92,7 +92,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   its GPS position, in sections that stay collapsed as you left them; it follows the photo once you stop browsing, read
   in the background.
 - Trash with undo, move/copy to configurable slots, reveal, copy path or image, open with your editor, shell templates.
-- Instant (non-animated) full screen that respects the notch; HDR/EDR photos on XDR displays.
+- Instant (non-animated) full screen that respects the notch; HDR/EDR photos on XDR displays, all of them or the one on
+  screen (⌥D).
 - Pinch/scroll zoom around the pointer, pixel-exact 100 %, and a pixel grid when you zoom in to 800 % or more (`'`
   turns it off and on); never at fit or fill, so an icon enlarged that far to fit the window opens without it.
 - A choice of resampling kernel for the sharp re-render (Lanczos-3, crisp or soft), with sharpness and anti-ringing.
@@ -163,6 +164,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⇧F | 100 % on a face; again: the next face |
 | ⇧A | 100 % on the camera's AF point |
 | ⌥H · ⌥C · ⌥F · ⌥E | histogram · clipping · focus peaking · exposure boost (`[view] exposure_boost` stops), of the image on screen |
+| ⌥D | the photo on screen in HDR (gain map, PQ / HLG), until you leave it; again: SDR |
 | `f` / Return · Esc | instant full screen · leave |
 | `i` · Tab · `b` · `?` | HUD (minimal → EXIF) · hide overlays · background · all shortcuts |
 | `r` `shift+r` · `\|` `_` | rotate · flip |

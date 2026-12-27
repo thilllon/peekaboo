@@ -119,6 +119,9 @@ public final class PixelBuffer: @unchecked Sendable {
         if case .metal(let buffer) = storage { pool?.recycle(buffer) }
     }
 
+    /// Its memory goes back to the system with it, not to the pool.
+    func leavePool() { pool = nil }
+
     /// CPU address of the first pixel. For IOSurfaces this is only stable while the surface is locked
     /// or after the producer has finished writing (ImageIO hands over finished surfaces).
     public var baseAddress: UnsafeMutableRawPointer {

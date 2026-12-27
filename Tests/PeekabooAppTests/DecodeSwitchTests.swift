@@ -62,6 +62,28 @@ final class DecodeSwitchTests: ViewerTestCase {
         XCTAssertEqual(viewer.displayedFile?.name, "pq.heic")
     }
 
+    /// `opt+d` (`view.hdr`, #130) on a real file: the photo on screen from its PQ pixels in HDR, the one beside it, decoded
+    /// at the same time, in SDR.
+    func testTheHDRKeyDecodesThePhotoOnScreenAlone() throws {
+        guard !ImageIODecoder.hdrForcedByEnvironment else { throw XCTSkip("PEEKABOO_HDR is set") }
+        let url = try writePQHEIC(folder.appendingPathComponent("a.heic"))
+        let next = try writePQHEIC(folder.appendingPathComponent("b.heic"))
+        guard try ImageIODecoder().probe(url).hasHDRRendition else { throw XCTSkip("ImageIO wrote no BT.2100 transfer") }
+        let viewer = try makeViewer()
+        openAndWait(viewer, [url])
+        XCTAssertTrue(spin(5) { (self.renderer(viewer).image?.tier ?? .preview) > .preview })
+        viewer.perform(.hdr)
+        XCTAssertTrue(spin(5) { self.renderer(viewer).image?.isHDR == true })
+        XCTAssertEqual(renderer(viewer).image?.pixels.layout, .rgba16f)
+        XCTAssertFalse(ImageIODecoder.decodeHDR)
+        viewer.perform(.next)
+        XCTAssertTrue(spin(5) { viewer.displayedFile?.name == next.lastPathComponent
+                && (self.renderer(viewer).image?.tier ?? .preview) > .preview })
+        XCTAssertEqual(renderer(viewer).image?.isHDR, false)
+        viewer.perform(.previous)
+        XCTAssertEqual(renderer(viewer).image?.isHDR, false)
+    }
+
     /// A 640×480 16-bit BT.2100 PQ HEIC: ImageIO writes it 10-bit with the PQ transfer, like a camera's HDR HIF.
     private func writePQHEIC(_ url: URL) throws -> URL {
         let (width, height) = (640, 480)

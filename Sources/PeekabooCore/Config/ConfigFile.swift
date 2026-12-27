@@ -194,7 +194,8 @@ public enum ConfigFile {
     /// 24: the AF point zoom's `shift+a` (`zoom.af_point`, #117).
     /// 25: renaming's `f2` (`file.rename`) and `shift+f2` (`batch.picks:file.rename`, #125).
     /// 26: `general.merge_folders` (#205).
-    public static let generation = 26
+    /// 27: the photo on screen in HDR, `opt+d` (`view.hdr`, #130).
+    public static let generation = 27
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

@@ -52,6 +52,9 @@ public enum Action: Hashable, Sendable {
     /// Show a camera RAW on screen at full resolution from its RAW data, or from the full-size JPEG the camera embedded
     /// in it again (`[decode] embedded_jpeg`, #97): camera sharpening can make focus look better than it is.
     case raw
+    /// Show the photo on screen in HDR, or in SDR again (#130): the other range than `[decode] hdr` gives every photo, for this
+    /// one until the user leaves it.
+    case hdr
     /// Turn the pixel grid (`[view] pixel_grid`: lines between the image's pixels at a zoom of 800 % and beyond, never
     /// at fit or fill) on or off for the session. The config file is not written.
     case pixelGrid
@@ -136,6 +139,7 @@ public enum Action: Hashable, Sendable {
         "view.flip_h": .flipHorizontal, "view.flip_v": .flipVertical,
         "view.play_pause": .playPause, "view.frame_next": .frameNext, "view.frame_prev": .framePrevious,
         "view.picks_only": .picksOnly, "view.bursts": .bursts, "view.image_list": .imageList, "view.raw": .raw,
+        "view.hdr": .hdr,
         "view.pixel_grid": .pixelGrid, "view.slideshow": .slideshow, "view.sync_clock": .syncClock,
         "view.histogram": .histogram, "view.clipping": .clipping, "view.focus_peaking": .focusPeaking,
         "view.exposure_boost": .exposureBoost,

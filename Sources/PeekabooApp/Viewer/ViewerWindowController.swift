@@ -1528,7 +1528,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         if hadFailed { hud.setMessage(nil) }
-        if isShowing(file), let shownTier,
+        if pipeline.isSwitched(mainRenderer.image), !pipeline.isSwitched(image) {
+            if image.tier != .preview { mainRenderer.prepare(image) }   // for the way back (`switchHDR`), which shows it at once
+            updateHUD()
+            return
+        }
+        if isShowing(file), let shownTier, !pipeline.isSwitched(image),
            !Self.improves(image, on: shownTier, approximate: shownApproximate, rawSource: shownRAWSource) {
             updateHUD()
             return
@@ -1563,7 +1568,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A hold the action turned on ends with its photo (a held key or button ends its own).
         if let hold = zoomHold, hold.source == .toggle, hold.file != file { zoomHold = nil }
         let key = RenderKey(url: file.url, revision: contentRevision)
-        if let compare { compare.show(image, of: file, key: key) } else { mainRenderer.setImage(image, key: key) }
+        if let compare {
+            compare.show(image, of: file, key: key)
+        } else {
+            mainRenderer.setImage(image, key: key, kept: !pipeline.isSwitched(image))
+        }
         shownFile = file
         shownTier = image?.tier
         shownApproximate = image?.isApproximate ?? false
@@ -1671,6 +1680,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     private func failed(_ file: ImageFile, _ error: Error) {
+        if let error = error as? RangeUnavailable { return rangeFailed(file, hdr: error.hdr) }
         Trace.log("decode failed \(file.name): \(error)")
         // A face zoom waits for a sharp tier that will not come: it says so.
         if awaitsZoom(.zoomFace, of: file), !pipeline.awaitsSharpTier(file) { landZoom() }
@@ -3831,6 +3841,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if file.pairedRAW != nil { return pipeline.decodesRAW(file) ? .on : .off }
             guard pipeline.info(for: file)?.isCameraRAW == true else { return .off }
             return pipeline.decodesRAW(file) || pipeline.holdsNoFullSizeJPEG(file) ? .on : .off
+        case .hdr:
+            guard let file = pipeline.currentFile, pipeline.info(for: file)?.hasHDRRendition == true else { return .off }
+            return pipeline.switchedToHDR ?? ImageIODecoder.decodeHDR ? .on : .off
         default: return nil
         }
     }
@@ -3906,6 +3919,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.showToast(renderer.keepZoom ? "Keep zoom: on" : "Keep zoom: off")
             redrawNeighbourInfoIfStale()   // the neighbours open at the zoom kept, or at their fit
         case .raw: switchRAW()
+        case .hdr: switchHDR()
         case .pan(let direction): motion.tap(direction)
         case .panEdge(let edge): panToEdge(edge)
         case .panCenter: centerImage()
@@ -4306,8 +4320,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private static func isAboutPixels(_ action: Action) -> Bool {
         switch action {
         case .zoomKeep: return false
-        case .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical, .raw, .playPause, .frameNext,
-             .framePrevious:
+        case .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical, .raw, .hdr, .playPause,
+             .frameNext, .framePrevious:
             return true
         default: return ["zoom", "pan"].contains(action.namespace)
         }
@@ -5182,7 +5196,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func requestFullResolutionIfNeeded() {
         if let compare { requestComparedTiers(compare) }
         guard let image = renderer.image else { return }
-        if wantsFullTier(image, renderer, file: pipeline.currentFile) { pipeline.requestFullResolution() }
+        // (The photo's own full tier on screen while its HDR one decodes, `switchHDR`: a screen tier must not follow it.)
+        if wantsFullTier(image, renderer, file: pipeline.currentFile)
+            || image.tier == .full && pipeline.switchedToHDR != nil && showsMoreThanScreenTier(of: image) {
+            pipeline.requestFullResolution()
+        }
     }
 
     /// Whether `renderer`, showing `image` of `file`, wants its photo's full tier (`requestFullResolutionIfNeeded`).
@@ -5220,6 +5238,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func switchRAW() {
         guard let file = pipeline.currentFile else { return }
         if file.pairedRAW != nil {
+            resetRange(of: file)
             let raw = !pipeline.decodesRAW(file)
             pipeline.setDecodesRAW(raw, for: file)
             hud.showToast(raw ? "RAW decode" : "Camera JPEG")
@@ -5231,6 +5250,63 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let raw = !pipeline.decodesRAW(file)
         pipeline.setDecodesRAW(raw, for: file)
         hud.showToast(raw ? "RAW decode" : "Camera JPEG")
+    }
+
+    /// `view.hdr` (#130): the photo on screen in the other dynamic range than `[decode] hdr` gives every photo (in HDR, by
+    /// default), until the user leaves it; again: as every photo. What is on screen stays until the other rendition is
+    /// decoded, which replaces it in place (same geometry). At a zoom beyond the screen tier it is the full tier at once.
+    /// A photo that has no HDR (a camera RAW never has), or that is not one picture of its own on screen, says so and
+    /// decodes nothing, and so does a display that shows none.
+    private func switchHDR() {
+        guard let file = pipeline.currentFile else { return }
+        let usual = ImageIODecoder.decodeHDR
+        guard pipeline.switchedToHDR == nil else {
+            resetRange(of: file)
+            hud.showToast(usual ? "HDR" : "SDR")
+            return
+        }
+        guard compare == nil else { return refuse("HDR: for one photo on screen, not in compare mode") }
+        guard let info = pipeline.info(for: file) else { return refuse(whyNotShown(file)) }
+        guard info.hasHDRRendition else { return refuse("No HDR in this photo") }
+        guard !info.isAnimated else { return refuse("HDR: not for an animation") }
+        guard file.pairedRAW == nil || !pipeline.decodesRAW(file) else { return refuse("No HDR in the RAW decode") }
+        if !usual, let headroom = displayHeadroom(), headroom <= 1 { return refuse("This display shows no HDR") }
+        pipeline.switchRange(toHDR: !usual, full: renderer.image.map(showsMoreThanScreenTier) ?? false)
+        hud.showToast(usual ? "SDR" : "HDR")
+    }
+
+    /// The view shows more detail of the photo of `image` than a screen tier has to hold.
+    private func showsMoreThanScreenTier(of image: DecodedImage) -> Bool {
+        renderer.effectiveScale * Double(max(image.fullWidth, image.fullHeight)) > Double(pipeline.config.screenLongSide) * 1.01
+    }
+
+    /// How many times brighter than SDR white the display can show (1: it shows no HDR); nil: the window is on none, and
+    /// nothing is known (internal for tests).
+    lazy var displayHeadroom: () -> CGFloat? = { [weak self] in
+        self?.window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue
+    }
+
+    /// `file`, on screen, as `[decode] hdr` says again, if it was switched (`switchHDR`): its tiers are decoded already.
+    private func resetRange(of file: ImageFile) {
+        guard pipeline.switchedToHDR != nil else { return }
+        pipeline.resetRange()
+        showBest(of: file)
+    }
+
+    /// `file`, on screen, cannot be decoded in the range it was switched to: it is as every photo again, and says so.
+    private func rangeFailed(_ file: ImageFile, hdr: Bool) {
+        showBest(of: file)
+        hud.showToast("\(hdr ? "HDR" : "SDR"): decoding failed")
+    }
+
+    /// What is decoded of `file`, on screen, in its place; nothing, when its tiers are decoded anew at this moment: the next
+    /// sharp one then takes the place of the picture on screen.
+    private func showBest(of file: ImageFile) {
+        guard let best = pipeline.best(for: file) else {
+            if shownFile == file { shownTier = .preview }
+            return
+        }
+        if best.pixels !== renderer.image?.pixels { show(best, for: file) }
     }
 
     /// The tier holds every pixel of the image (`fullWidth`/`fullHeight` are oriented, the pixels may not be yet:
@@ -5353,6 +5429,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let start = Trace.now()
         endZoomHold(present: false)
         stopAnimation()
+        resetRange(of: file)
         let view = mainRenderer.sharedView
         let panes = ComparePanes(count: count, in: viewerView)
         for renderer in panes.renderers { Self.copyViewOptions(from: mainRenderer, to: renderer) }

@@ -65,6 +65,121 @@ final class PreparedNeighbourTests: XCTestCase {
         XCTAssertEqual(GPUImage.freedOnMainThread - freedOnMain, 0, "a GPU image was freed on the main thread")
     }
 
+    /// An image not `kept` (the photo on screen in HDR, #130) takes no place among the prepared ones: none is evicted for it,
+    /// the photo's own tier included, which is shown again without another GPU image, at the same zoom and pan. Its pixels
+    /// are freed then, off the main thread.
+    func testAnImageNotKeptEvictsNoneAndIsFreedOnceAnotherIsShown() {
+        let r = renderer()
+        let own = image(800, 500, shade: 40)
+        let neighbours = (0..<3).map { image(800, 500, shade: UInt8(60 + 20 * $0)) }
+        r.setImage(own, key: 1)
+        r.setZoom(.scale(1), anchor: CGPoint(x: 40, y: 150))
+        _ = r.renderOffscreen()
+        r.prepare(neighbours)
+        XCTAssertTrue(spin { neighbours.allSatisfy { r.isPyramidComplete(for: $0) } && r.isPyramidComplete(for: own) })
+        let before = r.preparedStats, view = r.sharedView, freedOnMain = GPUImage.freedOnMainThread
+        weak var pixels: PixelBuffer?
+        for full in [false, true] {
+            let hdr = autoreleasepool { () -> DecodedImage in
+                let half = pool.make(width: full ? 1600 : 800, height: full ? 1000 : 500, layout: .rgba16f, alpha: .opaque,
+                                     colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!)!
+                memset(half.baseAddress, 0, half.byteCount)
+                return DecodedImage(pixels: half, tier: full ? .full : .screen, fullWidth: 1600, fullHeight: 1000,
+                                    orientation: .up, isHDR: true, decodeNanos: 0)
+            }
+            pixels = hdr.pixels
+            r.setImage(hdr, key: 1, kept: false)
+            _ = r.renderOffscreen()
+            XCTAssertEqual(r.sharedView, view)
+            XCTAssertTrue(spin { r.isPyramidComplete(for: hdr) })
+        }
+        XCTAssertEqual(r.preparedStats.evicted, before.evicted)
+        XCTAssertEqual(r.preparedStats.made, before.made + 2)
+        XCTAssertTrue((neighbours + [own]).allSatisfy { r.isPrepared($0) })
+        r.setImage(own, key: 1)
+        _ = r.renderOffscreen()
+        XCTAssertEqual(r.preparedStats.made, before.made + 2, "its own tier's GPU image was still there")
+        XCTAssertEqual(r.sharedView, view)
+        XCTAssertTrue(spin { pixels == nil }, "its pixels were not freed")
+        XCTAssertEqual(GPUImage.freedOnMainThread, freedOnMain)
+    }
+
+    /// Back from HDR to an SDR tier that was not prepared (one that landed just now): the HDR image is drawn until the pyramid
+    /// level the view reads is built, in the range it was made for, not cut off at white in an SDR layer; then the SDR one is
+    /// drawn, and the HDR one is freed with that frame, although the rest of the pyramid may still be building.
+    func testTheHDRImageIsDrawnInHDRUntilTheSDROneIsReady() throws {
+        let r = renderer(), layer = r.layer
+        func filled(_ w: Int, _ h: Int, _ tier: Tier, half: Float16?) -> DecodedImage {
+            let space = CGColorSpace(name: half == nil ? CGColorSpace.sRGB : CGColorSpace.extendedLinearDisplayP3)!
+            let pixels = pool.make(width: w, height: h, layout: half == nil ? .bgra8 : .rgba16f, alpha: .opaque, colorSpace: space)!
+            if let half {
+                let count = pixels.byteCount / 2
+                pixels.baseAddress.assumingMemoryBound(to: Float16.self).update(repeating: half, count: count)
+            } else {
+                memset(pixels.baseAddress, 128, pixels.byteCount)
+            }
+            return DecodedImage(pixels: pixels, tier: tier, fullWidth: 4800, fullHeight: 3000, orientation: .up, isHDR: half != nil,
+                                decodeNanos: 0)
+        }
+        /// The middle of a frame in the layer's format, linear or as encoded.
+        func middle() throws -> Float {
+            let t = try XCTUnwrap(r.renderOffscreen(format: layer.pixelFormat))
+            let region = MTLRegionMake2D(t.width / 2, t.height / 2, 1, 1)
+            if t.pixelFormat == .rgba16Float {
+                var texel = [Float16](repeating: 0, count: 4)
+                t.getBytes(&texel, bytesPerRow: t.width * 8, from: region, mipmapLevel: 0)
+                return Float(texel[1])
+            }
+            var texel = [UInt8](repeating: 0, count: 4)
+            t.getBytes(&texel, bytesPerRow: t.width * 4, from: region, mipmapLevel: 0)
+            return Float(texel[1])
+        }
+        r.setImage(filled(2400, 1500, .screen, half: nil), key: 1)
+        weak var pixels: PixelBuffer?
+        try autoreleasepool {
+            let hdr = filled(2400, 1500, .screen, half: 4)
+            pixels = hdr.pixels
+            r.setImage(hdr, key: 1, kept: false)
+            XCTAssertTrue(spin { r.isPyramidComplete(for: hdr) })
+            XCTAssertEqual(layer.pixelFormat, .rgba16Float)
+            XCTAssertEqual(try middle(), 4, accuracy: 0.05)
+        }
+
+        let full = filled(4800, 3000, .full, half: nil)
+        r.setImage(full, key: 1)
+        XCTAssertEqual(layer.pixelFormat, .rgba16Float)
+        XCTAssertEqual(try middle(), 4, accuracy: 0.05, "the HDR picture, as it was")
+        XCTAssertTrue(r.isWaitingForLevel)
+        var asked = false
+        r.onNeedsDisplay = { asked = true }
+        XCTAssertTrue(spin { asked }, "the level is there")
+        r.render()
+        XCTAssertEqual(layer.pixelFormat, .bgra8Unorm)
+        XCTAssertEqual(try middle(), 128, accuracy: 2)
+        XCTAssertFalse(r.isWaitingForLevel)
+        XCTAssertTrue(spin { pixels == nil }, "its pixels were not freed")
+    }
+
+    /// Zoomed in on a photo in HDR: its screen tier is freed once the full one can stand for it, though no frame is drawn then.
+    func testAnHDRScreenTierIsFreedOnceTheFullOneIsReady() {
+        let r = renderer()
+        weak var pixels: PixelBuffer?
+        for full in [false, true] {
+            autoreleasepool {
+                let half = pool.make(width: full ? 4800 : 2400, height: full ? 3000 : 1500, layout: .rgba16f, alpha: .opaque,
+                                     colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!)!
+                memset(half.baseAddress, 0, half.byteCount)
+                if !full { pixels = half }
+                r.setImage(DecodedImage(pixels: half, tier: full ? .full : .screen, fullWidth: 4800, fullHeight: 3000,
+                                        orientation: .up, isHDR: true, decodeNanos: 0), key: 1, kept: false)
+                r.setZoom(.scale(1), anchor: .zero)
+                _ = r.renderOffscreen()
+            }
+        }
+        XCTAssertNotNil(pixels, "the full one's pyramid is still building")
+        XCTAssertTrue(spin { pixels == nil }, "it stayed until the next frame")
+    }
+
     /// `Retire.now` frees what it is given off the main thread even while the caller still holds it for a while in the
     /// same turn (a local of the evicting loop, in a debug build or on a busy machine): the queue drops it only after
     /// that turn, so the caller's release is never the last one.
