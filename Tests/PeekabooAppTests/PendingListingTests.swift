@@ -538,6 +538,41 @@ final class PendingListingTests: ViewerTestCase {
         }
     }
 
+    /// The photo of the set before is still on screen while a folder just opened is listed, and the lines of its neighbours
+    /// read their tags only then: a pick among them is not one of that folder's. A photo opened shows its own at once.
+    func testAPickOfTheSetBeforeIsNotCounted() throws {
+        let before = writeSequence(6, in: other, prefix: "o", width: 300, height: 200)
+        try requireTags(before[5])
+        try writePair("A")
+        try FileOperations.write(FileOperations.flag("pick", in: FileOperations.Tags()), to: before[5])
+        for urls in [[folder!], [folder!, trash]] {
+            let what = urls.count == 1 ? "folder" : "set"
+            let viewer = try makeHoldingViewer()
+            func picks() -> [String] { (property(viewer, "picks") as PickSet?)?.urls.map(\.lastPathComponent) ?? ["?"] }
+            openAndWait(viewer, [other], file: "o00.jpg")
+            XCTAssertTrue(spin(20) { picks() == ["o05.jpg"] }, what)
+            let held = HeldListing(viewer)
+            viewer.perform(.jump(4))  // the pick is a neighbour now, whose tags no line has read
+            viewer.open(urls)
+            if what == "folder" {  // (the listing of a set cannot be held)
+                XCTAssertTrue(spin(20) { held.isRead }, what)
+                spin(0.5)
+                XCTAssertEqual(viewer.pipeline.currentFile?.name, "o04.jpg", what)
+                XCTAssertNotNil((property(viewer, "tagSummaries") as [URL: String]?)?[before[5]], "\(what): not read")
+                XCTAssertEqual(picks(), [], "\(what), while it is listed")
+            }
+            held.land()
+            XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.name == "A.JPG" && !viewer.isListingPendingForTests }, what)
+            spin(0.5)
+            XCTAssertEqual(picks(), [], what)
+            viewer.window?.close()
+        }
+        let viewer = try makeHoldingViewer()
+        let held = openHeld(viewer, before[5])
+        XCTAssertTrue(spin(20) { (self.property(viewer, "picks") as PickSet?)?.count == 1 }, "the pick opened shows as one")
+        held.land()
+    }
+
     // MARK: A listing that is out of date as it shows
 
     /// Several folders opened together show the first one's photos while the others are listed: those wait when a batch, or its
