@@ -553,8 +553,9 @@ public final class ImagePipeline {
 
     /// `setFiles`: the selection, made in the set `old`, goes along to `files`.
     private func moveSelection(from old: [ImageFile], renamed: [URL: URL]) {
-        // Made only where a selected RAW+JPEG pair meets renames: the URLs as strings, old to new, and the old ones without
-        // their endings.
+        // Made only where many selected photos with companions meet renames: the URLs as strings, old to new, and the old ones
+        // without their endings. They take as long as asking for the RAWs of one photo in 40 by their URLs.
+        let isFew = selection.count * 40 < renamed.count
         lazy var renames = Dictionary(renamed.map { ($0.absoluteString, $1.absoluteString) }, uniquingKeysWith: { a, _ in a })
         lazy var stems = Set(renamed.keys.map { FolderScanner.stem($0.absoluteString) })
         var shift = 0
@@ -567,11 +568,13 @@ public final class ImagePipeline {
                       renamed.isEmpty || files[j].fileID != 0 && photo.fileID != 0 else { return false }
                 // The RAW of a pair: gone, or the one it was. Nearly always nothing of the pair's name was renamed.
                 let companions = files[j].companions
-                if companions.isEmpty || companions == photo.companions
-                    && (renamed.isEmpty || !stems.contains(FolderScanner.stem(photo.url.absoluteString))) { return true }
+                if companions.isEmpty { return true }
+                if companions == photo.companions,
+                   renamed.isEmpty || !isFew && !stems.contains(FolderScanner.stem(photo.url.absoluteString)) { return true }
                 guard let raw = companions.first(where: ImageFile.isRAW) else { return true }
                 guard let was = photo.companions.first(where: ImageFile.isRAW) else { return false }
                 if renamed.isEmpty { return raw == was }
+                if isFew { return files[j].pairedRAW == photo.pairedRAW.map { renamed[$0] ?? $0 } }
                 let from = Self.url(ofRAW: was, pairedWith: photo)
                 return Self.url(ofRAW: raw, pairedWith: files[j]) == renames[from] ?? from
             }

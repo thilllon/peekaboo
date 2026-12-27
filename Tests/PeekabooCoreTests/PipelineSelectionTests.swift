@@ -232,10 +232,28 @@ final class PipelineSelectionTests: PipelineTestCase {
             ("two pairs swap names", [jpeg.url: other.url, raw.url: raw2, other.url: jpeg.url, raw2: raw.url], swapped, [2, 3]),
             ("without their RAWs", [jpeg.url: other.url, other.url: jpeg.url], swapped, []),
         ] as [(String, [URL: URL], [ImageFile], [UInt64])] {
-            let pipeline = pipeline([pair, pair2], selecting: [pair, pair2])
-            pipeline.setFiles(after.count == 2 ? after : after + [pair2], index: 0, keepingDirection: true, renamed: renamed)
-            XCTAssertEqual(Set(selected(pipeline).map(\.fileID)), Set(stays), story)
+            // Alone, and among many renames of others (`among`), where the RAWs are asked for one by one.
+            for (story, renamed) in [(story, renamed), (story + ", among many", among(renamed))] {
+                let pipeline = pipeline([pair, pair2], selecting: [pair, pair2])
+                pipeline.setFiles(after.count == 2 ? after : after + [pair2], index: 0, keepingDirection: true, renamed: renamed)
+                XCTAssertEqual(Set(selected(pipeline).map(\.fileID)), Set(stays), story)
+            }
         }
+        // A photo with a sidecar alone, renamed or not.
+        let noted = jpeg.with(companions: ["IMG_1.xmp"])
+        for (renamed, after) in [([to("a.jpg"): to("b.jpg")], noted),
+                                 ([jpeg.url: new.url, to("IMG_1.xmp"): to("New.xmp")], new.with(companions: ["New.xmp"]))] {
+            for renamed in [renamed, among(renamed)] {
+                let pipeline = pipeline([noted, other], selecting: [noted])
+                pipeline.setFiles([after, other], index: 0, keepingDirection: true, renamed: renamed)
+                XCTAssertEqual(selected(pipeline).map(\.fileID), [2])
+            }
+        }
+    }
+
+    /// `renames`, and those of 400 photos that are not in the set.
+    private func among(_ renames: [URL: URL]) -> [URL: URL] {
+        (0..<400).reduce(into: renames) { $0[file("Else \($1).jpg", id: 0).url] = file("Other \($1).jpg", id: 0).url }
     }
 
     /// Pairs renamed on the disk by the app, whatever their names hold: each is the same pair, by the names the renames tell.
@@ -255,6 +273,9 @@ final class PipelineSelectionTests: PipelineTestCase {
             FileOperations.Rename(url: $0.url, name: "Trip, " + $0.name, companions: $0.companionURLs)
         })
         XCTAssertEqual(batch.renames.count, 12)
+        let few = self.pipeline(files, selecting: files)
+        few.setFiles(try FolderScanner.scan(directory), index: 0, keepingDirection: true, renamed: among(batch.renames))
+        XCTAssertEqual(Set(selected(few).map(\.fileID)), Set(files.map(\.fileID)))
         pipeline.setFiles(try FolderScanner.scan(directory), index: 0, keepingDirection: true, renamed: batch.renames)
         XCTAssertEqual(Set(selected(pipeline).map(\.fileID)), Set(files.map(\.fileID)))
         XCTAssertTrue(pipeline.files.allSatisfy { $0.name.hasPrefix("Trip, ") })
