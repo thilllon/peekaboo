@@ -1198,7 +1198,8 @@ viewers score 21–26 dB and alias 10–25× more.
   so another copy's failure or the user's next toast is never its answer: background work, the open panel, and a zoom, a
   burst step, an undo or a rename's sheet that waits (`Pending`, which tells its command when another action drops it).
   The same ending says whether the undos that wait go too: not when half of a change was done or what failed is none that
-  they wait for (`incomplete`), which is an error for a script all the same. The files of a list are
+  they wait for (`incomplete`: the copy of a photo without companions; they do wait for one with them, and go when it
+  fails), which is an error for a script all the same. The files of a list are
   sent off the main thread (5,000 cost macOS 0.2 s, a sandbox extension each). Past 25 MB macOS drops the reply and the
   script gets a bare -1741, so a list that may come near is refused with the number that fits (`ViewerCommand.tooMany`);
   a set with a folder that did not list or a tree past its bounds is refused too, never listed in part. Another open

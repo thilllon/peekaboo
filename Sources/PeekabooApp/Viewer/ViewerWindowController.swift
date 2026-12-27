@@ -772,7 +772,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // The names the set before listed go with it (#125): this one lists its files as they are called from now on.
             Retired.release(landedRenames)
             landedRenames = []
-            dropWaitingUndos("Another folder was opened first: nothing done")
+            dropWaitingUndos("A folder was opened first: nothing done")
             fileActions.renamesTaken()
         }
         forgetPicks(replacingFiles: true)
@@ -2415,7 +2415,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let ratings = pipeline.capturedRatings
         guard configStore.config.ratingXMP, configStore.config.ratingStorage == .finderTags, !ratings.isEmpty,
               picksKnown else { return }
-        guard ratings.count > Self.capturedRatingsOnMainThread else { return applyCapturedRatings(ratings) }
+        guard ratings.count > capturedRatingsOnMainThread else { return applyCapturedRatings(ratings) }
         let known = picks, generation = picksReadGeneration
         ratingsCompared += 1
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2437,8 +2437,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Batches of the sweep's ratings being compared off the main thread (`takeCapturedRatings`).
     private var ratingsCompared = 0
 
-    /// Up to this many ratings of a batch are compared with the marks on the main thread (~0.5 µs each).
-    private static let capturedRatingsOnMainThread = 256
+    /// Up to this many ratings of a batch are compared with the marks on the main thread (~0.5 µs each). Internal for tests.
+    var capturedRatingsOnMainThread = 256
 
     /// `takeCapturedRatings`' main-thread part: as many lookups as `ratings`, and with a filter on one rebuild of the
     /// filtered set at most, when a photo joins or leaves it.
@@ -2892,8 +2892,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let open = openGeneration
             askRename(question) { [weak self] text in
                 guard let self else { return }
-                // From the start: a sheet stays up while the folder changes. Another folder's photos are not those it named.
-                guard open == self.openGeneration else { return self.refuse("Nothing renamed: another folder is open now") }
+                // From the start: a sheet stays up while the folder changes. The photos of an open since are not those it named.
+                guard open == self.openGeneration else { return self.refuse("Nothing renamed: a folder was opened first") }
                 self.runBatch(scope, .rename(text))
             }
         default:
@@ -3983,7 +3983,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else if command.action != nil, isAsking {
             refusal = "Peekaboo is asking something: answer it first"
         } else if !command.isAppAction, command.open != openGeneration {
-            refusal = "Another folder was opened first: nothing done"
+            refusal = "A folder was opened first: nothing done"
         } else if let action = command.action, isAboutPhoto(action), command.sawPhoto,
                   command.photo != pipeline.currentFile?.url {
             refusal = "Another photo came on screen first: nothing done"

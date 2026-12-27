@@ -81,8 +81,8 @@ struct FileActionResult: Equatable {
 
     /// `failed`: nothing came of it, refused or failed. `dismissed`: nor here: the user said no, or closed the picker.
     /// `incomplete`: an error for a command, but no reason to drop the undos that wait: a part of it failed or was stopped,
-    /// what no undo waits for failed later (the copy of one photo, an app that opens nothing), or it is an undo that has to
-    /// wait or finds nothing.
+    /// what no undo waits for failed later (the copy of a photo without companions, an app that opens nothing), or it is an
+    /// undo that has to wait or finds nothing.
     enum Ending {
         case done, incomplete, failed, dismissed
 

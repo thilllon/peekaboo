@@ -1345,8 +1345,8 @@ you and it.
 | an unknown id | an error: `Unknown action "nav.nxt" (did you mean "nav.next"?)` |
 | nothing open, an empty folder, the window closed | `No image is open`; for a folder that is not there or cannot be read, the reason the window shows |
 | a photo that cannot be opened | its file can be moved, copied, rated; a zoom or a rotation is an error with the reason |
-| you opened another folder, or went to another photo, before it could run | `Another folder was opened first: nothing done`, `Another photo came on screen first: nothing done` |
-| an undo or redo that waited for a [rename](#rename), when you did something else first, or that rename failed | `Another action came first: nothing done`, `The change before it failed: nothing done` |
+| you opened a folder, or went to another photo, before it could run | `A folder was opened first: nothing done`, `Another photo came on screen first: nothing done` |
+| an undo or redo that waited for a [rename](#rename), when you did something else first, or the change before it failed | `Another action came first: nothing done`, `The change before it failed: nothing done` |
 | `exec:` | an error: a script has a shell of its own |
 | a folder that is not under `[slots]` by its full path (`/…`, `~/…`), an app that is not under `[apps]` (`file.copy:~/Album`, `file.open_with:Preview`, in a batch too) | `file.copy:~/Album does not run for another app: name a folder by its full path under [slots] in config.toml`. Nor does a slot with a relative path (`./_keep`, `../Selects`): its folder depends on the path the photo was opened by, which the other app may have chosen. Nor does `last`: a script cannot know which folder that is. `ask` does. Your own bindings take any folder and app |
 | a question of Peekaboo's is open | `Peekaboo is asking something: answer it first` |
@@ -1355,12 +1355,12 @@ you and it.
   screen shown; the folder's tags and its subfolders, unless it is about the file of that photo alone; for what needs
   the ratings in the photos ([`[rating] xmp`](#xmp-ratings)) or their capture times (a list or a batch rename in
   [capture-time order](#capture-time-order), `nav.next_burst`), those too; for a list, the end of a batch that moves or
-  trashes photos; for a list and what goes by the names of files (`file.…`, `meta.…`, a batch, an undo), the end of a
-  [rename](#rename) and the folder listed with its new names; and for every action, the end of a menu that is open. A
-  minute at most: then nothing runs, and the error names what is still missing (`Still reading the folder: try again in
-  a moment`). `app.open`, `app.close`, `app.quit`, `app.make_default` and those of the config are about no photo and
-  wait for an open menu alone. AppleScript gives up after two minutes unless `with timeout` says otherwise (`--run`
-  waits a day); the batch goes on, and stopping the script does not stop it.
+  trashes photos; for a list and what goes by the names of files (`file.…`, `meta.…`, a batch, an undo,
+  `view.slideshow`), the end of a [rename](#rename) and the folder listed with its new names; and for every action, the
+  end of a menu that is open. A minute at most: then nothing runs, and the error names what is still missing (`Still
+  reading the folder: try again in a moment`). `app.open`, `app.close`, `app.quit`, `app.make_default` and those of the
+  config are about no photo and wait for an open menu alone. AppleScript gives up after two minutes unless `with timeout`
+  says otherwise (`--run` waits a day); the batch goes on, and stopping the script does not stop it.
 - **Which photo**: an action on the photo on screen (`file.trash`, `meta.rate:5`) means the one that is there when its turn
   comes, once the folder is listed, by the name it has then; a batch and a list, the folder that was open when they were sent.
 - **Questions** (`file.delete`, a batch to the Trash, `file.rename`, `ask`, `app.open`) are asked as for a key, but

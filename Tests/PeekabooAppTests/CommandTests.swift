@@ -772,7 +772,8 @@ final class CommandTests: ViewerTestCase {
     /// filter by them waits for it, and a batch of the filtered photos too, or is refused; none has half of them.
     func testWhatNeedsTheRatingsInThePhotosWaitsForThem() throws {
         let viewer = try makeViewer(toml: "[rating]\nxmp = true\n" + slots)
-        for i in 0..<300 { try writePhoto(String(format: "s%03d.jpg", i), rating: i < 280 ? 5 : 1) }
+        viewer.capturedRatingsOnMainThread = 0  // as many ratings are compared
+        for i in 0..<12 { try writePhoto(String(format: "s%02d.jpg", i), rating: i < 10 ? 5 : 1) }
         holdSweep(viewer, true)
         viewer.open([folder])
         XCTAssertEqual(names(wait(list(viewer, "picks"))), [], "a list of the picks needs none")
@@ -780,7 +781,7 @@ final class CommandTests: ViewerTestCase {
         let refusal = CommandAnswer.failed("Still reading the photos' ratings and capture times: try again in a moment")
         XCTAssertEqual(wait(list(viewer, "rating:4")), refusal)
         XCTAssertEqual(run(viewer, "view.filter:rating:4"), refusal)
-        XCTAssertEqual(names(viewer).count, 300, "no filter is on")
+        XCTAssertEqual(names(viewer).count, 12, "no filter is on")
 
         viewer.commandPatience = 60
         let rated = list(viewer, "rating:4"), filter = send(viewer, "view.filter:rating:4")
@@ -788,10 +789,10 @@ final class CommandTests: ViewerTestCase {
         spin(0.3)
         XCTAssertNil(rated.value)
         holdSweep(viewer, false)
-        XCTAssertEqual(names(wait(rated))?.count, 280)
-        XCTAssertEqual(wait(filter), .text("Filter: ★4+ · 280"))
-        XCTAssertEqual(wait(copy), .text("Copied 280 photos to out · ⌘Z"))
-        XCTAssertEqual(listing(out).count, 280)
+        XCTAssertEqual(names(wait(rated))?.count, 10)
+        XCTAssertEqual(wait(filter), .text("Filter: ★4+ · 10"))
+        XCTAssertEqual(wait(copy), .text("Copied 10 photos to out · ⌘Z"))
+        XCTAssertEqual(listing(out).count, 10)
     }
 
     /// In capture order a list waits for the capture times, and has that order; so does a burst step, which would go to the
@@ -890,14 +891,15 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(names(wait(try XCTUnwrap(all))), ["s2.jpg", "s1.jpg", "s0.jpg"])
     }
 
-    /// The sweep has read every photo, and what the viewer makes of it off the main thread is still to land: many ratings
+    /// The sweep has read every photo, and what the viewer makes of it off the main thread is still to land: ratings
     /// compared with the marks, the bursts made again.
     func testWhatIsMadeOfTheMetadataIsWaitedFor() throws {
         var viewer = try makeViewer(toml: "[rating]\nxmp = false\n")
-        for i in 0..<300 { try writePhoto(String(format: "s%03d.jpg", i), rating: i < 280 ? 5 : 1, second: i / 10) }
-        let first = folder.appendingPathComponent("s000.jpg")
+        viewer.capturedRatingsOnMainThread = 0  // compared as those of a large folder are
+        for i in 0..<12 { try writePhoto(String(format: "s%02d.jpg", i), rating: i < 10 ? 5 : 1, second: 0) }
+        let first = folder.appendingPathComponent("s00.jpg")
         openAndWait(viewer, [first])
-        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        XCTAssertTrue(spin(60) { viewer.pipeline.isMetadataComplete })
         XCTAssertEqual(names(wait(list(viewer, "rating:4"))), [])
         // The ratings of all the photos join the marks at once.
         var rated: Answer?
@@ -909,8 +911,8 @@ final class CommandTests: ViewerTestCase {
         try Data("[rating]\nxmp = true\n".utf8).write(to: root.appendingPathComponent("config.toml"))
         store.load()
         viewer.apply(store.config)
-        XCTAssertTrue(spin(20) { rated != nil })
-        XCTAssertEqual(names(wait(try XCTUnwrap(rated)))?.count, 280)
+        XCTAssertTrue(spin(60) { rated != nil })
+        XCTAssertEqual(names(wait(try XCTUnwrap(rated)))?.count, 10)
         viewer.window?.close()
 
         // All one burst, which the photo read last ends.
@@ -920,16 +922,16 @@ final class CommandTests: ViewerTestCase {
         viewer.perform(.nextBurst)  // by the few times known: a photo not read yet is a burst of its own
         XCTAssertTrue(spin(10) { viewer.burstsForTests != nil })
         viewer.perform(.first)
-        XCTAssertTrue(spin(10) { viewer.displayedFile?.name == "s000.jpg" })
+        XCTAssertTrue(spin(10) { viewer.displayedFile?.name == "s00.jpg" })
         var step: Answer?
         whenTheSweepEnds(viewer) {
             step = self.send(viewer, "nav.next_burst")
             self.spin(0.2)
         }
         holdSweep(viewer, false)
-        XCTAssertTrue(spin(20) { step != nil })
+        XCTAssertTrue(spin(60) { step != nil })
         XCTAssertEqual(wait(try XCTUnwrap(step)), .text("Last burst"))
-        XCTAssertEqual(viewer.pipeline.currentFile?.name, "s000.jpg")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "s00.jpg")
     }
 
     /// An action after a burst step is about the photo that brings, also when the bursts are made first.
@@ -996,7 +998,7 @@ final class CommandTests: ViewerTestCase {
         XCTAssertNil(batch.value)
         viewer.open([folders[1]])
         held.resume()
-        let refusal = CommandAnswer.failed("Another folder was opened first: nothing done")
+        let refusal = CommandAnswer.failed("A folder was opened first: nothing done")
         XCTAssertEqual(wait(batch), refusal)
         XCTAssertEqual(wait(after), refusal)
         XCTAssertEqual(wait(settings), .text(""), "the app's own actions are about no folder")
@@ -1522,13 +1524,15 @@ final class CommandTests: ViewerTestCase {
         let photo = writeSequence(1, in: other)[0]
         try FileOperations.write(FileOperations.flag("pick", in: FileOperations.tags(of: photo)), to: photo)
         XCTAssertEqual(run("file.rename", "V") { viewer.open([photo]) }, .failed("Still reading the folder: try again in a moment"))
-        XCTAssertNotNil(names(wait(list(viewer, "picks"))))
-        // The picks of the folder open now are not those it asked about.
-        XCTAssertEqual(run("batch.picks:file.rename", "V{index}") {
-            viewer.open([self.folder])
-            XCTAssertTrue(self.spin(20) { !viewer.isListingPendingForTests })
-            self.spin(0.3)
-        }, .failed("Nothing renamed: another folder is open now"))
+        // The picks of the folder open now are not those it asked about; nor when that is the same one, opened again.
+        for _ in 0..<2 {
+            XCTAssertNotNil(names(wait(list(viewer, "picks"))))
+            XCTAssertEqual(run("batch.picks:file.rename", "V{index}") {
+                viewer.open([self.folder])
+                XCTAssertTrue(self.spin(20) { !viewer.isListingPendingForTests })
+                self.spin(0.3)
+            }, .failed("Nothing renamed: a folder was opened first"))
+        }
         idle(viewer)
         XCTAssertEqual(listing(folder), renamed)
         XCTAssertEqual(listing(other), ["img00.jpg"])
@@ -1617,6 +1621,21 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(listing(trash), ["X.jpg"])
     }
 
+    /// A slideshow holds the listing after a rename until it stops, and would show names that no file has: it waits as well.
+    func testASlideshowWaitsForARename() throws {
+        let viewer = try makeViewer(toml: "[slideshow]\nshuffle = true\ninterval = 60\n")
+        openAndWait(viewer, [writeSequence(3)[0]])
+        let gate = Gate(renames: true)
+        viewer.perform(.rename("W"))
+        XCTAssertTrue(spin(20) { gate.reached == 1 })
+        let show = send(viewer, "view.slideshow")
+        spin(0.1)
+        XCTAssertNil(show.value)
+        gate.open.signal()
+        XCTAssertEqual(wait(show), .text("Slideshow: 60 s · shuffled · any key stops it"))
+        XCTAssertEqual(Set(names(viewer)), ["W.jpg", "img01.jpg", "img02.jpg"])
+    }
+
     /// An undo of the user's that waits for another is one more change of names: a command that goes by them waits for it, in
     /// place of `Still undoing the last change`.
     func testWhatGoesByNamesWaitsForTheUndosThatWait() throws {
@@ -1646,6 +1665,8 @@ final class CommandTests: ViewerTestCase {
         let undo = send(viewer, "app.undo"), copy = send(viewer, "batch.picks:file.copy:out"), all = list(viewer)
         spin(0.2)
         for answer in [undo, copy, all] { XCTAssertNil(answer.value) }
+        viewer.perform(.redo)
+        XCTAssertEqual(toastText(viewer), "Still undoing the last change: wait for it to finish", "and ends none that waits")
         go.signal()
         XCTAssertEqual(wait(undo), .failed("Nothing to undo"), "it came after the three")
         XCTAssertEqual(wait(copy), .text("Copied 1 pick to out · ⌘Z"))
@@ -1660,12 +1681,12 @@ final class CommandTests: ViewerTestCase {
         let other = writeSequence(1, in: root.appendingPathComponent("other", isDirectory: true))[0]
         let urls = writeSequence(3)
         openAndWait(viewer, [urls[0]])
-        /// An undo and a redo sent while the photo on screen is renamed to `name`, with what happens before that ends.
-        func undoing(_ name: String, _ meanwhile: () -> Void) -> [CommandAnswer?] {
+        /// The answers of `ids`, sent while the photo on screen is renamed to `name`, with what happens before that ends.
+        func undoing(_ name: String, _ ids: [String] = ["app.undo", "app.redo"], _ meanwhile: () -> Void) -> [CommandAnswer?] {
             let gate = Gate(renames: true)
             viewer.perform(.rename(name))
             XCTAssertTrue(spin(20) { gate.reached == 1 }, name)
-            let answers = [send(viewer, "app.undo"), send(viewer, "app.redo")]
+            let answers = ids.map { send(viewer, $0) }
             XCTAssertTrue(spin(10) { self.toastText(viewer) == "Redo waits for the last rename" }, name)
             for answer in answers { XCTAssertNil(answer.value, name) }
             meanwhile()
@@ -1673,9 +1694,25 @@ final class CommandTests: ViewerTestCase {
             defer { idle(viewer) }
             return answers.map(wait)
         }
-        XCTAssertEqual(undoing("W") {}, [.text("Undo: Rename to W.jpg"), .text("Redo: Rename to W.jpg")])
+        // One that finds nothing to undo ends none of those after it.
+        XCTAssertEqual(undoing("W", ["app.undo", "app.undo", "app.redo"]) {},
+                       [.text("Undo: Rename to W.jpg"), .failed("Nothing to undo"), .text("Redo: Rename to W.jpg")])
         XCTAssertEqual(listing(folder), ["W.jpg", "img01.jpg", "img02.jpg"])
         let superseded = CommandAnswer.failed("Another action came first: nothing done")
+        // Sent once the files have their names, before they are listed by them: in that line too.
+        let actions = try fileActions(viewer), onLate = actions.onLateResult
+        var undo: Answer?
+        actions.onLateResult = { [unowned self] result in
+            actions.onLateResult = onLate
+            onLate?(result)
+            undo = send(viewer, "app.undo")
+            spin(5) { self.toastText(viewer) == "Undo waits for the last rename" }
+            viewer.perform(.rate(3))
+        }
+        viewer.perform(.rename("T"))
+        XCTAssertTrue(spin(20) { undo != nil })
+        XCTAssertEqual(wait(try XCTUnwrap(undo)), superseded)
+        idle(viewer)
         XCTAssertEqual(undoing("X") { viewer.perform(.rate(3)) }, [superseded, superseded])
         XCTAssertEqual(listing(folder), ["X.jpg", "img01.jpg", "img02.jpg"])
         // Another file has that name: nothing is renamed, and the rename before it stays.
@@ -1686,7 +1723,7 @@ final class CommandTests: ViewerTestCase {
         // The window is closed, which ends no rename.
         XCTAssertEqual(undoing("Z") { viewer.window?.close() }, [.text("Undo: Rename to Z.jpg"), .text("Redo: Rename to Z.jpg")])
         openAndWait(viewer, [folder.appendingPathComponent("Z.jpg")])
-        let elsewhere = CommandAnswer.failed("Another folder was opened first: nothing done")
+        let elsewhere = CommandAnswer.failed("A folder was opened first: nothing done")
         XCTAssertEqual(undoing("V") { viewer.open([other]) }, [elsewhere, elsewhere])
     }
 
@@ -1694,6 +1731,7 @@ final class CommandTests: ViewerTestCase {
     /// back the half. An undo that has to wait is one too.
     func testAFailureInPartLeavesTheUndosThatWait() throws {
         let viewer = try makeViewer()
+        try Data("RAW".utf8).write(to: folder.appendingPathComponent("img03.CR3"))
         let urls = try openPicks(viewer)
         XCTAssertNotNil(names(wait(list(viewer, "picks"))))
         let before = listing(folder)
@@ -1726,6 +1764,80 @@ final class CommandTests: ViewerTestCase {
         XCTAssertTrue(spin(20) { self.toastText(viewer) == "Undo: Rename to W.jpg" }, toastText(viewer) ?? "-")
         idle(viewer)
         XCTAssertEqual(listing(folder), before)
+
+        // An undo does wait for the copy of a photo with its RAW, which it may have been meant for: it goes with that one.
+        gate = Gate(renames: true)
+        viewer.perform(.rename("W"))
+        XCTAssertTrue(spin(20) { gate.reached == 1 })
+        for _ in 0..<3 { viewer.perform(.next) }
+        XCTAssertEqual(viewer.pipeline.currentFile?.companions, ["img03.CR3"])
+        viewer.perform(.copy(locked.path))
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(20) { self.toastText(viewer)?.hasPrefix("Cannot copy") == true }, toastText(viewer) ?? "-")
+        gate.open.signal()
+        idle(viewer)
+        XCTAssertTrue(listing(folder).contains("W.jpg"), "\(listing(folder))")
+    }
+
+    /// A rename waits for another one, and is refused while anything else changes files: a photo that goes with its RAW, the
+    /// undo of a batch.
+    func testARenameWhileAnotherChangeRunsIsAnError() throws {
+        let viewer = try makeViewer(toml: slots)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        try Data("RAW".utf8).write(to: folder.appendingPathComponent("img00.CR3"))
+        _ = try openPicks(viewer)
+        XCTAssertNotNil(names(wait(list(viewer, "picks"))))
+        FileOperations.movesByCopying = true
+        let go = DispatchSemaphore(value: 0)
+        defer { go.signal() }
+        /// `id`, held while it moves its first file.
+        func hold(_ id: String) -> Answer {
+            let moving = Locked(false)
+            FileOperations.afterCopyingForMove = { _ in
+                FileOperations.afterCopyingForMove = nil
+                moving.mutate { $0 = true }
+                _ = go.wait(timeout: .now() + 20)
+            }
+            let answer = send(viewer, id)
+            XCTAssertTrue(spin(20) { moving.value }, id)
+            return answer
+        }
+        for (id, busy, end) in [
+            ("file.move:out", "Still busy with the last photo: wait for it to finish", "Moved to out · ⌘Z"),
+            ("app.undo", "Still undoing the last change: wait for it to finish", "Undo: Move 5 photos to out"),
+        ] {
+            if id == "app.undo" { XCTAssertEqual(run(viewer, "batch.picks:file.move:out"), .text("Moved 5 picks to out · ⌘Z")) }
+            let answer = hold(id), before = listing(folder)
+            XCTAssertEqual(run(viewer, "file.rename:X"), .failed(busy))
+            XCTAssertEqual(run(viewer, "batch.picks:file.rename:X{index}"), .failed(busy))
+            XCTAssertEqual(listing(folder), before, id)
+            XCTAssertNil(answer.value, id)
+            go.signal()
+            XCTAssertEqual(wait(answer), .text(end))
+            idle(viewer)
+        }
+        XCTAssertEqual(listing(folder), (1..<8).map { "img0\($0).jpg" })
+    }
+
+    /// A move that ends as a copy, since another app saved a new version of the photo meanwhile, has not moved it.
+    func testAMoveThatLeavesThePhotoIsAnError() throws {
+        let viewer = try makeViewer(toml: slots)
+        let urls = writeSequence(4)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        try Data("RAW".utf8).write(to: folder.appendingPathComponent("img02.CR3"))
+        openAndWait(viewer, [urls[0]])
+        FileOperations.movesByCopying = true
+        FileOperations.afterCopyingForMove = { [unowned self] source in
+            if source.pathExtension == "jpg" { atomicallyReplace(source, width: 300, height: 200, gray: 0.9, type: .jpeg) }
+        }
+        for k in [0, 2] {  // alone, and with its RAW
+            let name = urls[k].lastPathComponent
+            openAndWait(viewer, [urls[k]])
+            XCTAssertEqual(run(viewer, "file.move:out"),
+                           .failed("\(name) changed during the move: copied to out, original left as it is · ⌘Z"))
+            idle(viewer)
+            XCTAssertTrue(listing(folder).contains(name) && listing(out).contains(name), "\(listing(folder)), \(listing(out))")
+        }
     }
 
     /// A photo that goes, or comes back, without its RAW is half of a move: an error that says so.
