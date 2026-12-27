@@ -78,6 +78,7 @@ value it lists is the one in effect.
 | 22 | `[view] exposure_boost = 1.0` and `"view.histogram" = "opt+h"`, `"view.clipping" = "opt+c"`, `"view.focus_peaking" = "opt+f"`, `"view.exposure_boost" = "opt+e"`: the [inspection overlays](#inspection-overlays)' setting and keys |
 | 23 | `"view.metadata" = "cmd+i"`, the key of the [metadata window](#metadata-window) |
 | 24 | `"zoom.af_point" = "shift+a"`, the key of the [AF point zoom](#af-point-zoom) |
+| 25 | `"file.rename" = "f2"` and `"batch.picks:file.rename" = "shift+f2"`, the keys of [renaming](#rename) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -206,7 +207,7 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`24` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`25` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -284,8 +285,8 @@ why; an undo or a redo says so too. Pairs are matched by name at listing time, o
 entry per pair, and a folder of pairs lists half as many photos.
 
 Only folder listings pair files. Files opened on their own (several selected in Finder, or dropped together) are each a
-photo of their own, without companions: the Trash or a move takes only that file. Open the folder, or one photo of it,
-to browse its pairs.
+photo of their own, without companions: the Trash, a move or a [rename](#rename) takes only that file (a renamed JPEG's
+RAW keeps its name, and the toast says so). Open the folder, or one photo of it, to browse its pairs.
 
 With `pair_raw_jpeg = false`, the RAW and the JPEG are two photos again (the set is listed again at once), and a move
 takes only the file on screen (and its sidecars).
@@ -733,7 +734,8 @@ pin.
 | `file.copy_filtered:<target>` | copy every photo the [filter](#filters) keeps, in the same way |
 | `file.trash_rejects` | move every photo of the folder flagged Reject to the Trash, after a confirmation that says how many (see [picks](#picks)); one undo puts them all back |
 | `file.move_rejects:<target>` | move every photo of the folder flagged Reject to a slot, a path, `ask` or `last`; a relative one (`./_rejects`) is a folder next to each photo |
-| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
+| `file.rename`, `file.rename:<template>` | rename the photo on screen in a sheet, or to what a template makes of it without asking (see [rename](#rename)); undoable |
+| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -755,7 +757,7 @@ pin.
 
 | Id | Does |
 |---|---|
-| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rating, label, flag; every reject trashed or moved, or the picks copied, is one step) |
+| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rename, rating, label, flag; every reject trashed or moved, or the picks copied or renamed, is one step) |
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
@@ -813,6 +815,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `file.copy_image` / `file.copy_path` | `cmd+c` / `opt+cmd+c` |
 | `file.open_with:editor` / `file.open_with_chooser` | `e` / `shift+e` |
 | `file.share` | `cmd+shift+s` |
+| `file.rename` | `f2` (`fn` + F2, unless the F keys are set to be standard function keys) |
 | `meta.rate:0`…`5` | `0`…`5` |
 | `meta.label:red` `yellow` `green` `blue` | `6` `7` `8` `9` |
 | `meta.flag:pick` `reject` `none` | `p` `x` `u` |
@@ -821,6 +824,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.picks_only` / `file.copy_picks:ask` | `v` / `shift+c` |
 | `view.filter:same` | `shift+v` |
 | `view.bursts` | `shift+b` |
+| `batch.picks:file.rename` | `shift+f2` |
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
 | `app.close` | `cmd+w` `q` |
@@ -882,9 +886,9 @@ trashed by apps, so use ⌘Z. A volume without a Trash reports an error; nothing
 If the Trash was emptied meanwhile, undo says so (`IMG_0042.jpg is no longer in the Trash`), and
 the next ⌘Z goes on to the change before it; so it does after undoing a copy on a volume without a Trash, which
 leaves the copy as it is (`Cannot move the copy IMG_0042.jpg to the Trash (its volume has none): left as it is`). An
-action on many files ([every reject](#picks), copying the picks, a [batch](#batches)'s trash, move or copy) is one step of undo: ⌘Z puts all of its files back in
-the background, each with these checks, and names the ones it could not put back; those that may still come back (a
-read-only folder, say) stay for the next ⌘Z.
+action on many files ([every reject](#picks), copying the picks, a [batch](#batches)'s trash, move, copy or rename) is
+one step of undo: ⌘Z puts all of its files back in the background, each with these checks, and names the ones it could
+not put back; those that may still come back (a read-only folder, say) stay for the next ⌘Z.
 
 ### Move and copy
 
@@ -1144,6 +1148,9 @@ may start with `-`, so put `--` before them for commands that would read them as
 `{dir}` always start with `/`. Do not pass placeholders to `eval` or `sh -c`, which would parse the
 value as code again.
 
+A command gets the name its photo has when it starts. One that opens the file later goes by that name, which another
+photo may have by then: after an undo of a [rename](#rename), say.
+
 ### Batches
 
 `batch.picks:<action>` runs one action on every photo of the folder flagged Pick, `batch.filtered:<action>` on every photo
@@ -1156,6 +1163,7 @@ action is one of these, written as on its own:
 | `file.move:<target>` | to a slot, a path, `ask` or `last`; a relative one (`./_out`) is a folder next to each photo |
 | `file.copy:<target>` | the same as `file.copy_picks` / `file.copy_filtered`: never replacing a file, skipping copies made before |
 | `file.open_with:<app>` | in one app, all at once |
+| `file.rename`, `file.rename:<template>` | one [rename](#rename) template for every photo, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
 | `exec:<command>` | the command, once per photo, one after another: `{index}` and `{count}` count among the photos of the batch |
 
 ```toml
@@ -1168,7 +1176,7 @@ action is one of these, written as on its own:
 - **In the background**: the files go on a utility queue, and a command runs at utility QoS (it and what it starts), so
   on a slow disk their reads yield to the viewer's decodes; you can go on browsing meanwhile. A trash or a move takes
   the photos out of the browsing set at once and is one step of undo (⌘Z puts them all back), as for
-  [every reject](#picks); a copy is one step too. A command's work cannot be undone.
+  [every reject](#picks); a copy and a rename are one step too. A command's work cannot be undone.
 - **Esc stops it** before its next photo (`Stopping…`); a command that runs is terminated (SIGTERM to it and what it
   started), so a hung or hour-long one stops too. What it did stays done (and undoable), and the summary says how many it
   left (`Ran sips … on 12 of 40 picks · stopped: 28 not run`). Until the batch has ended, Esc only stops it, however
@@ -1178,6 +1186,87 @@ action is one of these, written as on its own:
 - A command that fails names the photo in the summary (`1 failed: IMG_0042.jpg: <the end of its error output>`); the
   others still run. The photos are those Peekaboo knows (the folder's tag read and every mark since), as for the
   rejects. Only one batch runs at a time.
+
+### Rename
+
+`file.rename` (`f2`, File › Rename…) asks for the photo on screen's new name in a sheet, prefilled with its name
+without the extension, which it keeps. Its RAW (a [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars)'s) and its `.xmp`
+sidecars take the new name along: `IMG_0042.JPG` → `Wedding-001.JPG` renames `IMG_0042.CR3` to `Wedding-001.CR3` and
+`IMG_0042.xmp` to `Wedding-001.xmp`. A RAW that another app added since the folder was listed keeps its name, and the toast says so. The
+photo stays on screen under its new name, decoded as it was. `batch.picks:file.rename` (`shift+f2`, File › All Picks:
+Rename…) and `batch.filtered:file.rename` rename every pick, or every photo the [filter](#filters) keeps, with one
+template, in the folder's order, in the background (see [batches](#batches)); the sheet starts from the template used
+last. `file.rename:<template>` renames without asking.
+
+The name is a template of text and placeholders:
+
+| Placeholder | Is |
+|---|---|
+| `{stem}`, `{name}`, `{ext}` | the name as it is now without its extension, with it, and the extension |
+| `{index}`, `{index:3}` | the photo's place among those renamed together (1 for one photo), padded to 3 digits |
+| `{count}` | how many are renamed together |
+| `{date}`, `{time}` | when it was taken, `2024-08-20` and `121558` |
+| `{year}` `{month}` `{day}` `{hour}` `{minute}` `{second}` | the same, each alone, padded (`08`) |
+| `{camera}` | the camera's make and model (`Canon EOS R5`), without its serial number; empty when the file does not say |
+| `{{`, `}}` | a brace: the sheet writes those of the photo's own name so |
+
+```toml
+[keys]
+"ctrl+x f2" = "batch.picks:file.rename:{date}_{camera}_{index:3}"
+"ctrl+x shift+f2" = "batch.filtered:file.rename:Wedding-{index:3}"
+```
+
+The capture time is the camera's clock, as the photo's EXIF says (`DateTimeOriginal`), read by the
+[metadata sweep](#capture-time-order) (a photo it has not reached yet is read when renamed); a photo without one takes
+its modification time, in this Mac's time zone. A `/` or `:` in the result becomes `-` and white space around it goes; a
+name that would be empty, hidden (starting with `.`) or longer than a file name may be (255 characters, of which `é`
+takes two and `한` three) is refused, and so is an unknown placeholder. While the folder is still being listed (right after
+it opens, or another rename ends) nothing is renamed and the toast says to try again: the photo's RAW and sidecars are not
+known yet.
+
+- **Never over another file, nor into another shot's pair**: when a name is taken (by any file, a photo of the same
+  batch too), or two photos would get the same name (`{date}` alone for a burst), nothing is renamed, and the toast says
+  why (`Nothing renamed: IMG_0042.jpg and IMG_0043.jpg would both be named 2024-08-20 · {index} numbers them`). The name
+  without its extension is what counts, in any letter case: `IMG_0042.jpg` is not renamed to `Wedding-001.jpg` while a
+  `Wedding-001.CR3` or `Wedding-001.xmp` of another photo is there, which would become its RAW or its sidecar (`the name
+  Wedding-001 is taken by Wedding-001.CR3`). What another app puts there while a batch runs is told (`Wedding-001.CR3 is
+  beside Wedding-001.jpg now`). A name that differs only in letter case from the photo's own is its own. On a volume
+  that cannot rename exclusively (an exFAT card, some network shares) the name is looked up right before each rename; a file
+  made there in that instant could be replaced.
+- **All or none of a photo**: when its RAW or a sidecar cannot be renamed (it is locked, its name would be too long), the
+  photo keeps its name too, and the toast says why; the rest of the batch goes on. Should a file that has the new name by
+  then not get its old one back either, the toast says that the photo is split, and ⌘Z puts it together again.
+- **One step of undo**: ⌘Z puts back every name of the photo or the batch, with the sidecars each photo has by then,
+  those written or made since included, and also when the photo was edited in place, or was moved to another volume and
+  brought back by ⌘Z. A sidecar made since stays behind
+  when its old name is taken or too long, or when it would become another photo's: a JPEG renamed alone goes back beside
+  its RAW, and `IMG_0042.xmp` would be the RAW's. The toast says so (`Wedding-001.xmp keeps its name`). When another file
+  took one of the old names, the photo and its files all keep the new ones and the toast says so; ⌘Z tries again once the
+  name is free. Another shot's file that has come beside the old name keeps nothing from going back: the photo is listed
+  with it then, and the toast says so (`IMG_0042.CR3 is beside IMG_0042.jpg now`). An app that saves a photo as a
+  new file puts another one in its place: that one keeps the new name, and the toast says so.
+- **Meanwhile you can go on browsing and marking**: a rating or a flag reaches its photo (and its sidecar) whether the
+  batch has come to it or not, and its undo comes before the batch's. What you share, drag out, open with another app or
+  hand to a command goes by the name the file has by then; the pixels of a photo you copied are those of the file that has
+  its name when you paste. A renamed photo is not trashed, deleted, moved or copied until
+  the folder is listed with its new name (at the end of a batch), and the toast says so; one that was not decoded yet
+  cannot be opened until then. Nor is a photo marked or handed out that another app deleted while its name went to a
+  renamed one (in another letter case too, where the volume ignores it): the toast says that it is no longer there.
+- **One rename at a time**: until it is done and the folder is listed with the new names, another one, a batch and sharing
+  all picks are refused, and the toast says so. ⌘Z and ⇧⌘Z come after it instead (three presses undo the last three
+  changes, one after the other, renames or not), and what is refused stays so until they are done. Pressed while an undo or
+  a redo runs that is no rename and takes its time (a photo comes back from another volume, say), they are refused, and the
+  toast says so. One that fails ends
+  those after it, and so does another file command that goes ahead (the Trash, a rating, Share); one that does nothing (a
+  slot that is not set, a question answered with Cancel) leaves them. That listing takes a few milliseconds, about 0.1 s
+  in a folder of 12,000 photos, and longer on a slow network share or while the subfolders of a large tree are still being
+  listed.
+- **Quitting stops the batch** after the photo it is at, as Esc does. The photos it has not reached keep their names; the
+  others keep the new ones, as ⌘Z reaches back only to when Peekaboo was opened.
+- The photo on screen stays as it is, zoomed, turned and at its frame, and so do the panes of [compare](#compare). The
+  picks stay picks, the [filter](#filters) keeps what it kept, a [capture-time order](#capture-time-order) its places, and
+  the folder is listed once at the end. A photo opened on its own together with other files or folders stays in the set, at
+  its place.
 
 ### Open with
 

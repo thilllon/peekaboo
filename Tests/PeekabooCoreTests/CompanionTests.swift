@@ -43,6 +43,22 @@ final class CompanionTests: XCTestCase {
 
     // MARK: Listing
 
+    /// A photo by the names after a rename (#125), without a listing: with the RAW and the sidecar that were renamed when it
+    /// was, or like it were not.
+    func testTheNamesAfterARename() {
+        func url(_ name: String) -> URL { shoot.appendingPathComponent(name, isDirectory: false) }
+        let file = ImageFile(url: url("A.JPG"), name: "A.JPG", byteSize: 1, modified: 2, fileID: 3, companions: ["A.CR3", "A.xmp"])
+        func after(_ renames: [String: String]) -> [String] {
+            let now = file.following(Dictionary(uniqueKeysWithValues: renames.map { (url($0), url($1)) }))
+            XCTAssertEqual([now.name, "\(now.byteSize)", "\(now.fileID)"], [now.url.lastPathComponent, "1", "3"])
+            return [now.name] + now.companions
+        }
+        XCTAssertEqual(after(["A.JPG": "W.JPG", "A.CR3": "W.CR3", "A.xmp": "W.xmp", "B.JPG": "A.JPG"]), ["W.JPG", "W.CR3", "W.xmp"])
+        XCTAssertEqual(after(["B.JPG": "C.JPG"]), ["A.JPG", "A.CR3", "A.xmp"])
+        XCTAssertEqual(after(["A.JPG": "W.JPG", "A.xmp": "W.xmp"]), ["W.JPG", "W.xmp"], "split: the RAW stayed")
+        XCTAssertEqual(after(["A.CR3": "W.CR3"]), ["A.JPG", "A.xmp"], "split: the RAW went")
+    }
+
     /// One entry per pair, the JPEG's, in Finder order; each sidecar with the photo it describes (the pair, else the RAW
     /// of its stem, else the one image of that stem; `name.ext.xmp` with that image); everything else as before.
     func testAPairIsOneEntryTheJPEGsWithTheRAWAndTheSidecars() throws {
@@ -129,7 +145,7 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(operations.undoStack.count, 1, "one change")
 
         let slow = try XCTUnwrap(operations.takeSlowUndo(), "several files: off the main thread")
-        XCTAssertTrue(slow.hasCompanions)
+        XCTAssertTrue(slow.changesFolder)
         try operations.finish(slow, with: FileOperations.perform(slow))
         XCTAssertEqual(listing(shoot), ["IMG_0001.CR3", "IMG_0001.JPG", "IMG_0001.xmp", "IMG_0002.JPG"])
         XCTAssertEqual(listing(trash), [])
@@ -248,6 +264,20 @@ final class CompanionTests: XCTestCase {
         XCTAssertThrowsError(try FileOperations.trash(file.url, companions: file.companionURLs))
         XCTAssertEqual(listing(shoot), ["IMG_0001.CR3"])
         XCTAssertEqual(listing(trash), [])
+    }
+
+    /// A companion listed that is gone by the time of a copy or a move (a rename is past it, say, #125) is told: the photo
+    /// went without it. For the Trash it is where it was going.
+    func testACompanionThatIsGoneIsTold() throws {
+        try make("A.CR3", "A.JPG", "A.xmp")
+        let file = try XCTUnwrap(try FolderScanner.scan(shoot).first)
+        try fm.removeItem(at: shoot.appendingPathComponent("A.CR3"))
+        let selects = root.appendingPathComponent("Selects", isDirectory: true)
+        let copied = try FileOperations.transfer(file.url, companions: file.companionURLs, toFolder: selects, copy: true)
+        XCTAssertEqual(copied.failures, ["A.CR3 is no longer there"])
+        XCTAssertEqual(listing(selects), ["A.JPG", "A.xmp"])
+        XCTAssertEqual(try FileOperations.trash(file.url, companions: file.companionURLs).failures, [])
+        XCTAssertEqual(listing(shoot), [])
     }
 
     /// Every reject at once (#109) and copying the picks take each photo's companions along; one undo of the batch puts

@@ -186,7 +186,8 @@ public enum ConfigFile {
     /// `view.focus_peaking`, `view.exposure_boost`) and `[view] exposure_boost` (#116).
     /// 23: the metadata window's `cmd+i` (`view.metadata`, #121).
     /// 24: the AF point zoom's `shift+a` (`zoom.af_point`, #117).
-    public static let generation = 24
+    /// 25: renaming's `f2` (`file.rename`) and `shift+f2` (`batch.picks:file.rename`, #125).
+    public static let generation = 25
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

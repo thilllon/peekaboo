@@ -28,8 +28,8 @@ public struct Rescan: Sendable {
     /// in item order. Empty for one folder.
     public let replaced: [Int]
     public let readable: [Int]
-    /// A tree whose folders changed (#120, `init(tree:)`): its set now, which the viewer takes with the outcome (the
-    /// items it lists by have moved). Nil otherwise.
+    /// A tree whose folders changed (#120, `init(tree:)`), or a set whose own files were renamed (#125): its set now, which
+    /// the viewer takes with the outcome. Nil otherwise.
     public let set: BrowseSet?
     /// The comparison ran on the main thread, which it must not (#148): the viewer counts it, and tests check.
     public let comparedOnMainThread: Bool
@@ -37,7 +37,8 @@ public struct Rescan: Sendable {
     /// One folder's new `listing` (in `FolderScanner.scan`'s order) against `browsing`, the set as it was when the
     /// listing began. `unlisted`: the file of the set the listing may leave out (a hidden one, a type the scan skips),
     /// sorted in (`FolderScanner.order`) while it stays; `shown`: the photo on screen then. `always`: a new set even
-    /// when nothing changed (a folder that may be read now).
+    /// when nothing changed (a folder that may be read now; the app renamed files, #125, and two photos of one size and date
+    /// may have each other's names).
     public init(folder listing: [ImageFile], browsing: [ImageFile], unlisted: ImageFile?, shown: ImageFile?,
                 always: Bool = false) {
         comparedOnMainThread = Thread.isMainThread
@@ -64,8 +65,10 @@ public struct Rescan: Sendable {
     /// the other folders keep theirs. A new set when any folder was replaced or one that was refused lists now. The
     /// unlisted file is a file of its folder only once that folder's listing has it: until then it stays among its
     /// folder's files (a listing of that folder is compared with it there), whichever folders this batch lists.
+    /// `renamed`: files `set` opened on their own were renamed since the viewer's set (`BrowseSet.following`), and
+    /// `browsing` names them as `set` does: a new set, whatever the listings say. `always`: as for one folder.
     public init(set listed: [(item: Int, result: Result<[ImageFile], Error>)], browsing: [ImageFile], in set: BrowseSet,
-                unlisted: ImageFile?, shown: ImageFile?) {
+                unlisted: ImageFile?, shown: ImageFile?, renamed: Bool = false, always: Bool = false) {
         comparedOnMainThread = Thread.isMainThread
         let own = unlisted.flatMap { set.item(of: $0.url) }
         var files = browsing
@@ -90,8 +93,8 @@ public struct Rescan: Sendable {
         self.replaced = replaced
         self.readable = readable
         self.listsUnlisted = listsUnlisted
-        self.set = nil
-        let changed = !replaced.isEmpty || readable.contains(where: set.refused.contains)
+        self.set = renamed ? set : nil
+        let changed = renamed || always || !replaced.isEmpty || readable.contains(where: set.refused.contains)
         outcome = changed ? .changed(files: files, shown: Self.place(of: shown, in: files)) : .unchanged
         // Taking it out is a new set even when nothing else changed, as for one folder.
         guard !listsUnlisted, let unlisted, let i = set.index(of: unlisted.url, in: files) else {
@@ -103,6 +106,32 @@ public struct Rescan: Sendable {
         withoutUnlisted = .changed(files: without, shown: Self.place(of: shown, in: without))
     }
 
+    /// The photos of folders that cannot be listed after the app renamed files (`renames`, #125, old URL to new), and those
+    /// opened as files: `files` by the names they have now, with their companions. One whose place another of them has now,
+    /// without having been renamed itself, is gone (another app deleted it), and so is such a companion: listed by the same
+    /// name, it would take the other one along to the Trash. In another letter case too, where the volume ignores it: that
+    /// is all it is asked, once per such file. A new name whose file `files` do not have by the old one is that file's: they
+    /// were listed since, while its batch ran. Linear in the files: off the main thread.
+    public static func kept(_ files: [ImageFile], _ renames: [URL: URL]) -> [ImageFile] {
+        let given = Dictionary(grouping: files.flatMap { [$0.url] + $0.companionURLs }.compactMap { renames[$0] }) {
+            FileOperations.folded($0.lastPathComponent)
+        }
+        func isGone(_ url: URL, _ name: String) -> Bool {
+            guard let new = given[FileOperations.folded(name)], renames[url] == nil else { return false }
+            let folder = url.deletingLastPathComponent().path
+            return new.contains {
+                $0.deletingLastPathComponent().path == folder
+                    && ($0.lastPathComponent == name || pathconf(folder, _PC_CASE_SENSITIVE) != 1)
+            }
+        }
+        return files.compactMap { file in
+            guard !isGone(file.url, file.name) else { return nil }
+            guard !file.companions.isEmpty else { return file.following(renames) }
+            let there = zip(file.companionURLs, file.companions).filter { !isGone($0, $1) }.map(\.1)
+            return file.with(companions: there).following(renames)
+        }
+    }
+
     /// The result holds a new set: the main thread takes one over, and frees the rest off the main thread.
     public var holdsFiles: Bool {
         if case .changed = outcome { return true }
@@ -110,13 +139,12 @@ public struct Rescan: Sendable {
         return set != nil
     }
 
-    /// `a` and `b` list the same files (paths) in the same versions (size and modification time), with the same
-    /// companions (#107: a RAW or a sidecar that came or went), in the same order: the test of a folder's listing (a
-    /// file ID alone changing does not count).
+    /// `a` and `b` list the same files (paths) in the same versions (`FileStamp`: also a file saved anew with the size and
+    /// date it had is another one), with the same companions (#107: a RAW or a sidecar that came or went), in the same
+    /// order: the test of a folder's listing.
     public static func sameVersions(_ a: [ImageFile], _ b: [ImageFile]) -> Bool {
         a.count == b.count && zip(a, b).allSatisfy { x, y in
-            x.byteSize == y.byteSize && x.modified == y.modified && (x.url == y.url || x.url.path == y.url.path)
-                && x.companions == y.companions
+            FileStamp(x) == FileStamp(y) && (x.url == y.url || x.url.path == y.url.path) && x.companions == y.companions
         }
     }
 

@@ -151,14 +151,15 @@ extension Rescan {
     /// the listing began. The outcome is a new set of files when they differ (`unchanged` when only the folders did, an
     /// empty folder made, say); `set` is the tree's new set either way. Taking the unlisted file out is a new set, as for
     /// one folder. Off the main thread.
-    public init(tree regrown: FolderTree.Regrown, browsing: [ImageFile], unlisted: ImageFile?, shown: ImageFile?) {
+    public init(tree regrown: FolderTree.Regrown, browsing: [ImageFile], unlisted: ImageFile?, shown: ImageFile?,
+                always: Bool = false) {
         comparedOnMainThread = Thread.isMainThread
         replaced = []
         readable = []
         set = regrown.set
         listsUnlisted = regrown.listsUnlisted
         let files = regrown.files
-        outcome = BrowseSet.sameFiles(browsing[...], files)
+        outcome = !always && BrowseSet.sameFiles(browsing[...], files)
             ? .unchanged : .changed(files: files, shown: Self.place(of: shown, in: files))
         guard !listsUnlisted, let unlisted, let i = regrown.set.index(of: unlisted.url, in: files) else {
             withoutUnlisted = nil

@@ -38,11 +38,12 @@ struct DecodeOutcome: Sendable {
     /// The file as `stat` saw it before and after the decode, when both agreed: what was decoded. Nil when the file
     /// could not be stat'ed, or changed while it was decoded (see `changedDuringDecode`). For a `partial`: before.
     let stamp: FileStamp?
-    /// Size or modification time changed while the file was decoded (it is being written): the pixels match no version.
+    /// Size or modification time changed while the file was decoded (it is being written), or another file got its name (a
+    /// rename): the pixels match no version.
     let changedDuringDecode: Bool
     /// When `stamp` was read (`Trace.now()`), to tell whether it is newer than the listing.
     let stampedAt: UInt64
-    /// When the decode itself began (`Trace.now()`): it saw the decoder settings of that moment.
+    /// When the job began (`Trace.now()`), before anything of the file was read: it saw the decoder settings of that moment.
     let started: UInt64
     let wallMs: Double
     /// Decodes running when this one started, itself included.
@@ -230,6 +231,12 @@ final class DecodeScheduler: @unchecked Sendable {
         condition.lock()
         active[key] = nil
         condition.unlock()
+    }
+
+    /// The files QuickLook makes a preview of now, as they were listed.
+    var quickLookFiles: [ImageFile] {
+        condition.lock(); defer { condition.unlock() }
+        return active.values.filter(\.job.quickLook).map(\.job.file)
     }
 
     var queuedCount: Int { condition.lock(); defer { condition.unlock() }; return queued.count }
@@ -445,6 +452,7 @@ final class DecodeScheduler: @unchecked Sendable {
         if job.kind == .visible { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) }
         defer { if job.kind == .visible { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) } }
         let url = job.source ?? job.key.url
+        let began = Trace.now()
         // `stat` before and after (~2 µs each): a file written meanwhile, or since it was listed, is caught here. (The
         // entry's file: a pair's RAW decoded in its place is not what its listing stamps.)
         let before = FileStamp.read(job.key.url)
@@ -480,7 +488,7 @@ final class DecodeScheduler: @unchecked Sendable {
                 wanted: { [weak self] in self?.wantsPartial(key) ?? false },
                 deliver: { [weak self] image in
                     self?.deliver(DecodeOutcome(job: snapshot, result: .success(image), info: snapshot.info, stamp: before,
-                                                changedDuringDecode: false, stampedAt: Trace.now(), started: start,
+                                                changedDuringDecode: false, stampedAt: Trace.now(), started: began,
                                                 wallMs: 0, concurrency: 0, partial: true))
                 })
             result = Result {
@@ -498,9 +506,10 @@ final class DecodeScheduler: @unchecked Sendable {
         }
         Trace.signposter.endInterval("decode", interval)
         let wallMs = Trace.ms(since: start)
+        let stampedAt = Trace.now()
         let after = FileStamp.read(job.key.url)
         return DecodeOutcome(job: job, result: result, info: job.info, stamp: before == after ? after : nil,
-                             changedDuringDecode: before != after, stampedAt: Trace.now(), started: start, wallMs: wallMs,
+                             changedDuringDecode: before != after, stampedAt: stampedAt, started: began, wallMs: wallMs,
                              concurrency: concurrency, probed: probed)
     }
 

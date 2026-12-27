@@ -157,6 +157,19 @@ final class PicksTests: XCTestCase {
                                               unknown: [d])
         XCTAssertEqual(fourth.picks, [])
         XCTAssertEqual(fourth.read, 1)
+
+        // A file renamed, whose marks have followed it, that cannot be found when it is read (a share that hung up).
+        let e = root.appendingPathComponent("shoot/e.jpg"), away = root.appendingPathComponent("away.jpg")
+        try tag(a, ["Pick\n0"])
+        try fm.moveItem(at: a, to: e)
+        let renamed = file(e)
+        try fm.moveItem(at: e, to: away)
+        var known = fourth.marks
+        known.set(renamed, marks: CullMarks(pick: true))
+        XCTAssertEqual(FileOperations.readPicks(of: [renamed], previous: fourth.listing, known: known).picks, [e])
+        try fm.moveItem(at: away, to: e)
+        try tag(e, [])
+        XCTAssertEqual(FileOperations.readPicks(of: [renamed], previous: fourth.listing, known: known).picks, [])
     }
 
     func testReadingFiveThousandFilesIsQuick() throws {
@@ -273,13 +286,15 @@ final class PicksTests: XCTestCase {
 
     /// The pipeline restamps a file of the view that changed on disk: leaving the view puts the newer stamp back.
     func testTheViewGoesBackIntoTheFolderWithItsNewerStamps() {
-        func file(_ name: String, _ size: Int64, at folder: String = "/shoot") -> ImageFile {
-            ImageFile(url: URL(fileURLWithPath: "\(folder)/\(name)"), name: name, byteSize: size, modified: 1, fileID: 0)
+        func file(_ name: String, _ size: Int64, id: UInt64 = 1, at folder: String = "/shoot") -> ImageFile {
+            ImageFile(url: URL(fileURLWithPath: "\(folder)/\(name)"), name: name, byteSize: size, modified: 1, fileID: id)
         }
         var all = ["a", "b", "c", "d", "e"].map { file("\($0).jpg", 1) }
-        let view = [file("b.jpg", 1), file("d.jpg", 2)]
-        XCTAssertEqual(PickSet.merge(view, into: &all), [1, 3])
+        // Written, and saved as a new file of the same size and date.
+        let view = [file("b.jpg", 1), file("d.jpg", 2), file("e.jpg", 1, id: 7)]
+        XCTAssertEqual(PickSet.merge(view, into: &all), [1, 3, 4])
         XCTAssertEqual(all.map(\.byteSize), [1, 1, 1, 2, 1])
+        XCTAssertEqual(all.map(\.fileID), [1, 1, 1, 1, 7])
         // A set opened from several folders can hold a name twice: the URL decides.
         var mixed = [file("x.jpg", 1, at: "/a"), file("x.jpg", 1, at: "/b"), file("y.jpg", 1, at: "/a")]
         XCTAssertEqual(PickSet.merge([file("x.jpg", 5, at: "/b")], into: &mixed), [1])

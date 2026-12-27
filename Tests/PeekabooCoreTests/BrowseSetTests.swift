@@ -262,7 +262,7 @@ final class BrowseSetTests: XCTestCase {
         let z = root.appendingPathComponent("Other/z.jpg", isDirectory: false)
         let leading = BrowseSet(unlisted: [notes, x, y, x, a, z]).leadingFiles()
         XCTAssertEqual(leading.map(\.url), [x, y])
-        XCTAssertEqual(leading.map(\.version), ["0-0.0", "0-0.0"], "placeholders: the listing brings sizes and dates")
+        XCTAssertEqual(leading.map(\.version), ["0-0.0-0", "0-0.0-0"], "placeholders: the listing brings sizes, dates and file IDs")
     }
 
     /// A folder reached through another path (a symbolic link, another letter case) is listed once, and found under

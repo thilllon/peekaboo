@@ -572,7 +572,11 @@ viewers score 21–26 dB and alias 10–25× more.
   can never come back is dropped and named, one that may (a read-only folder) stays on the stack as a smaller batch.
   A batch's change goes below the changes recorded while it ran (`record(_:since:)`): those came after it. A copy on a
   volume without a Trash can never be put away: its undo leaves it and drops the change, which would otherwise stay on
-  top and fail every ⌘Z after it.
+  top and fail every ⌘Z after it. An undo or a redo that gives a file back as a new one (copied from another volume, or
+  copied once more) hands its new identity to the other changes on both stacks that are about that very file
+  (`NewFiles`, by volume and file ID): the rename before the move can be undone too (#125). Not always on a nearly full
+  card, which can give the ID of a photo that was moved away to the next one that comes back: of two photos of exactly
+  one size that had one ID in turn, the undo of one's rename is refused as if the photo had been replaced.
 - Picks (no database: the Finder tag `Pick` on the file): the folder's tags are read once per listing on a utility
   queue after the first frame (one `getxattr` per file, four lanes: ~40 ms for 5,000 files; a rescan reads only the
   files that are new, changed in size, date or inode, or back after the viewer moved them out) and kept current from
@@ -622,6 +626,68 @@ viewers score 21–26 dB and alias 10–25× more.
   they listed it 6 times without the hold. Esc sets the job's flag, which the loops read before each file, and
   terminates the command that runs (`killpg`: a `Process` leads its own group); the key's turn pays one check of it, and
   nothing else of the batch is on the navigation path.
+  Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
+  (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
+  file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the
+  listing pairs a RAW and a sidecar by: the check and the batch share one listing of each folder, `StemIndex`, plus a
+  few `lstat`s a photo), then each photo and its companions are renamed with `renamex_np(RENAME_EXCL)`, never over
+  another item, all of them or none (`renameGroup` gives the names back when one fails; what does not go back is a
+  change of its own, which the next undo puts together), as one change of the undo stack (`.renamed`). A new stem must
+  be free of any other image or sidecar in any letter case (`stranger`). On the way back only a taken name is in the
+  way; a sidecar made since stays when it would become another photo's or cannot have its name. Whose a sidecar is,
+  what stayed behind and what came beside a photo is asked of the listing's own rule in one place
+  (`FileOperations.listed`, by `FolderScanner.images`), and told once the operation is done (`notes`); a batch lists
+  its folders once more for it. Each photo's renames run on the queue of the XMP sidecar writes (`RenameGuard`), so
+  that no write falls between a RAW's rename and its sidecar's: a write queued before has made its sidecar, which goes
+  along (those on disk at that moment do), and one queued after follows its RAW. The marks set meanwhile stay above the
+  batch on the undo stack, under the new names. A quit answers `terminateLater` until the photo at hand is whole.
+  Until the listing after a rename, the viewer lists the files by their old names, and keeps all it knows of them
+  (marks, tags, pixels) by those. `FileActions.current` says where a listed file is: `RenamesInFlight` is told of each
+  one as it gets its name, and marks, tag reads, thumbnails, the AF point, the metadata window, a share, a drag or an
+  open look there (one lock; the folder-wide tag read only for a file it does not find). A mark whose file gets its name
+  while it is written is written once more where the file is by then (`FileActions.tag`). A photo that another app
+  deleted and whose name the rename gave to another (`FileActions.gone`) is neither marked nor handed out: the file there
+  is a renamed one by its volume and file ID, whatever its letter case, and not the photo (one `stat`, only while names are
+  on their way). What starts from the listing is refused until it is there (`listsPresentNames`): another rename, a batch and a
+  shuffled slideshow,
+  as the companions and the taken names are the listing's, and the Trash, a delete, a move or a copy of a photo whose
+  name was left or given to another (`FileActions.isListed`). An undo and a redo may put another photo back under a name
+  that a renamed one is still listed by: they are remembered (`waitingUndos`), and each runs once the change before it,
+  whatever it was, is done, and listed if it was a rename (`takeWaitingUndos`). While one waits, what starts from the
+  listing is refused too; one that fails, and any other file action that goes ahead (`runFileAction`), drops the rest. So
+  the names on their way are always those of one rename, batch, undo or redo. The listing
+  always ends that: a folder that cannot be listed (it is gone, or may not be read) keeps its photos under the names they
+  have now, but for one whose name another of them got: another app deleted it (`Rescan.kept`). The marks known of a photo that
+  cannot be found stay. It takes the names in one
+  turn (`takeRenames`), and the renderer and the compare panes keep the zoom, the rotation and the frame they show under
+  the new key (`keepShown`).
+  It follows each photo by its old URL (`ImagePipeline.setFiles(renamed:)`, one dictionary lookup per slot whose name
+  is gone or another file's, only when renames are pending), a set's own files by `BrowseSet.following`, and the
+  capture times by an alias to the entry of the old URL until the sweep's thread has moved it (`CaptureIndex.follow`).
+  All that failed to decode meanwhile is tried again (`forgetFailures`): it may have been asked for by a name that was
+  not its file's. A listing under way when the rename began is stale and made again. So the photo on screen keeps the
+  pixels it had (a rename by another app is followed by file ID, and decoded again). The marks move by name
+  (`PickSet.rename`), so the picks-only view keeps its picks through that listing; the names and URLs come made from
+  the job's queue (`Renames`). Nothing of it is built or run at launch or on the navigation path: the sheet (an
+  `NSAlert` with a text field) is made when asked for.
+  What is read of a file by its name is the photo's that is listed by it, and a few listings later, once undos put names
+  back, the name can be another photo's. Within one listing `FileActions.current` is exact: no rename gives away a name
+  that a listed photo has left before the listing shows that. So a read that waits or runs while a listing takes renames
+  is dropped, and made again where it is still asked for (`FileActions.reading(of:)`, by a count of those listings: the
+  image list's pictures, tags, the AF point; the metadata window by the same count): two locks, no `stat`. In the
+  pipeline the file ID tells, with the size and the date (`FileStamp`, from the `stat`s that bracket every decode and
+  every read of the metadata sweep; the key of the decoder's probes, which keep nothing when it is another one after the
+  read), and a decode that began before the last but one listing with renames is made again
+  (`ImagePipeline.mayBeOfAnotherPhoto`): the name may have been another photo's and be the photo's again between the two
+  `stat`s. The sweep keeps nothing it read while names changed. The viewer compares what it shows with the listing by the
+  same stamp (`isShowing`: numbers, no `stat`), and so does a folder's rescan (`Rescan.sameVersions`): a photo that an
+  app saves as a new file has a new ID, also with the size and date it had: a new version of it, read once.
+  QuickLook opens the name some time after it was asked, and keeps the picture for the file that had the name when it was
+  asked, for the size asked for and across launches; no URL that names the file by its ID changes that. So the photos
+  whose previews QuickLook is making when a listing with renames comes are not asked for again
+  (`ImagePipeline.leftQuickLook`, filled before another rename can give a name away): until the app quits they have their
+  own decodes only. When another photo did get the name within that request, QuickLook's own cache can keep the wrong picture, and a
+  later launch show it as a preview until the screen tier lands.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
   rating, so the read builds every marked file's marks and the counts (rejects, one per star level) off the main
@@ -681,11 +747,12 @@ viewers score 21–26 dB and alias 10–25× more.
   over (0.2 µs). The photo is found in the listing by one pass over its stamps: 0.7 µs for the 2,341st of 5,000,
   2.1 µs when it is not there, 4.4 µs when every file has one size and date (clones). The set then starts there, so the
   first decode is that photo's, and `show` posts the toast that says so after that photo's first frame (also when the
-  app runs on, where the decode lands turns after the listing). Only that very photo counts: its name with its size and
-  date, or its file ID with them (renamed). A photo gone or edited, a folder renamed or moved, and another folder at the
-  path (the next shoot imported into the same folder) open at the first image, and such a browse writes nothing until
-  the user moves to another photo, so the position stays for the folder that was there; so does a file opened on its
-  own (from Finder, Open Recent, a drop), which is not where a cull stopped.
+  app runs on, where the decode lands turns after the listing). Only that very photo counts: its file ID with its size
+  and date, under its name or another (renamed), else its name with these two (copied back). A photo gone or edited, a
+  folder renamed or moved, and another folder at the path (the next shoot imported into the same folder) open at the
+  first image, and such a browse writes nothing until the user moves to another photo, so the position stays for the
+  folder that was there; so does a file opened on its own (from Finder, Open Recent, a drop), which is not where a cull
+  stopped.
   Remembering costs navigation nothing: `updateHUD` asks for a pause when the photo on screen is not the one remembered
   (one branch while a pause is awaited); the pause comes 2 s later at a moment 0.5 s after the last navigation, so
   never in a skim or between quick steps. Then the main thread updates the positions (2.6 µs; 5.5 µs the first time,
@@ -809,10 +876,10 @@ viewers score 21–26 dB and alias 10–25× more.
   moves on. That is why `Wanted` is the browsing set and ranges of positions (375 `ImageFile`s copied into a list cost
   0.14 M alone), the cache a dictionary by file identity, date and size (as many look-ups in an `NSCache` took 0.97 M), and
   why a rename keeps a picture while a file written in place gets a new one. A file that cannot be read is tried once per
-  version; one that is not there is not remembered, and where the photo is wanted under another name by then (renamed while
-  the job waited or ran) it starts anew with that. The cache is bounded in bytes (the list's: 32 MB, some 1,300 rows), the
-  photos wanted longest ago let go first, those not wanted now under memory pressure and all when the list closes, freed
-  off the main thread.
+  version; one that is not there is not remembered, and where the photo is wanted under another name by then (another
+  app renamed it while the job waited or ran) it starts anew with that. The cache is bounded in bytes (the list's: 32
+  MB, some 1,300 rows), the photos wanted longest ago let go first, those not wanted now under memory pressure and all
+  when the list closes, freed off the main thread.
 - Face zoom (#105, `zoom.face`, `[view] face_zoom`): Vision's face rectangles (`VNDetectFaceRectanglesRequest`) on the
   screen tiers the pipeline already holds of the photo on screen and ±2 (`FaceIndex`), each as the pipeline's deferred
   idle work (`runWhenIdle(deferred:)`: it never starts beside a decode, one that runs when the user moves on finishes

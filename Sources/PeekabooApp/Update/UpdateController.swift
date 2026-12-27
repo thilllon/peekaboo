@@ -98,7 +98,7 @@ final class UpdateController {
     }
 
     private func restart() {
-        let file = viewer()?.pipeline.currentFile?.url
+        let file = (viewer()?.pipeline.currentFile?.url).map(FileActions.current)
         guard updater.restartToUpdate(reopening: file) else { return }
         NSApp.terminate(nil)
     }

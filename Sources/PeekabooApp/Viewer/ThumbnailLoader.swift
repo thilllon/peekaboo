@@ -160,6 +160,8 @@ final class ThumbnailLoader {
     /// How far each step is in `queue`: every photo before it has had the step, or needs none. `decode` never passes a photo
     /// that has a cheap job to come.
     private var at = (first: 0, better: 0, decode: 0)
+    /// The names the photos in `queue` had then (`FileActions.listing`).
+    private var listing = 0
     private var asks = 0
     /// Cheap jobs on `jobs`, and decodes handed to the pipeline: waiting for it to be idle, or running.
     private var running: Set<Key> = []
@@ -261,6 +263,7 @@ final class ThumbnailLoader {
         asks += 1
         queue.removeAll(keepingCapacity: true)
         at = (0, 0, 0)
+        listing = FileActions.listing
         let wanted = self.wanted()
         for range in wanted.ranges {
             queue.reserveCapacity(queue.count + range.count)
@@ -316,10 +319,10 @@ final class ThumbnailLoader {
             guard !running.contains(item.key), entries[item.key]?.hasTier != true else { return }
             at.decode += 1
             guard step(entries[item.key]) == .decode, !tickets.contains(where: { $0.key == item.key }) else { continue }
-            let url = item.file.url, box = box, decode = maker.decode
+            let url = item.file.url, listing = listing, box = box, decode = maker.decode
             let loader = WeakLoader(self)
             let ticket = whenIdle(url) {
-                let result = Self.timed(url) { decode($0, box).map { .picture($0, isSharp: true) } ?? .unreadable }
+                let result = Self.timed(url, of: listing) { decode($0, box).map { .picture($0, isSharp: true) } ?? .unreadable }
                 DispatchQueue.main.async { loader.loader?.decoded(item, result, for: box) }
             }
             tickets.append((item.key, ticket))
@@ -341,10 +344,10 @@ final class ThumbnailLoader {
 
     private func start(_ item: Item, _ pixels: Pixels) {
         running.insert(item.key)
-        let url = item.file.url, box = box, cheap = maker.cheap
+        let url = item.file.url, listing = listing, box = box, cheap = maker.cheap
         // A tier is let go on the queue, after the draw: a screen tier the cache dropped meanwhile is freed there.
         jobs.async { [weak self] in
-            let result = Self.timed(url) { url in
+            let result = Self.timed(url, of: listing) { url in
                 switch pixels {
                 case .file(let sharp): return cheap(url, nil, box, sharp)
                 case .tier(let tier, let sharp): return cheap(url, tier, box, sharp)
@@ -357,20 +360,28 @@ final class ThumbnailLoader {
         }
     }
 
-    /// The one place a photo's file is opened: `make` gets the name it is opened by (`place`), which is also the one it is
-    /// missing under.
-    private static func timed(_ url: URL, _ make: (URL) -> Thumbnail.Embedded) -> Delivery {
+    /// The one place a photo's file is opened: `make` gets the name it has then, `place`, a rename that runs counted
+    /// (`FileActions.reading`, #125), which is also the one it is missing under. Nil when `url`, a name of `listing`, may be
+    /// another photo's by now: a job waits (a decode until the pipeline is idle) while renames and their undos are listed.
+    private static func timed(_ url: URL, of listing: Int, _ make: (URL) -> Thumbnail.Embedded) -> Delivery? {
         let started = Trace.now()
-        let (made, place) = (make(url), url)
-        var delivery = Delivery(made: made, ms: Trace.ms(since: started))
-        if case .unreadable = made { delivery.isMissing = access(place.path, F_OK) != 0 }
+        let read = FileActions.reading(url, of: listing) { place -> Thumbnail.Embedded? in
+            let made = make(place)
+            if case .unreadable = made { return nil }
+            return made
+        }
+        guard let (made, place) = read else { return nil }
+        var delivery = Delivery(made: made ?? .unreadable, ms: Trace.ms(since: started))
+        if made == nil { delivery.isMissing = access(place.path, F_OK) != 0 }
         return delivery
     }
 
     // MARK: Landing
 
-    private func finished(_ item: Item, _ delivery: Delivery, fromTier: Bool, for box: PictureBox) {
+    /// `delivery` is nil when the photos were listed by new names meanwhile (`timed`): the view is asked for them.
+    private func finished(_ item: Item, _ delivery: Delivery?, fromTier: Bool, for box: PictureBox) {
         running.remove(item.key)
+        guard let delivery else { return askAgain() }
         guard !isTooLate(item, for: box) else { return startJobs() }
         switch delivery.made {
         case .picture(_, let isSharp):
@@ -392,8 +403,9 @@ final class ThumbnailLoader {
         startJobs()
     }
 
-    private func decoded(_ item: Item, _ delivery: Delivery, for box: PictureBox) {
+    private func decoded(_ item: Item, _ delivery: Delivery?, for box: PictureBox) {
         tickets.removeAll { $0.key == item.key }
+        guard let delivery else { return askAgain() }
         madeByDecoding += 1
         guard !isTooLate(item, for: box) else { return startJobs() }
         store(item, delivery, for: box, next: nil, source: "the file decoded")
@@ -402,15 +414,20 @@ final class ThumbnailLoader {
         startJobs()
     }
 
+    private func askAgain() {
+        if !isCleared { refresh() }
+    }
+
     /// What a job made for the box before is not kept once the photo is done for this one (the box changed and changed back
     /// while it ran): the photo is in no queue any more, and nothing would replace that picture.
     private func isTooLate(_ item: Item, for box: PictureBox) -> Bool {
         box != self.box && step(entries[item.key]) == nil
     }
 
-    /// The file was not there under the name the job had. Where the photo is wanted under another one by now (it was renamed
-    /// while the job waited or ran), it starts anew with that: the steps passed it while the job was out. The old name leaves
-    /// the queue, so that of two names of one file (hard links), one of them gone, neither brings the other back for ever.
+    /// The file was not there under the name the job had. Where the photo is wanted under another one by now (another app
+    /// renamed it while the job waited or ran), it starts anew with that: the steps passed it while the job was out. The old
+    /// name leaves the queue, so that of two names of one file (hard links), one of them gone, neither brings the other back
+    /// for ever.
     private func lookAgain(_ item: Item) {
         guard queue.contains(where: { $0.key == item.key && $0.file.url != item.file.url }) else { return }
         queue.removeAll { $0.key == item.key && $0.file.url == item.file.url }

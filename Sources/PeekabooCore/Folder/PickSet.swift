@@ -193,6 +193,14 @@ public struct PickSet: Equatable, Sendable {
         for (url, marks) in known.sharing { take(url, url.lastPathComponent, marks) }
     }
 
+    /// A file renamed (#125), from `fromName` at `from` to `toName` at `to`: its marks go with it. Two lookups by name.
+    public mutating func rename(from: URL, fromName: String, to: URL, toName: String) {
+        let marks = self.marks(from, fromName)
+        guard !marks.isEmpty else { return }
+        _ = set(from, fromName, CullMarks())
+        _ = set(to, toName, marks)
+    }
+
     /// One file's marks, as just written, read, or cleared (the file left the set). Returns the marks it had before.
     @discardableResult
     public mutating func set(_ file: ImageFile, marks: CullMarks) -> CullMarks { set(file.url, file.name, marks) }
@@ -337,7 +345,7 @@ public struct PickSet: Equatable, Sendable {
         while i < all.count, positions.count < view.count {
             let entry = view[positions.count]
             if all[i].name == entry.name, all[i] == entry {
-                if all[i].byteSize != entry.byteSize || all[i].modified != entry.modified { all[i] = entry }
+                if FileStamp(all[i]) != FileStamp(entry) { all[i] = entry }
                 positions.append(i)
             }
             i += 1

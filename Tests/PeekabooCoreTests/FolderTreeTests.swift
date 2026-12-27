@@ -254,7 +254,7 @@ final class FolderTreeTests: XCTestCase {
         // A new folder with a subfolder, between the two.
         try folder("C/Inner", ["inner.jpg"])
         try folder("C", ["c.jpg"])
-        let stamped = files.map { $0.url.lastPathComponent == "d.jpg" ? $0.restamped(FileStamp(size: 9, modified: 9)) : $0 }
+        let stamped = files.map { $0.url.lastPathComponent == "d.jpg" ? $0.restamped(FileStamp(size: 9, modified: 9, fileID: $0.fileID)) : $0 }
         let grown = try XCTUnwrap(FolderTree.regrown(set, listed: [(0, set.listTree(0))], browsing: stamped, skips: skips))
         XCTAssertEqual(grown.set.tree?.places.map(\.relative), ["", "B", "C", "C/Inner", "D"])
         XCTAssertEqual(grown.files.map(\.name), ["a.jpg", "b.jpg", "c.jpg", "inner.jpg", "d.jpg"])

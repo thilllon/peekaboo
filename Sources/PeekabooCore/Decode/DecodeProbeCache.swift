@@ -1,19 +1,20 @@
 import Foundation
 
-/// Probe results keyed by file identity and version (path, size, modification time), so the
+/// Probe results keyed by file identity and version (path, inode, size, modification time), so the
 /// pipeline's `probe` and the following `decode` calls of every tier parse metadata once.
 /// A changed file has a new key; entries are small (~1 KB), the cache is bounded.
 final class DecodeProbeCache: @unchecked Sendable {
     // Every field is read by the synthesized Hashable conformance (periphery reports them as assign-only).
     struct Key: Hashable {
         let path: String
+        let inode: UInt64
         let size: Int64
         let seconds: Int
         let nanoseconds: Int
     }
 
     private var entries: [Key: DecodeProbe.Facts] = [:]
-    private let lock = NSLock()
+    let lock = NSLock()  // tests hold it
     private let capacity: Int
 
     init(capacity: Int = 2048) {
@@ -24,7 +25,7 @@ final class DecodeProbeCache: @unchecked Sendable {
     static func key(_ url: URL) -> Key? {
         var st = stat()
         guard stat(url.path, &st) == 0 else { return nil }
-        return Key(path: url.path, size: Int64(st.st_size), seconds: st.st_mtimespec.tv_sec,
+        return Key(path: url.path, inode: UInt64(st.st_ino), size: Int64(st.st_size), seconds: st.st_mtimespec.tv_sec,
                    nanoseconds: st.st_mtimespec.tv_nsec)
     }
 

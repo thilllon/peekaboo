@@ -51,6 +51,12 @@ final class ComparePanes {
             rawSource = image?.rawSource
         }
 
+        /// Its photo was renamed to `file`: it shows it as before.
+        fileprivate func rename(to file: ImageFile, key: AnyHashable) {
+            self.file = file
+            renderer.rename(key: key)
+        }
+
         /// Say why its photo cannot be shown (nil: take that away).
         func setFailure(_ reason: String?) {
             guard let reason, let file else {
@@ -289,6 +295,15 @@ final class ComparePanes {
             CATransaction.commit()
         }
         return moved || changed
+    }
+
+    /// Photos were renamed (#125; old URL to new): each stays in its pane, at its zoom and turned as it is.
+    func follow(_ renames: [URL: URL], key: (ImageFile) -> AnyHashable) {
+        for pane in panes {
+            guard let file = pane.file, renames[file.url] != nil else { continue }
+            let renamed = file.following(renames)
+            pane.rename(to: renamed, key: key(renamed))
+        }
     }
 
     /// The photos a slide by one brings in, next and previous: each prepared (its GPU image and fit canvas, off the main

@@ -51,10 +51,10 @@ final class RescanTests: XCTestCase {
         XCTAssertFalse(rescan.holdsFiles)
         XCTAssertEqual(storedFiles(rescan), 0, "the main thread would free them")
         XCTAssertEqual(rescan.replaced, [])
-        // A file ID alone changing is no change (a copy that kept the size and date), as before.
-        var copied = browsing
-        copied[2] = file("IMG_10.jpg", id: 7)
-        XCTAssertEqual(Rescan(folder: copied, browsing: browsing, unlisted: nil, shown: nil).outcome, .unchanged)
+        // A listing that does not tell file IDs says nothing new of a file whose ID is known.
+        var untold = browsing
+        untold[2] = file("IMG_10.jpg", id: 0)
+        XCTAssertEqual(Rescan(folder: untold, browsing: browsing, unlisted: nil, shown: nil).outcome, .unchanged)
         // The same path spelled by another URL (one relative to its folder) is the same file.
         var relative = browsing
         let first = browsing[0]
@@ -84,6 +84,10 @@ final class RescanTests: XCTestCase {
         XCTAssertEqual(newSet(savedAnew), ["a.jpg", "b.jpg", "c.jpg"])
         guard case .changed(let set, 1) = savedAnew.outcome else { return XCTFail("\(savedAnew.outcome)") }
         XCTAssertEqual(set[1].byteSize, 1, "the new version")
+        // Another file of the size and date the photo had: saved as a new one, or another app swapped two names.
+        var replaced = browsing
+        replaced[2] = file("c.jpg", id: 7)
+        XCTAssertEqual(newSet(Rescan(folder: replaced, browsing: browsing, unlisted: nil, shown: nil)), ["a.jpg", "b.jpg", "c.jpg"])
 
         let b = browsing[1]
         let renamed = Rescan(folder: [browsing[0], browsing[2], file("z best.jpg", size: b.byteSize, id: b.fileID)],

@@ -171,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// What the disk-image update asks of the app: the file shown, a file operation in flight, a toast.
     private func connect(_ update: DiskImageUpdate) {
-        update.shownFile = { [weak self] in self?.viewer?.pipeline.currentFile?.url }
+        update.shownFile = { [weak self] in (self?.viewer?.pipeline.currentFile?.url).map(FileActions.current) }
         update.isRunningFileOperation = { [weak self] in self?.viewer?.isRunningFileOperation ?? false }
         update.toast = { [weak self] text in self?.viewer?.toast(text, seconds: 6) }
         viewer?.onFileOperationsEnded = { [weak self] in self?.diskImageUpdate?.fileOperationsEnded() }
@@ -224,6 +224,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             Trace.log(String(format: "update: set up in %.3f ms, first check in %.0f s", Trace.ms(since: started),
                              UpdatePolicy().firstCheckDelay))
         }
+    }
+
+    /// Tells AppKit that the quit it waits for goes on (tests take it).
+    var replyToTerminate: () -> Void = { NSApp.reply(toApplicationShouldTerminate: true) }
+    /// Lets the end of a file operation reach the delegate; only dereferenced on the main thread.
+    private struct WeakDelegate: @unchecked Sendable { weak var value: AppDelegate? }
+    /// The quit waits for a file operation (`applicationShouldTerminate`).
+    private var quitWaits = false
+    /// How long a quit waits for one photo's files at most (a hung network share must not keep the app from quitting).
+    private static let quitTimeout: TimeInterval = 30
+
+    /// A quit while photos are renamed, trashed or moved with their companions (#125, #107): the work stops as with Esc, but
+    /// never between a photo and its RAW or sidecar, so the quit waits for the photo it is at. The wait does not need
+    /// the main queue: a quit may come from a block of it, which then never goes on to the next one.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !quitWaits else { return .terminateCancel }  // a second ⌘Q: the first one goes on
+        let delegate = WeakDelegate(value: self)
+        let goOn: @Sendable () -> Void = {
+            RunLoop.main.perform(inModes: [.common, .modalPanel]) {
+                guard let delegate = delegate.value, delegate.quitWaits else { return }
+                delegate.quitWaits = false
+                delegate.replyToTerminate()
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+        guard viewer?.stopFileOperationsForQuit(goOn) == true else { return .terminateNow }
+        quitWaits = true
+        Trace.log("quit: waits for the file operation")
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.quitTimeout, execute: goOn)
+        return .terminateLater
     }
 
     /// The photo on screen is remembered for its folder and written, the opens of the last moments are noted as recent

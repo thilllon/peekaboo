@@ -13,7 +13,8 @@ import Metal
 /// Main-thread only. Times are seconds on one monotonic clock: the display link's `targetTimestamp` and
 /// `CACurrentMediaTime()` in the app, a synthetic clock in tests and the bench.
 public final class AnimationPlayer {
-    public let url: URL
+    /// Its file; another URL once it is renamed (the decoder keeps it open).
+    public var url: URL
     public let frameCount: Int
     /// Frame on screen (or, after `step`, the one asked for while it decodes).
     public private(set) var index = 0

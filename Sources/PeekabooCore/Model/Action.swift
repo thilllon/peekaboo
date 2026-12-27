@@ -93,6 +93,10 @@ public enum Action: Hashable, Sendable {
     case moveRejects(String)
     /// Open with an app slot, bundle id, app name or path.
     case openWith(String)
+    /// Rename the photo on screen (#125) in a sheet prefilled with its name (nil: `file.rename`), or after a template
+    /// without asking (`file.rename:<template>`: `RenameTemplate`'s placeholders); its extension stays, and its companions
+    /// (#107) take the new name along. Run as a batch (`batch.picks:file.rename`), every photo with one template.
+    case rename(String?)
     /// Run a file action or an `exec:` template on every photo of the browsing set flagged Pick (`batch.picks:<id>`) or
     /// of the filter's result (`batch.filtered:<id>`), in its order, in the background (#124): `file.trash`,
     /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>` or `exec:<command>` (`Action.isBatchable`).
@@ -140,6 +144,7 @@ public enum Action: Hashable, Sendable {
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
         "file.trash_rejects": .trashRejects, "file.share": .share, "file.share_picks": .sharePicks,
+        "file.rename": .rename(nil),
         "app.undo": .undo, "app.redo": .redo, "app.config": .config, "app.config_file": .configFile,
         "app.reload_config": .reloadConfig,
         "app.escape": .escape, "app.close": .close, "app.quit": .quit, "app.open": .open,
@@ -185,6 +190,9 @@ public enum Action: Hashable, Sendable {
             guard Action.filters.contains(arg) else { return nil }
             self = .filter(arg)
         case "file.open_with": self = .openWith(arg)
+        case "file.rename":
+            guard (try? RenameTemplate(arg)) != nil else { return nil }
+            self = .rename(arg)
         case "meta.rate":
             guard let n = Int(arg), (0...5).contains(n) else { return nil }
             self = .rate(n)
@@ -234,6 +242,7 @@ public enum Action: Hashable, Sendable {
         case .moveRejects(let target): return "file.move_rejects:\(target)"
         case .filter(let criterion): return "view.filter:\(criterion)"
         case .openWith(let app): return "file.open_with:\(app)"
+        case .rename(let template?): return "file.rename:\(template)"
         case .rate(let n): return "meta.rate:\(n)"
         case .label(let color): return "meta.label:\(color)"
         case .flag(let flag): return "meta.flag:\(flag)"
@@ -252,10 +261,11 @@ public enum Action: Hashable, Sendable {
         return String(id.prefix { $0 != "." && $0 != ":" })
     }
 
-    /// What `batch.picks:` and `batch.filtered:` can run on many photos: a trash, a move, a copy, an open with or an `exec:`.
+    /// What `batch.picks:` and `batch.filtered:` can run on many photos: a trash, a move, a copy, an open with, a rename or
+    /// an `exec:`.
     public var isBatchable: Bool {
         switch self {
-        case .trash, .move, .copy, .openWith, .exec: return true
+        case .trash, .move, .copy, .openWith, .rename, .exec: return true
         default: return false
         }
     }

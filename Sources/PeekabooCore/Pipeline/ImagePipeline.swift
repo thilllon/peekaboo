@@ -128,6 +128,10 @@ public final class ImagePipeline {
     public var onDecoded: ((ImageFile, DecodedImage) -> Void)?
     /// Decoding `file` failed (main thread).
     public var onFailed: ((ImageFile, Error) -> Void)?
+    /// `file` is gone, and a rename of the app's (#125) gave its name to another photo, which the next listing shows by it:
+    /// until then the name stays the one's that is gone, with the pixels it has, or none, so that who acts on `file` is not
+    /// handed the other. Asked on the main thread when `stat` saw another file under the name than the listed one, nothing else.
+    public var isGone: ((ImageFile) -> Bool)?
 
     /// The capture metadata of the set given to `sweepMetadata(of:)` as far as the sweep and the decodes' probes have
     /// read it (#168). Replaced, never changed in place, as batches land: a value other threads may take.
@@ -224,7 +228,7 @@ public final class ImagePipeline {
 
     /// The slot of a file that left the browsing set while it held pixels, with the file as it was in that set.
     private struct SetAside {
-        let file: ImageFile
+        var file: ImageFile
         var slot: Slot
 
         /// Tiers decoded where `stat` failed take the stamp of the listing the file leaves: what it comes back with is
@@ -288,6 +292,13 @@ public final class ImagePipeline {
     private let releaser = Releaser()
     /// When the browsing set was last replaced (`Trace.now()`): its stamps are at least that recent.
     private var listedAt: UInt64 = 0
+    /// When the last set after renames of the app's (`setFiles(renamed:)`) was given, and the one before that.
+    private var renamedAt = (last: UInt64(0), before: UInt64(0))
+    /// The photos (file IDs) whose previews QuickLook was making when a set with renames came (all of them: which names passed
+    /// on meanwhile is not looked up): it is not asked for them again. It opens the name a moment after it was asked and
+    /// keeps the picture for the file that had the name then, so another photo that got the name in between (#125) would be
+    /// the preview of this one, also under its own name.
+    private var leftQuickLook: Set<UInt64> = []
     /// The last `redecode(where:)`: when it ran, and which tiers it made stale.
     private var staleRendition: (since: UInt64, matches: (ImageInfo, Tier) -> Bool)?
     /// Files to `stat` again and when (`Trace.now()` nanos): recently written ones, and the image navigated to.
@@ -304,6 +315,8 @@ public final class ImagePipeline {
     /// Counts the sets given to the sweep (a batch of a set given before the last one is not taken), and the set of the
     /// last batch taken.
     private var metadataGeneration = 0
+    /// The files renamed since the set of that generation was given (`followRenames`), new URL to old.
+    private var metadataRenames: [(generation: Int, old: [URL: URL])] = []
     private var metadataTaken = 0
 
     public convenience init(decoder: ImageDecoder, pool: PixelBufferPool, config: PipelineConfig = PipelineConfig()) {
@@ -330,7 +343,7 @@ public final class ImagePipeline {
             // file again (a file `stat` could not see goes by its listing).
             if outcome.probed, outcome.job.source == nil, !outcome.changedDuringDecode, let info = outcome.info,
                let stamp = outcome.stamp ?? FileStamp(outcome.job.file) {
-                sweep.note(outcome.job.key.url, stamp: stamp, metadata: info.capture)
+                sweep.note(outcome.job.key.url, stamp: stamp, metadata: info.capture, began: outcome.started)
             }
             inbox.push(outcome)
             DispatchQueue.main.async { box.pipeline?.drainInbox() }
@@ -379,16 +392,27 @@ public final class ImagePipeline {
     /// back), which is no step of theirs, so the direction of travel and the rhythm stay (`NavModel.reposition`).
     /// `heading`: the way browsing goes on from such a jump (`NavModel.navigate`), where the set alone would not tell:
     /// the first images of a tree whose subfolders are still listing go on forwards from their last one, which is no end
-    /// of the set.
+    /// of the set. `renamed`: files the app renamed (#125), old URL to new: each keeps the pixels and the metadata it holds
+    /// under its new name, as long as it is the same version of the file.
     public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil,
-                         settingAside: Bool = true) {
+                         settingAside: Bool = true, renamed: [URL: URL] = [:]) {
         let previous = currentFile
         let previousIndex = self.index
+        if !renamed.isEmpty {
+            // Before any other photo gets one of the names: that takes another rename. (One opened before its folder was
+            // listed was asked for without its file ID.)
+            for file in scheduler.quickLookFiles {
+                let i = file.fileID == 0 ? position(of: file.url, name: file.name) : nil
+                let id = i.map { self.files[$0].fileID } ?? file.fileID
+                if id != 0 { leftQuickLook.insert(id) }  // unknown: it would stand for every file without one
+            }
+        }
         var oldFiles = self.files
         var oldSlots = self.slots
         self.files = files
         filesRevision &+= 1
         listedAt = Trace.now()
+        if !renamed.isEmpty { renamedAt = (listedAt, renamedAt.last) }
         rebuildPosition()
         slots = [Slot](repeating: Slot(), count: files.count)
         cachedIndices.removeAll(keepingCapacity: true)
@@ -398,7 +422,18 @@ public final class ImagePipeline {
         // `oldSlots` until they are set aside below, in that order).
         var leaving: [(distance: Int, i: Int)] = []
         for i in oldSlots.indices where oldSlots[i].hasState {
-            if let j = position(of: oldFiles[i].url, name: oldFiles[i].name) {
+            var j = position(of: oldFiles[i].url, name: oldFiles[i].name)
+            // Renamed: nothing has its old name now, or another file has.
+            if !renamed.isEmpty, j.map({ files[$0].fileID != oldFiles[i].fileID }) ?? true {
+                if let to = renamed[oldFiles[i].url] {
+                    j = position(of: to, name: to.lastPathComponent)
+                    // Its recheck asks for the old name.
+                    if let j, oldSlots[i].unsettled || oldSlots[i].deferred != 0 { scheduleRecheck(files[j].url, afterMs: 0) }
+                } else if oldFiles[i].fileID != 0, !oldSlots[i].hasPixels {
+                    j = nil  // gone (`isGone`): what waits for it says nothing of the photo that has its name now
+                }
+            }
+            if let j, !slots[j].hasState {
                 take(&oldSlots[i], at: j)
             } else if settingAside, oldSlots[i].hasPixels {
                 leaving.append((distance(i, previousIndex, count: oldFiles.count), i))
@@ -406,6 +441,12 @@ public final class ImagePipeline {
                 release(oldSlots[i])  // removed: pixels are released
                 oldSlots[i] = Slot()
             }
+        }
+        if !renamed.isEmpty {
+            for k in setAside.indices where renamed[setAside[k].file.url] != nil {
+                setAside[k].file = setAside[k].file.following(renamed)
+            }
+            if let url = fullRequested, let to = renamed[url] { fullRequested = to }
         }
         // Files set aside before that are back: their slot again if the set lists the same file (another file ID is
         // another file under that name; the stamps are compared as for every file), else they stay set aside. The
@@ -998,6 +1039,29 @@ public final class ImagePipeline {
         updateMetadataGate()
     }
 
+    /// Every tier that failed is tried again, once the next set is given: the app renamed files (#125), and a decode that began
+    /// meanwhile found nothing under a name that a file had left, for good or until an undo.
+    public func forgetFailures() {
+        for i in slots.indices where slots[i].failed != 0 || slots[i].quickLookMissed {
+            slots[i].failed = 0
+            slots[i].quickLookMissed = false
+        }
+        for k in setAside.indices {
+            setAside[k].slot.failed = 0
+            setAside[k].slot.quickLookMissed = false
+        }
+    }
+
+    /// The app renamed files (#125; `old`: new URL to old): what is known of their metadata counts under their new names at
+    /// once (`captureIndex`), and for the sweep of the set given next, which reads none of them again. O(1): the sweep's
+    /// thread moves its entries.
+    public func followRenames(_ old: [URL: URL]) {
+        guard metadataStarted, !old.isEmpty else { return }
+        captureIndex.follow(old)
+        metadataRenames.append((metadataGeneration, old))
+        metadata.follow(old)
+    }
+
     /// Whether the metadata sweep may read now: once started, after every plan (the end of a skim and of the decodes
     /// that follow a step each come with one). `skimming`: the plan's.
     private func updateMetadataGate(skimming: Bool? = nil) {
@@ -1026,9 +1090,15 @@ public final class ImagePipeline {
         }
         releaser.retire(captureIndex)
         captureIndex = batch.index
+        if !metadataRenames.isEmpty {
+            // A batch made before the sweep's thread took the renames has their old names; that of a set given since not.
+            metadataRenames.removeAll { $0.generation < batch.generation }
+            for (_, old) in metadataRenames { captureIndex.follow(old) }
+        }
         metadataTaken = batch.generation
         metadataPass = (batch.files, batch.known, batch.read)
-        capturedRatings = batch.ratings
+        // Of names that photos have left (#125): the first batch of the set given next has every rating.
+        capturedRatings = metadataRenames.isEmpty ? batch.ratings : []
         flushReleases()
         onCaptureMetadata?()
         guard Trace.enabled, batch.isComplete else { return }
@@ -1151,7 +1221,9 @@ public final class ImagePipeline {
             },
             estimate: { [unowned self] j, tier in self.estimate(j, tier) },
             cheapPreview: { [unowned self] j in self.isCheapPreview(j) },
-            quickLookSweep: { [unowned self] j in self.config.quickLookSweep && !self.slots[j].quickLookMissed },
+            quickLookSweep: { [unowned self] j in
+                self.config.quickLookSweep && !self.slots[j].quickLookMissed && !self.leftQuickLook.contains(self.files[j].fileID)
+            },
             fullRequested: fullRequested == files[index].url,
             runningWorkMs: snapshot.runningWorkMs, decodeBacklog: snapshot.decodeBacklog,
             sweepSlots: sweepSlots, sweepPaused: underPressure,
@@ -1277,7 +1349,10 @@ public final class ImagePipeline {
         let key = outcome.job.key
         scheduler.acknowledge(key)
         defer { scheduleReplan() }
-        guard let i = position(of: key.url, name: outcome.job.file.name) else { stats.wasted += 1; return }
+        guard let i = position(of: key.url, name: outcome.job.file.name), !mayBeOfAnotherPhoto(outcome) else {
+            stats.wasted += 1
+            return
+        }
         let tuning = config.tuning
         let bit: UInt8 = 1 << key.tier.rawValue
         // Written while it was decoded: the pixels match no version of the file. Decode again once it is quiet.
@@ -1294,6 +1369,12 @@ public final class ImagePipeline {
                 // The listing is stale (the file was written in place since, which raises no directory event), or it
                 // is newer than this decode.
                 guard outcome.stampedAt >= max(listedAt, slots[i].stampedAt) else { stats.wasted += 1; return }
+                guard !isAnothers(stamp, i) else {
+                    stats.wasted += 1
+                    slots[i].deferred |= bit
+                    scheduleRecheck(key.url, afterMs: tuning.recheckMs)
+                    return
+                }
                 files[i] = files[i].restamped(stamp)
                 filesRevision &+= 1
                 slots[i].stampedAt = outcome.stampedAt
@@ -1367,12 +1448,21 @@ public final class ImagePipeline {
     private func handlePartial(_ outcome: DecodeOutcome) {
         let key = outcome.job.key
         guard case .success(let image) = outcome.result, let i = position(of: key.url, name: outcome.job.file.name),
-              i == index, !isCached(i, key.tier), !isStale(outcome, at: i) else { return }
+              i == index, !isCached(i, key.tier), !isStale(outcome, at: i), !mayBeOfAnotherPhoto(outcome) else { return }
         if let listed = FileStamp(files[i]), let decoded = outcome.stamp ?? FileStamp(outcome.job.file), decoded != listed {
             return
         }
         stats.partials += 1
         onDecoded?(files[i], image)
+    }
+
+    /// The name may have been another photo's when the decoder opened it, although `stat` saw the listed one before and
+    /// after: that takes several renames (#125), each with a listing of its own.
+    private func mayBeOfAnotherPhoto(_ outcome: DecodeOutcome) -> Bool { outcome.started < renamedAt.before }
+
+    /// What `stat` saw under the name of file `i` is another photo, whose name it is from the next listing on (`isGone`).
+    private func isAnothers(_ stamp: FileStamp, _ i: Int) -> Bool {
+        files[i].fileID != 0 && stamp.fileID != files[i].fileID && isGone?(files[i]) == true
     }
 
     /// The decode began before `redecode(where:)` made its tier stale: it shows the old rendition.
@@ -1430,8 +1520,8 @@ public final class ImagePipeline {
         guard !due.isEmpty else { return }
         let box = weakSelf
         Self.statQueue.async {
-            let stamps = due.map { FileStamp.read($0) }
             let observedAt = Trace.now()
+            let stamps = due.map { FileStamp.read($0) }
             let wall = Date().timeIntervalSince1970
             DispatchQueue.main.async { box.pipeline?.applyRechecks(due, stamps, observedAt: observedAt, wall: wall) }
         }
@@ -1458,6 +1548,10 @@ public final class ImagePipeline {
         }
         guard let observed else { return false }  // gone: the folder watcher reports removals
         let tuning = config.tuning
+        if isAnothers(observed, i) {
+            if slots[i].unsettled || slots[i].deferred != 0 { scheduleRecheck(url, afterMs: tuning.recheckMs) }
+            return false
+        }
         if FileStamp(files[i]) != observed {
             files[i] = files[i].restamped(observed)
             filesRevision &+= 1

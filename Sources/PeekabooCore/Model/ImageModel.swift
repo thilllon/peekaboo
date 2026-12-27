@@ -16,8 +16,8 @@ public struct ImageFile: Hashable, Sendable {
     /// File identity (inode); stays stable across renames.
     public let fileID: UInt64
     /// The files of the same folder that go with this one (#107), by name: the RAW of a RAW+JPEG pair this JPEG
-    /// stands for, and the `.xmp` sidecars of either. The listing finds them (`FolderScanner.scan`); a move, a copy or
-    /// the Trash takes them along. Empty for nearly every file (no allocation).
+    /// stands for, and the `.xmp` sidecars of either. The listing finds them (`FolderScanner.scan`); a move, a copy, a
+    /// rename (#125) or the Trash takes them along. Empty for nearly every file (no allocation).
     public let companions: [String]
 
     public init(url: URL, name: String, byteSize: Int64, modified: Double, fileID: UInt64, companions: [String] = []) {
@@ -32,6 +32,20 @@ public struct ImageFile: Hashable, Sendable {
     /// The same file with other companions.
     public func with(companions: [String]) -> ImageFile {
         ImageFile(url: url, name: name, byteSize: byteSize, modified: modified, fileID: fileID, companions: companions)
+    }
+
+    /// The same file by the name it has now (`renames`: files the app renamed, #125, old URL to new), with the companions
+    /// that still go with it: those renamed when it was, by their new names, or not renamed when it was not.
+    public func following(_ renames: [URL: URL]) -> ImageFile {
+        let to = renames[url]
+        guard to != nil || !companions.isEmpty else { return self }
+        let companions = companionURLs.compactMap { from in
+            let now = renames[from]
+            return (now == nil) == (to == nil) ? (now ?? from).lastPathComponent : nil
+        }
+        let url = to ?? url
+        return ImageFile(url: url, name: url.lastPathComponent, byteSize: byteSize, modified: modified, fileID: fileID,
+                         companions: companions)
     }
 
     /// The RAW of the RAW+JPEG pair this file stands for (#107): its companion that is a camera RAW; nil for nearly every
@@ -58,8 +72,8 @@ public struct ImageFile: Hashable, Sendable {
         FolderScanner.lowercasedExtension(name).map(CostModel.rawExtensions.contains) ?? false
     }
 
-    /// Changes whenever the file's contents may have changed (size or modification time).
-    public var version: String { "\(byteSize)-\(modified)" }
+    /// Changes whenever the file's contents may have changed (size or modification time), and when another file got its name.
+    public var version: String { "\(byteSize)-\(modified)-\(fileID)" }
 
     public static func == (a: ImageFile, b: ImageFile) -> Bool { a.url == b.url }
     public func hash(into hasher: inout Hasher) { hasher.combine(url) }

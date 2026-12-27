@@ -180,6 +180,7 @@ enum KeyLabels {
             default: return "Move All Rejects to \(t)"
             }
         case .openWith(let a): return "Open With \(a)"
+        case .rename(let t): return t.map { "Rename as \($0)" } ?? "Rename…"
         case .batch(let scope, let action): return (scope == .picks ? "All Picks: " : "Filtered Photos: ") + title(action)
         case .rate(let n): return n == 0 ? "Clear Rating" : "Rate " + String(repeating: "★", count: n)
         case .label(let c): return c == "none" ? "Clear Label" : "Label \(c.capitalized)"
@@ -229,7 +230,8 @@ enum KeyLabels {
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
              .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare, .slideshow,
              .syncClock, .histogram, .clipping, .focusPeaking, .exposureBoost, .metadata: return 3
-        case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share:
+        case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share,
+             .rename:
             return 4
         case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .sharePicks, .filter, .copyFiltered, .trashRejects,
              .moveRejects, .batch:

@@ -26,20 +26,26 @@ public struct ResumePosition: Sendable, Equatable {
                   modified: file.modified)
     }
 
-    /// Where the photo is in `files`, a listing of its folder: the file of its name with its size and modification
-    /// time, else (renamed since) the file with its file ID, size and modification time. nil when the photo is gone or
-    /// is not the same photo any more: another file under its name (the folder emptied and filled with another shoot, a
-    /// card of another camera at the same mount point), an edit. Such a folder opens at its first photo, as before.
+    /// Where the photo is in `files`, a listing of its folder: the file with its size, modification time and file ID, under
+    /// its name or (renamed since) another; else that of its name with its size and modification time (copied back, say).
+    /// nil when the photo is gone or is not the same photo any more: another file under its name (the folder emptied and
+    /// filled with another shoot, a card of another camera at the same mount point), an edit. Such a folder opens at its
+    /// first photo, as before.
     /// One pass over the listing, no file-system access: two numbers per file (the files are read in place, never
     /// copied), a name only for a file of the photo's size and time. `root`: the listing is a folder's with its
     /// subfolders (#120), whose photos are named by their path under it.
     public func index(in files: [ImageFile], under root: String? = nil) -> Int? {
-        var renamed: Int?
+        var renamed: Int?, named: Int?
         for i in files.indices where files[i].byteSize == byteSize && files[i].modified == modified {
-            if (root.map { Self.name(of: files[i], under: $0) } ?? files[i].name) == name { return i }
-            if renamed == nil, fileID != 0, files[i].fileID == fileID { renamed = i }
+            let isSame = fileID != 0 && files[i].fileID == fileID
+            if (root.map { Self.name(of: files[i], under: $0) } ?? files[i].name) == name {
+                if isSame || fileID == 0 || files[i].fileID == 0 { return i }
+                named = i
+            } else if isSame, renamed == nil {
+                renamed = i
+            }
         }
-        return renamed
+        return renamed ?? named
     }
 
     /// The photo is in a subfolder of the folder whose position it is (#120): its name is a path (`Ceremony/IMG.jpg`).

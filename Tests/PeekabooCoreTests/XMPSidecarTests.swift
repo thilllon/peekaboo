@@ -223,6 +223,16 @@ final class XMPSidecarTests: XCTestCase {
         XCTAssertNil(XMPSidecar.rating(for: other))
     }
 
+    /// A RAW renamed or moved before the write's turn (#125) gets no sidecar under its old name.
+    func testARAWThatIsGoneGetsNoSidecar() throws {
+        let raw = try make("e.nef")
+        try fm.removeItem(at: raw)
+        XCTAssertThrowsError(try XMPSidecar.write(XMPSidecar.Edit(rating: 5), for: raw)) {
+            XCTAssertEqual("\($0)", "Cannot write e.xmp: e.nef is no longer there")
+        }
+        XCTAssertFalse(fm.fileExists(atPath: XMPSidecar.url(for: raw).path))
+    }
+
     /// An action writes what changed in the tags, and its own property whether it changed or not.
     func testAnEditIsWhatTheTagsChangedPlusTheActionsOwnProperty() {
         let before = FileOperations.Tags(names: ["★★", "Blue"], label: 4, colors: ["Blue": 4])

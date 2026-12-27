@@ -88,6 +88,18 @@ final class FakeDecoder: ImageDecoder, @unchecked Sendable {
     func lane(for url: URL, info: ImageInfo?, tier: Tier) -> DecodeLane { lanes[tier] ?? .general }
 }
 
+/// A value shared with other threads.
+final class LockedValue<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+    func mutate(_ body: (inout Value) -> Void) { lock.lock(); body(&stored); lock.unlock() }
+}
+
 /// Shared helpers for pipeline tests (main-thread run-loop spinning, fake folders).
 class PipelineTestCase: XCTestCase {
     var device: MTLDevice!

@@ -248,6 +248,9 @@ public struct Keymap: Sendable, Equatable {
                 // The share sheet for the photo on screen (#122; no app has a standard key for it, and Peekaboo saves
                 // nothing): generation 20, so a full file of 1 to 19 gets it once.
                 n(.share, "cmd+shift+s").since(20),
+                // Rename the photo on screen (#125), on Lightroom's and XnView's rename key: generation 25, so a full file
+                // of 1 to 24 gets it once.
+                n(.rename(nil), "f2").since(25),
             ]),
             DefaultGroup(title: "Move to (opt+N) and copy to (opt+shift+N) the slots named 1 to 9",
                          bindings: (1...9).flatMap { [n(.move("\($0)"), "opt+\($0)"), n(.copy("\($0)"), "opt+shift+\($0)")] }),
@@ -264,6 +267,8 @@ public struct Keymap: Sendable, Equatable {
                 n(.filter("same"), "shift+v").since(5),
                 // The burst view (#106; b for bursts, as shift+v is the filter's): generation 16.
                 n(.bursts, "shift+b").since(16),
+                // Rename every pick with one template (#125), beside the photo's f2: generation 25.
+                n(.batch(.picks, .rename(nil)), "shift+f2").since(25),
             ]),
             DefaultGroup(title: "App", bindings: [
                 n(.config, "cmd+,"),

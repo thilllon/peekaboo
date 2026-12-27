@@ -60,8 +60,9 @@ enum MainMenu {
         }
         main.addItem(submenu("File", [item(.open)] + recent + [
             item(.openWithChooser), item(.share), .separator(),
-            item(.trash), item(.reveal), .separator(),
-            item(.sharePicks), item(.copyPicks("ask")), item(.copyFiltered("ask")), .separator(),
+            item(.rename(nil)), item(.trash), item(.reveal), .separator(),
+            item(.sharePicks), item(.copyPicks("ask")), item(.copyFiltered("ask")), item(.batch(.picks, .rename(nil))),
+            item(.batch(.filtered, .rename(nil))), .separator(),
             item(.trashRejects), item(.moveRejects("ask")), .separator(),
             item(.close),
         ]))
