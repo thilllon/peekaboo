@@ -57,6 +57,7 @@ let package = Package(
         .testTarget(name: "PeekabooCoreTests", dependencies: ["PeekabooCore"]),
         .testTarget(name: "PeekabooRenderTests", dependencies: ["PeekabooRender"]),
         .testTarget(name: "PeekabooAppTests", dependencies: ["PeekabooApp"]),
+        .testTarget(name: "PeekabooBenchTests", dependencies: ["PeekabooBench"]),
     ],
     swiftLanguageModes: [.v5]
 )
