@@ -102,7 +102,7 @@ enum KeyLabels {
         case .previous: return "Previous Image"
         case .first: return "First Image"
         case .last: return "Last Image"
-        case .jump(let n): return n > 0 ? "Forward \(n)" : "Back \(-n)"
+        case .jump(let n): return n > 0 ? "Forward \(n)" : "Back \(n.magnitude)"
         case .nextFolder: return "Next Folder"
         case .previousFolder: return "Previous Folder"
         case .nextBurst: return "Next Burst"

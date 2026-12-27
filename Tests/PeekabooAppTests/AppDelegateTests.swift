@@ -133,4 +133,42 @@ final class AppDelegateTests: ViewerTestCase {
         delegate.application(NSApp, open: [url])
         XCTAssertTrue(viewer.window?.isVisible == true, "the re-open was dropped as a duplicate")
     }
+
+    /// AppKit may deliver the files of the launch's arguments once more, as an event, before the launch has ended: they are
+    /// open already. After it every open is one, the same again at once too: what shows may have changed since (#134).
+    func testOnlyTheFilesOfTheLaunchAreNotOpenedAgain() throws {
+        let config = root.appendingPathComponent("launch.toml")
+        try Data().write(to: config)
+        let previous = ProcessInfo.processInfo.environment["PEEKABOO_CONFIG"]
+        setenv("PEEKABOO_CONFIG", config.path, 1)
+        defer { if let previous { setenv("PEEKABOO_CONFIG", previous, 1) } else { unsetenv("PEEKABOO_CONFIG") } }
+        guard ConfigStore.defaultURL.path == config.path else { throw XCTSkip("PEEKABOO_CONFIG is not read back") }
+        let folders = ["A", "B"].map { root.appendingPathComponent($0, isDirectory: true) }
+        for folder in folders { writeSequence(2, in: folder, prefix: folder.lastPathComponent) }
+        let arguments = CommandLine.arguments
+        CommandLine.arguments = [arguments.first ?? "Peekaboo", folders[0].path]
+        defer { CommandLine.arguments = arguments }
+
+        let delegate = AppDelegate()
+        delegate.presentation = .headless
+        self.delegate = delegate
+        delegate.applicationWillFinishLaunching(Notification(name: NSApplication.willFinishLaunchingNotification))
+        let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
+        func open(_ urls: [URL]) -> [String] {
+            delegate.application(NSApp, open: urls)
+            XCTAssertTrue(spin(10) { !viewer.isListingPendingForTests })
+            return viewer.pipeline.files.map(\.name)
+        }
+        let a = ["A00.jpg", "A01.jpg"], b = ["B00.jpg", "B01.jpg"]
+        viewer.perform(.next)
+        XCTAssertEqual(open([URL(fileURLWithPath: folders[0].path, isDirectory: false)]), a)
+        XCTAssertEqual(viewer.pipeline.index, 1, "opened twice")
+        XCTAssertEqual(open([folders[1]]), b, "another folder")
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        for (urls, names) in [([folders[0]], a), ([folders[0]], a), (folders, a + b), (folders, a + b), ([folders[0]], a)] {
+            XCTAssertEqual(open(urls), names)
+            XCTAssertEqual(viewer.pipeline.index, 0, "dropped")
+            viewer.perform(.next)
+        }
+    }
 }

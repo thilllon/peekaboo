@@ -248,7 +248,8 @@ batches; meanwhile the HUD counts the photos so far (`12/3400…`), and the [fil
 included), the cull counter and copying the picks wait for the whole set (`Still listing the folders`, as `opt+down`
 says when the next folder is still to come). Opening something else stops the listing. A tree of more than 100,000
 photos or 10,000 folders shows the first ones and says so in a toast: open a subfolder for the rest. A folder Peekaboo
-may not read says how to allow it, and once allowed opens with its subfolders.
+may not read says how to allow it, and once allowed opens with its subfolders. Of several folders opened together, one
+that cannot be read says why in a toast while the others show, and joins them once it can be.
 
 `opt+down` (`nav.next_folder`) and `opt+up` (`nav.prev_folder`) go to the first photo of the next and previous folder
 that has any (with a [filter](#filters) on, the first photo it keeps there: in the picks-only view, its first pick);
@@ -1272,7 +1273,8 @@ known yet.
   cannot be opened until then. Nor is a photo marked or handed out that another app deleted while its name went to a
   renamed one (in another letter case too, where the volume ignores it): the toast says that it is no longer there.
 - **One rename at a time**: until it is done and the folder is listed with the new names, another one, a batch and sharing
-  all picks are refused, and the toast says so. ⌘Z and ⇧⌘Z come after it instead (three presses undo the last three
+  all picks are refused, and the toast says so (those of [another app](#shortcuts-applescript-and-the-command-line)
+  wait). ⌘Z and ⇧⌘Z come after it instead (three presses undo the last three
   changes, one after the other, renames or not), and what is refused stays so until they are done. Pressed while an undo or
   a redo runs that is no rename and takes its time (a photo comes back from another volume, say), they are refused, and the
   toast says so. One that fails ends
@@ -1287,12 +1289,110 @@ known yet.
   the folder is listed once at the end. A photo opened on its own together with other files or folders stays in the set, at
   its place.
 
+### Shortcuts, AppleScript and the command line
+
+Another app can run Peekaboo's actions, as their keys do, and get the photos browsed as files. It names a folder
+under `[slots]`, by its full path there, and an app under `[apps]`, no other; with
+
+```toml
+[slots]
+album = "~/Desktop/Album"
+```
+
+in AppleScript (Shortcuts › Run AppleScript, Automator, Script Editor):
+
+```applescript
+tell application "Peekaboo"
+	open POSIX file "/Volumes/Photos/Wedding"
+	with timeout of 3600 seconds
+		run action "batch.picks:file.copy:album" -- "Copied 40 picks to Album · ⌘Z"
+	end timeout
+	list photos filter "picks" -- files, for the next step of the shortcut
+end tell
+```
+
+In a shell (a terminal, Shortcuts › Run Shell Script, where the launcher's path is
+`/Applications/Peekaboo.app/Contents/Resources/peekaboo`):
+
+```sh
+peekaboo ~/Pictures/Wedding
+peekaboo --run meta.rate:5 nav.next
+mkdir -p ~/Desktop/Small
+peekaboo --list rating:4,label:red | while IFS= read -r photo; do sips -Z 2048 "$photo" --out ~/Desktop/Small; done
+```
+
+| Wanted | How |
+|---|---|
+| copy, move or trash the picks | `run action "batch.picks:file.copy:<slot>"`, `…:file.move:<slot>`, `…:file.trash` |
+| copy them to any other folder, open them in any other app | do that with the files of `list photos filter "picks"` (`peekaboo --list picks`) in the script itself |
+| [rename](#rename) the photo on screen, or the picks | `run action "file.rename:Wedding"`, `"batch.picks:file.rename:{date}_{index:3}"`; without a template the sheet asks for the name |
+| the same for the photos a [filter](#filters) keeps | `view.filter:…` turns a criterion on or off, as its key does, so clear it first: `"view.filter:none"`, `"view.filter:rating:4"`, `"batch.filtered:file.copy:<slot>"` |
+| rate, label or flag the photo on screen | `run action "meta.rate:5"`, `"meta.label:red"`, `"meta.flag:pick"` |
+| anything else that has a key | `run action "<id>"`: the ids of [Actions](#actions) |
+| the picks of a folder that is not open | no Peekaboo needed, they are Finder tags: `mdfind -onlyin <folder> 'kMDItemUserTags == "Pick"'` |
+| a key of Peekaboo that runs a shortcut | `exec:shortcuts run "<name>" -i {path}` ([exec](#exec-commands)) |
+
+`run action` answers once the action has ended, with the toast the window shows: a batch once its last photo is done,
+a rename once the files have their names, `app.open` once the panel is closed, `zoom.face` and `zoom.af_point` once they
+have zoomed. `file.share` and `file.share_picks` answer when macOS's share sheet shows; what you choose in it is between
+you and it.
+
+| Case | Answer |
+|---|---|
+| done | the toast: `Copied 40 picks to Album · ⌘Z`; empty when there is none (`nav.next`); the end of the folder is an answer too (`Last image`) |
+| refused, failed (also in part) or stopped with Esc | an error (number -10000) with the toast's text: `No picks: P picks the photo on screen`, `Copied 12 of 40 picks to Album · stopped: 28 not copied · ⌘Z` |
+| you said no, closed the picker, or left the name as it is | error -128, which ends a script quietly, as macOS's own dialogs do |
+| an unknown id | an error: `Unknown action "nav.nxt" (did you mean "nav.next"?)` |
+| nothing open, an empty folder, the window closed | `No image is open`; for a folder that is not there or cannot be read, the reason the window shows |
+| a photo that cannot be opened | its file can be moved, copied, rated; a zoom or a rotation is an error with the reason |
+| you opened a folder, or went to another photo, before it could run | `A folder was opened first: nothing done`, `Another photo came on screen first: nothing done` |
+| an undo or redo that waited for a [rename](#rename), when you did something else first, or the change before it failed | `Another action came first: nothing done`, `The change before it failed: nothing done` |
+| `exec:` | an error: a script has a shell of its own |
+| a folder that is not under `[slots]` by its full path (`/…`, `~/…`), an app that is not under `[apps]` (`file.copy:~/Album`, `file.open_with:Preview`, in a batch too) | `file.copy:~/Album does not run for another app: name a folder by its full path under [slots] in config.toml`. Nor does a slot with a relative path (`./_keep`, `../Selects`): its folder depends on the path the photo was opened by, which the other app may have chosen. Nor does `last`: a script cannot know which folder that is. `ask` does. Your own bindings take any folder and app |
+| a question of Peekaboo's is open | `Peekaboo is asking something: answer it first` |
+
+- **Waiting**: commands run in the order they came, each once all it needs is there: the folder listed and the photo on
+  screen shown; the folder's tags and its subfolders, unless it is about the file of that photo alone; for what needs
+  the ratings in the photos ([`[rating] xmp`](#xmp-ratings)) or their capture times (a list or a batch rename in
+  [capture-time order](#capture-time-order), `nav.next_burst`), those too; for a list, the end of a batch that moves or
+  trashes photos; for a list and what goes by the names of files (`file.…`, `meta.…`, a batch, an undo,
+  `view.slideshow`), the end of a [rename](#rename) and the folder listed with its new names; and for every action, the
+  end of a menu that is open. A minute at most: then nothing runs, and the error names what is still missing (`Still
+  reading the folder: try again in a moment`). `app.open`, `app.close`, `app.quit`, `app.make_default` and those of the
+  config are about no photo and wait for an open menu alone. AppleScript gives up after two minutes unless `with timeout`
+  says otherwise (`--run` waits a day); the batch goes on, and stopping the script does not stop it.
+- **Which photo**: an action on the photo on screen (`file.trash`, `meta.rate:5`) means the one that is there when its turn
+  comes, once the folder is listed, by the name it has then; a batch and a list, the folder that was open when they were sent.
+- **Questions** (`file.delete`, a batch to the Trash, `file.rename`, `ask`, `app.open`) are asked as for a key, but
+  Return does not answer the alert of one that deletes or trashes, nor the sheet of a rename, and the folders in the
+  picker of `ask` have no keys, since you may be typing something else when it comes: click, or Escape for no. The
+  window may be behind others, so `activate` first.
+- **`list photos`** gives the file of each photo (of a RAW+JPEG pair the JPEG), in the order the window has, whatever filter
+  is on there, or those that meet its own `filter`: `picks`, `unflagged`, `rejects`, `no_rejects`, `rating:1` … `rating:5`,
+  `unrated`, `label:<colour>`, joined by commas. Several colours keep the photos with any of them, everything else must be
+  met together. `--list` prints a path per line, and an error if a path has a line break in it.
+- **Never half a list**: it is an error if the filter is unknown or has an empty part (`picks,`), if the folder is still
+  being read after a minute, if one of several folders is not there or cannot be read, if a folder with its subfolders
+  is past [its bounds](#subfolders), and if the files are too many for one answer of macOS (about 28,000 with paths of
+  110 characters; the error says how many fit). It is what the window has: subfolders Peekaboo cannot read are left out,
+  and photos can be in it whose files are gone: one opened by a path where nothing is, those of a folder that went away
+  after it was listed (a card pulled out). A batch is not refused for a folder that is missing: it runs on the photos the
+  window has, as its key does. Where that matters, ask for `list photos` first: its error names the folder.
+- **`--run`** takes several actions and prints each answer; the first that fails ends it with exit status 1 and the
+  error on stderr. `peekaboo --help` sums this up.
+
+The first time an app sends a command, macOS asks you whether it may control Peekaboo; System Settings › Privacy &
+Security › Automation lists the answers (Shortcuts wants its own Settings › Advanced › Allow Running Scripts too). An
+app you allow can list, see and change the photos open in Peekaboo, also those macOS would not let it read itself. It can
+have Peekaboo open any folder too, so allow only an app you would let into all that Peekaboo may read. Nothing of this is
+loaded at launch.
+
 ### Open with
 
 `file.open_with:<app>` looks the argument up in `[apps]` first, then treats it as a path (if it contains
 `/`), a bundle id (`com.apple.Preview`), or an app name (`Pixelmator Pro`, searched in `/Applications`,
 `/System/Applications` and `~/Applications`). `file.open_with_chooser` (`shift+e`) lists the apps that
-can open the file.
+can open the file. A [command of another app](#shortcuts-applescript-and-the-command-line) names one under `[apps]` only.
 
 ### Share, drag out and the context menu
 

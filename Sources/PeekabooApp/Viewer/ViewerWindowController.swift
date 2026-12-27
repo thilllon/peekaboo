@@ -80,8 +80,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         actions.onLateResult = { [weak self] result in
             guard let self else { return }
             // What they wait for failed (#125): they go too, and its toast stays.
-            if result.failed { self.waitingUndos = [] }
-            self.handle(result)
+            if result.failed { self.dropWaitingUndos(Self.undoBeforeFailed) }
+            self.handle(result, late: true)
             self.takeWaitingUndos()
         }
         actions.onIdle = { [weak self] in self?.onFileOperationsEnded?() }
@@ -148,7 +148,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Open requests from the window (drag & drop) and the `app.open` action.
     var onOpenURLs: (([URL]) -> Void)?
-    var onOpenPanel: (() -> Void)?
+    /// Shows the open panel, and says once it is closed whether something was chosen in it.
+    var onOpenPanel: ((_ ended: @escaping (Bool) -> Void) -> Void)?
+    /// The open panel is up: neither a sheet nor modal, but a question of Peekaboo's too (#134).
+    var isOpenPanelUp: () -> Bool = { false }
     /// `app.config` (⌘,): the app's Settings window. Without it, the config file opens in an editor.
     var onOpenSettings: (() -> Void)?
 
@@ -198,7 +201,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var browseSource = BrowseSource.none
     private var openGeneration = 0
     private var listingPending = false
-    /// One folder rescan at a time (concurrent ones could finish out of order); changes meanwhile list again after it.
+    /// One rescan at a time of what is open (concurrent ones could finish out of order); changes meanwhile list again
+    /// after it. Another open ends both (`endTree`): the result of one in flight is dropped when it comes.
     private var rescanInFlight = false
     private var rescanQueued = false
     /// Bumped when a file action changes the browsing set here: a listing started before it is stale.
@@ -206,9 +210,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The opened file when its folder's listing does not include it (a type the scan skips, a hidden file): it stays
     /// in the set while it is on screen.
     private var unlistedFile: ImageFile?
-    /// The browsed folder may not be listed (macOS privacy protection, its permissions): the text that says so and how
-    /// to allow it. The set is the opened image alone: its ends show this instead of "First image" / "Last image", and
-    /// the folder is listed again whenever the window becomes key (back from System Settings). nil once it lists.
+    /// The browsed folder does not list (macOS privacy protection, its permissions, a card that went away): the text that
+    /// says so and how to allow it. The set is the opened image alone: its ends show this instead of "First image" /
+    /// "Last image", and the folder is listed again whenever the window becomes key (back from System Settings). nil once
+    /// it lists.
     private var refusedListing: String?
     /// Files without pixels whose decode failed (the pipeline never retries them), for the version that failed.
     private var failures: [URL: Failure] = [:]
@@ -224,7 +229,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// ⌘Z and ⇧⌘Z pressed while a rename runs, or before the listing after it (#125), in order: each comes after the change
     /// before it (`takeWaitingUndos`). One that fails drops the rest, and so does another file action that goes ahead
     /// (`runFileAction`), which would be the one undone, or a photo handed to another app (`handOut`), which goes by its name.
-    private var waitingUndos: [Action] = []
+    private var waitingUndos: [Pending] = []
     /// A file action runs, and may ask where to or whether to: they wait for the answer too.
     private var holdsUndos = false
     /// The latest tag read asked for each file: an older one that lands later is stale.
@@ -290,8 +295,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var burstsOutdated = false
     /// Counts the bursts that landed and differ from those before (the neighbours' lines in the burst view follow it).
     private var burstsChanges = 0
-    /// A burst key pressed before the bursts were made (+1 next, -1 previous): it runs when they land.
-    private var pendingBurstStep: Int?
+    /// A burst key pressed before the bursts were made: it runs when they land.
+    private var pendingBurstStep: Pending? { didSet { oldValue?.drop() } }
     private var lastAppliedBurstGap: Double?
     /// Where bursts are made: a walk of the set, one lookup per photo (~1 ms for 5,000), never on the main thread.
     private static let burstQueue = DispatchQueue(label: "peekaboo.bursts", qos: .utility)
@@ -370,7 +375,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var faceCursor: (url: URL, index: Int)?
     /// The zoom that waits for what it zooms to on this photo, not known yet when its key was pressed: `zoom.face` for
     /// the faces, `zoom.af_point` for the AF point (#117). Another key, a zoom, a pan or another photo drops it.
-    private var pendingZoom: (action: Action, url: URL)?
+    private var pendingZoom: Pending? { didSet { oldValue?.drop() } }
     /// The AF points `zoom.af_point` read (#117), by file and version: in fractions of the picture as shown, nil when the
     /// photo has none. Read when the key is first pressed on a photo: nothing at launch or while browsing.
     private var afPoints: [URL: (version: String, area: CGRect?)] = [:]
@@ -767,7 +772,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // The names the set before listed go with it (#125): this one lists its files as they are called from now on.
             Retired.release(landedRenames)
             landedRenames = []
-            waitingUndos = []
+            dropWaitingUndos("A folder was opened first: nothing done")
             fileActions.renamesTaken()
         }
         forgetPicks(replacingFiles: true)
@@ -911,8 +916,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Trace.log("resume: \(photo.name) found before its folders are listed, decoded first")
     }
 
-    /// What `open` lists: the browsing set or the error (`FolderScanner.browse`); when access to the folder was refused,
-    /// the text that says so and how to allow it; the folder's key in the store (`resumeKey`); where its position was
+    /// What `open` lists: the browsing set or the error (`FolderScanner.browse`); when the folder did not list, the text
+    /// that says so and how to allow it; the folder's key in the store (`resumeKey`); where its position was
     /// found; and for a folder with subfolders (#120), the tree listed so far.
     private typealias Listing = (result: Result<(files: [ImageFile], index: Int, unlisted: Bool), Error>,
                                  refusal: String?, resumeKey: String?, resume: ResumeMatch, tree: TreeStart?)
@@ -949,7 +954,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         static let system = VolumeIdentifier { ResumePositions.volumeIdentity(of: $0) }
     }
 
-    /// `FolderScanner.browse(urls)`, and the refusal text when it failed for lack of access to `folder`: built here,
+    /// `FolderScanner.browse(urls)`, and the refusal text when `folder` did not list: built here,
     /// with the listing (off the main thread but at launch) and only on failure, because naming a volume's switch
     /// asks the volume for its type. With `resume`, the folder's key (its volume is asked here too, after the listing),
     /// and the set starts at the photo the folder was left on if it is still there as it was (one pass over the
@@ -977,7 +982,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         switch result {
         case .failure(let error):
-            return (result, folder.flatMap { accessDeniedToast(error, folder: $0) }, nil, .none, nil)
+            return (result, folder.map { unreadableToast(error, folder: $0) }, nil, .none, nil)
         case .success(var browsed):
             var key: String?
             var position: ResumePosition?
@@ -1129,6 +1134,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func applyListing(_ listing: Listing, urls: [URL], singleFile: Bool, opened: UInt64) {
         listingPending = false
         defer {
+            seePhoto()
             // It may have read `[general] pair_raw_jpeg` (#107) or `sort` (#118) before it changed, or the folder before a
             // batch or a rename ended (`rescanQueued`): listed again.
             if listingRulesChangedWhileListing || rescanQueued {
@@ -1140,12 +1146,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         refusedListing = listing.refusal
         resumeKey = listing.resumeKey
         guard case .success(let browsed) = listing.result, !browsed.files.isEmpty else {
-            if case .failure(let error) = listing.result, listing.refusal != nil {
+            if case .failure(let error) = listing.result {
                 Trace.log("folder not readable: \(currentFolder?.lastPathComponent ?? "?") (\(error))")
             }
-            // An unreadable parent folder still shows the opened file on its own; a refused one also says why and how
-            // to allow it, in a toast over the image (again at the ends of the set), or as the message of an opened
-            // folder (`showEmpty`).
+            // A folder that does not list still shows the opened file on its own. It says why and how to allow it in a
+            // toast over the image (again at the ends of the set), or as the message of an opened folder (`showEmpty`).
             if singleFile {
                 if let refusal = refusedListing { hud.showToast(refusal, seconds: Self.accessDeniedToastSeconds) }
                 updateHUD()
@@ -1241,6 +1246,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case EACCES: return cannot + "Its permissions do not let you read it: Finder › Get Info › Sharing & Permissions"
         default: return nil
         }
+    }
+
+    /// The text for `folder`, which did not list for `error`, whatever it is.
+    static func unreadableToast(_ error: Error, folder: URL) -> String {
+        accessDeniedToast(error, folder: folder) ?? "Peekaboo cannot read “\(folder.lastPathComponent)”\n"
+            + (FolderScanner.posixCode(error).map { String(cString: strerror($0)) } ?? error.localizedDescription)
     }
 
     /// Where System Settings lets Peekaboo read `folder`, which macOS privacy protection refuses: the Files & Folders
@@ -1556,6 +1567,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func failed(_ file: ImageFile, _ error: Error) {
         Trace.log("decode failed \(file.name): \(error)")
+        // A face zoom waits for a sharp tier that will not come: it says so.
+        if awaitsZoom(.zoomFace, of: file), !pipeline.awaitsSharpTier(file) { landZoom() }
         // Another tier (a preview) is still worth showing; only a file without any pixels has failed. On screen, it stays
         // there and no sharp tier will come: the image list stops waiting for one (`isDecodingCurrent`).
         guard pipeline.best(for: file) == nil else {
@@ -1680,9 +1693,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if target != index, target == pipeline.index {
             // A folder Peekaboo may not list browses the opened image alone: say why, not that it is the last one.
             if let refusal = refusedListing {
-                if !isRepeat { hud.showToast(refusal, seconds: Self.accessDeniedToastSeconds) }
+                if !isRepeat { refuse(refusal, seconds: Self.accessDeniedToastSeconds) }
             } else if treeListing != nil, index > target {
-                if !isRepeat { hud.showToast("Still listing the folders") }  // more images come (#120)
+                if !isRepeat { refuse("Still listing the folders") }  // more images come (#120)
             } else if filter == .picks {
                 hud.showToast(index < 0 ? "First pick" : "Last pick")
             } else if filter != nil {
@@ -2402,25 +2415,30 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let ratings = pipeline.capturedRatings
         guard configStore.config.ratingXMP, configStore.config.ratingStorage == .finderTags, !ratings.isEmpty,
               picksKnown else { return }
-        guard ratings.count > Self.capturedRatingsOnMainThread else { return applyCapturedRatings(ratings) }
+        guard ratings.count > capturedRatingsOnMainThread else { return applyCapturedRatings(ratings) }
         let known = picks, generation = picksReadGeneration
+        ratingsCompared += 1
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let changed = ratings.filter { rating in
                 let marks = known.marks(of: rating.url)
                 return !marks.fromSidecar && marks.fileRating != rating.stars
             }
-            guard !changed.isEmpty else { return }
             DispatchQueue.main.async {
+                guard let self else { return }
+                self.ratingsCompared -= 1
                 // A folder listed meanwhile may have other photos under these names (#125): its own set brings their ratings.
-                guard let self, self.configStore.config.ratingXMP, self.picksKnown,
+                guard !changed.isEmpty, self.configStore.config.ratingXMP, self.picksKnown,
                       generation == self.picksReadGeneration else { return }
                 self.applyCapturedRatings(changed)
             }
         }
     }
 
-    /// Up to this many ratings of a batch are compared with the marks on the main thread (~0.5 µs each).
-    private static let capturedRatingsOnMainThread = 256
+    /// Batches of the sweep's ratings being compared off the main thread (`takeCapturedRatings`).
+    private var ratingsCompared = 0
+
+    /// Up to this many ratings of a batch are compared with the marks on the main thread (~0.5 µs each). Internal for tests.
+    var capturedRatingsOnMainThread = 256
 
     /// `takeCapturedRatings`' main-thread part: as many lookups as `ratings`, and with a filter on one rebuild of the
     /// filtered set at most, when a photo joins or leaves it.
@@ -2495,11 +2513,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The metadata sweep over the browsing set without a tag read before it (`[rating] storage = "none"`, an empty set),
     /// in the next main-queue turn: at launch after the first frame.
     private func sweepMetadataSoon() {
+        sweepIsDue = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.sweepIsDue = false
             self.pipeline.sweepMetadata(of: self.browsingSet)
         }
     }
+
+    /// The metadata sweep starts over the set in the next turn: until then the pipeline speaks of the set before.
+    private var sweepIsDue = false
 
     private func finishReadingPicks(_ read: PicksRead, ms: Double) {
         let before = picks.urls
@@ -2581,16 +2604,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard next != filter else { return }
         let picksOnly = next == .picks
         guard config.ratingStorage == .finderTags else {
-            hud.showToast("\(picksOnly ? "Picks" : "Filters") are off ([rating] storage = \"none\")")
+            refuse("\(picksOnly ? "Picks" : "Filters") are off ([rating] storage = \"none\")")
             return
         }
         guard let current = pipeline.currentFile else { return }
         guard !listingPending, treeListing == nil else {
-            hud.showToast(spansFolders || treeListing != nil ? "Still listing the folders" : "Still listing the folder")
+            refuse(spansFolders || treeListing != nil ? "Still listing the folders" : "Still listing the folder")
             return
         }
         if picksOnly, picks.isEmpty, picksKnown {
-            hud.showToast("No picks yet: P picks the photo on screen")
+            refuse("No picks yet: P picks the photo on screen")
             return
         }
         let started = Trace.now()
@@ -2608,7 +2631,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let count = picks.matches(current, next) ? set.files.count : set.files.count - 1
         if !picksOnly, picksKnown, count == 0 {
-            hud.showToast("No photos match \(next.name)")
+            refuse("No photos match \(next.name)")
             return
         }
         filter = next
@@ -2731,7 +2754,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `file.copy_picks`: every pick of the browsing set, in its order, to the target's folder.
     private func copyPicks(_ target: String) {
         guard config.ratingStorage == .finderTags else {
-            hud.showToast("Picks are off ([rating] storage = \"none\")")
+            refuse("Picks are off ([rating] storage = \"none\")")
             return
         }
         copy(.picks, count: picks.count, to: target)
@@ -2740,7 +2763,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `file.copy_filtered`: every photo of the browsing set the filter keeps, in its order, to the target's folder.
     private func copyFiltered(_ target: String) {
         guard let filter, let file = pipeline.currentFile else {
-            hud.showToast("No filter on: View › Filter chooses one")
+            refuse("No filter on: View › Filter chooses one")
             return
         }
         copy(.filtered(filter), count: matches(file) ? pipeline.files.count : pipeline.files.count - 1, to: target)
@@ -2754,22 +2777,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// folder's tag read and every mark since): never more than the confirmation named.
     private func removeRejects(to target: String?) {
         guard config.ratingStorage == .finderTags else {
-            hud.showToast("Rejects are off ([rating] storage = \"none\")")
+            refuse("Rejects are off ([rating] storage = \"none\")")
             return
         }
         guard let file = pipeline.currentFile else { return }
         guard !listingPending, picksKnown else {
-            hud.showToast("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+            refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
         guard listsPresentNames() else { return }
         if let busy = fileActions.busyBatch {
-            hud.showToast(busy)
+            refuse(busy)
             return
         }
         let rejects = browsingRejects()
         guard !rejects.isEmpty else {
-            hud.showToast("No rejects: X rejects the photo on screen")
+            refuse("No rejects: X rejects the photo on screen")
             return
         }
         let destination: FileActions.BatchDestination
@@ -2777,8 +2800,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
             let (chosen, refusal) = fileActions.batchDestination(target, count: rejects.count, context: context)
             guard let chosen else {
-                if let refusal { hud.showToast(refusal) }
-                return
+                return refuse(refusal)
             }
             destination = chosen
         } else {
@@ -2786,7 +2808,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let place = spansFolders ? "these folders" : "this folder"
             guard confirm("Move \(rejects.count) \(noun) to the Trash?",
                           "Every photo of \(place) flagged Reject goes to the Trash. Undo (⌘Z) puts them all back.",
-                          "Move to Trash") else { return }
+                          "Move to Trash") else { return refuse(nil) }
             destination = .trash
         }
         handle(fileActions.removeAll(rejects, to: destination))
@@ -2801,7 +2823,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// end, which lists the folder once. The photos are those the viewer knows (the folder's tag read and every mark since).
     private func runBatch(_ scope: Action.BatchScope, _ action: Action) {
         guard config.ratingStorage == .finderTags else {
-            hud.showToast("Picks and filters are off ([rating] storage = \"none\")")
+            refuse("Picks and filters are off ([rating] storage = \"none\")")
             return
         }
         guard let file = pipeline.currentFile else { return }
@@ -2813,24 +2835,24 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             photos = .picks
         case .filtered:
             guard let filter else {
-                hud.showToast("No filter on: View › Filter chooses one")
+                refuse("No filter on: View › Filter chooses one")
                 return
             }
             kept = filter
             photos = filter == .picks ? .picks : .photos
         }
         guard !listingPending, picksKnown else {
-            hud.showToast("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+            refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
         guard listsPresentNames() else { return }
         if let busy = fileActions.busyBatch {
-            hud.showToast(busy)
+            refuse(busy)
             return
         }
         let files = browsing(kept)
         guard !files.isEmpty else {
-            hud.showToast(scope == .picks ? "No picks: P picks the photo on screen" : "No photo matches \(filterName)")
+            refuse(scope == .picks ? "No picks: P picks the photo on screen" : "No photo matches \(filterName)")
             return
         }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
@@ -2840,8 +2862,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .move(let target):
             let (chosen, refusal) = fileActions.batchDestination(target, count: files.count, of: photos, context: context)
             guard let chosen else {
-                if let refusal { hud.showToast(refusal) }
-                return
+                return refuse(refusal)
             }
             handle(fileActions.removeAll(files, to: chosen, photos: photos))
         case .trash:
@@ -2849,7 +2870,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let which = kept == .picks ? "flagged Pick" : "that \(filterName) keeps"
             guard confirm("Move \(photos.counted(files.count)) to the Trash?",
                           "Every photo of \(place) \(which) goes to the Trash. Undo (⌘Z) puts them all back.",
-                          "Move to Trash") else { return }
+                          "Move to Trash") else { return refuse(nil) }
             handle(fileActions.removeAll(files, to: .trash, photos: photos))
         case .openWith(let app):
             handle(fileActions.openWith(app, files.map(\.url), photos: photos))
@@ -2868,12 +2889,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     + (ownFiles ? " (the RAW beside a JPEG opened on its own keeps its name)" : "") + ". Placeholders: "
                     + RenameTemplate.placeholderList + ". Nothing is renamed over another file. Undo (⌘Z) puts back every name.",
                 text: fileActions.lastRenameTemplate)
-            fileActions.askRename(question, window) { [weak self] text in
-                // From the start: a sheet stays up while the folder changes.
-                if let text { self?.runBatch(scope, .rename(text)) }
+            let open = openGeneration
+            askRename(question) { [weak self] text in
+                guard let self else { return }
+                // From the start: a sheet stays up while the folder changes. The photos of an open since are not those it named.
+                guard open == self.openGeneration else { return self.refuse("Nothing renamed: a folder was opened first") }
+                self.runBatch(scope, .rename(text))
             }
         default:
-            hud.showToast("\(KeyLabels.title(action)): not available on many photos")
+            refuse("\(KeyLabels.title(action)): not available on many photos")
         }
     }
 
@@ -2894,13 +2918,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     + " Placeholders: \(RenameTemplate.placeholderList)"
                     + (stem.contains { $0 == "{" || $0 == "}" } ? "; {{ and }} are the braces of its name." : "."),
                 text: RenameTemplate.escaped(stem))
-            fileActions.askRename(question, window) { [weak self] text in
-                // Return on the name as it is renames nothing.
-                guard let self, let text, text != question.text, self.listsPresentNames() else { return }
+            askRename(question) { [weak self] text in
+                guard let self else { return }
+                // Return on the name as it is renames nothing: a no.
+                guard text != question.text else { return self.refuse(nil) }
+                guard self.listsPresentNames() else { return }
                 // The photo it was asked for, as it is listed now (its RAW may have come; another app may have renamed it).
                 guard let shown = self.pipeline.currentFile,
                       shown == file || (file.fileID != 0 && shown.fileID == file.fileID && shown.byteSize == file.byteSize) else {
-                    self.hud.showToast("Nothing renamed: another photo is on screen now")
+                    self.refuse("Nothing renamed: another photo is on screen now")
                     return
                 }
                 self.rename(shown, as: text)
@@ -2908,6 +2934,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         rename(file, as: template)
+    }
+
+    /// Asks for a name or a template in the sheet, then runs `rename` with it. A command (#134) is answered once that has
+    /// ended: a sheet cancelled is a no.
+    private func askRename(_ question: FileActions.RenameQuestion, _ rename: @escaping (String) -> Void) {
+        let asked = Pending(.rename(nil), for: fileActions.followed)
+        fileActions.askRename(question, window) { [weak self] text in
+            self?.land(asked) {
+                if let text { rename(text) } else { self?.refuse(nil) }
+            }
+        }
     }
 
     private func rename(_ file: ImageFile, as text: String) {
@@ -2934,6 +2971,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A photo opened by the name a batch had given it: the set lists it by that one from now on.
         if let file = unlistedFile, FileActions.isNewName(file.url) { unlistedFile = nil }
         let taken = fileActions.renamesTaken()
+        // The photo the first command is about (#134), by the name it has now.
+        if let photo = commands.first?.photo, let now = taken[photo] { commands[0].photo = now }
         guard !landedRenames.isEmpty else { return [:] }
         let landed = landedRenames
         landedRenames = []
@@ -2971,10 +3010,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The set lists its files as they are called now, companions included: its listing is there, no rename waits for another
     /// (#125), and no undo waits, which may give a name to another photo. Else a toast says what to wait for.
     private func listsPresentNames() -> Bool {
-        let reads = listingPending || !landedRenames.isEmpty
-        guard reads || !waitingUndos.isEmpty else { return true }
-        hud.showToast((reads ? nil : fileActions.busy) ?? "Still reading the \(spansFolders ? "folders" : "folder"): try again in a moment")
+        guard let oldNames else { return true }
+        refuse(oldNames)
         return false
+    }
+
+    /// Why the set may not list its files as they are called now, and what to wait for (`listsPresentNames`); nil when it does.
+    private var oldNames: String? {
+        let reads = listingPending || !landedRenames.isEmpty
+        guard reads || !waitingUndos.isEmpty else { return nil }
+        return (reads ? nil : fileActions.busy) ?? "Still reading the \(spansFolders ? "folders" : "folder"): try again in a moment"
     }
 
     /// A listing or a file operation is done: the undo or redo that waited for it (#125), once nothing changes files any more
@@ -2983,7 +3028,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard !waitingUndos.isEmpty, !holdsUndos else { return }
         holdsUndos = true  // each comes here again
         defer { holdsUndos = false }
-        while !waitingUndos.isEmpty, landedRenames.isEmpty, fileActions.busy == nil { perform(waitingUndos.removeFirst()) }
+        while !waitingUndos.isEmpty, landedRenames.isEmpty, fileActions.busy == nil {
+            let undo = waitingUndos.removeFirst()
+            land(undo) { perform(undo.action) }
+        }
+    }
+
+    /// An undo or redo waits for a rename that runs or is not listed yet (#125).
+    private var undosWait: Bool { !landedRenames.isEmpty || fileActions.busyRename != nil }
+
+    private static let undoBeforeFailed = "The change before it failed: nothing done"
+
+    /// They do nothing any more; the commands among them (#134) are told `why`.
+    private func dropWaitingUndos(_ why: String = Pending.superseded) {
+        let dropped = waitingUndos
+        waitingUndos = []
+        for undo in dropped { undo.drop(why) }
     }
 
     /// Runs a file action (`FileActions`), then the undos that wait (#125), unless it drops them (`waitingUndos`): one that did
@@ -2994,9 +3054,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let result = run()
         holdsUndos = held
         switch action {
-        case .undo, .redo: if result.failed { waitingUndos = [] }
+        case .undo, .redo: if result.failed { dropWaitingUndos(Self.undoBeforeFailed) }
         case .configFile, .reloadConfig, .makeDefault: break
-        default: if !result.failed { waitingUndos = [] }
+        default: if !result.failed { dropWaitingUndos() }
         }
         handle(result)
         takeWaitingUndos()
@@ -3037,10 +3097,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func handOut() -> URL? {
         guard let file = pipeline.currentFile else { return nil }
         if let gone = FileActions.gone(file) {
-            hud.showToast(gone)
+            refuse(gone)
             return nil
         }
-        waitingUndos = []  // one could give that name to another photo while the app has it
+        dropWaitingUndos()  // one could give that name to another photo while the app has it
         return FileActions.current(file.url)
     }
 
@@ -3048,22 +3108,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// viewer knows (the folder's tag read and every mark since), as for the rejects.
     private func sharePicks() {
         guard config.ratingStorage == .finderTags else {
-            hud.showToast("Picks are off ([rating] storage = \"none\")")
+            refuse("Picks are off ([rating] storage = \"none\")")
             return
         }
         guard pipeline.currentFile != nil else { return }
         guard !listingPending, picksKnown else {
-            hud.showToast("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+            refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
         guard listsPresentNames() else { return }
         if let busy = fileActions.busyRename {
-            hud.showToast(busy)
+            refuse(busy)
             return
         }
         let shared = browsing(flagged: .picks)
         guard !shared.isEmpty else {
-            hud.showToast("No picks: P picks the photo on screen")
+            refuse("No picks: P picks the photo on screen")
             return
         }
         presentSharePicker(shared.map(\.url), at: nil)
@@ -3139,16 +3199,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Asks before every reject goes to the Trash (`message`, `information`, the button that goes on): true goes on. An
     /// alert, app-modal; a headless viewer answers no unless a test answers it, so that a test never shows one.
-    var confirm: (_ message: String, _ information: String, _ button: String) -> Bool = ViewerWindowController.alert
-
-    private static func alert(_ message: String, _ information: String, _ button: String) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.informativeText = information
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: button)  // Return
-        alert.addButton(withTitle: "Cancel")  // Escape
-        return alert.runModal() == .alertFirstButtonReturn
+    lazy var confirm: (_ message: String, _ information: String, _ button: String) -> Bool = {
+        [unowned self] message, information, button in
+        fileActions.question(message, information, button).runModal() == .alertFirstButtonReturn
     }
 
     /// Copy `photos` (`count` of them, as far as the viewer knows) to the target's folder. The copy reads the tags again
@@ -3156,11 +3209,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func copy(_ photos: FileActions.CopiedPhotos, count: Int, to target: String) {
         guard let file = pipeline.currentFile else { return }
         guard !listingPending, picksKnown else {
-            hud.showToast("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+            refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
         guard listsPresentNames() else { return }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
+        // What it asks about: a folder opened while the question is up (from Finder, by a script) is another matter.
+        let asked = (open: openGeneration, listing: browsingSet, picks: picks)
         let folder: URL
         let made: Bool
         switch fileActions.copyDestination(target, count: count, of: photos, context: context) {
@@ -3173,6 +3228,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // The copies are the copy's, not photos of the tree to cull (#120): before they are written.
         noteDestination(folder, made: made)
+        guard asked.open == openGeneration else {
+            return handle(fileActions.copy(photos, of: asked.listing, count: count, to: folder, known: asked.picks) {
+                Retired.release($0)
+            })
+        }
         // The copy's read is the folder's newest: it replaces a read in flight, and what changes while it runs keeps
         // its newer state.
         picksReadGeneration &+= 1
@@ -3552,9 +3612,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if slideshow != nil, action != .slideshow { stopSlideshow(toast: nil) }
         if action != pendingZoom?.action { pendingZoom = nil }  // another key: the zoom waiting for its photo's data is dropped
         if fileActions.handles(action) {
-            if action == .undo || action == .redo, !landedRenames.isEmpty || fileActions.busyRename != nil {
+            if action == .undo || action == .redo, undosWait {
                 // It may put another photo back under a name that a renamed one is still listed by (#125).
-                waitingUndos.append(action)
+                waitingUndos.append(Pending(action, for: fileActions.followed))
                 hud.showToast("\(action == .undo ? "Undo" : "Redo") waits for the last rename")
                 return
             }
@@ -3592,11 +3652,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Home and End go on forwards and backwards from where they land, a jump the way it moves (#102).
         case .first: step(to: 0, isRepeat: false, heading: 1, edge: true)
         case .last: step(to: pipeline.files.count - 1, isRepeat: false, heading: -1, edge: true)
-        case .jump(let n): step(to: pipeline.index + n, isRepeat: isRepeat, heading: n.signum(), edge: true)
+        case .jump(let n):
+            // Any number, from the config or another app: no further than the set is long.
+            let count = pipeline.files.count
+            step(to: pipeline.index + min(max(n, -count), count), isRepeat: isRepeat, heading: n.signum(), edge: true)
         case .zoomFit: zoom(renderer.fit)
         case .zoomFill: zoom(.fill)
         case .zoomActual: zoom(.scale(1), anchor: mouseInView())
-        case .zoomSet(let factor): zoom(.scale(min(factor, Self.maximumZoom)), anchor: mouseInView())
+        case .zoomSet(let factor):
+            zoom(.scale(min(max(factor, Self.minimumZoom), Self.maximumZoom)), anchor: mouseInView())
         case .zoomIn: zoomStep(Self.zoomFactor(config.zoomStep))
         case .zoomOut: zoomStep(1 / Self.zoomFactor(config.zoomStep))
         case .zoomToggle: zoom(renderer.toggledZoom, anchor: mouseInView())
@@ -3699,25 +3763,382 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // Instant full screen is borderless: without a close button `performClose` only beeps.
             if instantFullscreen != nil { window?.close() } else { window?.performClose(nil) }
         case .quit: NSApp.terminate(nil)
-        case .open: onOpenPanel?()
+        case .open:
+            guard let onOpenPanel else { return }
+            let work = fileActions.followed
+            work?.begins()
+            onOpenPanel { chose in
+                if !chose { work?.notes(.dismissed) }
+                work?.ends()
+            }
         case .undo: handle(fileActions.undo())
         case .redo: handle(fileActions.redo())
         case .config:
-            if let onOpenSettings { onOpenSettings() } else { openConfigFile() }
-        case .configFile: openConfigFile()
+            if let onOpenSettings { onOpenSettings() } else { handle(fileActions.openConfigFile()) }
+        case .configFile: handle(fileActions.openConfigFile())
         case .reloadConfig:
             // With no file open (FileActions reports it otherwise): the error, or the skipped keys, not a success.
             configStore.load()
-            hud.showToast(configStore.lastError ?? configStore.lastWarning.map { "Config reloaded · \($0)" } ?? "Config reloaded")
+            if let error = configStore.lastError { return refuse(error) }
+            hud.showToast(configStore.lastWarning.map { "Config reloaded · \($0)" } ?? "Config reloaded")
         case .none: break
         default:
-            hud.showToast("\(KeyLabels.title(action)): not available")
+            refuse("\(KeyLabels.title(action)): not available")
             Trace.log("action not implemented: \(action.id)")
         }
     }
 
-    private func openConfigFile() {
-        FileActions.openConfigFile { [weak self] in self?.hud.showToast($0) }
+    // MARK: Commands of other apps (#134)
+
+    /// How the action performed last ended; a command of another app is told.
+    private var ending = FileActionResult.Ending.done
+
+    /// The action cannot run, or failed, and `text` says why; nil: the user said no.
+    private func refuse(_ text: String?, seconds: TimeInterval = 1.2) {
+        ending = text == nil ? .dismissed : .failed
+        if let text { hud.showToast(text, seconds: seconds) }
+    }
+
+    /// `action`, with the toast it showed (nil: none) and how it ended.
+    private func told(_ action: () -> Void) -> FileActionResult {
+        let toast = hud.toastGeneration, outer = ending  // another command's, whose question is open
+        ending = .done
+        defer { ending = outer }
+        action()
+        return FileActionResult(toast: hud.toastGeneration == toast ? nil : hud.toastText, ending: ending)
+    }
+
+    /// What a key or a command left for later: a zoom until the faces or the AF point are known, a burst step until the
+    /// bursts are made, an undo until the last rename is listed (#125), a rename until its sheet is answered. The command
+    /// (`work`) is answered once it lands, and that nothing happened when it is dropped.
+    private final class Pending {
+        let action: Action
+        /// The photo to zoom in on.
+        let url: URL?
+        private var work: FileActions.Work?
+
+        init(_ action: Action, of url: URL? = nil, for work: FileActions.Work?) {
+            self.action = action
+            self.url = url
+            self.work = work
+            work?.begins()
+        }
+
+        /// It lands now: the work to end after it.
+        func lands() -> FileActions.Work? {
+            defer { work = nil }
+            return work
+        }
+
+        static let superseded = "Another action came first: nothing done"
+
+        func drop(_ why: String = superseded) {
+            guard let work = lands() else { return }
+            work.notes(.failed(why))
+            work.ends()
+        }
+
+        /// It is the command's whose work is `other`.
+        func serves(_ other: FileActions.Work) -> Bool { work === other }
+    }
+
+    /// `pending` happens now, in `action`, and its command is told how it went.
+    private func land(_ pending: Pending, _ action: () -> Void) {
+        guard let work = pending.lands() else { return action() }
+        fileActions.follow(work) { work.notes(told(action)) }
+        work.ends()
+    }
+
+    /// A command that waits for its turn.
+    private struct Command {
+        /// nil: a list of what `filter` keeps, which changes nothing.
+        let action: Action?
+        let filter: BrowseFilter?
+        /// When it stops waiting.
+        let end: Date
+        /// `openGeneration` as it came: it is about what was open then.
+        let open: Int
+        let done: (CommandAnswer) -> Void
+        /// The photo on screen when its turn came, once that is known (`seePhoto`); by its present name (`takeRenames`).
+        var photo: URL?
+        var sawPhoto = false
+
+        /// The app's own actions are about nothing that is open.
+        var isAppAction: Bool { action.map(ViewerWindowController.appMenuActions.contains) ?? false }
+    }
+
+    /// In the order they came; a look at them is due while there are any (`runCommands`).
+    private var commands: [Command] = []
+    /// How long a command waits at most, in seconds: less than the two minutes AppleScript waits for an answer (tests set
+    /// it).
+    var commandPatience: TimeInterval = 60
+    /// No id and no filter is longer, in bytes: a longer text of another app is not looked into.
+    static let longestCommand = 4_096
+
+    /// `perform` for another app: `done` gets the toast it showed, once what it left for later has ended.
+    func run(_ id: String, done: @escaping (CommandAnswer) -> Void) {
+        guard id.utf8.count <= Self.longestCommand else {
+            return done(.failed("Unknown action: longer than \(Self.longestCommand) bytes"))
+        }
+        guard let action = Action(id: id) else {
+            return done(.failed("Unknown action \"\(id)\"" + Action.suggestion(for: id)))
+        }
+        if action != .slideshow { stopSlideshow(toast: nil) }  // as a key does: a shuffled set is in its own order again
+        add(action, nil, done)
+    }
+
+    /// Why `action` runs for no other app: `exec:`, and a folder or an app that the config does not name, where Peekaboo
+    /// would bring photos that only it may read. What the config names is the user's choice, and so is `ask`; but the folder
+    /// of a slot with a relative path is next to a photo, on the path the other app opened that by, and `last` may be such
+    /// a one. Never whether a name looks like a path or an app is there.
+    private func refusal(of action: Action) -> String? {
+        var each = action
+        if case .batch(_, let batched) = action { each = batched }
+        let named: String
+        switch each {
+        case .exec: return "exec: does not run for another app: run the command yourself"
+        case .openWith(let app):
+            guard config.apps[app] == nil else { return nil }
+            named = "an app under [apps]"
+        default:
+            guard let target = each.target, target != "ask" else { return nil }
+            if target != "last", let slot = config.slots[target], !FileOperations.isRelative(slot: slot) { return nil }
+            named = "a folder by its full path under [slots]"
+        }
+        return "\(action.id) does not run for another app: name \(named) in config.toml"
+    }
+
+    /// The photos browsed, or those `criteria` keep, in their order, whatever filter the window has on.
+    func list(_ criteria: String?, done: @escaping (CommandAnswer) -> Void) {
+        guard criteria?.utf8.count ?? 0 <= Self.longestCommand else {
+            return done(.failed("Unknown filter: longer than \(Self.longestCommand) bytes"))
+        }
+        let filter = criteria.flatMap(BrowseFilter.init(criteria:))
+        if let criteria, filter == nil {
+            return done(.failed("Unknown filter \"\(criteria)\": use picks, unflagged, rejects, no_rejects, "
+                                + "rating:1 … rating:5, unrated, label:<colour>, joined by commas"))
+        }
+        add(nil, filter, done)
+    }
+
+    private func photos(_ filter: BrowseFilter?) -> CommandAnswer {
+        guard !isClosed, refusedListing == nil, !browsingSet.isEmpty else { return .failed(nothingOpen) }
+        if let missingPhotos { return .failed(missingPhotos) }
+        guard let filter else { return .files(browsingSet.map(\.url)) }
+        guard config.ratingStorage == .finderTags else {
+            return .failed("Picks and filters are off ([rating] storage = \"none\")")
+        }
+        return .files(browsing(filter).map(\.url))
+    }
+
+    /// Why the set browsed is only a part of what was opened: a folder that does not list, or a tree past its bounds.
+    private var missingPhotos: String? {
+        if case .set(let set) = browseSource, !set.refused.isEmpty { return setRefusal }
+        return treeBound
+    }
+
+    /// Why there is no photo on screen.
+    private var nothingOpen: String { refusedListing ?? missingPhotos ?? "No image is open" }
+
+    /// Why nothing can be done with the pixels of `file`, on screen.
+    private func whyNotShown(_ file: ImageFile) -> String {
+        failureReason(for: file).map { "Cannot open “\(file.name)”: \($0)" }
+            ?? "Still opening “\(file.name)”: try again in a moment"
+    }
+
+    private func add(_ action: Action?, _ filter: BrowseFilter?, _ done: @escaping (CommandAnswer) -> Void) {
+        commands.append(Command(action: action, filter: filter, end: Date(timeIntervalSinceNow: commandPatience),
+                                open: openGeneration, done: done))
+        guard commands.count == 1 else { return }
+        seePhoto()
+        runCommands(in: 0)
+    }
+
+    /// The first command's turn has come: the photo on screen now is the one it is about. Later while a listing or a burst
+    /// step is still to bring one, which the command waits for (`missing`).
+    private func seePhoto() {
+        guard commands.first?.sawPhoto == false, !listingPending, pendingBurstStep == nil else { return }
+        commands[0].photo = pipeline.currentFile?.url
+        commands[0].sawPhoto = true
+    }
+
+    /// The next look at the commands. A timer, not the main queue, which stands still while a question an action asks is
+    /// open: a command that comes then is answered.
+    private func runCommands(in seconds: TimeInterval) {
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in self?.runCommand() }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// Run the first command, once nothing is `missing` for it: until then it is looked at every 20 ms, and those after it
+    /// wait too. Past `commandPatience` it is refused with what it still waits for: nothing runs on less. It means what was
+    /// open when it came and the photo on screen when its turn did: when the user has gone on meanwhile, nothing happens.
+    /// The names it gives are looked up in the turn it runs in, by `refusal(of:)` and then by the action: the same config.
+    private func runCommand() {
+        seePhoto()
+        guard let command = commands.first else { return }
+        if command.action == nil, slideshow?.shuffled != nil { stopSlideshow(toast: nil) }  // the set is in another order
+        var refusal: String?
+        if let why = command.action.flatMap({ self.refusal(of: $0) }) {
+            refusal = why
+        } else if command.action != nil, isAsking {
+            refusal = "Peekaboo is asking something: answer it first"
+        } else if !command.isAppAction, command.open != openGeneration {
+            refusal = "A folder was opened first: nothing done"
+        } else if let action = command.action, isAboutPhoto(action), command.sawPhoto,
+                  command.photo != pipeline.currentFile?.url {
+            refusal = "Another photo came on screen first: nothing done"
+        } else if let missing = missing(for: command) {
+            guard Date() >= command.end else { return runCommands(in: 0.02) }
+            refusal = missing
+        }
+        commands.removeFirst()
+        if !commands.isEmpty { runCommands(in: 0) }  // first: this one may ask, and they are answered meanwhile
+        if let refusal {
+            command.done(.failed(refusal))
+        } else if let action = command.action {
+            answer(action, command.done)
+        } else {
+            command.done(photos(command.filter))
+        }
+        seePhoto()  // the next one's, which this one may have brought
+    }
+
+    /// An alert, a sheet or the open panel waits for the user.
+    private var isAsking: Bool { NSApp.modalWindow != nil || window?.attachedSheet != nil || isOpenPanelUp() }
+
+    /// What `command` needs and is not there yet, as its refusal says it; nil: it finds what a user who waits would. An
+    /// open menu, which is about the photo on screen, holds every action. The app's own need nothing else, and in a closed
+    /// window nothing more comes. All others need the folder listed, the photo on screen shown, and a zoom, a burst step or
+    /// a rescan on its way done; those not about that photo's file alone, the subfolders and the tags too, and some what
+    /// the metadata sweep reads. A rescan is held until a batch has moved its photos: an action does not wait for that, a
+    /// list does, or it would have a part of them. What goes by the names of files waits for those on their way (#125): of a
+    /// rename that runs or is not listed yet, of an undo that waits. An undo or redo itself waits for a rename in that line,
+    /// where what the user does next drops it.
+    private func missing(for command: Command) -> String? {
+        let action = command.action
+        if action != nil, let mode = RunLoop.current.currentMode, mode != .default {
+            return "A menu of Peekaboo is open: close it first"
+        }
+        guard !command.isAppAction, !isClosed else { return nil }
+        let isFileAction = action.map(isAboutFile) ?? false
+        let joinsUndos = (action == .undo || action == .redo) && undosWait
+        let isRescanHeld = treeListing != nil || fileActions.isChangingFolders || slideshow?.shuffled != nil
+        let what: String
+        if listingPending || treeListing != nil && !isFileAction {
+            what = "the folder"
+        } else if pendingZoom != nil || pipeline.currentFile.map(isShowing) == false {
+            what = "the photo"
+        } else if picks.isReading, !isFileAction {
+            what = "the \(spansFolders ? "folders'" : "folder's") tags"
+        } else if !joinsUndos, action.map(goesByNames) ?? true, let names = oldNames ?? fileActions.busyRename {
+            return names
+        } else if !joinsUndos, isRescanHeld ? action == nil : rescanInFlight || rescanQueued {
+            what = "the folder"
+        } else if pendingBurstStep != nil || !browsingSet.isEmpty && needsMetadata(command) && !isMetadataTaken {
+            what = "the photos' ratings and capture times"
+        } else {
+            return nil
+        }
+        return "Still reading \(what): try again in a moment"
+    }
+
+    /// The metadata sweep has been through the set as it is, and what the viewer makes of it is there: the ratings among
+    /// the marks, the bursts. (The rescan that puts the set in capture order is on its way from the same turn on.)
+    private var isMetadataTaken: Bool {
+        !sweepIsDue && pipeline.isMetadataComplete && ratingsCompared == 0 && !makingBursts
+    }
+
+    /// `command` would do half its work, or go to a wrong photo, before the metadata sweep has read every photo: a list in
+    /// capture order, a filter by the ratings in the files (`[rating] xmp`) and what runs on its photos, a burst step. The
+    /// keys do what they can and say `so far`; a script cannot see that. A step in capture order goes to the photo the
+    /// window has next, as its key does, and a batch of the picks has the same photos in any order, but a rename numbers
+    /// them in it.
+    private func needsMetadata(_ command: Command) -> Bool {
+        let kept: BrowseFilter?
+        switch command.action {
+        case nil:
+            if sortsByCapture { return true }
+            kept = command.filter
+        case .nextBurst?, .previousBurst?: return true
+        case .filter("same")?: kept = filter
+        case .filter(let criterion)?: kept = (filter ?? BrowseFilter()).toggling(criterion)
+        case .picksOnly?: kept = (filter ?? BrowseFilter()).toggling("picks")
+        case .batch(_, .rename)? where sortsByCapture: return true
+        case .copyFiltered?, .batch(.filtered, _)?: kept = filter
+        default: return false
+        }
+        return kept?.rating != nil && config.ratingXMP
+    }
+
+    /// `action` changes how the photo on screen shows, not its file.
+    private static func isAboutPixels(_ action: Action) -> Bool {
+        switch action {
+        case .zoomKeep: return false
+        case .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical, .raw, .playPause, .frameNext,
+             .framePrevious:
+            return true
+        default: return ["zoom", "pan"].contains(action.namespace)
+        }
+    }
+
+    /// `action` is about the photo on screen, its file or its pixels, not about the folder, the window or the app.
+    private func isAboutPhoto(_ action: Action) -> Bool {
+        switch action {
+        case .undo, .redo, .configFile, .reloadConfig, .makeDefault: return false
+        case .share, .syncClock, .filter("same"): return true
+        default: return Self.isAboutPixels(action) || isAboutFile(action)
+        }
+    }
+
+    /// `action` is about the file of the photo on screen, or an undo: nothing of the photos around it.
+    private func isAboutFile(_ action: Action) -> Bool {
+        if case .rename = action { return true }  // the viewer's own
+        return fileActions.handles(action)
+    }
+
+    /// `action` takes files by their names, hands them out, or changes them.
+    private func goesByNames(_ action: Action) -> Bool {
+        action == .undo || action == .redo || action == .slideshow || ["file", "meta", "batch"].contains(action.namespace)
+    }
+
+    /// Run `action`, for which nothing is `missing`, and tell its command how it ended (`runCommand` alone calls this).
+    private func answer(_ action: Action, _ done: @escaping (CommandAnswer) -> Void) {
+        if action == .quit {
+            done(.text(""))  // now: later there is nobody left to answer
+            return perform(.quit)
+        }
+        // A closed window keeps its photo (the Dock brings it back): nothing happens to a photo nobody sees.
+        let isOpen = !isClosed && pipeline.currentFile != nil
+        var runs = canPerform(action, plainKeyEquivalent: false, keyWindow: nil)
+        switch action {
+        case .filter("none"), .copyFiltered, .batch(.filtered, _): runs = isOpen  // these say that no filter is on
+        default: break
+        }
+        guard runs, !isClosed || Self.appMenuActions.contains(action) else {
+            return done(.failed(isOpen ? "\(KeyLabels.title(action)): not available now" : nothingOpen))
+        }
+        if let file = pipeline.currentFile, Self.isAboutPixels(action), renderer.image == nil {
+            return done(.failed(whyNotShown(file)))
+        }
+        var now = FileActionResult()
+        let work = fileActions.follow { now = told { perform(action) } }
+        if pendingZoom?.serves(work) == true || waitingUndos.last?.serves(work) == true {
+            // It may wait for a file or a folder that never answers (a share that went away).
+            DispatchQueue.main.asyncAfter(deadline: .now() + commandPatience) { [weak self] in
+                guard let self else { return }
+                if let pendingZoom, pendingZoom.serves(work) {
+                    pendingZoom.drop("Still reading the photo: try again in a moment")
+                    self.pendingZoom = nil
+                } else if let k = waitingUndos.firstIndex(where: { $0.serves(work) }), let oldNames {
+                    waitingUndos.remove(at: k).drop(oldNames)
+                }
+            }
+        }
+        work.whenEnded {
+            let last = now.ending == .done ? work.result ?? now : now
+            let says = last.toast ?? now.toast ?? ""
+            done(last.ending == .dismissed ? .cancelled : last.ending.isError ? .failed(says) : .text(says))
+        }
     }
 
     private func toggleHelp() {
@@ -3745,8 +4166,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Trace.log("tree: \(folder.lastPathComponent) holds none of its photos, left out as a destination")
     }
 
-    /// Update the browsing set after a file action.
-    private func handle(_ result: FileActionResult) {
+    /// Update the browsing set after a file action (`late`: after the end of work it began in the background).
+    private func handle(_ result: FileActionResult, late: Bool = false) {
+        if !late, result.ending != .done { ending = result.ending }
         // A result that lands during a shuffled slideshow (an action started just before it) changes the set in its
         // own order.
         if slideshow?.shuffled != nil, result.outcome != .unchanged { stopSlideshow() }
@@ -4014,10 +4436,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let index = files.firstIndex(of: file) ?? pipeline.index
             setFiles(files, index: index, change: inserted ? .inserted(index) : .same)
         }
+        // What was known of it went when it left. The folder's tags are read again (of the other photos only what changed),
+        // then the rating its file carries (#108). A folder still being listed is read once it is.
+        if inserted, !listingPending, treeListing == nil { readPicks() }
         presentCurrent()
         updateHUD()
-        // A folder read in flight began without this file, and would drop what its tag read says: read again with it.
-        if picks.isReading { readPicks() }
     }
 
     private var currentFolder: URL? {
@@ -4196,7 +4619,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // An animation that has not started yet (a skim just ended on it, the window was hidden) starts playing.
         let wasPlaying = self.player?.isPlaying ?? false
         guard let player = currentPlayer() else {
-            hud.showToast(noPlayerToast)
+            refuse(noPlayerToast)
             return
         }
         pausedWhileHidden = false
@@ -4214,7 +4637,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func stepFrame(_ delta: Int) {
         guard let player = currentPlayer() else {
-            hud.showToast(noPlayerToast)
+            refuse(noPlayerToast)
             return
         }
         pausedWhileHidden = false
@@ -4298,17 +4721,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         pendingZoom = nil
         guard let file = pipeline.currentFile else { return }
         guard config.faceZoom else {
-            hud.showToast("Face zoom is off ([view] face_zoom)")
+            refuse("Face zoom is off ([view] face_zoom)")
             return
         }
         guard let faces = faceIndex.faces(of: file) else {
             let tier = pipeline.faceTier(for: file)
             // No sharp tier, nor one to come (it failed; the preview stays): nothing to look in.
             guard tier != nil || pipeline.awaitsSharpTier(file) else {
-                hud.showToast("No faces found")
+                refuse("No faces found")
                 return
             }
-            pendingZoom = (.zoomFace, file.url)
+            pendingZoom = Pending(.zoomFace, of: file.url, for: fileActions.followed)
             hud.showToast("Looking for faces…")
             // At once, unless the photo has no sharp tier yet: `findFaces` looks as soon as it has.
             if let tier { faceIndex.find(file, in: tier, pipeline: pipeline, now: true) }
@@ -4316,7 +4739,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         guard !faces.isEmpty else {
             faceCursor = nil
-            hud.showToast("No faces found")
+            refuse("No faces found")
             return
         }
         var next = 0
@@ -4339,10 +4762,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let made = FaceIndex(detect: detectFaces)
         made.onFound = { [weak self] file in
             guard let self, self.awaitsZoom(.zoomFace, of: file), self.pipeline.currentFile == file else { return }
-            self.zoomToFace()
+            self.landZoom()
         }
         faceIndexMade = made
         return made
+    }
+
+    /// The zoom that waits has what it waited for, or will never have it: it goes there now, or says why it does not.
+    private func landZoom() {
+        guard let pending = pendingZoom else { return }
+        land(pending) {
+            pendingZoom = nil  // answered: a stale version's answer reads the file again
+            if pending.action == .zoomFace { zoomToFace() } else { zoomToAFPoint() }
+        }
     }
 
     /// `pendingZoom` is `action`'s, on `file`.
@@ -4358,9 +4790,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func zoomToAFPoint() {
         let reading = pendingZoom.map { $0.action == .zoomAFPoint && $0.url == pipeline.currentFile?.url } ?? false
         pendingZoom = nil
-        guard let file = pipeline.currentFile, renderer.image != nil, let info = pipeline.info(for: file) else { return }
+        guard let file = pipeline.currentFile else { return }
+        guard renderer.image != nil, let info = pipeline.info(for: file) else { return refuse(whyNotShown(file)) }
         guard let known = afPoints[file.url], known.version == file.version else {
-            pendingZoom = (.zoomAFPoint, file.url)
+            pendingZoom = Pending(.zoomAFPoint, of: file.url, for: fileActions.followed)
             if reading { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 guard let self, self.awaitsZoom(.zoomAFPoint, of: file) else { return }
@@ -4383,7 +4816,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard let area = known.area else {
-            hud.showToast("No AF point recorded")
+            refuse("No AF point recorded")
             return
         }
         renderer.zoom(toRegion: area)
@@ -4405,8 +4838,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         afPoints[file.url] = isStale ? nil : (file.version, area)
         defer { if !keep { afPoints[file.url] = nil } }
         guard awaitsZoom(.zoomAFPoint, of: file), pipeline.currentFile == file else { return }
-        pendingZoom = nil  // answered: a stale version's answer reads the file again
-        zoomToAFPoint()
+        landZoom()
     }
 
     /// Look for the faces of the photo on screen and the two on each side (#105) in their screen tiers once they are
@@ -4432,6 +4864,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Largest magnification, as `Renderer.zoom(by:)` allows (`zoom.set` accepts any positive factor).
     static let maximumZoom = 64.0
+    /// Smallest `zoom.set`: a photo 100,000 pixels wide is 100 there. The renderer has no answer for 1e-310.
+    static let minimumZoom = 0.001
 
     /// `view.zoom_step`, guarded against values that would not zoom (≤ 1) or jump absurdly.
     static func zoomFactor(_ step: Double) -> Double {
@@ -4507,9 +4941,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.showToast(raw ? "RAW decode" : "Camera JPEG")
             return
         }
-        guard let info = pipeline.info(for: file) else { return }
-        guard info.isCameraRAW else { hud.showToast("Not a RAW file"); return }
-        guard !pipeline.holdsNoFullSizeJPEG(file) else { hud.showToast("RAW decode: no full-size JPEG in this file"); return }
+        guard let info = pipeline.info(for: file) else { return refuse(whyNotShown(file)) }
+        guard info.isCameraRAW else { refuse("Not a RAW file"); return }
+        guard !pipeline.holdsNoFullSizeJPEG(file) else { refuse("RAW decode: no full-size JPEG in this file"); return }
         let raw = !pipeline.decodesRAW(file)
         pipeline.setDecodesRAW(raw, for: file)
         hud.showToast(raw ? "RAW decode" : "Camera JPEG")
@@ -4629,7 +5063,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// now, and the single view's neighbours and canvases are let go of meanwhile (`Renderer.trim`).
     private func enterCompare(_ count: Int) {
         guard let file = pipeline.currentFile, pipeline.files.count > 1 else {
-            hud.showToast("Compare: needs two photos or more")
+            refuse("Compare: needs two photos or more")
             return
         }
         let start = Trace.now()
@@ -4999,6 +5433,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         exitInstantFullscreen(reorder: false)
         motion.releaseAllKeys()
         motion.stopMomentum()
+        pendingZoom = nil  // nobody sees it land; its command is told
         hud.setHelp(nil)
         // Stay resident but give back the big caches; the current image stays for a Dock reopen. Not through
         // `handleMemoryPressure`, which would halve the budgets and pause the preview sweep of the next session.
@@ -5176,8 +5611,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()
+                guard base.generation == self.openGeneration else { return self.take(result, since: started) { _ in nil } }
                 self.rescanInFlight = false
-                if reopens, base.generation == self.openGeneration, self.refusedListing != nil, !self.listingPending {
+                if reopens, self.refusedListing != nil {
                     self.rescanQueued = false
                     // Closed meanwhile (#154), minimized or hidden: `open` would order the window in, so nothing
                     // opens out of sight. The window says the folder is refused until it is key again, which lists
@@ -5189,16 +5625,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     Trace.log("folder readable now: \(folder.lastPathComponent), opened again with its subfolders")
                     return self.open([folder])
                 }
-                let session = base.generation == self.openGeneration && !self.listingPending
                 // A file action during the scan: the listing may still hold a file just moved away.
-                let current = session && base.epoch == self.listingEpoch
+                let current = base.epoch == self.listingEpoch
                 self.take(result, since: started) {
                     guard current else { return nil }
                     return keeps ? self.applyRescan($0, of: nil, shown: base.shown)
                         : self.applyFolderRescan($0, of: folder, since: since, shown: base.shown)
                 }
                 // Stale, or changes arrived meanwhile: list again.
-                if self.rescanQueued || (session && !current) {
+                if self.rescanQueued || !current {
                     self.rescanQueued = false
                     self.rescanFolder()
                 }
@@ -5338,9 +5773,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if faceCursor?.url == shown.url { faceCursor?.url = file.url }
         if compare == nil { mainRenderer.rename(key: RenderKey(url: file.url, revision: revision)) }
         // What a zoom waits for is asked for again: its answer would be of the old name.
-        if let zoom = pendingZoom, zoom.url == shown.url {
-            if zoom.action == .zoomFace { zoomToFace() } else { zoomToAFPoint() }
-        }
+        if pendingZoom?.url == shown.url { landZoom() }
         guard let player, player.url == shown.url else { return }
         player.url = file.url
         guard player.timing == nil else { return }
@@ -5370,8 +5803,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var setListingEpoch = 0
     /// The set's first image (or the file opened first) is on screen: the whole listing keeps it there.
     private var setShown = false
-    /// What a folder of the set Peekaboo may not read says, and how to allow it: a toast when the set lists, the message
-    /// of a set left without images.
+    /// What a folder of the set that did not list says, and how to allow it: a toast when the set lists, the message of a
+    /// set left without images.
     private var setRefusal: String?
     /// A vnode watcher holds a descriptor: a set of more folders watches the first ones (the others list again when a
     /// file of the set is opened).
@@ -5451,7 +5884,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             let listing = lister.finish()
             // Built here, with the listing: naming a volume's switch asks the volume for its type.
-            let refusal = listing.failures.lazy.compactMap { Self.accessDeniedToast($0.error, folder: $0.folder) }.first
+            let refusal = listing.failures.first.map { Self.unreadableToast($0.error, folder: $0.folder) }
             DispatchQueue.main.async {
                 guard let self, generation == self.openGeneration else { return }
                 self.applySetListing(listing, refusal: refusal, urls: urls, generation: generation, opened: opened)
@@ -5485,8 +5918,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         updateHUD()
     }
 
-    /// The whole set is listed: browse it, on the image on screen if the set showed one already. A folder Peekaboo may
-    /// not read says so in a toast; a set left without images says it in its message, as one folder does.
+    /// The whole set is listed: browse it, on the image on screen if the set showed one already. A folder that did not list
+    /// says so in a toast; a set left without images says it in its message, as one folder does.
     private func applySetListing(_ listing: BrowseSet.Listing, refusal: String?, urls: [URL], generation: Int,
                                  opened: UInt64) {
         guard setListingEpoch == listingEpoch else {
@@ -5671,7 +6104,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 guard case .failure(let error) = entry.result, case .folder(let folder) = set.items[entry.item] else {
                     return nil
                 }
-                return Self.accessDeniedToast(error, folder: folder)
+                return Self.unreadableToast(error, folder: folder)
             }.first
             let items = listed.map(\.item)
             var browsing = Self.merged(snapshot)
@@ -5700,18 +6133,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()
+                guard base.generation == self.openGeneration else { return self.take(result, since: started) { _ in nil } }
                 self.rescanInFlight = false
-                let session = base.generation == self.openGeneration && !self.listingPending
                 // The folders not listed again keep their files as the set had them when the listing began: once the
                 // pipeline has restamped one since (or the filtered set changed), those are stale too.
-                let current = session && base.epoch == self.listingEpoch && base.revision == self.pipeline.filesRevision
-                if session, !current {
+                let current = base.epoch == self.listingEpoch && base.revision == self.pipeline.filesRevision
+                if !current {
                     self.setRescans.formUnion(items)  // a file action during the listing, or stale stamps: list again
                 }
                 self.take(result, since: started) {
                     current ? self.applySetRescan($0, items: items, refusal: refusal, shown: base.shown) : nil
                 }
-                if self.rescanQueued || (session && !current) {
+                if self.rescanQueued || !current {
                     self.rescanQueued = false
                     if case .set = self.browseSource { self.rescanSet([]) } else { self.rescanFolder() }
                 }
@@ -5883,16 +6316,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         watchFolder()
         readPicks()
         updateHUD()
-        if capped {
-            let name: String
-            switch browseSource {
-            case .set(let set): name = set.tree?.root.lastPathComponent ?? ""
-            case .folder(let url): name = url.lastPathComponent
-            case .none: name = ""
-            }
-            hud.showToast(Self.treeBoundToast(name, images: images, folders: folders, bounds: treeBounds),
-                          seconds: Self.accessDeniedToastSeconds)
-        }
+        if let treeBound { hud.showToast(treeBound, seconds: Self.accessDeniedToastSeconds) }
         Trace.log(String(format: "tree listed: %d images in %d folders%@, %d batches, %.1f ms after open", images, folders,
                          capped ? " (bounded)" : "", batches, Trace.ms(since: started)))
         // The rescans asked for while it listed: of every folder, or of the folders it named (their items stay: the
@@ -5905,6 +6329,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
+    /// What the tree on screen says when it is past its bounds: a part of it shows.
+    private var treeBound: String? {
+        guard treeStats.capped else { return nil }
+        let name: String
+        switch browseSource {
+        case .set(let set): name = set.tree?.root.lastPathComponent ?? ""
+        case .folder(let url): name = url.lastPathComponent
+        case .none: name = ""
+        }
+        return Self.treeBoundToast(name, images: treeStats.images, folders: treeStats.folders, bounds: treeBounds)
+    }
+
     /// What a tree past its bounds (`FolderTree.maximumImages`, `maximumFolders`) says: how much it shows, and how to
     /// see the rest.
     static func treeBoundToast(_ name: String, images: Int, folders: Int,
@@ -5914,8 +6350,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return "“\(name)” holds more than Peekaboo lists at once: showing \(shown)\nOpen a subfolder for the rest"
     }
 
-    /// Stop listing and watching the tree opened before, and watching the folders of the set before (another open):
-    /// what they would ask for meanwhile is about another set, whose items are not this one's.
+    /// Stop listing and watching the tree opened before, watching the folders of the set before and the rescans of either
+    /// (another open): what they would ask for meanwhile is about another set, whose items are not this one's.
     private func endTree() {
         treeCancellation?.cancel()
         treeCancellation = nil
@@ -5925,6 +6361,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         treeEvent = Self.sinceNow
         treeStats = TreeStats()
         folderWatchers = [:]
+        rescanInFlight = false
         rescanQueued = false
         setRescans = []  // folders of the set before, by item
         setFilesBack = []
@@ -6009,13 +6446,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `nav.next` and its prefetch work unchanged; not in the burst view, whose bursts follow the set's order.
     private func startSlideshow() {
         guard pipeline.files.count > 1, pipeline.currentFile != nil else {
-            hud.showToast(listingPending ? "Still listing the folder" : "Slideshow: only one photo")
+            refuse(listingPending ? "Still listing the folder" : "Slideshow: only one photo")
             return
         }
         // The burst view plays the burst on screen: a photo that is a burst of its own has nothing to play.
         if burstView, let bursts = currentBursts, bursts.state(of: pipeline.index) == .timed,
            bursts.range(containing: pipeline.index).count == 1 {
-            hud.showToast("Slideshow: only one photo in this burst")
+            refuse("Slideshow: only one photo in this burst")
             return
         }
         var show = Slideshow()
@@ -6023,7 +6460,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if shuffle {
             // As for a filter: the set is whole first.
             guard !listingPending, treeListing == nil else {
-                hud.showToast(spansFolders || treeListing != nil ? "Still listing the folders" : "Still listing the folder")
+                refuse(spansFolders || treeListing != nil ? "Still listing the folders" : "Still listing the folder")
                 return
             }
             // It holds the rescans until it stops.
@@ -6186,7 +6623,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard let file = pipeline.currentFile else { return }
         let index = pipeline.captureIndex
         guard let metadata = index.metadata(of: file) ?? pipeline.info(for: file)?.capture, metadata.time != nil else {
-            hud.showToast("No capture time in this photo")
+            refuse("No capture time in this photo")
             return
         }
         let camera = metadata.camera ?? ""
@@ -6274,7 +6711,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func goToBurst(forward: Bool, isRepeat: Bool) {
         guard pipeline.currentFile != nil else { return }
         guard let bursts = currentBursts else {
-            if !isRepeat { pendingBurstStep = forward ? 1 : -1 }
+            if !isRepeat { pendingBurstStep = Pending(forward ? .nextBurst : .previousBurst, for: fileActions.followed) }
             return
         }
         guard let target = forward ? bursts.start(after: pipeline.index) : bursts.start(before: pipeline.index) else {
@@ -6361,8 +6798,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if revision != pipeline.filesRevision { return }  // a pending step waits for the set as it is
         }
         if let step = pendingBurstStep {
-            pendingBurstStep = nil
-            goToBurst(forward: step > 0, isRepeat: false)
+            land(step) {
+                pendingBurstStep = nil
+                goToBurst(forward: step.action == .nextBurst, isRepeat: false)
+            }
+            seePhoto()
         }
         if hintsMoved { pipeline.prefetchHintsChanged() }
         if changed {
@@ -6380,9 +6820,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard !isRepeat else { return }
             // A tree's first images are its root's while its subfolders list (#120): it is the first folder.
             if treeListing != nil {
-                hud.showToast(forward ? "Still listing the folders" : "First folder")
+                if forward { refuse("Still listing the folders") } else { hud.showToast("First folder") }
+            } else if listingPending {
+                refuse("Still listing the folder")
             } else {
-                hud.showToast(listingPending ? "Still listing the folder" : "No other folder")
+                hud.showToast("No other folder")
             }
             return
         }
@@ -6392,7 +6834,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard let target else {
             guard !isRepeat else { return }
             if forward, treeListing != nil || listingPending {
-                hud.showToast("Still listing the folders")
+                refuse("Still listing the folders")
             } else {
                 let kept = filter == nil ? "" : filter == .picks ? " with picks" : " in \(filterName)"
                 hud.showToast((forward ? "Last folder" : "First folder") + kept)

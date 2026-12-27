@@ -39,6 +39,8 @@ plutil -replace CFBundleVersion -string "$BUILD" "$PLIST"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 # CLI launcher ships inside the bundle; `mise run install` links it onto PATH.
 cp Resources/peekaboo "$APP/Contents/Resources/peekaboo"
+# What the app does for AppleScript, Shortcuts and the launcher's --run and --list (Info.plist names it).
+cp Resources/Peekaboo.sdef "$APP/Contents/Resources/Peekaboo.sdef"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # The statically linked libraries require their license texts with the binary: libjpeg-turbo (IJG, Modified BSD,
 # zlib) and libwebp (BSD-3-Clause and its patent grant).

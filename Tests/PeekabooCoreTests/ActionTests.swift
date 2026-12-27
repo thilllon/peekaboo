@@ -136,6 +136,20 @@ final class ActionTests: XCTestCase {
         }
     }
 
+    /// An id another app sends (#134) may be any text: a batch of batches ends at the second, however many there are, and a
+    /// text far longer than every id is near none of them.
+    func testAnIDOfAnyLengthIsLookedAtInNoTime() {
+        XCTAssertNil(Action(id: "batch.picks:batch.picks:file.trash"))
+        XCTAssertNil(Action(id: "batch.picks: batch.filtered:file.trash"))
+        XCTAssertNil(Action(id: String(repeating: "batch.picks: ", count: 200_000) + "file.trash"))
+        let start = Date()
+        XCTAssertEqual(Action.suggestion(for: String(repeating: "nav.next", count: 200_000)), "")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+        let longest = "file.copy_filtered"
+        XCTAssertEqual(Action.suggestion(for: longest + "abc"), " (did you mean \"\(longest)\"?)")
+        XCTAssertEqual(Action.suggestion(for: longest + "abcd"), "")
+    }
+
     func testOrientedSize() {
         let info = ImageInfo(pixelWidth: 4000, pixelHeight: 3000, orientation: .right, typeIdentifier: "public.jpeg",
                              hasAlpha: false, hasGainMap: false, frameCount: 1, colorProfileName: nil, exif: [:])

@@ -118,18 +118,18 @@ final class BrowseSetTests: XCTestCase {
         XCTAssertEqual(listing.set.items, [.folder(empty), .folder(a), .folder(locked), .folder(b)])
         XCTAssertEqual(listing.failures.map(\.item), [2])
         XCTAssertEqual(listing.failures.first.flatMap { FolderScanner.posixCode($0.error) }, EACCES)
-        XCTAssertEqual(listing.set.refused, [2], "a folder refused for its permissions is listed again when allowed")
+        XCTAssertEqual(listing.set.refused, [2], "a folder that did not list is listed again")
         XCTAssertNoThrow(try FolderScanner.browse([empty, a, locked]))
         // Nothing else to browse: the reason is what `browse` throws (empty folders alone throw nothing).
         XCTAssertThrowsError(try FolderScanner.browse([empty, locked])) {
             XCTAssertEqual(FolderScanner.posixCode($0), EACCES, "\($0)")
         }
         XCTAssertEqual(try FolderScanner.browse([empty, try folder("Empty 2")]).files.count, 0)
-        // A folder that is not there fails, but is no refusal.
+        // So is a folder that is not there: a card that comes back.
         let gone = BrowseSet.list([root.appendingPathComponent("Gone", isDirectory: true), a])
         XCTAssertEqual(places(gone.files), ["A/a1.jpg"])
         XCTAssertEqual(gone.failures.first.flatMap { FolderScanner.posixCode($0.error) }, ENOENT)
-        XCTAssertEqual(gone.set.refused, [])
+        XCTAssertEqual(gone.set.refused, [0])
     }
 
     /// The first images come as soon as the first folder that has any is listed, when nothing can come before them.

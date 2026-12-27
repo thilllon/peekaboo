@@ -74,6 +74,21 @@ class ViewerTestCase: XCTestCase {
 
     private static var storeKey = 0
 
+    /// An app delegate, headless, with `toml` as its config file, never the user's.
+    func makeDelegate(toml: String) throws -> AppDelegate {
+        let config = root.appendingPathComponent("launch.toml")
+        try Data(toml.utf8).write(to: config)
+        let previous = ProcessInfo.processInfo.environment["PEEKABOO_CONFIG"]
+        setenv("PEEKABOO_CONFIG", config.path, 1)
+        defer { if let previous { setenv("PEEKABOO_CONFIG", previous, 1) } else { unsetenv("PEEKABOO_CONFIG") } }
+        guard ConfigStore.defaultURL.path == config.path else { throw XCTSkip("PEEKABOO_CONFIG is not read back") }
+        let delegate = AppDelegate()
+        delegate.presentation = .headless
+        let store: ConfigStore = try XCTUnwrap(property(delegate, "configStore"))
+        store.load()
+        return delegate
+    }
+
     // MARK: Images
 
     /// Writes a solid image (`gray` 0…1) of the given size and type.

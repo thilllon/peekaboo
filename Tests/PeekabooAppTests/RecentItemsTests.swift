@@ -159,6 +159,31 @@ final class RecentItemsTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.files.count, 8, "opened as the folder")
     }
 
+    /// An item that is gone is a folder that says so, whatever `[general] recursive` is; one named as a photo is a photo,
+    /// whose folder is browsed.
+    func testAnItemOfOpenRecentThatIsGone() throws {
+        writeSequence(3)
+        for recursive in [true, false] {
+            closeWindows(of: self.delegate)
+            let delegate = try makeDelegate(toml: "[general]\nrecursive = \(recursive)\n")
+            self.delegate = delegate
+            let recent = delegate.openRecentMenu
+            let menu = recent.makeMenu()
+            for (name, count) in [("Weding", 0), ("gone.jpg", 4)] {
+                let gone = URL(fileURLWithPath: folder.path + "/" + name, isDirectory: false)
+                delegate.recentItems = RecentItems(note: { _ in }, urls: { [gone] }, clear: {})
+                recent.menuNeedsUpdate(menu)
+                let item = menu.items[0]
+                XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+                let viewer = try viewer(of: delegate)
+                XCTAssertTrue(spin(5) { !viewer.isListingPendingForTests })
+                XCTAssertEqual(viewer.pipeline.files.count, count, "\(name), recursive = \(recursive)")
+                guard count == 0 else { continue }
+                XCTAssertEqual(hudMessage(viewer), "Peekaboo cannot read “Weding”\nNo such file or directory")
+            }
+        }
+    }
+
     func testQuittingRemembersThePhotoOnScreenAndNotesTheLastOpens() throws {
         let memory = ResumeMemory()
         let delegate = makeDelegate(memory: memory)

@@ -268,7 +268,7 @@ private struct ConfigReader {
                     // Letters with a dot, before an argument perhaps, are a mistyped action, not a key.
                     let name = spec.prefix { $0 != ":" }
                     if name.contains("."), name.allSatisfy({ $0.isLetter || $0 == "." || $0 == "_" }) {
-                        fail(entry, "unknown action \"\(spec)\"\(Self.suggestion(for: spec))")
+                        fail(entry, "unknown action \"\(spec)\"\(Action.suggestion(for: spec))")
                     } else {
                         fail(entry, "\"\(spec)\": \(error)")
                     }
@@ -351,7 +351,7 @@ private struct ConfigReader {
         var actions: [Action] = []
         for id in ids {
             guard let action = Action(id: id) else {
-                fail(entry, "unknown action \"\(id)\"\(Self.suggestion(for: id))"); return nil
+                fail(entry, "unknown action \"\(id)\"\(Action.suggestion(for: id))"); return nil
             }
             guard validate(action, entry) else { return nil }
             actions.append(action)
@@ -387,47 +387,6 @@ private struct ConfigReader {
         }
     }
 
-    /// ` (did you mean "nav.next"?)` for near misses of parameterless ids.
-    private static func suggestion(for id: String) -> String {
-        let name = id.split(separator: ":").first.map(String.init) ?? id
-        if name == "batch.picks" || name == "batch.filtered" {
-            let action = String(id.dropFirst(name.count + 1))
-            if action.hasPrefix("file.rename:") { return suggestion(for: action) }
-            return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename or "
-                + "exec:<command>)"
-        }
-        if name == "file.rename", let colon = id.firstIndex(of: ":") {
-            do {
-                _ = try RenameTemplate(String(id[id.index(after: colon)...]))
-            } catch {
-                return " (\(error))"
-            }
-        }
-        let known = Action.simpleIDs + ["nav.jump", "zoom.set", "pan.edge", "file.move", "file.copy", "file.copy_picks",
-                                        "file.copy_filtered", "file.move_rejects", "file.open_with", "view.filter",
-                                        "meta.rate", "meta.label", "meta.flag", "exec", "batch.picks",
-                                        "batch.filtered"]
-        if known.contains(name) { return " (check its argument)" }
-        let best = known.min { distance($0, name) < distance($1, name) }
-        guard let best, distance(best, name) <= 3 else { return "" }
-        return " (did you mean \"\(best)\"?)"
-    }
-
-    private static func distance(_ a: String, _ b: String) -> Int {
-        let a = Array(a), b = Array(b)
-        var row = Array(0...b.count)
-        for i in 1...max(a.count, 1) where !a.isEmpty {
-            var previous = row[0]
-            row[0] = i
-            for j in stride(from: 1, through: b.count, by: 1) {
-                let current = row[j]
-                row[j] = min(row[j] + 1, row[j - 1] + 1, previous + (a[i - 1] == b[j - 1] ? 0 : 1))
-                previous = current
-            }
-        }
-        return row[b.count]
-    }
-
     // MARK: Typed values
 
     private mutating func bool(_ entry: TOMLEntry) -> Bool? {
@@ -459,5 +418,52 @@ private struct ConfigReader {
         if case .string(let v) = entry.value, options.contains(v) { return v }
         fail(entry, "\(entry.path.joined(separator: ".")) must be one of \(options.map { "\"\($0)\"" }.joined(separator: ", "))")
         return nil
+    }
+}
+
+extension Action {
+    /// ` (did you mean "nav.next"?)` for near misses of parameterless ids.
+    public static func suggestion(for id: String) -> String {
+        let name = id.split(separator: ":").first.map(String.init) ?? id
+        if name == "batch.picks" || name == "batch.filtered" {
+            let action = String(id.dropFirst(name.count + 1))
+            if action.hasPrefix("file.rename:") { return suggestion(for: action) }
+            return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename or "
+                + "exec:<command>)"
+        }
+        if name == "file.rename", let colon = id.firstIndex(of: ":") {
+            do {
+                _ = try RenameTemplate(String(id[id.index(after: colon)...]))
+            } catch {
+                return " (\(error))"
+            }
+        }
+        let known = simpleIDs + ["nav.jump", "zoom.set", "pan.edge", "file.move", "file.copy", "file.copy_picks",
+                                 "file.copy_filtered", "file.move_rejects", "file.open_with", "view.filter", "meta.rate",
+                                 "meta.label", "meta.flag", "exec", "batch.picks", "batch.filtered"]
+        if known.contains(name) { return " (check its argument)" }
+        // A name that much longer than every id is near none, and may be a whole text another app sent (#134).
+        guard name.count <= (known.lazy.map(\.count).max() ?? 0) + farthest else { return "" }
+        let best = known.lazy.map { (id: $0, distance: distance($0, name)) }.min { $0.distance < $1.distance }
+        guard let best, best.distance <= farthest else { return "" }
+        return " (did you mean \"\(best.id)\"?)"
+    }
+
+    /// How many letters a near miss differs in at most.
+    private static let farthest = 3
+
+    private static func distance(_ a: String, _ b: String) -> Int {
+        let a = Array(a), b = Array(b)
+        var row = Array(0...b.count)
+        for i in 1...max(a.count, 1) where !a.isEmpty {
+            var previous = row[0]
+            row[0] = i
+            for j in stride(from: 1, through: b.count, by: 1) {
+                let current = row[j]
+                row[j] = min(row[j] + 1, row[j - 1] + 1, previous + (a[i - 1] == b[j - 1] ? 0 : 1))
+                previous = current
+            }
+        }
+        return row[b.count]
     }
 }

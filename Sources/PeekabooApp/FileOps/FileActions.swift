@@ -75,10 +75,29 @@ struct FileActionResult: Equatable {
     /// the move or the folder panel made it, or when it held none of the tree's photos, so that a file moved there
     /// leaves the set and a copy never joins it.
     var destinations: [Destination] = []
-    /// Nothing came of it: refused, cancelled or failed; its toast, if any, says why. Not an undo that has to wait.
-    var failed = false
+    /// How it ended: what a command of another app is told (#134), and whether the undos that wait (#125) go too. The
+    /// viewer shows the toast either way.
+    var ending = Ending.done
 
-    static func failed(_ toast: String? = nil) -> FileActionResult { FileActionResult(toast: toast, failed: true) }
+    /// `failed`: nothing came of it, refused or failed. `dismissed`: nor here: the user said no, or closed the picker.
+    /// `incomplete`: an error for a command, but no reason to drop the undos that wait: a part of it failed or was stopped,
+    /// what no undo waits for failed later (the copy of a photo without companions, an app that opens nothing), or it is an
+    /// undo that has to wait or finds nothing.
+    enum Ending {
+        case done, incomplete, failed, dismissed
+
+        /// A command is answered with an error, the toast's text.
+        var isError: Bool { self == .incomplete || self == .failed }
+    }
+
+    /// Nothing came of it.
+    var failed: Bool { ending == .failed || ending == .dismissed }
+
+    static func failed(_ toast: String, _ ending: Ending = .failed, seconds: Double? = nil) -> FileActionResult {
+        FileActionResult(toast: toast, toastSeconds: seconds, ending: ending)
+    }
+
+    static let dismissed = FileActionResult(ending: .dismissed)
 
     enum ProgressToast { case start, update }
 
@@ -403,11 +422,64 @@ final class FileActions {
     /// folder's rescans wait for them, so that none lists a pair's RAW alone halfway, and undo and redo wait too.
     private var groupsInFlight = 0
 
-    private func began() { running += 1 }
+    /// Returns the command's work it is a part of (`follow`), which `report` and `ended` are given.
+    private func began() -> Work? {
+        running += 1
+        followed?.begins()
+        return followed
+    }
 
-    private func ended() {
+    private func ended(_ work: Work?) {
         running -= 1
+        work?.ends()  // first: `onIdle` may quit the app
         if running == 0 { onIdle?() }
+    }
+
+    /// The result of work that finishes later: shown, and noted for the command that waits for `work`.
+    private func report(_ result: FileActionResult, _ work: Work?) {
+        onLateResult?(result)
+        work?.notes(result)
+    }
+
+    /// What an action left to end later for a command of another app (#134), which is answered once all of it has: this
+    /// action's own background work, whatever else runs meanwhile, a panel it opened, a zoom that waits for the faces
+    /// (the viewer's, which it `begins` and `ends`). Main thread.
+    final class Work: @unchecked Sendable {
+        private var running = 0
+        private var onEnd: (() -> Void)?
+        /// The last result that says something.
+        private(set) var result: FileActionResult?
+
+        func begins() { running += 1 }
+
+        func ends() {
+            running -= 1
+            guard running == 0, let onEnd else { return }
+            self.onEnd = nil
+            onEnd()
+        }
+
+        func notes(_ late: FileActionResult) {
+            if late.toast != nil || late.ending != .done { result = late }
+        }
+
+        /// `end` once all of it has ended: now, when nothing runs.
+        func whenEnded(_ end: @escaping () -> Void) {
+            if running == 0 { end() } else { onEnd = end }
+        }
+    }
+
+    /// The work of the action a command runs now; nil while a key's or a menu's runs.
+    private(set) var followed: Work?
+
+    /// Run `action` for a command: what it leaves to end later is `work`, which is returned.
+    @discardableResult
+    func follow(_ work: Work = Work(), _ action: () -> Void) -> Work {
+        let outer = followed  // another command's, whose question is open
+        followed = work
+        action()
+        followed = outer
+        return work
     }
 
     /// Whether `perform` implements `action` (the viewer handles everything else).
@@ -429,10 +501,10 @@ final class FileActions {
     }
 
     func undo() -> FileActionResult {
-        if let busy { return FileActionResult(toast: busy) }
+        if let busy { return .failed(busy, .incomplete) }
         if let slow = operations.takeSlowUndo() { return runInBackground(slow) }
         do {
-            guard let change = try operations.undo() else { return FileActionResult(toast: "Nothing to undo") }
+            guard let change = try operations.undo() else { return .failed("Nothing to undo", .incomplete) }
             return describe(change, undo: true)
         } catch {
             return .failed("Undo failed: \(error)")
@@ -440,10 +512,10 @@ final class FileActions {
     }
 
     func redo() -> FileActionResult {
-        if let busy { return FileActionResult(toast: busy) }
+        if let busy { return .failed(busy, .incomplete) }
         if let slow = operations.takeSlowRedo() { return runInBackground(slow) }
         do {
-            guard let change = try operations.redo() else { return FileActionResult(toast: "Nothing to redo") }
+            guard let change = try operations.redo() else { return .failed("Nothing to redo", .incomplete) }
             return describe(change, undo: false)
         } catch {
             return .failed("Redo failed: \(error)")
@@ -468,7 +540,7 @@ final class FileActions {
     private func runInBackground(_ slow: FileOperations.SlowChange) -> FileActionResult {
         if case .batch(let changes) = slow.change { return runInBackground(slow, batch: changes) }
         slowInFlight = slow
-        began()
+        let followed = began()
         let verb = slow.isUndo ? "Undo" : "Redo"
         // The file a redone move takes out of the browsing set.
         let leaving: ImageFile?
@@ -501,7 +573,7 @@ final class FileActions {
                 guard let actions = owner.value else { return }
                 actions.slowInFlight = nil
                 actions.isRenaming = false
-                defer { actions.ended() }
+                defer { actions.ended(followed) }
                 actions.renamesLanded(result.renames, since: since)
                 do {
                     let change = try actions.operations.finish(slow, with: result)
@@ -509,6 +581,7 @@ final class FileActions {
                     // A redone move that ended as a copy (the file changed meanwhile) left the file where it was.
                     if let leaving, case .copied = change, FileManager.default.fileExists(atPath: leaving.url.path) {
                         finished.outcome = .restored(FileOperations.imageFile(at: leaving.url))
+                        finished.ending = .incomplete
                     }
                     // A photo put back with its companions (#107) comes back with those that followed it, as the next
                     // listing has it; one that could not follow says why.
@@ -519,13 +592,14 @@ final class FileActions {
                         finished.toast = finished.toast.map { $0 + " · " + more } ?? more
                         finished.toastSeconds = 6
                     }
-                    actions.onLateResult?(finished)
+                    if !result.failures.isEmpty { finished.ending = .incomplete }
+                    actions.report(finished, followed)
                 } catch {
                     var outcome = FileActionOutcome.unchanged
                     if let leaving, FileManager.default.fileExists(atPath: leaving.url.path) { outcome = .restored(leaving) }
                     // A rename that could not be taken back whole (#125): some of its files have other names now.
                     if !result.photos.isEmpty { outcome = .renamed(Renames(result.photos)) }
-                    actions.onLateResult?(FileActionResult(outcome: outcome, toast: "\(verb) failed: \(error)", failed: true))
+                    actions.report(FileActionResult(outcome: outcome, toast: "\(verb) failed: \(error)", ending: .failed), followed)
                 }
             }
         }
@@ -538,7 +612,7 @@ final class FileActions {
     /// it begins, as the batch did.
     private func runInBackground(_ slow: FileOperations.SlowChange, batch changes: [FileOperations.Change]) -> FileActionResult {
         slowInFlight = slow
-        began()
+        let followed = began()
         let verb = slow.isUndo ? "Undo" : "Redo"
         let total = changes.count
         let progress = ProgressJob(busy: "\(slow.isUndo ? "undoing" : "redoing") the last change") { done, total in
@@ -577,7 +651,7 @@ final class FileActions {
                 guard let actions = owner.value else { return }
                 actions.slowInFlight = nil
                 actions.isRenaming = false
-                defer { actions.ended() }
+                defer { actions.ended(followed) }
                 actions.renamesLanded(result.renames, since: since)
                 // A batch never throws: what it did is the change returned, and why each other file failed is listed.
                 let change = (try? actions.operations.finish(slow, with: result)) ?? .batch([])
@@ -590,13 +664,18 @@ final class FileActions {
                     if result.failures.count > 1 { text += " (+\(result.failures.count - 1) more)" }
                 }
                 if let note = Self.first(of: result.notes) { text += " · " + note }
-                actions.onLateResult?(FileActionResult(outcome: renames.isEmpty ? .batchEnded(result.inPlace) : .renamed(renames),
-                                                       toast: text,
-                                                       toastSeconds: result.failures.isEmpty && result.notes.isEmpty ? 2.5 : 6,
-                                                       failed: done.isEmpty))
+                actions.report(FileActionResult(outcome: renames.isEmpty ? .batchEnded(result.inPlace) : .renamed(renames),
+                                                toast: text,
+                                                toastSeconds: result.failures.isEmpty && result.notes.isEmpty ? 2.5 : 6,
+                                                ending: Self.ending(done.count, whole: result.failures.isEmpty)), followed)
             }
         }
         return FileActionResult(toast: "\(verb): " + Self.batchText(running: changes, undo: isUndo), progress: .start)
+    }
+
+    /// How a batch ended that did `count` photos; `whole`: none failed, and it was not stopped.
+    private static func ending(_ count: Int, whole: Bool) -> FileActionResult.Ending {
+        count == 0 ? .failed : whole ? .done : .incomplete
     }
 
     /// The first of `texts` and how many more there are, as a toast tells them; nil when there is none.
@@ -710,9 +789,7 @@ final class FileActions {
             let done = ["pick": "Pick", "reject": "Reject"][flag] ?? "Flag cleared"
             return tag(context, sets: .pick, done: done) { FileOperations.flag(flag, in: $0) }
         case .exec(let template): return exec(template, on: place, context: context)
-        case .configFile:
-            Self.openConfigFile { [weak self] in self?.onLateResult?(FileActionResult(toast: $0)) }
-            return FileActionResult()
+        case .configFile: return openConfigFile()
         case .reloadConfig: return reloadConfig()
         case .makeDefault: return makeDefault()
         default: return FileActionResult()
@@ -769,14 +846,23 @@ final class FileActions {
     }
 
     /// Asks before `file.delete`: its message and informative text, true to delete. An alert; tests answer it.
-    var confirmDelete: (_ message: String, _ informative: String) -> Bool = { message, informative in
+    lazy var confirmDelete: (_ message: String, _ informative: String) -> Bool = { [unowned self] message, informative in
+        question(message, informative, "Delete", .critical).runModal() == .alertFirstButtonReturn
+    }
+
+    /// The alert that asks before photos go, or for a name (`renameSheet`): `button`, on Return, or Cancel, on Escape. One
+    /// that a command of another app raised (#134) comes unasked, so `button` has no key: a Return typed for the viewer
+    /// (full screen) must not answer it (as in `InstallAlert`). Making it shows nothing.
+    func question(_ message: String, _ informative: String, _ button: String,
+                  _ style: NSAlert.Style = .warning) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = message
         alert.informativeText = informative
-        alert.alertStyle = .critical
-        alert.addButton(withTitle: "Delete")
+        alert.alertStyle = style
+        alert.addButton(withTitle: button)
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        if followed != nil { alert.buttons[0].keyEquivalent = "" }
+        return alert
     }
 
     private func deletePermanently(_ context: FileActionContext) -> FileActionResult {
@@ -787,7 +873,7 @@ final class FileActions {
                 + "\(companions.count == 1 ? "goes" : "go") to the Trash (⌘Z puts \(companions.count == 1 ? "it" : "them") "
                 + "back). Use Move to Trash (⌘⌫) to keep the option."
         let asked = FileOperations.imageFile(at: context.file.url).fileID
-        guard confirmDelete("Delete “\(context.file.name)” permanently?", informative) else { return .failed() }
+        guard confirmDelete("Delete “\(context.file.name)” permanently?", informative) else { return .dismissed }
         if let refusal = renamedSinceListed(context.file, asked: asked) { return refusal }
         do {
             try FileManager.default.removeItem(at: context.file.url)
@@ -807,7 +893,7 @@ final class FileActions {
     enum Destination {
         /// `made`: the folder panel's New Folder made it while the panel was open.
         case folder(URL, made: Bool = false)
-        /// No folder: the picker was dismissed (an empty result), or why there is none.
+        /// No folder: the picker was dismissed, or why there is none.
         case none(FileActionResult)
     }
 
@@ -817,7 +903,7 @@ final class FileActions {
         switch target {
         case "ask":
             guard let chosen = askDestination(title: title, prompt: prompt, context: context) else {
-                return .none(.failed())
+                return .none(.dismissed)
             }
             return .folder(chosen.folder, made: chosen.made)
         case "last":
@@ -869,7 +955,7 @@ final class FileActions {
             let outcome: FileActionOutcome = viewerDroppedIt
                 ? (stays ? .restored(FileOperations.imageFile(at: file.url)) : .unchanged)
                 : (stays ? .unchanged : .removed(file))
-            return FileActionResult(outcome: outcome, toast: toast(for: change))
+            return FileActionResult(outcome: outcome, toast: toast(for: change), ending: stays ? .incomplete : .done)
         }
         // A photo with companions (#107): all of them in the background, as one change.
         if !file.companions.isEmpty {
@@ -880,19 +966,20 @@ final class FileActions {
         // at once; the change joins the undo stack when it completes, and a failure puts the file back.
         if copy || FileOperations.crossesVolumes(file.url, folder) {
             lastDestination = folder
-            began()
+            let work = began()
             let owner = WeakFileActions(self)
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = Result { try FileOperations.transfer(file.url, companions: [], toFolder: folder, copy: copy) }
                 DispatchQueue.main.async {
                     guard let actions = owner.value else { return }
-                    defer { actions.ended() }
+                    defer { actions.ended(work) }
                     switch result {
                     case .success(let done):
                         actions.operations.record(done)
-                        if !copy { actions.onLateResult?(moved(done.change, viewerDroppedIt: true)) }
+                        if !copy { actions.report(moved(done.change, viewerDroppedIt: true), work) }
                     case .failure(let error):
-                        actions.onLateResult?(FileActionResult(outcome: copy ? .unchanged : .restored(file), toast: "\(error)"))
+                        actions.report(FileActionResult(outcome: copy ? .unchanged : .restored(file), toast: "\(error)",
+                                                        ending: .incomplete), work)
                     }
                 }
             }
@@ -937,7 +1024,8 @@ final class FileActions {
             switch change {
             case .copied where !copy && FileManager.default.fileExists(atPath: file.url.path):
                 // A move that ended as a copy: the photo stayed.
-                return FileActionResult(outcome: .restored(FileOperations.imageFile(at: file.url)), toast: toast(change))
+                return FileActionResult(outcome: .restored(FileOperations.imageFile(at: file.url)), toast: toast(change),
+                                        ending: .incomplete)
             case .moved(_, let to), .copied(_, let to):
                 // Renamed, or a move across volumes, which said only that it began.
                 return to.lastPathComponent == file.name && !slow ? nil : FileActionResult(toast: toast(change))
@@ -961,7 +1049,7 @@ final class FileActions {
                               work: @escaping @Sendable () throws -> FileOperations.Grouped,
                               finished: @escaping (FileOperations.Grouped) -> FileActionResult? = { _ in nil }) {
         groupsInFlight += 1
-        began()
+        let followed = began()
         if renames { isRenaming = true }
         let owner = WeakFileActions(self)
         let started = Trace.now()
@@ -975,7 +1063,7 @@ final class FileActions {
                 guard let actions = owner.value else { return }
                 actions.groupsInFlight -= 1
                 if renames { actions.isRenaming = false }
-                defer { actions.ended() }
+                defer { actions.ended(followed) }
                 Trace.log(String(format: "photo with companions: done in %.1f ms", Trace.ms(since: started)))
                 switch result {
                 case .success(let grouped):
@@ -985,11 +1073,12 @@ final class FileActions {
                     if let failed = Self.first(of: grouped.failures) {
                         late.toast = late.toast.map { $0 + " · " + failed } ?? failed
                         late.toastSeconds = 6
+                        if !renames || grouped.isSplit { late.ending = .incomplete }  // else what there is to say of a rename
                     }
-                    actions.onLateResult?(late)
+                    actions.report(late, followed)
                 case .failure(let error):
                     let outcome: FileActionOutcome = removes.map { .restored($0) } ?? .unchanged
-                    actions.onLateResult?(FileActionResult(outcome: outcome, toast: "\(error)", failed: true))
+                    actions.report(FileActionResult(outcome: outcome, toast: "\(error)", ending: .failed), followed)
                 }
             }
         }
@@ -1153,8 +1242,8 @@ final class FileActions {
     /// `file.copy_picks:<target>` / `file.copy_filtered:<target>`: the folder to copy the browsing set's `count` picks
     /// (or `photos`) to (`ask`: the picker, headed "Copy 37 Picks to…"), or why there is none.
     func copyDestination(_ target: String, count: Int, of photos: CopiedPhotos, context: FileActionContext) -> Destination {
-        if let busyBatch { return .none(FileActionResult(toast: busyBatch)) }
-        guard count > 0 else { return .none(FileActionResult(toast: photos.noneYet)) }
+        if let busyBatch { return .none(.failed(busyBatch)) }
+        guard count > 0 else { return .none(.failed(photos.noneYet)) }
         let noun = (count == 1 ? photos.one : photos.many).capitalized
         return destination(target, title: "Copy \(count) \(noun) to…", prompt: "Copy \(noun) Here", context: context)
     }
@@ -1175,7 +1264,7 @@ final class FileActions {
             "Copying \(photos.many) to \(folderName): \(done) of \(total)…"
         }
         self.job = job
-        began()
+        let work = began()
         startToasts(job)
         let owner = WeakFileActions(self)
         let onRead = MainThreadCallback(call: onRead)
@@ -1197,13 +1286,13 @@ final class FileActions {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.job = nil
-                defer { actions.ended() }
+                defer { actions.ended(work) }
                 actions.operations.record(result.batch, since: since)
                 Trace.log(String(format: "copy %@: %d to %@ in %.1f ms: %d copied, %d renamed, %d already there, %d failed",
                                  photos.many, chosen.count, folderName, Trace.ms(since: started), result.copied,
                                  result.renamed, result.alreadyThere, result.failures.count))
                 for failure in result.failures { Trace.log("copy \(photos.many): \(failure)") }
-                actions.onLateResult?(Self.summary(of: result, total: chosen.count, folder: folderName, photos: photos))
+                actions.report(Self.summary(of: result, total: chosen.count, folder: folderName, photos: photos), work)
             }
         }
         return FileActionResult(toast: "Copying \(count) \(count == 1 ? photos.one : photos.many) to \(folderName)…",
@@ -1238,7 +1327,9 @@ final class FileActions {
             // One undo puts every copy made in the Trash.
             if copied > 0 { text += " · ⌘Z" }
         }
-        return FileActionResult(toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6)
+        return FileActionResult(toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6,
+                                ending: ending(total - result.stopped - result.failures.count,
+                                               whole: result.stopped == 0 && result.failures.isEmpty))
     }
 
     // MARK: Trash or move every reject, or every photo of a batch
@@ -1316,7 +1407,7 @@ final class FileActions {
         }
         job.setTotal(total)
         self.job = job
-        began()
+        let followed = began()
         startToasts(job)
         let owner = WeakFileActions(self)
         let started = Trace.now()
@@ -1362,7 +1453,7 @@ final class FileActions {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.job = nil
-                defer { actions.ended() }
+                defer { actions.ended(followed) }
                 actions.operations.record(batch, since: since)
                 if case .target = destination, let first = destinations.first { actions.lastDestination = first.folder }
                 Trace.log(String(format: "%@ to %@: %d of %d in %.1f ms, %d skipped, %d stopped, %d failed", photos.many,
@@ -1372,7 +1463,7 @@ final class FileActions {
                 var summary = Self.summary(of: batch, total: total, place: place, photos: photos,
                                            newFolder: destinations.count == 1 && destinations[0].made)
                 summary.destinations = destinations
-                actions.onLateResult?(summary)
+                actions.report(summary, followed)
             }
         }
         return FileActionResult(outcome: .removedAll(rejects), toast: "Moving \(photos.counted(total)) to \(place)…",
@@ -1398,7 +1489,8 @@ final class FileActions {
         }
         if moved > 0 { text += " · ⌘Z" }
         return FileActionResult(outcome: .batchEnded(batch.inPlace), toast: text,
-                                toastSeconds: batch.failures.isEmpty && batch.skipped == 0 && batch.stopped == 0 ? 2.5 : 6)
+                                toastSeconds: batch.failures.isEmpty && batch.skipped == 0 && batch.stopped == 0 ? 2.5 : 6,
+                                ending: ending(moved, whole: batch.stopped == 0 && batch.failures.isEmpty))
     }
 
     /// What the destination picker chose: a folder (for the photo on screen), which the folder panel `made` (its New
@@ -1413,7 +1505,8 @@ final class FileActions {
     /// A headless viewer's dismisses it, so that no test pops a menu up.
     var pickDestination: ((NSMenu) -> Int?)?
 
-    /// Slot picker: 1–9 (or the slot's key) choose, Return repeats the last destination.
+    /// Slot picker: 1–9 (or the slot's key) choose, Return repeats the last destination. One that a command of another app
+    /// raised (#134) comes unasked, as its alerts do (`question`): no item has a key there.
     private func askDestination(title: String, prompt: String, context: FileActionContext) -> Chosen? {
         let slots = config().slots
         let names = slots.keys.sorted { a, b in
@@ -1450,6 +1543,7 @@ final class FileActions {
         other.keyEquivalentModifierMask = []
         other.target = picker
         other.tag = -1
+        if followed != nil { menu.items.forEach { $0.keyEquivalent = "" } }
         let tag: Int?
         if let pickDestination {
             tag = pickDestination(menu)
@@ -1552,7 +1646,7 @@ final class FileActions {
         let report = SidecarReport(file: file)
         Self.renaming.follow(raw, for: report)
         sidecarWrites.append(report)
-        began()
+        let work = began()
         onSidecarWriteBegins?(folder)
         Self.sidecarQueue.async { [weak self] in
             let started = Trace.now()
@@ -1576,7 +1670,7 @@ final class FileActions {
                                      done.created ? "made" : "written", ms))
                 case .failure(let error)?:
                     Trace.log("xmp: \(error)")
-                    self?.onLateResult?(FileActionResult(toast: "\(error)"))
+                    self?.report(.failed("\(error)", .incomplete), work)
                 case nil:
                     break
                 }
@@ -1585,7 +1679,7 @@ final class FileActions {
                 self.onSidecarWritten?(SidecarWrite(
                     file: report.file, folder: folder, created: written?.created == true ? written?.sidecar.lastPathComponent : nil,
                     wrote: written != nil, rating: written?.rating, before: before, after: after))
-                self.ended()
+                self.ended(work)
             }
         }
     }
@@ -1662,10 +1756,12 @@ final class FileActions {
     private func open(_ urls: [URL], with app: URL, photos: Noun? = nil) -> FileActionResult {
         let name = FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")
         let owner = WeakFileActions(self)
+        let work = followed
+        work?.begins()
         openFiles(urls, app) { error in
-            guard let error else { return }
             DispatchQueue.main.async {
-                owner.value?.onLateResult?(FileActionResult(toast: "Cannot open in \(name): \(error.localizedDescription)"))
+                if let error { owner.value?.report(.failed("Cannot open in \(name): \(error.localizedDescription)", .incomplete), work) }
+                work?.ends()
             }
         }
         return FileActionResult(toast: photos.map { "Opening \($0.counted(urls.count)) in \(name)" } ?? "Opening in \(name)")
@@ -1691,13 +1787,13 @@ final class FileActions {
         other.target = picker
         other.tag = -1
         let chosen = window?.contentView.map { picker.run(menu, in: $0) } ?? -1
-        guard let tag = chosen else { return .failed() }
+        guard let tag = chosen else { return .dismissed }
         if tag >= 0 { return open([url], with: apps[tag]) }
         let panel = NSOpenPanel()
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.application]
         panel.prompt = "Open"
-        guard panel.runModal() == .OK, let app = panel.url else { return .failed() }
+        guard panel.runModal() == .OK, let app = panel.url else { return .dismissed }
         return open([url], with: app)
     }
 
@@ -1738,7 +1834,7 @@ final class FileActions {
         }
         job.setTotal(total)
         self.job = job
-        began()
+        let work = began()
         startToasts(job)
         let owner = WeakFileActions(self)
         let started = Trace.now()
@@ -1750,11 +1846,11 @@ final class FileActions {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.job = nil
-                defer { actions.ended() }
+                defer { actions.ended(work) }
                 Trace.log(String(format: "exec batch: %d of %d in %.1f ms, %d stopped, %d failed", result.succeeded, total,
                                  Trace.ms(since: started), result.stopped, result.failures.count))
                 for failure in result.failures { Trace.log("exec batch: \(failure)") }
-                actions.onLateResult?(Self.summary(of: result, total: total, command: shown, photos: photos))
+                actions.report(Self.summary(of: result, total: total, command: shown, photos: photos), work)
             }
         }
         return FileActionResult(toast: "Running \(shown) on \(photos.counted(total))…", progress: .start)
@@ -1785,21 +1881,24 @@ final class FileActions {
 
     /// Asks for a name or a template (`RenameQuestion`) in a sheet on `window`, built when used; `answer` gets the text,
     /// nil when cancelled. Tests answer it themselves: a headless viewer never shows the sheet.
-    var askRename: (_ question: RenameQuestion, _ window: NSWindow?, _ answer: @escaping (String?) -> Void) -> Void = {
-        question, window, answer in
-        let alert = NSAlert()
-        alert.messageText = question.title
-        alert.informativeText = question.informative
-        alert.addButton(withTitle: "Rename")  // Return
-        alert.addButton(withTitle: "Cancel")  // Escape
+    lazy var askRename: (_ question: RenameQuestion, _ window: NSWindow?, _ answer: @escaping (String?) -> Void) -> Void = {
+        [unowned self] asked, window, answer in
+        let (alert, field) = renameSheet(asked)
+        let done: (NSApplication.ModalResponse) -> Void = { answer($0 == .alertFirstButtonReturn ? field.stringValue : nil) }
+        if let window { alert.beginSheetModal(for: window, completionHandler: done) } else { done(alert.runModal()) }
+    }
+
+    /// The sheet of `askRename` and its field: a `question`, whose button has no key when a command raised it. Making it
+    /// shows nothing.
+    func renameSheet(_ asked: RenameQuestion) -> (alert: NSAlert, field: NSTextField) {
+        let alert = question(asked.title, asked.informative, "Rename")
         let field = SheetTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
-        field.stringValue = question.text
+        field.stringValue = asked.text
         field.usesSingleLineMode = true
         field.cell?.isScrollable = true
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
-        let done: (NSApplication.ModalResponse) -> Void = { answer($0 == .alertFirstButtonReturn ? field.stringValue : nil) }
-        if let window { alert.beginSheetModal(for: window, completionHandler: done) } else { done(alert.runModal()) }
+        return (alert, field)
     }
 
     /// The template a batch rename used last this session: the next one's sheet starts from it.
@@ -1814,12 +1913,12 @@ final class FileActions {
     /// those the last change left, and the undos go in that order. (It does not wait for the copy of one photo without
     /// companions, or its move to another volume: that change joins the undo stack as it ends, above this one.)
     func rename(_ file: ImageFile, as text: String, capture: CaptureMetadata?) -> FileActionResult {
-        if let busy { return FileActionResult(toast: busy) }
+        if let busy { return .failed(busy) }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
         } catch {
-            return FileActionResult(toast: "Cannot rename \(file.name): \(error)")
+            return .failed("Cannot rename \(file.name): \(error)")
         }
         let companions = file.companionURLs
         inBackground(removes: nil, renames: true, work: {
@@ -1857,12 +1956,12 @@ final class FileActions {
     /// on the undo stack: ⌘Z puts back every name. The folder's rescans wait for its end, which lists it once.
     func renameAll(_ files: [ImageFile], as text: String, captures: CaptureIndex, photos: Noun) -> FileActionResult {
         // A photo that still gets its name, say: the names are checked once.
-        if let busy { return FileActionResult(toast: busy) }
+        if let busy { return .failed(busy) }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
         } catch {
-            return FileActionResult(toast: "Cannot rename the \(photos.many): \(error)")
+            return .failed("Cannot rename the \(photos.many): \(error)")
         }
         lastRenameTemplate = text
         let total = files.count
@@ -1871,7 +1970,7 @@ final class FileActions {
         }
         job.setTotal(total)
         self.job = job
-        began()
+        let followed = began()
         startToasts(job)
         let owner = WeakFileActions(self)
         let started = Trace.now()
@@ -1907,10 +2006,10 @@ final class FileActions {
                 guard let actions = owner.value else { return }
                 actions.job = nil
                 actions.isRenaming = false
-                defer { actions.ended() }
+                defer { actions.ended(followed) }
                 if let refusal {
                     Trace.log("rename \(photos.many): refused, \(refusal)")
-                    actions.onLateResult?(FileActionResult(toast: "Nothing renamed: \(refusal)", toastSeconds: 6, failed: true))
+                    actions.report(.failed("Nothing renamed: \(refusal)", seconds: 6), followed)
                     return
                 }
                 actions.renamesLanded(result.renames, since: since)
@@ -1918,7 +2017,7 @@ final class FileActions {
                 Trace.log(String(format: "rename %@: %d of %d in %.1f ms, %d unchanged, %d stopped, %d failed", photos.many,
                                  result.count, total, Trace.ms(since: started), result.skipped, result.stopped,
                                  result.failures.count))
-                actions.onLateResult?(Self.summary(ofRenames: result, total: total, photos: photos, renames: renames))
+                actions.report(Self.summary(ofRenames: result, total: total, photos: photos, renames: renames), followed)
             }
         }
         return FileActionResult(toast: "Renaming \(photos.counted(total))…", progress: .start)
@@ -1940,49 +2039,57 @@ final class FileActions {
         if renamed > 0 { text += " · ⌘Z" }
         return FileActionResult(outcome: .renamed(renames), toast: text,
                                 toastSeconds: batch.failures.isEmpty && batch.notes.isEmpty && batch.stopped == 0 ? 2.5 : 6,
-                                failed: renames.isEmpty)
+                                ending: ending(renames.count, whole: batch.stopped == 0 && batch.failures.isEmpty))
     }
 
     // MARK: App
 
     /// `app.config_file`: create the file of every setting and the whole keymap if there is none (or bring the file
     /// Peekaboo wrote up to date), off the main thread, then open it in the editor for `.toml` files (TextEdit when there
-    /// is none); `toast` (main thread) says which file opened, or why it could not be created.
-    static func openConfigFile(toast: @escaping (String) -> Void) {
+    /// is none); the late result says which file opened, or why it could not be created.
+    func openConfigFile() -> FileActionResult {
+        let work = followed
+        work?.begins()
         let store = ConfigStore.current ?? ConfigStore()
-        store.prepareFile { result in
+        store.prepareFile { [weak self] result in
+            defer { work?.ends() }
+            guard let self else { return }
             switch result {
             case .success(let url):
-                let editor = NSWorkspace.shared.urlForApplication(toOpen: url)
-                    ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit")
-                if let editor {
-                    NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
-                } else {
-                    NSWorkspace.shared.open(url)
+                let path = (url.path as NSString).abbreviatingWithTildeInPath
+                guard let editor = NSWorkspace.shared.urlForApplication(toOpen: url)
+                    ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+                    return report(.failed("No app opens \(path)", .incomplete), work)
                 }
-                toast("Opened \((url.path as NSString).abbreviatingWithTildeInPath)")
+                follow(work ?? Work()) { _ = self.open([url], with: editor) }
+                report(FileActionResult(toast: "Opened \(path)"), work)
             case .failure(let error):
-                toast("Cannot create the config file: \(error.localizedDescription)")
+                report(.failed("Cannot create the config file: \(error.localizedDescription)", .incomplete), work)
             }
         }
+        return FileActionResult()
     }
 
     private func reloadConfig() -> FileActionResult {
-        guard let store = ConfigStore.current else { return FileActionResult(toast: "No config loaded") }
+        guard let store = ConfigStore.current else { return .failed("No config loaded") }
         store.load()
-        return FileActionResult(toast: store.lastError ?? store.lastWarning.map { "Config reloaded · \($0)" } ?? "Config reloaded")
+        if let error = store.lastError { return .failed(error) }
+        return FileActionResult(toast: store.lastWarning.map { "Config reloaded · \($0)" } ?? "Config reloaded")
     }
 
     /// Register Peekaboo as the default viewer for the image types of its Info.plist (explicit action only).
     private func makeDefault() -> FileActionResult {
         guard DefaultViewer.bundleID != nil else {
-            return FileActionResult(toast: "Run Peekaboo.app to make it the default viewer")
+            return .failed("Run Peekaboo.app to make it the default viewer")
         }
         let types = DefaultViewer.contentTypes
+        let work = followed
+        work?.begins()
         DefaultViewer.make(types) { [weak self] failed in
             let toast = failed.isEmpty ? "Peekaboo is now the default viewer for \(types.count) image types"
                 : "Default viewer set for \(types.count - failed.count) of \(types.count) types (failed: \(failed.joined(separator: ", ")))"
-            self?.onLateResult?(FileActionResult(toast: toast))
+            self?.report(FileActionResult(toast: toast, ending: failed.isEmpty ? .done : .incomplete), work)
+            work?.ends()
         }
         return FileActionResult(toast: "Making Peekaboo the default image viewer…")
     }
