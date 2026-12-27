@@ -620,7 +620,11 @@ viewers score 21–26 dB and alias 10–25× more.
 - Picks (no database: the Finder tag `Pick` on the file): the folder's tags are read once per listing on a utility
   queue after the first frame (one `getxattr` per file, four lanes: ~40 ms for 5,000 files; a rescan reads only the
   files that are new, changed in size, date or inode, or back after the viewer moved them out) and kept current from
-  the flags the app writes. The picks-only view is a browsing set of its own handed to the pipeline (`setFiles`), so
+  the flags the app writes. An undo that brings one photo back reads the folder in the same way (`restore`), and the
+  metadata sweep goes over it again after that: what the viewer knew of the photo went when it left, the rating in its
+  file too. With 5,000 photos, 3,750 of them marked, that is 1.5 M instructions of the main thread in turns after the
+  undo's own, which takes 24.5 M.
+  The picks-only view is a browsing set of its own handed to the pipeline (`setFiles`), so
   navigation, prefetch and the HUD work on it unchanged; the full set waits beside it. Entering it finds the picks
   through the pipeline's lookup by name (O(picks), not a hash of every file), and every toggle restarts the
   pipeline's navigation clock, so the new neighbours are prefetched however long the photo was looked at; the photos

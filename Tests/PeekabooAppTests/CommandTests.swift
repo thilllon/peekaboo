@@ -1233,6 +1233,117 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(listing(folder).count, 8)
     }
 
+    /// The tags of a photo that an undo brings back are read again: what needs them waits, and has it.
+    func testACommandAfterAnUndoHasThePhotoThatCameBack() throws {
+        let viewer = try makeViewer(toml: slots)
+        let held = DispatchQueue(label: "peekaboo.tests.picks")
+        viewer.picksReadQueue = held
+        _ = try openPicks(viewer)
+        let picks = ["img01.jpg", "img02.jpg", "img04.jpg", "img06.jpg", "img07.jpg"]
+        XCTAssertEqual(names(wait(list(viewer, "picks"))), picks)
+        XCTAssertEqual(run(viewer, "nav.next"), .text(""))
+        for (id, undone) in [("file.trash", "Undo: Move to Trash"), ("file.move:out", "Undo: Move to out")] {
+            _ = run(viewer, id)
+            XCTAssertEqual(names(wait(list(viewer, "picks"))), Array(picks.dropFirst()), id)
+            held.suspend()
+            let undo = send(viewer, "app.undo"), step = send(viewer, "nav.last")
+            let picked = list(viewer, "picks"), copy = send(viewer, "batch.picks:file.copy:out")
+            XCTAssertEqual(wait(undo), .text(undone))
+            spin(0.2)
+            XCTAssertNil(step.value, "a step waits for the tags after \(id)")
+            XCTAssertNil(picked.value, "the picks are not known yet after \(id)")
+            held.resume()
+            XCTAssertEqual(names(wait(picked)), picks, id)
+            XCTAssertEqual(wait(copy), .text("Copied 5 picks to out · ⌘Z"))
+            XCTAssertEqual(run(viewer, "app.undo"), .text("Undo: Copy 5 photos to out"))
+            idle(viewer)
+            viewer.perform(.first)
+            XCTAssertEqual(run(viewer, "nav.next"), .text(""))
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, "img01.jpg")
+        }
+    }
+
+    /// Nor does it lose the rating the camera put in its file (`[rating] xmp`), which no tag has.
+    func testAPhotoAnUndoBringsBackKeepsTheRatingInItsFile() throws {
+        let viewer = try makeViewer(toml: "[rating]\nxmp = true\n" + slots)
+        for i in 0..<6 { try writePhoto("s\(i).jpg", rating: i < 4 ? 5 : nil) }
+        viewer.open([folder.appendingPathComponent("s1.jpg")])
+        let rated = ["s0.jpg", "s1.jpg", "s2.jpg", "s3.jpg"]
+        XCTAssertEqual(names(wait(list(viewer, "rating:4"))), rated)
+        for (id, undone) in [("file.trash", "Undo: Move to Trash"), ("file.move:out", "Undo: Move to out")] {
+            _ = run(viewer, id)
+            XCTAssertEqual(names(wait(list(viewer, "rating:4"))), ["s0.jpg", "s2.jpg", "s3.jpg"], id)
+            XCTAssertEqual(run(viewer, "app.undo"), .text(undone))
+            XCTAssertEqual(names(wait(list(viewer, "rating:4"))), rated, id)
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, "s1.jpg", id)
+        }
+        viewer.perform(.filter("rating:4"))
+        XCTAssertEqual(toastText(viewer), "Filter: ★4+ · 4", "a key counts it too")
+    }
+
+    /// The only photo of a folder, gone and back: its tags are known again, for a command and for a key.
+    func testTheOnlyPhotoOfAFolderComesBackWithItsTags() throws {
+        let viewer = try makeViewer(toml: slots)
+        let url = writeSequence(1)[0]
+        try FileOperations.write(FileOperations.flag("pick", in: FileOperations.tags(of: url)), to: url)
+        guard FileOperations.isPicked(url) else { throw XCTSkip("volume does not store Finder tags") }
+        viewer.commandPatience = 5
+        viewer.open([url])
+        XCTAssertEqual(names(wait(list(viewer, "picks"))), ["img00.jpg"])
+        XCTAssertEqual(run(viewer, "file.trash"), .text("Moved to Trash · ⌘Z"))
+        XCTAssertEqual(names(viewer), [])
+        XCTAssertEqual(run(viewer, "app.undo"), .text("Undo: Move to Trash"))
+        XCTAssertEqual(run(viewer, "file.copy_picks:out"), .text("Copied 1 pick to out · ⌘Z"))
+
+        viewer.perform(.trash)
+        XCTAssertEqual(names(viewer), [])
+        viewer.perform(.undo)
+        XCTAssertEqual(names(viewer), ["img00.jpg"])
+        XCTAssertEqual(names(wait(list(viewer, "picks"))), ["img00.jpg"])
+        viewer.confirm = { _, _, _ in true }
+        viewer.perform(.batch(.picks, .trash))
+        XCTAssertTrue(spin(10) { self.toastText(viewer) == "Moved 1 pick to the Trash · ⌘Z" }, toastText(viewer) ?? "no toast")
+        XCTAssertEqual(listing(folder), [])
+    }
+
+    /// Brought back while the folder or its subfolders still list, it is read with the others once they are all there:
+    /// the tags of a part of them would pass for the folder's.
+    func testAnUndoReadsNoTagsBeforeTheFolderIsListed() throws {
+        let viewer = try makeViewer(resumeStore: ResumeMemory().store())
+        let listed = DispatchSemaphore(value: 0)
+        defer { listed.signal() }
+        writeSequence(2)
+        writeSequence(1, in: folder.appendingPathComponent("sub", isDirectory: true), prefix: "s")
+        let others = writeSequence(2, in: root.appendingPathComponent("other", isDirectory: true), prefix: "o")
+        func bringBack(_ name: String, line: UInt = #line) throws {
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, name, line: line)
+            viewer.perform(.trash)
+            XCTAssertNotEqual(viewer.pipeline.currentFile?.name, name, line: line)
+            viewer.perform(.undo)
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, name, line: line)
+            let picks: PickSet = try XCTUnwrap(property(viewer, "picks"), line: line)
+            XCTAssertFalse(picks.isReading, line: line)
+        }
+        viewer.presentsSynchronously = true  // listed in this turn, as at launch; the subfolders later
+        viewer.open([folder])
+        viewer.presentsSynchronously = false
+        XCTAssertTrue(viewer.isListingTree)
+        try bringBack("img00.jpg")
+        XCTAssertTrue(viewer.isListingTree)
+        XCTAssertEqual(names(wait(list(viewer))), ["img00.jpg", "img01.jpg", "s00.jpg"])
+
+        viewer.volumeIdentifier = .init { _ in
+            _ = listed.wait(timeout: .now() + 20)
+            return nil
+        }
+        viewer.open([others[1]])
+        XCTAssertTrue(viewer.isListingPendingForTests)
+        try bringBack("o01.jpg")
+        XCTAssertTrue(viewer.isListingPendingForTests)
+        listed.signal()
+        XCTAssertEqual(names(wait(list(viewer))), ["o00.jpg", "o01.jpg"])
+    }
+
     /// A photo another app just added is in the list: a rescan on its way comes first.
     func testACommandWaitsForARescan() throws {
         let viewer = try makeViewer()

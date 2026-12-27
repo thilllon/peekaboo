@@ -4436,10 +4436,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let index = files.firstIndex(of: file) ?? pipeline.index
             setFiles(files, index: index, change: inserted ? .inserted(index) : .same)
         }
+        // What was known of it went when it left. The folder's tags are read again (of the other photos only what changed),
+        // then the rating its file carries (#108). A folder still being listed is read once it is.
+        if inserted, !listingPending, treeListing == nil { readPicks() }
         presentCurrent()
         updateHUD()
-        // A folder read in flight began without this file, and would drop what its tag read says: read again with it.
-        if picks.isReading { readPicks() }
     }
 
     private var currentFolder: URL? {
