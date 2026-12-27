@@ -1662,7 +1662,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 || shownTier.map({ Self.improves(best, on: $0, approximate: shownApproximate, rawSource: shownRAWSource) }) ?? true {
                 show(best, for: file)
             }
-        } else if let reason = failureReason(for: file) {
+        } else if let reason = failureReason(for: file) ?? FileActions.gone(file) {
             showFailure(file, reason: reason)
         } else if !isShowing(file) {
             armLoadingIndicator(for: file)

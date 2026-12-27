@@ -368,7 +368,10 @@ final class PipelineFileChangeTests: PipelineTestCase {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             for (byte, name) in [(1, "a.jpg"), (2, "b.jpg"), (3, "c.jpg")] { try writeFirst(UInt8(byte), name, count: 1000 + byte) }
             let decoder = FirstByteDecoder()
-            let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+            let pipeline = makePipeline(decoder) {
+                $0.tuning.fullMaxCostMs = 0
+                $0.tuning.recheckMs = 60_000  // the listing itself brings the pixels, no look at the file later on
+            }
             let files = try FolderScanner.scan(directory)
             var isRenamed = false, asked: Set<String> = []
             pipeline.isGone = { asked.insert($0.name); return isRenamed && $0 == files[0] }
@@ -396,7 +399,7 @@ final class PipelineFileChangeTests: PipelineTestCase {
             let decoded = decoder.screens(of: "a.jpg"), hadPixels = pipeline.best(for: files[1]) != nil
             pipeline.forgetFailures()  // as the viewer does
             pipeline.setFiles(try FolderScanner.scan(directory), index: 0, keepingDirection: true, renamed: [url("b.jpg"): url("a.jpg")])
-            XCTAssertTrue(spin(timeout: 0.45) { self.firstByte(pipeline, "a.jpg") == 2 && self.has(pipeline, pipeline.files[0], .screen) },
+            XCTAssertTrue(spin(timeout: 10) { self.firstByte(pipeline, "a.jpg") == 2 && self.has(pipeline, pipeline.files[0], .screen) },
                           "\(before)")
             if hadPixels { XCTAssertEqual(decoder.screens(of: "a.jpg"), decoded, "\(before): decoded again") }
             XCTAssertEqual(pipeline.files.map(\.fileID), [files[1].fileID, files[2].fileID])

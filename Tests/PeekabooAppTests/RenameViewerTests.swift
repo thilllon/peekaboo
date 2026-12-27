@@ -903,6 +903,28 @@ final class RenameViewerTests: ViewerTestCase {
         }
     }
 
+    /// Gone to before the listing, such a photo without pixels says that it is no longer there: the photo shown before does
+    /// not stay under its name. With the listing the photo that has the name shows.
+    func testAPhotoThatIsGoneSaysSoWhenAnotherGotItsName() throws {
+        let decoder = HeldDecoder(holding: "A.JPG")
+        defer { decoder.release() }
+        let viewer = try makeViewer(decoder: decoder)
+        let urls = try ["A", "B", "X"].map { try write($0, 0.4, in: folder) }
+        let renamed = FileOperations.imageFile(at: urls[1]).fileID
+        openAndWait(viewer, [urls[2]])
+        waitForTags(viewer)
+        viewer.perform(.previous)
+        try FileManager.default.removeItem(at: urls[0])
+        beforeTheListing(viewer, [.rename("A"), .first]) {
+            XCTAssertEqual(self.names(viewer), ["A.JPG", "B.JPG", "X.JPG"])
+            XCTAssertEqual(self.hudMessage(viewer), "Cannot open “A.JPG”\nA.JPG is no longer there")
+            decoder.release()
+        }
+        XCTAssertTrue(spin(10) { self.hudMessage(viewer) == nil && viewer.pipeline.currentFile.map { viewer.pipeline.best(for: $0) != nil } == true })
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "A.JPG")
+        XCTAssertEqual(viewer.pipeline.currentFile?.fileID, renamed)
+    }
+
     /// A photo that a batch has been past is opened by its new name from Finder, in a tree and among several folders: it is
     /// there, so it is marked and shared, and what would take it says what to wait for. Its mark stays through the listing.
     func testAPhotoOpenedByItsNewNameWhileABatchRunsIsThere() throws {
