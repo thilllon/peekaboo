@@ -624,14 +624,26 @@ viewers score 21–26 dB and alias 10–25× more.
   nothing and exFAT deletes nothing. From a card that was just put in, a name so reaches the Mac decomposed. `Process`
   decomposes the environment and the arguments, so an `exec:` command's go there spelled in ASCII for the shell's
   `printf`.
+- Folders as typed (#228): `createDirectory` decomposes a name as well. The letters of a slot or a path stay in the URL
+  that `FileOperations.destination` makes of it (percent-encoded from the path itself: such a URL is not `==` to the usual
+  one, so what tells folders apart compares paths; an ASCII target gets the usual one), and only `makeFolder` reads them
+  there, when the folder is missing: `mkdir(2)` for it and its missing parents, on APFS alone. The other volumes have one
+  form for all names, and a folder that was made composed on an exFAT card no app can delete by the name that macOS lists,
+  until the card is put in again. `..` next to a photo is taken as text, as a merge of URLs does: `standardizingPath`
+  follows a symbolic link there when something is at the other end, and the photo would go beside the folder linked to.
+  A folder is looked up by its usual URL first (a FAT card can rename it only by the form of that lookup), and the change
+  that is recorded has that one. The letters of the folders that a change left and went to are noted with its disks
+  (`Disks`, below), off the main thread: a lookup for each name of a folder's path that is not ASCII, once a change. An undo
+  or a redo asks for them when it makes a folder anew.
 - The disks of a change (`FileOperations.Disks`): an entry with a file below `/Volumes` notes where the disk of each of
   its folders is really mounted (`ATTR_VOL_MOUNTPOINT`: `/Volumes/nas/photos` as well, while a plain folder or a link
   there is no disk) and the UUID of each disk, read once on a utility queue when it is recorded (one `getattrlist` a
-  folder and one a disk, not a file). Its undo and redo look once whether that disk is there (two `getattrlist`, under
-  10 µs), on the main thread for a change that is made there: a key pressed right after ⌘Z must find the photo as the
-  undo left it. They look again when a file fails, or a copy to put away is not found: with the card pulled halfway, the
-  rest waits for it. So does a RAW that an undo could not put back beside its JPEG for that (`Work.rest`): a change of its
-  own on the undo stack, under the stem the JPEG got. Once its own undo has brought it there, it is of the JPEG's
+  folder and one a disk, not a file); so are the letters of a folder whose path is not ASCII (#228). Its undo and redo look
+  once whether that disk is there (two `getattrlist`, under 10 µs), on the main thread for a change that is made there: a
+  key pressed right after ⌘Z must find the photo as the undo left it. They look again when a file fails, or
+  a copy to put away is not found: with the card pulled halfway, the rest waits for it. So does a RAW that an undo could
+  not put back beside its JPEG for that (`Work.rest`): a change of its own on the undo stack, under the stem the JPEG
+  got. Once its own undo has brought it there, it is of the JPEG's
   change again (`Entry.photo`): one redo takes both, under one free stem (#215). A redo has no such rest: it is made
   as the first time, and its undo puts the photo back beside what stayed. A device number and a file ID are not
   enough: a card put in again gets another number, so a `Stamp` compares without it, and two cards mounted in turn

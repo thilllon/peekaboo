@@ -441,6 +441,31 @@ final class SubfoldersTests: ViewerTestCase {
         }
     }
 
+    /// The same for a slot whose name is typed composed, which no URL of a file holds (#228): the folder it makes is stored as it
+    /// was typed, by `file.move:last` too when it was deleted since, and stays out of the tree.
+    func testAFolderNamedInHangulIsMadeAsTypedAndStaysOut() throws {
+        let slot = "\u{C120}\u{D0DD} caf\u{E9}"
+        let viewer = try makeViewer(toml: "[slots]\nkeep = \"\(folder.path)/Ceremony/\(slot)\"\n")
+        photos(2, in: folder, prefix: "r")
+        photos(3, in: sub("Ceremony"), prefix: "c")
+        openTree(viewer, at: "r00.jpg")
+        let all = places(viewer)
+        viewer.perform(.jump(3))
+        for target in ["keep", "last"] {
+            let stats = viewer.rescanStats
+            viewer.perform(.move(target))
+            XCTAssertEqual(toastText(viewer), "Moved to \(slot) (new folder) · ⌘Z", target)
+            let made = try FileManager.default.contentsOfDirectory(atPath: sub("Ceremony").path).filter { !$0.hasPrefix("c") }
+            XCTAssertEqual(made.map { Array($0.utf8) }, [Array(slot.utf8)], target)
+            XCTAssertTrue(spin(30) { viewer.rescanStats.compared > stats.compared }, "\(target): no rescan (FSEvents)")
+            spin(0.5)
+            XCTAssertEqual(places(viewer), all.filter { $0 != "Ceremony/c01.jpg" }, target)
+            viewer.perform(.undo)
+            XCTAssertEqual(places(viewer), all, target)
+            try FileManager.default.removeItem(at: sub("Ceremony/\(slot)"))
+        }
+    }
+
     /// Copies and moves into a folder of the tree that holds none of its photos (an empty `Selects`, one made meanwhile
     /// as the folder panel's New Folder makes it) never join the set: copying the picks there leaves the set and its
     /// picks as they were, and a photo moved there leaves the set, as it leaves one folder. A move into a folder whose

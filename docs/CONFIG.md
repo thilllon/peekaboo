@@ -944,7 +944,8 @@ Safety rules:
   Windows and the web write it, or as `e` and an accent; `한` whole or in its parts), and gets it back so with ⌘Z. A [new
   name](#rename) is stored as it is typed. Some disks have one way for all names: HFS+ stores the second. exFAT and FAT
   cards store the first, but macOS reports their names in the second, so a photo from a card reaches the Mac with that.
-  (The folders that a move, a copy or their undo makes are stored in the second way too.)
+  A folder that a move or a copy makes has the letters typed in config.toml, its missing parents too, and one that ⌘Z or
+  ⇧⌘Z makes anew has those it had. One that is there already is found by either way, and keeps its own.
 - A move to another volume copies first and removes the original only once the copy is complete. If
   the original cannot be removed (a read-only folder or card), the copy is removed again and the toast
   suggests copying instead.

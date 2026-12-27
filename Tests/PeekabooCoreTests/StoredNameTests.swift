@@ -2,8 +2,8 @@ import XCTest
 @testable import PeekabooCore
 
 /// Names reach the disk letter for letter (#216): a file that keeps its name keeps its bytes, a new name is stored as given,
-/// and an undo gives back the bytes the file had. Swift takes `é` and `e` + accent for equal, and every file URL holds the
-/// latter, so these compare what `readdir` says, spelled out in ASCII.
+/// and an undo gives back the bytes the file had. So do the names of the folders that are made (#228). Swift takes `é` and
+/// `e` + accent for equal, and every file URL holds the latter, so these compare what `readdir` says, spelled out in ASCII.
 final class StoredNameTests: XCTestCase {
     private var root: URL!
     private var shoot: URL!
@@ -36,17 +36,27 @@ final class StoredNameTests: XCTestCase {
     private func spelled(_ name: String) -> String { name.unicodeScalars.map { $0.escaped(asASCII: true) }.joined() }
 
     /// The names in `folder` as `readdir` has them, without the files Peekaboo hides.
-    private func stored(_ folder: URL) -> [String] {
-        guard let stream = opendir(folder.path) else { return [] }
+    private func stored(_ folder: URL) -> [String] { names(folder.path).map(spelled).sorted() }
+
+    /// The files below `path`, each by its path from there as `readdir` has it, and the folders that are empty.
+    private func tree(_ path: String) -> [String] {
+        names(path).flatMap { name -> [String] in
+            let inside = tree(path + "/" + name)
+            return inside.isEmpty ? [spelled(name)] : inside.map { spelled(name) + "/" + $0 }
+        }.sorted()
+    }
+
+    private func names(_ path: String) -> [String] {
+        guard let stream = opendir(path) else { return [] }
         defer { closedir(stream) }
         var names: [String] = []
         while let entry = readdir(stream) {
             let name = withUnsafeBytes(of: entry.pointee.d_name) {
                 String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
             }
-            if name != ".", name != ".." { names.append(spelled(name)) }
+            if name != ".", name != ".." { names.append(name) }
         }
-        return names.sorted()
+        return names
     }
 
     /// Make files of these very names, `open(2)` being given them as they are.
@@ -277,6 +287,176 @@ final class StoredNameTests: XCTestCase {
         }
     }
 
+    // MARK: Folders (#228)
+
+    /// The ways that photos go to a folder: `urls`, a photo and its companions.
+    private static let ways: [(String, (FileOperations, [URL], URL) throws -> Void)] = [
+        ("move", { try $0.move($1[0], toFolder: $2) }),
+        ("copy", { try $0.copy($1[0], toFolder: $2) }),
+        ("move of a pair", {
+            $0.record(try FileOperations.transfer($1[0], companions: Array($1[1...]), toFolder: $2, copy: false))
+        }),
+        ("copy of a pair", {
+            $0.record(try FileOperations.transfer($1[0], companions: Array($1[1...]), toFolder: $2, copy: true))
+        }),
+        ("move of a batch", { ops, urls, folder in ops.record(FileOperations.moveAll(urls, toFolder: { _ in folder })) }),
+        ("copy of a batch", { $0.record(FileOperations.copyAll($1, toFolder: $2).batch) }),
+    ]
+
+    /// A folder that a move or a copy makes has the letters it was typed with in config.toml, and so have the parents it
+    /// misses: a slot next to the photo, one anywhere, and the path of a binding. The change names it as the listing does.
+    func testAFolderIsMadeWithTheLettersTyped() throws {
+        for stem in Self.stems {
+            let typed = "\(stem)/\(other(stem)) 2", pair = [stem + ".JPG", stem + ".CR3"]
+            let (config, warnings) = try AppConfig.parse(toml: """
+                [slots]
+                next = "./\(typed)"
+                there = " \(root.path)/\(other(stem))/../\(typed)/ "
+                [keys]
+                "k" = "file.move:../\(typed)"
+                """)
+            XCTAssertEqual(warnings, [])
+            let bound = config.keymap.bindings.values.flatMap(\.values).joined().compactMap(\.target).filter { $0.hasPrefix("../") }
+            XCTAssertEqual(bound.count, 1)
+            for (target, base) in [("next", shoot!), ("there", root!), (bound[0], root!)] {
+                for (way, transfer) in Self.ways {
+                    let urls = try make(pair), ops = FileOperations(), why = "\(way) to \(target) \(spelled(stem))"
+                    let folder = try XCTUnwrap(FileOperations.destination(for: target, slots: config.slots, imageURL: urls[0]))
+                    try transfer(ops, urls, folder)
+                    let made = base.path + "/" + stem
+                    XCTAssertTrue(stored(base).contains(spelled(stem)), "\(why): \(stored(base))")
+                    XCTAssertEqual(tree(made), (way == "move" || way == "copy" ? [pair[0]] : pair).map {
+                        spelled("\(other(stem)) 2/\($0)")
+                    }.sorted(), why)
+                    let listed = try FolderScanner.scan(URL(fileURLWithPath: made + "/\(stem) 2", isDirectory: true)).map(\.url)
+                    switch ops.undoStack[0] {
+                    case .moved(_, let to), .copied(_, let to): XCTAssertEqual([to], listed, why)
+                    default: XCTAssertEqual(listed.count, FolderScanner.pairsRawJPEG ? 1 : 2, why)
+                    }
+                    try fm.removeItem(atPath: made)
+                    for name in pair { unlink(shoot.path + "/" + name) }
+                }
+            }
+        }
+    }
+
+    /// A folder that is there is found by either form, as a parent too: it is never made twice, and keeps its letters.
+    func testAFolderIsFoundByEitherForm() throws {
+        for stem in Self.stems {
+            XCTAssertEqual(mkdir(keep.path + "/" + stem, 0o755), 0)
+            for (way, transfer) in Self.ways {
+                let slots = ["1": "\(other(stem))/\(stem)", "2": "\(stem)/\(other(stem))", "3": other(stem)]
+                    .mapValues { keep.path + "/" + $0 }
+                for slot in slots.keys.sorted() {
+                    let urls = try make([slot + ".JPG"])
+                    let folder = try XCTUnwrap(FileOperations.destination(for: slot, slots: slots, imageURL: urls[0]))
+                    try transfer(FileOperations(), urls, folder)
+                    unlink(urls[0].path)
+                }
+                XCTAssertEqual(tree(keep.path), spelled(["\(stem)/\(stem)/1.JPG", "\(stem)/\(stem)/2.JPG", "\(stem)/3.JPG"]),
+                               "\(way) to \(spelled(stem))")
+                for name in names(keep.path + "/" + stem) { try fm.removeItem(atPath: keep.path + "/\(stem)/" + name) }
+            }
+            rmdir(keep.path + "/" + stem)
+        }
+    }
+
+    /// A folder that was deleted since is made anew with the letters it had, and so are its parents: by the undo the one that the
+    /// photo left, by the redo the one it went to, however often.
+    func testAFolderMadeAnewHasTheLettersItHad() throws {
+        let trashes: [(String, (FileOperations, [URL], URL) throws -> Void)] = [
+            ("trash", { ops, urls, _ in try ops.trash(urls[0]) }),
+            ("trash of a pair", { ops, urls, _ in ops.record(try FileOperations.trash(urls[0], companions: Array(urls[1...]))) }),
+            ("trash of a batch", { ops, urls, _ in ops.record(FileOperations.trashAll(urls)) }),
+        ]
+        for stem in Self.stems {
+            for (way, transfer) in Self.ways + trashes {
+                let from = shoot.path + "/" + stem, inside = from + "/\(other(stem)) 2", ops = FileOperations()
+                XCTAssertEqual(mkdir(from, 0o755), 0)
+                XCTAssertEqual(mkdir(inside, 0o755), 0)
+                let photos = way.contains(" of a ") ? [stem + ".JPG", stem + ".CR3"] : [stem + ".JPG"]
+                let urls = try make(photos, in: URL(fileURLWithPath: inside, isDirectory: true))
+                let before = tree(shoot.path), why = "\(way) of \(spelled(stem))"
+                let target = "../../../keep/\(stem)/\(other(stem))"
+                try transfer(ops, urls, try XCTUnwrap(FileOperations.destination(for: target, slots: [:], imageURL: urls[0])))
+                let after = tree(keep.path)
+                XCTAssertEqual(after.isEmpty, way.hasPrefix("trash"), why)
+                // The letters have been read by the time the first undo is done.
+                XCTAssertNotNil(try ops.undo())
+                XCTAssertNotNil(try ops.redo())
+                for round in 1...2 {
+                    if !way.hasPrefix("copy") { try fm.removeItem(atPath: from) }
+                    XCTAssertNotNil(try ops.undo())
+                    XCTAssertEqual(tree(shoot.path), before, "\(why) undone, \(round)")
+                    if !way.hasPrefix("trash") { try fm.removeItem(atPath: keep.path + "/" + stem) }
+                    XCTAssertNotNil(try ops.redo())
+                    XCTAssertEqual(tree(keep.path), after, "\(why) redone, \(round)")
+                }
+                for folder in [shoot!, keep!, trash!] {
+                    for name in names(folder.path) { try fm.removeItem(atPath: folder.path + "/" + name) }
+                }
+            }
+        }
+    }
+
+    /// The letters of a folder are noted soon after a photo left it, with nothing asking for them.
+    func testTheLettersAreNotedOnTheirOwn() throws {
+        let stem = Self.stems[0], from = shoot.path + "/" + stem
+        for pause: UInt32 in [20_000, 200_000, 2_000_000, 10_000_000] {
+            XCTAssertEqual(mkdir(from, 0o755), 0)
+            let ops = FileOperations()
+            try ops.move(try make(["a.JPG"], in: URL(fileURLWithPath: from, isDirectory: true))[0], toFolder: keep)
+            usleep(pause)
+            try fm.removeItem(atPath: from)
+            _ = try ops.undo()
+            let made = stored(shoot)
+            try fm.removeItem(atPath: from)
+            if made == [spelled(stem)] { return }
+        }
+        XCTFail("not noted")
+    }
+
+    /// A folder found by another letter case than its own is made anew as it was stored, and not as it was asked for: by the undo
+    /// the one that a photo opened so left, by the redo the parent that a slot names so.
+    func testAFolderReachedInAnotherCaseIsMadeAnewAsItWas() throws {
+        let isCaseSensitive = try root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames
+        try XCTSkipIf(isCaseSensitive == true, "the temporary folder tells letter cases apart")
+        for (name, asked) in [("\u{C9}t\u{E9}", "\u{E9}t\u{E9}"), ("E\u{301}te\u{301}", "\u{E9}T\u{C9}")] {
+            let from = shoot.path + "/" + name, to = keep.path + "/" + name, ops = FileOperations()
+            XCTAssertEqual(mkdir(from, 0o755), 0)
+            XCTAssertEqual(mkdir(to, 0o755), 0)
+            let photo = try make(["a.JPG"], in: URL(fileURLWithPath: shoot.path + "/" + asked, isDirectory: true))[0]
+            try ops.move(photo, toFolder: try XCTUnwrap(FileOperations.destination(for: "../../keep/\(asked)/\u{C120}\u{D0DD}",
+                                                                                   slots: [:], imageURL: photo)))
+            XCTAssertEqual(tree(keep.path), [spelled("\(name)/\u{C120}\u{D0DD}/a.JPG")])
+            // The letters have been read by the time the first undo is done.
+            XCTAssertNotNil(try ops.undo())
+            try fm.removeItem(atPath: to)
+            XCTAssertNotNil(try ops.redo())
+            XCTAssertEqual(tree(keep.path), [spelled("\(name)/\u{C120}\u{D0DD}/a.JPG")], "redone")
+            try fm.removeItem(atPath: from)
+            XCTAssertNotNil(try ops.undo())
+            XCTAssertEqual(tree(shoot.path), [spelled("\(name)/a.JPG")], "undone")
+            for folder in [from, to] { try fm.removeItem(atPath: folder) }
+        }
+    }
+
+    /// A folder that no URL could reach is not made, and none of the parents it misses is left in its place: one whose name is
+    /// too long in the form of a URL, and one whose names fit while its whole path does not.
+    func testAFolderThatNoURLReachesIsNotMade() throws {
+        let photo = try make(["a.JPG"])[0], long = String(repeating: "\u{D55C}", count: 90)
+        let nested = (0..<6).map { "\($0)" + String(repeating: "\u{D55C}", count: 30) }
+        XCTAssertLessThan((shoot.path + "/" + nested.joined(separator: "/")).utf8.count, Int(PATH_MAX))
+        for (typed, name) in [("./\(long)", long), ("./\u{E9}/\(long)", long), ("./" + nested.joined(separator: "/"), nested[5])] {
+            let folder = try XCTUnwrap(FileOperations.destination(for: typed, slots: [:], imageURL: photo))
+            XCTAssertThrowsError(try FileOperations().move(photo, toFolder: folder)) {
+                XCTAssertEqual("\($0)", "Cannot move a.JPG: cannot create the folder \(name) (File name too long)")
+            }
+            XCTAssertEqual(tree(shoot.path), ["a.JPG"], typed)
+            for name in names(shoot.path) where name != "a.JPG" { try fm.removeItem(atPath: shoot.path + "/" + name) }
+        }
+    }
+
     // MARK: Volumes
 
     /// The letters `folder` has stored, as the volume says of each item: exFAT gives a list in a form of its own.
@@ -333,6 +513,72 @@ final class StoredNameTests: XCTestCase {
                 }
                 XCTAssertEqual(try FolderScanner.scan(card).map(\.companions.count), [2], why)
                 for url in urls { XCTAssertEqual(unlink(try XCTUnwrap(FileOperations.Item(url)).path), 0, why) }
+            }
+        }
+    }
+
+    /// The folders that are made there: APFS keeps the letters that were typed, also when one is made anew. The others have one
+    /// form for all names, and get the one that macOS lists: by the other, `removeItem` cannot delete a folder on an exFAT card.
+    /// One that is there is found by either form, on a card that was put in again too, and gets no other beside it.
+    func testAFolderOnEveryKindOfVolume() throws {
+        /// The files below `folder` by their paths, as the volume says of each item.
+        func tree(_ folder: URL) -> [String] {
+            ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !$0.hasPrefix(".") }.flatMap { name -> [String] in
+                let item = folder.appendingPathComponent(name), inside = tree(item)
+                let stored = spelled(FileOperations.storedName(of: item) ?? "\(name) not found")
+                return inside.isEmpty ? [stored] : inside.map { stored + "/" + $0 }
+            }.sorted()
+        }
+        for format in ["HFS+", "APFS", "ExFAT", "MS-DOS FAT32"] {
+            let volume = try TestVolume(format, in: root, name: format, for: self), card = volume.mountPoint
+            for stem in [Self.stems[0], Self.stems[3]] {
+                func kept(_ path: String) -> [String] {
+                    [spelled(format == "APFS" ? path : path.decomposedStringWithCanonicalMapping)]
+                }
+                let slots = ["1": "\(card.path)/\(stem)/\(other(stem)) 2", "2": "\(card.path)/\(other(stem))/\(stem) 2"]
+                for (way, transfer) in Self.ways.prefix(2) {
+                    let why = "\(way) to \(spelled(stem)) on \(format)", ops = FileOperations()
+                    ops.trashesUndoneCopies = false
+                    // To the card, and to a folder there that is gone when the redo comes.
+                    let photo = try make(["a.JPG"])[0]
+                    let folder = try XCTUnwrap(FileOperations.destination(for: "1", slots: slots, imageURL: photo))
+                    try transfer(ops, [photo], folder)
+                    XCTAssertEqual(tree(card), kept("\(stem)/\(other(stem)) 2/a.JPG"), why)
+                    XCTAssertNotNil(try ops.undo(), why)
+                    XCTAssertEqual(stored(shoot), ["a.JPG"], why)
+                    try fm.removeItem(at: card.appendingPathComponent(stem))
+                    XCTAssertNotNil(try ops.redo(), why)
+                    XCTAssertEqual(tree(card), kept("\(stem)/\(other(stem)) 2/a.JPG"), "\(why) redone")
+                    // From there, and back to the folder that is gone.
+                    let there = folder.appendingPathComponent("a.JPG", isDirectory: false)
+                    try ops.move(there, toFolder: keep)
+                    XCTAssertNotNil(try ops.undo(), why)
+                    XCTAssertNotNil(try ops.redo(), why)
+                    try fm.removeItem(at: card.appendingPathComponent(stem))
+                    XCTAssertNotNil(try ops.undo(), why)
+                    XCTAssertEqual(tree(card), kept("\(stem)/\(other(stem)) 2/a.JPG"), "\(why) undone")
+                    unlink(photo.path)
+                    try fm.removeItem(at: card.appendingPathComponent(stem))
+                }
+                // A card that is put in again: the folder is there, whoever looks for it by either form, and others can rename
+                // it, which on FAT32 they can by the form alone that it was first looked up by.
+                for (n, slot) in [(0, "1"), (1, "1"), (3, "2"), (5, "2")] {
+                    let (way, transfer) = Self.ways[n], urls = try make(["\(n).JPG", "\(n).CR3"])
+                    if n > 0, format.contains("FAT") {
+                        volume.detach()
+                        try volume.attach()
+                    }
+                    let folder = try XCTUnwrap(FileOperations.destination(for: slot, slots: slots, imageURL: urls[0]))
+                    try transfer(FileOperations(), urls, folder)
+                    let moved = card.appendingPathComponent("moved"), made = card.appendingPathComponent(stem), found = tree(card)
+                    XCTAssertEqual(Set(found.map { $0.dropLast(5) }).count, 1, "\(way) to \(spelled(stem)) on \(format): \(found)")
+                    XCTAssertNoThrow(try fm.moveItem(at: made, to: moved), "\(way) to \(spelled(stem)) on \(format)")
+                    XCTAssertNoThrow(try fm.moveItem(at: moved, to: made))
+                }
+                XCTAssertEqual(tree(card).map { $0.suffix(5) }, ["0.JPG", "1.JPG", "3.CR3", "3.JPG", "5.CR3", "5.JPG"],
+                               "\(spelled(stem)) on \(format)")
+                for name in names(shoot.path) { unlink(shoot.path + "/" + name) }
+                try fm.removeItem(at: card.appendingPathComponent(stem))
             }
         }
     }

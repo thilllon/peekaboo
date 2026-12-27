@@ -651,9 +651,37 @@ final class FileOperationsSafetyTests: XCTestCase {
         XCTAssertNil(FileOperations.destination(for: "keep", slots: [:], imageURL: photo))
         XCTAssertNil(FileOperations.destination(for: "blank", slots: ["blank": "  "], imageURL: photo))
         XCTAssertNil(FileOperations.destination(for: "", slots: [:], imageURL: photo))
+        // A path from the top, also when its first name begins with an accent of its own.
+        XCTAssertEqual(FileOperations.destination(for: "/\u{301}x/y", slots: [:], imageURL: photo)?.path, "/\u{301}x/y")
         for slot in [" ../Selects ", "./_keep", "keep", "~nobody-of-this-name/x"] {
             XCTAssertTrue(FileOperations.isRelative(slot: slot), slot)
         }
-        for slot in [" /Volumes/Card ", "~/Keep", " ~"] { XCTAssertFalse(FileOperations.isRelative(slot: slot), slot) }
+        for slot in [" /Volumes/Card ", "~/Keep", " ~", "/\u{301}x/y"] { XCTAssertFalse(FileOperations.isRelative(slot: slot), slot) }
+    }
+
+    /// `..` next to a photo leaves the folder it was opened by. When that is a symbolic link, a folder of that name beside the
+    /// one it leads to changes nothing.
+    func testDestinationsNextToAPhotoOpenedThroughALink() throws {
+        for name in ["Selects", "\u{C120}\u{D0DD}"] {
+            for isThere in [[], ["Pictures"], ["ssd/2026"], ["Pictures", "ssd/2026"]] {
+                try make("ssd/2026/Wedding/a.JPG", name)
+                try fm.createDirectory(at: root.appendingPathComponent("Pictures"), withIntermediateDirectories: true)
+                let link = root.appendingPathComponent("Pictures/Current", isDirectory: true)
+                try fm.createSymbolicLink(atPath: link.path, withDestinationPath: root.path + "/ssd/2026/Wedding")
+                for place in isThere {
+                    try fm.createDirectory(at: root.appendingPathComponent("\(place)/\(name)"), withIntermediateDirectories: true)
+                }
+                let photo = try XCTUnwrap(try FolderScanner.scan(link).first?.url), why = "\(name), there in \(isThere)"
+                for (target, path) in [("..", "/Pictures"), ("./x/../..", "/Pictures"), ("../..", ""), ("../../ssd", "/ssd")] {
+                    XCTAssertEqual(FileOperations.destination(for: target, slots: [:], imageURL: photo)?.path, root.path + path, why)
+                }
+                let folder = try XCTUnwrap(FileOperations.destination(for: "1", slots: ["1": "../\(name)"], imageURL: photo))
+                XCTAssertEqual(folder.path, root.path + "/Pictures/\(name)", why)
+                try FileOperations().move(photo, toFolder: folder)
+                XCTAssertEqual(try listing("Pictures/\(name)"), ["a.JPG"], why)
+                XCTAssertEqual(try listing("ssd/2026"), isThere.contains("ssd/2026") ? ["Wedding", name].sorted() : ["Wedding"], why)
+                for place in ["Pictures", "ssd"] { try fm.removeItem(at: root.appendingPathComponent(place)) }
+            }
+        }
     }
 }

@@ -1440,7 +1440,7 @@ final class FileActions {
                     if let folder = byFolder[parent.path] { return folder }
                     let folder = FileOperations.destination(for: target, slots: slots, imageURL: url) ?? parent
                     byFolder[parent.path] = folder
-                    if !folders.contains(where: { $0.folder == folder }) {
+                    if !folders.contains(where: { $0.folder.path == folder.path }) {
                         folders.append(FileActionResult.Destination(folder: folder,
                                                                     made: !FileManager.default.fileExists(atPath: folder.path)))
                     }
