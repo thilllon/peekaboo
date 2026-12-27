@@ -793,7 +793,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         refusedListing = nil
         if case .none = browseSource {} else {
             // The names the set before listed go with it (#125): this one lists its files as they are called from now on.
-            Retired.release(landedRenames)
+            // It is replaced below: what it holds (of a tree past its bounds, each folder left out) is not freed here.
+            Retired.release(landedRenames, browseSource)
             landedRenames = []
             dropWaitingUndos("A folder was opened first: nothing done")
             fileActions.renamesTaken()
@@ -1149,8 +1150,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Reaching past the root, the first images are a set's already: its folders, found under the root's resolved
         // paths too (Finder's, FSEvents'). Not while the search goes on elsewhere.
         let set = places.count > 1 && !searching
-            ? BrowseSet(tree: places, rootPaths: BrowseSet.resolvedPaths(folder), spansFolders: withImages > 1) : nil
-        let start = TreeStart(places: places, withImages: withImages, set: set, continues: !lister.isDone, since: since)
+            ? BrowseSet(tree: places, rootPaths: BrowseSet.resolvedPaths(folder), spansFolders: withImages > 1,
+                        beyond: lister.beyond) : nil
+        // Stopped at a bound on the way to that photo: the listing's end says so.
+        let start = TreeStart(places: places, withImages: withImages, set: set,
+                              continues: !lister.isDone || (lister.capped && !files.isEmpty), since: since)
         return (files, start, searching)
     }
 
@@ -5658,6 +5662,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // subfolder the tree lists (an import made one). One refused until now that has such subfolders opens again
         // once it lists: its subfolders are listed as at any open (first images first, its position).
         let asTree = openedTree == folder && config.recursive
+        let bounds = treeBounds
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let browsing = Self.merged(snapshot)
             var since: FSEventStreamEventId?
@@ -5668,7 +5673,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 skips.formUnion(made)
                 since = TreeWatcher.currentEvent  // before the subfolders are listed: what changes in them meanwhile shows
                 let relisted = try? FolderTree.relisted(folder, browsing: browsing, skips: skips, unlisted: base.unlisted,
-                                                        growing: !refused)
+                                                        growing: !refused, maximumImages: bounds.images,
+                                                        maximumFolders: bounds.folders)
                 reopens = refused && relisted?.hasSubfolders == true
                 rescan = reopens ? nil : relisted.map { relisted in
                     relisted.tree.map { Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: shown, always: renamed) }
@@ -5726,7 +5732,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// stream from `since`, the event taken before they were listed.
     private func applyFolderRescan(_ rescan: Rescan, of folder: URL, since: FSEventStreamEventId?,
                                    shown: ImageFile?) -> Bool {
-        guard let set = rescan.set else { return applyRescan(rescan, of: folder, shown: shown) }
+        guard let set = rescan.set else {
+            treeStats.capped = false  // it has no subfolder that a bound could leave out
+            return applyRescan(rescan, of: folder, shown: shown)
+        }
         Retired.release(browseSource)
         browseSource = .set(set)
         treeEvent = since ?? Self.sinceNow
@@ -5735,6 +5744,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Trace.log("tree: \(folder.lastPathComponent) has subfolders now, \(set.items.count) folders")
         let replaced = applyRescan(rescan, of: nil, shown: shown)
         if !replaced { updateHUD() }
+        treeRegrown(set)
         return replaced
     }
 
@@ -6174,6 +6184,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let shown = Self.following(renames, base.shown)
         let snapshot = browsingSnapshot
         let isTree = set.tree != nil
+        let bounds = treeBounds
         // What a tree leaves out, worked out on the listing's thread (a walk of the keymap).
         let config = self.config
         let made = madeFolders
@@ -6235,7 +6246,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 skips.formUnion(made)
             }
             let regrown = isTree
-                ? FolderTree.regrown(set, listed: listed, browsing: browsing, skips: skips, unlisted: base.unlisted) : nil
+                ? FolderTree.regrown(set, listed: listed, browsing: browsing, skips: skips, unlisted: base.unlisted,
+                                     maximumImages: bounds.images, maximumFolders: bounds.folders) : nil
             let rescan = regrown.map {
                 Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: shown, always: always, merges: merges)
             } ?? Rescan(set: listed.map { ($0.item, $0.result.map(\.files)) }, browsing: browsing, in: set,
@@ -6309,6 +6321,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // Merged or taken apart with no photo moved: a burst is another run of photos now.
         if !replaced, set.isMerged != merged { makeBursts() }
+        if rescan.set != nil { treeRegrown(set) }
         return replaced
     }
 
@@ -6371,7 +6384,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         guard !cancellation.isCancelled else { return }
         // A folder with subfolders is a tree even while they hold no images: they are watched with it.
-        let set = places.count > 1 ? BrowseSet(tree: places, rootPaths: rootPaths, spansFolders: withImages > 1) : nil
+        let set = places.count > 1 ? BrowseSet(tree: places, rootPaths: rootPaths, spansFolders: withImages > 1,
+                                               beyond: lister.beyond) : nil
         deliver(.end(set: set, files: pending, capped: lister.capped, images: lister.images, folders: lister.folders,
                      since: since))
     }
@@ -6453,6 +6467,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else if !setRescans.isEmpty {
             rescanSet([])
         }
+    }
+
+    /// A rescan made the tree anew (`set`): what it holds now, and that it is past a bound if it was not before.
+    private func treeRegrown(_ set: BrowseSet) {
+        guard let tree = set.tree else { return }
+        let wasCapped = treeStats.capped
+        treeStats.images = browsingSet.count
+        treeStats.folders = tree.places.count
+        treeStats.capped = !tree.beyond.isEmpty
+        if !wasCapped, let treeBound { hud.showToast(treeBound, seconds: Self.accessDeniedToastSeconds) }
     }
 
     /// What the tree on screen says when it is past its bounds: a part of it shows.

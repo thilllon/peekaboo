@@ -87,8 +87,8 @@ public struct BrowseSet: Sendable {
     /// The folders of a tree (#120), each an item: `places` in their order (the root first, then depth first), each
     /// also under the root's other paths, `rootPaths` (its resolved paths: those Finder, `fsgetpath` and FSEvents spell,
     /// so that `item(of:)` finds a file under them). `spansFolders`: the images come from more than one of the folders.
-    /// Linear in the folders, no file-system access.
-    public init(tree places: [FolderTree.Place], rootPaths: [String], spansFolders: Bool) {
+    /// `beyond`: the folders a bound left out (`Lister.beyond`). Linear in the folders, no file-system access.
+    public init(tree places: [FolderTree.Place], rootPaths: [String], spansFolders: Bool, beyond: [String] = []) {
         items = places.map { .folder($0.url) }
         refused = []
         let rootPath = places.first?.url.path ?? ""
@@ -106,7 +106,7 @@ public struct BrowseSet: Sendable {
         fileItems = [:]
         ownFiles = [:]
         self.spansFolders = spansFolders
-        tree = Tree(places: places, rootPaths: rootPaths)
+        tree = Tree(places: places, rootPaths: rootPaths, beyond: beyond)
     }
 
     /// A folder and its subfolders as a set's items (#120).
@@ -116,14 +116,18 @@ public struct BrowseSet: Sendable {
         /// The root's resolved paths (`BrowseSet.resolvedPaths`): a set made anew from this one finds its files under
         /// them too.
         public let rootPaths: [String]
+        /// The folders a bound left out, in order (`FolderTree.Lister.beyond`), for a rescan that finds room. Their paths
+        /// alone: there may be hundreds of thousands.
+        public let beyond: [String]
         /// Per item, the item after its subfolders' (its subtree is `k..<end[k]`).
         let end: [Int]
         /// The root's name: the label of its own images.
         private let rootName: String
 
-        init(places: [FolderTree.Place], rootPaths: [String]) {
+        init(places: [FolderTree.Place], rootPaths: [String], beyond: [String]) {
             self.places = places
             self.rootPaths = rootPaths
+            self.beyond = beyond
             rootName = places.first?.url.lastPathComponent ?? ""
             // An item's subtree ends at the first item after it that is no deeper.
             var end = [Int](repeating: places.count, count: places.count)

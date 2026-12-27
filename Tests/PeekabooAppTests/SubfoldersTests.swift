@@ -266,6 +266,28 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertEqual(lister.folders, 7)
     }
 
+    /// A tree that reaches a bound on the way to the photo it was left on still ends its listing, which says that a part of
+    /// it shows.
+    func testATreeThatStopsBeforeTheResumedPhotoSaysSo() throws {
+        let r = photos(1, in: folder, prefix: "r")
+        for name in ["A", "B", "C"] { photos(2, in: sub(name), prefix: name.lowercased()) }
+        var lister = FolderTree.Lister(root: folder, maximumImages: 4)
+        let start = ViewerWindowController.treeStart(&lister, root: try lister.listRoot(), folder: folder, through: "C/c00.jpg",
+                                                     since: nil, cancellation: ListingCancellation())
+        XCTAssertEqual(start.files.map(\.name), [r[0].lastPathComponent, "a00.jpg", "a01.jpg"])
+        XCTAssertTrue(start.start.continues)
+        XCTAssertEqual(start.start.set?.tree?.beyond, ["B", "C"])
+        var capped = false, beyond: [String]?
+        ViewerWindowController.listTree(&lister, after: start.start, since: TreeWatcher.currentEvent,
+                                        cancellation: ListingCancellation()) { message in
+            if case .end(let set, _, let isCapped, _, _, _) = message {
+                (capped, beyond) = (isCapped, set?.tree?.beyond)
+            }
+        }
+        XCTAssertTrue(capped)
+        XCTAssertEqual(beyond, ["B", "C"])
+    }
+
     /// At launch the search for the first images of a folder whose first subfolders hold none lists a few dozen folders
     /// at most in the open's turn (it never freezes the launch); the listing thread finds them, and they show.
     func testAtLaunchALongSearchForTheFirstImagesGoesOnOffTheMainThread() throws {
@@ -299,11 +321,90 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertTrue(viewer.treeStats.capped)
         XCTAssertEqual(toastText(viewer),
                        "“images” holds more than Peekaboo lists at once: showing its first 3 images\nOpen a subfolder for the rest")
+        // Something changes in it: it is listed again, within its bounds.
+        let compared = viewer.rescanStats.compared
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(10) { viewer.rescanStats.compared > compared })
+        XCTAssertEqual(places(viewer), ["r00.jpg", "A/a00.jpg", "A/a01.jpg"])
         viewer.treeBounds = (images: 100, folders: 3)
         openTree(viewer, at: "r00.jpg")
         XCTAssertEqual(places(viewer), ["r00.jpg", "A/a00.jpg", "A/a01.jpg", "B/b00.jpg", "B/b01.jpg"])
         XCTAssertEqual(toastText(viewer), "“images” holds more than Peekaboo lists at once: showing the images of its first 3 "
                        + "folders\nOpen a subfolder for the rest")
+    }
+
+    /// A tree that an import takes past a bound says so then, and no longer once it fits again.
+    func testATreeThatAnImportTakesPastABoundSaysSo() throws {
+        let viewer = try makeViewer()
+        viewer.treeBounds = (images: 4, folders: 100)
+        photos(1, in: folder, prefix: "r")
+        photos(1, in: sub("A"), prefix: "a")
+        openTree(viewer, at: "r00.jpg")
+        XCTAssertFalse(viewer.treeStats.capped)
+        photos(3, in: sub("B"), prefix: "b")
+        photos(1, in: sub("C"), prefix: "c")
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(10) { viewer.treeStats.capped })
+        XCTAssertEqual(places(viewer), ["r00.jpg", "A/a00.jpg"])
+        XCTAssertEqual(toastText(viewer),
+                       "“images” holds more than Peekaboo lists at once: showing its first 2 images\nOpen a subfolder for the rest")
+        try FileManager.default.removeItem(at: sub("B"))
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(10) { self.places(viewer) == ["r00.jpg", "A/a00.jpg", "C/c00.jpg"] }, "\(places(viewer))")
+        XCTAssertFalse(viewer.treeStats.capped)
+    }
+
+    /// The photos that a cull takes away make room for the folder that a bound left out.
+    func testPhotosTakenAwayMakeRoomForAFolderLeftOut() throws {
+        let viewer = try makeViewer()
+        viewer.treeBounds = (images: 5, folders: 100)
+        photos(1, in: folder, prefix: "r")
+        photos(3, in: sub("A"), prefix: "a")
+        photos(2, in: sub("B"), prefix: "b")
+        openTree(viewer, at: "r00.jpg")
+        XCTAssertTrue(spin(10) { viewer.treeStats.capped })
+        XCTAssertEqual(places(viewer), ["r00.jpg", "A/a00.jpg", "A/a01.jpg", "A/a02.jpg"])
+        viewer.perform(.next)
+        viewer.perform(.move(root.appendingPathComponent("out", isDirectory: true).path))
+        viewer.rescanFolder()  // (as the folder's event asks)
+        XCTAssertTrue(spin(10) { self.places(viewer) == ["r00.jpg", "A/a01.jpg", "A/a02.jpg", "B/b00.jpg", "B/b01.jpg"] },
+                      "\(places(viewer))")
+        XCTAssertFalse(viewer.treeStats.capped)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "a01.jpg")
+    }
+
+    /// A folder with more images than a tree lists shows all of its own: it is not past the bound for an empty folder in it, nor
+    /// any more once the only folder left out is gone.
+    func testAFolderThatShowsAllItsImagesIsNotPastTheBound() throws {
+        let viewer = try makeViewer()
+        viewer.treeBounds = (images: 4, folders: 100)
+        photos(6, in: folder, prefix: "r")
+        openTree(viewer, at: "r00.jpg")
+        func rescan(_ change: () throws -> Void) rethrows {
+            spin(0.3)
+            let before = viewer.rescanStats.compared
+            try change()
+            viewer.rescanFolder()
+            XCTAssertTrue(spin(10) { viewer.rescanStats.compared > before })
+            spin(0.3)
+        }
+        try rescan { try FileManager.default.createDirectory(at: sub("Empty"), withIntermediateDirectories: true) }
+        XCTAssertFalse(viewer.treeStats.capped)
+        XCTAssertNil(toastText(viewer))
+        rescan { photos(2, in: sub("More"), prefix: "m") }
+        XCTAssertTrue(viewer.treeStats.capped)
+        XCTAssertEqual(places(viewer).count, 6)
+        try rescan { try FileManager.default.removeItem(at: sub("More")) }
+        XCTAssertFalse(viewer.treeStats.capped)
+        // The same of one that was left out as the folder was opened: that shows as one folder.
+        photos(2, in: sub("More"), prefix: "m")
+        try FileManager.default.removeItem(at: sub("Empty"))
+        viewer.open([writeSequence(1, in: root.appendingPathComponent("elsewhere"))[0]])
+        openTree(viewer, at: "r00.jpg")
+        XCTAssertTrue(spin(10) { viewer.treeStats.capped })
+        try rescan { try FileManager.default.removeItem(at: sub("More")) }
+        XCTAssertFalse(viewer.treeStats.capped)
+        XCTAssertEqual(places(viewer).count, 6)
     }
 
     // MARK: Next and previous folder

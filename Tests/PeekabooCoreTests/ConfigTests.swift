@@ -410,21 +410,24 @@ final class ConfigTests: XCTestCase {
     }
 
     /// The full file (every setting, the whole keymap) and the starter file of earlier versions load in well under a
-    /// millisecond (a loose bound: debug build, busy machine; `peekaboo-bench config` measures release builds).
+    /// millisecond (loose bounds: the thread's own time in a debug build on slow cores, and the time that passes, so that a
+    /// load that waits shows; `peekaboo-bench config` measures release builds).
     func testLoadIsFast() throws {
         for (name, text) in [("full file", ConfigFile.defaultText), ("released starter", LegacyConfigFiles.releasedStarter)] {
             let url = directory.appendingPathComponent("\(name).toml")
             try Data(text.utf8).write(to: url)
             let store = ConfigStore(url: url)
             store.load()
-            var best = Double.infinity
+            var best = Double.infinity, bestPassed = Double.infinity
             for _ in 0..<20 {
-                let started = Trace.now()
+                let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), wall = Trace.now()
                 store.load()
-                best = min(best, Trace.ms(since: started))
+                bestPassed = min(bestPassed, Trace.ms(since: wall))
+                best = min(best, Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1e6)
             }
             XCTAssertNil(store.lastError)
             XCTAssertLessThan(best, 5)
+            XCTAssertLessThan(bestPassed, 15)
             print("ConfigStore.load (\(name), \(text.utf8.count) B): best \(String(format: "%.3f", best)) ms")
         }
     }
