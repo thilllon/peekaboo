@@ -56,7 +56,7 @@ jobs:
   test:
     name: Build & test (${{ matrix.part }})
     runs-on: xcode-27
-    timeout-minutes: 20
+    timeout-minutes: 35  # The app's tests take 13–20, as fast as the runner is that day.
     strategy:
       fail-fast: false
       matrix:
