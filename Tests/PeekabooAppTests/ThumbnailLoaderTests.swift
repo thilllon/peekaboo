@@ -188,15 +188,11 @@ final class ThumbnailLoaderTests: XCTestCase {
         loader.refresh()
     }
 
-    @discardableResult
-    private func spin(_ seconds: TimeInterval, until condition: () -> Bool = { false }) -> Bool {
-        let end = Date().addingTimeInterval(seconds)
-        while !condition() {
-            if Date() >= end { return condition() }
-            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
-        }
-        return true
+    private func spin(_ seconds: TimeInterval, until condition: () -> Bool) -> Bool {
+        spinMainRunLoop(to: giveUp(after: seconds), until: condition)
     }
+
+    private func spin(_ seconds: TimeInterval) { _ = spinMainRunLoop(to: Date().addingTimeInterval(seconds)) }
 
     /// Main-thread instructions of `body`, the median of `rounds` calls after a first one.
     private func instructions(rounds: Int, _ body: () -> Void) throws -> Int {
@@ -230,14 +226,16 @@ final class ThumbnailLoaderTests: XCTestCase {
         want(loader, files)
         XCTAssertTrue(spin(10) { loader.pendingCount == 0 && !landed.isEmpty })
         let jobs = recorder.jobs
-        XCTAssertEqual(jobs.prefix(24).filter(\.sharp).map(\.name), [], "a second picture before the last first one")
-        XCTAssertEqual(Set(jobs.prefix(24).map(\.name)).count, 24)
-        XCTAssertEqual(jobs.suffix(24).filter(\.sharp).count, 24)
+        // Two run at once: the last first one may begin a moment after the job that was handed out next.
+        let first = jobs.filter { !$0.sharp }
+        XCTAssertEqual(jobs.prefix(23).filter(\.sharp).map(\.name), [], "a second picture before the last first one")
+        XCTAssertEqual(Set(first.map(\.name)).count, 24)
+        XCTAssertEqual([first.count, jobs.count], [24, 48])
         XCTAssertEqual(landed.count, 48, "a picture that landed was not told of")
         XCTAssertFalse(jobs.contains { $0.onMainThread }, "a thumbnail was made on the main thread")
         XCTAssertEqual(recorder.mostAtOnce, ThumbnailLoader.lanes)
         // In the order wanted (two run at once, so the start of neighbours may swap).
-        for (i, job) in jobs.prefix(24).enumerated() {
+        for (i, job) in first.enumerated() {
             XCTAssertLessThanOrEqual(abs(files.firstIndex { $0.name == job.name }! - i), 1, job.name)
         }
         // Done: nothing is made again.

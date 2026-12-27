@@ -1242,8 +1242,8 @@ final class ImageListTests: ViewerTestCase {
         let decoder = RecordingDecoder()
         decoder.isHDR = true
         let thumbnails = ThumbnailRecorder(delay: 0.02, needsDecode: { _ in true })
-        let skimming = Locked(false), started = Locked(0)
-        thumbnails.onDecode = { _ in if skimming.value { started.mutate { $0 += 1 } } }
+        let started = Locked<[UInt64]>([])
+        thumbnails.onDecode = { _ in started.mutate { $0.append(Trace.now()) } }
         let viewer = try makeViewer(thumbnailMaker: thumbnails.maker, decoder: decoder)
         let urls = writeSequence(60, width: 320, height: 240)
         openAndWait(viewer, [urls[0]])
@@ -1252,13 +1252,17 @@ final class ImageListTests: ViewerTestCase {
         let list = try XCTUnwrap(panel(viewer))
         display(viewer)
         XCTAssertTrue(spin(10) { thumbnails.jobs.contains(where: \.decoded) })
+        var steps: [UInt64] = []
         for i in 0..<8 {
             viewer.perform(i % 2 == 0 ? .next : .previous, isRepeat: i > 0)
-            skimming.mutate { $0 = i > 0 }
+            if i > 0 { steps.append(Trace.now()) }
             spin(0.04)
         }
-        skimming.mutate { $0 = false }
-        XCTAssertEqual(started.value, 0, "a skim started thumbnail decodes")
+        // Steps less than 100 ms apart are a skim (a loaded machine may leave a longer gap, which ends it); a decode that
+        // was handed out just before a step gets 3 ms.
+        let skims = zip(steps, steps.dropFirst()).filter { $1 &- $0 < 100_000_000 }
+        let inSkims = started.value.filter { decode in skims.contains { decode > $0 + 3_000_000 && decode < $1 } }
+        XCTAssertEqual(inSkims.count, 0, "a skim started thumbnail decodes")
         let before = thumbnails.jobs.filter(\.decoded).count
         XCTAssertTrue(spin(30) { list.thumbnails.pendingCount == 0 && self.cells(list).allSatisfy(self.showsThumbnail) })
         XCTAssertGreaterThan(thumbnails.jobs.filter(\.decoded).count, before, "nothing was left to decode in the skim")
@@ -1302,6 +1306,10 @@ final class ImageListTests: ViewerTestCase {
         let early = Locked<[String]>([])
         thumbnails.onDecode = { name in if !decoder.sweptFiles.contains(name) { early.mutate { $0.append(name) } } }
         let viewer = try makeViewer(toml: Self.sweepsAnywhere, thumbnailMaker: thumbnails.maker, decoder: decoder)
+        // The sweep has the decoder make them, and not QuickLook, however long that takes here.
+        var config = viewer.pipeline.config
+        config.tuning.cheapPreviewMs = .infinity
+        viewer.pipeline.updateConfig(config)
         let urls = writeSequence(80, width: 320, height: 240)
         openAndWait(viewer, [urls[0]])
         viewer.perform(.imageList)

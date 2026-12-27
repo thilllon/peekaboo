@@ -458,6 +458,10 @@ final class RenameViewerTests: ViewerTestCase {
         let decoder = HeldDecoder(holding: "C.tif")
         let viewer = try makeViewer(decoder: decoder)
         defer { decoder.release() }
+        // QuickLook has no picture of C.tif either, however long it is waited for.
+        var config = viewer.pipeline.config
+        config.quickLookSweep = false
+        viewer.pipeline.updateConfig(config)
         try writeTwin("A.tif", gray: 0.2)
         let light = FileOperations.imageFile(at: try writeTwin("B.tif", gray: 0.8)).fileID
         try writeTwin("C.tif", gray: 0.5)
@@ -488,10 +492,13 @@ final class RenameViewerTests: ViewerTestCase {
         let a = try writeTwin("A.tif", gray: 0.2), b = try writeTwin("B.tif", gray: 0.8)
         openAndWait(viewer, [a])
         XCTAssertTrue(spin(10) { self.isLight(self.renderer(viewer).image) == false && self.names(viewer) == ["A.tif", "B.tif"] })
+        let swapped = Array(viewer.pipeline.files.map(\.fileID).reversed())
         let x = root.appendingPathComponent("x.tif")
         for (from, to) in [(a, x), (b, a), (x, b)] { XCTAssertEqual(Darwin.rename(from.path, to.path), 0) }
         XCTAssertTrue(spin(10) { self.isLight(self.renderer(viewer).image) == true }, "A.tif shows the photo that is B.tif now")
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "A.tif")
+        // A listing made between two of the renames has one of the photos.
+        XCTAssertTrue(spin(10) { viewer.pipeline.files.map(\.fileID) == swapped }, "\(names(viewer))")
         viewer.perform(.next)
         XCTAssertTrue(spin(10) { self.isLight(self.renderer(viewer).image) == false })
     }

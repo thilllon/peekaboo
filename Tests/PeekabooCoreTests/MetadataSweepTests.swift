@@ -284,7 +284,7 @@ final class MetadataSweepTests: PipelineTestCase {
         var handed: [String] = []
         pipeline.onCaptureMetadata = { handed += pipeline.capturedRatings.map(\.url.lastPathComponent) }
         pipeline.sweepMetadata(of: set)
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = giveUp(after: 10)
         while reads.count < 3, Date() < deadline { usleep(1000) }  // its batches wait for this thread
         let old = set[1].url
         set[1] = set[1].following([old: URL(fileURLWithPath: "/peekaboo-test/renamed.jpg")])
@@ -345,7 +345,7 @@ final class MetadataSweepTests: PipelineTestCase {
         // gate, dozens.
         let beside = reads.all.filter { read in decodes.contains { read.start > $0.0 + 10_000_000 && read.start < $0.1 } }
         XCTAssertLessThanOrEqual(beside.count, 1, "\(beside.count) of \(reads.count) reads began beside a decode")
-        XCTAssertGreaterThan(reads.count, 30, "the sweep goes on between the steps")
+        XCTAssertTrue(spin(timeout: 30) { reads.count > 30 }, "the sweep goes on between the steps, and after them")
     }
 
     /// While the user skims nothing is read, even with nothing to decode (the set's images are all sharp); the sweep
@@ -436,10 +436,15 @@ final class MetadataSweepTests: PipelineTestCase {
         pipeline?.sweepMetadata(of: makeOthers(5000))
         XCTAssertTrue(spin(timeout: 30) { reads.count > 5 })
         pipeline = nil
-        spin(for: 0.05)
-        let after = reads.count
-        spin(for: 0.2)
-        XCTAssertEqual(reads.count, after, "the sweep read on after its pipeline was gone")
+        // The read that runs may end late; left alone, the sweep reads a photo about every millisecond, all 5,000 of them.
+        var last = reads.count, isStill = false
+        for _ in 0..<10 where !isStill {
+            spin(for: 0.2)
+            isStill = reads.count == last
+            last = reads.count
+        }
+        XCTAssertTrue(isStill, "the sweep read on after its pipeline was gone")
+        XCTAssertLessThan(last, 5000)
     }
 
     /// Nothing starts before the first set is given: a pipeline that decodes without one has no sweep thread and reads

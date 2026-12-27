@@ -138,6 +138,7 @@ final class PointerKeyTests: ViewerTestCase {
         gesture(view, -40)
         XCTAssertEqual(viewer.pipeline.index, 3)
         let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 3, wheel2: 0, wheel3: 0))
+        wheel.flags = []  // not the modifier keys that whoever uses this Mac holds down now
         view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
         XCTAssertTrue(renderer(viewer).isZoomedBeyondFit, "the wheel did not zoom")
     }

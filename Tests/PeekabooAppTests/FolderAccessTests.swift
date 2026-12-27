@@ -42,7 +42,7 @@ final class FolderAccessTests: XCTestCase {
 
     /// Polls `condition` (off the main run loop: the request runs on a utility queue) for up to `seconds`.
     private func wait(_ seconds: TimeInterval = 5, until condition: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
+        let deadline = giveUp(after: seconds)
         while !condition() {
             if Date() >= deadline { return false }
             usleep(2000)

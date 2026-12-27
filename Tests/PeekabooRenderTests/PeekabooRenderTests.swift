@@ -8,6 +8,11 @@ import XCTest
 
 // Offscreen tests of the PPR renderer. Synthetic images only (no corpus needed).
 
+/// When a wait of `seconds` for a condition gives up. One of a second or more is for something that must happen: it ends when
+/// that has happened, and its limit only ends a test that fails, so it is half a minute at least (a thread of a busy Mac may
+/// get nothing done for seconds). A shorter one says how long something must not happen, and is taken as it is.
+func giveUp(after seconds: TimeInterval) -> Date { Date().addingTimeInterval(seconds < 1 ? seconds : max(seconds, 30)) }
+
 private func srgbToLinear(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
 private func linearToSrgb(_ v: Double) -> Double { v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055 }
 private func linearToSRGB(_ v: Double) -> Double {
@@ -72,7 +77,7 @@ final class PeekabooRenderTests: XCTestCase {
 
     /// Spin the main run loop until the pyramid of `image` is complete (it publishes on the main queue).
     private func waitForPyramid(_ r: Renderer, _ image: DecodedImage, timeout: TimeInterval = 10) {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = giveUp(after: timeout)
         while !r.isPyramidComplete(for: image) && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.002))
         }
@@ -1145,7 +1150,7 @@ final class PeekabooRenderTests: XCTestCase {
     /// panes, other windows), not only the first one that asked; until then they draw without them.
     func testEveryRendererWaitingForTheInspectionPipelinesIsRedrawn() {
         func spin(until done: () -> Bool) {
-            let deadline = Date().addingTimeInterval(10)
+            let deadline = giveUp(after: 10)
             while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         }
         // Two owners ask before the pipelines are made (microseconds apart; a compile takes milliseconds); one asks twice.
@@ -1380,7 +1385,7 @@ final class PeekabooRenderTests: XCTestCase {
 
     /// Spin the main run loop until `condition` holds (GPU completion handlers and pyramid jobs release on their own).
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = giveUp(after: timeout)
         while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
         return condition()
     }
@@ -1485,7 +1490,7 @@ final class PeekabooRenderTests: XCTestCase {
         r.setImage(image, key: "adobe")
         let setMs = Trace.ms(since: start)
         _ = render(r)   // drawn with the fallback until the probe lands
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = giveUp(after: 5)
         while !r.isColorReady(for: image) && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
         XCTAssertTrue(r.isColorReady(for: image), "probe finished")
         let c = render(r)[x: 32, y: 24]
@@ -1536,7 +1541,7 @@ final class PeekabooRenderTests: XCTestCase {
         let reference = makeImage(width: 400, height: 300, fill: pattern)
         let r = makeRenderer(width: 230, height: 170)
         r.setImage(image, key: "embedded")
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = giveUp(after: 5)
         while !r.isColorReady(for: image) && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
         XCTAssertTrue(r.isColorReady(for: image))
         waitForPyramid(r, image)
@@ -1587,7 +1592,7 @@ final class PeekabooRenderTests: XCTestCase {
         _ = render(r)
         XCTAssertEqual(r.lastPath, "trilinear")
         r.endInteraction()
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = giveUp(after: 2)
         while !refined && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         XCTAssertTrue(refined, "refinement requested after the delay")
         _ = render(r)

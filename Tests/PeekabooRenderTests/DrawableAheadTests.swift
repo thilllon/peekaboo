@@ -42,10 +42,12 @@ final class DrawableAheadTests: XCTestCase {
         layer = nil
     }
 
-    private func spin(_ seconds: Double, until done: () -> Bool = { false }) {
-        let deadline = Date().addingTimeInterval(seconds)
+    private func spin(_ seconds: Double, until done: () -> Bool) {
+        let deadline = giveUp(after: seconds)
         while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
     }
+
+    private func spin(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
 
     /// Renders a frame; returns the ms the main thread spent in it.
     private func frame() -> Double {

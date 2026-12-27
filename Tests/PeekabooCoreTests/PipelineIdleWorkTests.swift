@@ -25,7 +25,7 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         }
 
         func wait() {
-            let deadline = Date().addingTimeInterval(10)
+            let deadline = giveUp(after: 10)
             condition.lock()
             while !isOpen, condition.wait(until: deadline) {}
             condition.unlock()
@@ -310,14 +310,19 @@ final class PipelineIdleWorkTests: PipelineTestCase {
             config.tuning.fullMaxCostMs = 0
             config.tuning.cheapPreviewMs = .infinity
             config.tuning.skimIntervalMs = 0  // the steps here are as quick as the decodes
+            // The same windows however slowly this machine steps.
             config.tuning.screenMaxAhead = 2
             config.tuning.previewMaxAhead = 4
+            config.tuning.screenHorizonMs = 60_000
+            config.tuning.previewHorizonMs = 60_000
         }
         pipeline.setFiles(files, index: 9)
+        XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[9], .screen) })
         for i in [10, 11, 12, 13, 14, 15, 14, 13, 12] {
             pipeline.navigate(to: i, isRepeat: false)
             XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[i], .screen) })
         }
+        XCTAssertTrue(spin(timeout: 10) { files[7...17].allSatisfy { !pipeline.cachedTiers(for: $0).isEmpty } })
         XCTAssertTrue(spin(timeout: 10) { decoder.calls.contains { far.contains($0.url) } }, "the sweep did not get there")
         return (pipeline, decoder)
     }
@@ -338,7 +343,8 @@ final class PipelineIdleWorkTests: PipelineTestCase {
             spin(for: 0.05)
             XCTAssertTrue(started.value == nil, "idle work for a file of the sweep started in the plan of a step")
         }
-        XCTAssertEqual(decoder.calls.count, made, "the steps had something to decode: idle work waited for that")
+        let more = decoder.calls.dropFirst(made).map { "\($0.url.lastPathComponent) \($0.tier)" }
+        XCTAssertEqual(more, [], "the steps had something to decode: idle work waited for that")
         sweepGoes.open()
         XCTAssertTrue(spin(timeout: 10) { started.value != nil }, "idle work never started")
         let preview = try XCTUnwrap(decoder.calls(.preview).first { $0.url == url }?.end, "the sweep did not make the file")

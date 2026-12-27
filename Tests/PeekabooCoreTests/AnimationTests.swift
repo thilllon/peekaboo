@@ -211,7 +211,7 @@ final class AnimationTests: XCTestCase {
     // MARK: Player
 
     private func spin(until condition: () -> Bool, timeout: TimeInterval = 5) {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = giveUp(after: timeout)
         while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
     }
 

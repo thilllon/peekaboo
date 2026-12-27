@@ -96,7 +96,7 @@ final class DiskImageLayoutTests: XCTestCase {
         task.standardOutput = output
         task.standardError = output
         try task.run()
-        let deadline = Date().addingTimeInterval(60)
+        let deadline = giveUp(after: 60)
         while task.isRunning, Date() < deadline { usleep(20_000) }
         if task.isRunning { task.terminate() }
         task.waitUntilExit()
