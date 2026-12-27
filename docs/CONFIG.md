@@ -949,9 +949,12 @@ Safety rules:
 
 - A symbolic link is moved, copied or trashed as the link; its target is never touched.
 - A file keeps its name letter for letter, also where a letter can be stored in two ways (`é` as one character, as
-  Windows and the web write it, or as `e` and an accent; `한` whole or in its parts), and gets it back so with ⌘Z. A [new
+  Windows and the web write it, or as `e` and an accent; `한` whole or in its parts), also with ⌘Z and ⇧⌘Z. A [new
   name](#rename) is stored as it is typed. Some disks have one way for all names: HFS+ stores the second. exFAT and FAT
   cards store the first, but macOS reports their names in the second, so a photo from a card reaches the Mac with that.
+  On such a card Peekaboo names files the way macOS reports them, so that Finder and other apps can rename and delete
+  them at once. A name too long that way (more than 84 Hangul syllables of three letters before `.jpg`) is refused there, and
+  the photo stays where it is.
   A folder that a move or a copy makes has the letters typed in config.toml, its missing parents too, and one that ⌘Z or
   ⇧⌘Z makes anew has those it had. One that is there already is found by either way, and keeps its own.
 - A move to another volume copies first and removes the original only once the copy is complete. If

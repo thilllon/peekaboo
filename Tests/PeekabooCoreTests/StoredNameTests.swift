@@ -29,6 +29,7 @@ final class StoredNameTests: XCTestCase {
         FileOperations.trashFolder = nil
         FileOperations.movesByCopying = false
         FileOperations.beforeRenaming = nil
+        FileOperations.afterCopyingForMove = nil
         try? fm.removeItem(at: root)
     }
 
@@ -466,9 +467,13 @@ final class StoredNameTests: XCTestCase {
         }.sorted()
     }
 
+    /// `names` as macOS lists them on a card, which is how a file URL holds them.
+    private func listed(_ names: [String]) -> [String] { names.map { spelled(URL(fileURLWithPath: "/" + $0).lastPathComponent) }.sorted() }
+
     /// Volumes that store one form (HFS+), tell letter cases apart, have no exclusive renames (exFAT) or find an item by one
-    /// form alone to rename or delete it (exFAT, FAT32): every change works on them and to and from them, and its undo gives
-    /// back what was there, letters, tags and all. In their own Trash too, where they have one.
+    /// form alone to rename or delete it (exFAT, FAT32): every change works on them and to and from them, whichever form another
+    /// app gave the files there, and its undo gives back what was there, letters, tags and all; but on a card the form that every
+    /// app finds them by (#236). In their own Trash too, where they have one.
     func testEveryKindOfVolumeTakesEitherForm() throws {
         for format in ["HFS+", "Case-sensitive APFS", "ExFAT", "MS-DOS FAT32"] {
             let volume = try TestVolume(format, in: root, name: format, for: self)
@@ -476,44 +481,266 @@ final class StoredNameTests: XCTestCase {
             let selects = volume.mountPoint.appendingPathComponent("선택", isDirectory: true)
             try fm.createDirectory(at: card, withIntermediateDirectories: true)
             for stem in Self.stems {
-                let why = "\(spelled(stem)) on \(format)"
-                let urls = try make([stem + ".JPG", stem + ".CR3", other(stem) + ".xmp"], in: card)
-                let before = letters(card)
-                XCTAssertEqual(before.count, 3, why)
-                if format != "HFS+" { XCTAssertEqual(before, spelled([stem + ".JPG", stem + ".CR3", other(stem) + ".xmp"]), why) }
-                let tags = FileOperations.Tags(names: ["Pick"])
-                try FileOperations.write(tags, to: urls[1])
+                let names = [stem + ".JPG", stem + ".CR3", other(stem) + ".xmp"], why = "\(spelled(stem)) on \(format)"
+                /// `names` made anew, and as they are there.
+                func remake() throws -> (urls: [URL], before: [String]) {
+                    for url in names.compactMap({ FileOperations.Item(card.appendingPathComponent($0, isDirectory: false)) }) {
+                        XCTAssertEqual(unlink(url.path), 0, why)
+                    }
+                    let urls = try make(names, in: card), before = letters(card)
+                    XCTAssertEqual(before, format == "HFS+" ? listed(names) : spelled(names), why)
+                    try FileOperations.write(FileOperations.Tags(names: ["Pick"]), to: urls[1])
+                    return (urls, before)
+                }
+                let named = format.contains("FAT") ? listed(names) : try remake().before
                 let ops = FileOperations()
-                let changes: [(String, () throws -> FileOperations.Grouped)] = [
-                    ("rename", { try FileOperations.rename(FileOperations.Rename(url: urls[0], name: "é " + stem + ".JPG",
-                                                                                companions: Array(urls[1...]))) }),
-                    ("move", { try FileOperations.transfer(urls[0], companions: Array(urls[1...]), toFolder: selects, copy: false) }),
-                    ("move to the Mac", { try FileOperations.transfer(urls[0], companions: Array(urls[1...]), toFolder: self.keep,
+                let changes: [(String, ([URL]) throws -> FileOperations.Grouped)] = [
+                    ("rename", { try FileOperations.rename(FileOperations.Rename(url: $0[0], name: "é " + stem + ".JPG",
+                                                                                companions: Array($0[1...]))) }),
+                    ("move", { try FileOperations.transfer($0[0], companions: Array($0[1...]), toFolder: selects, copy: false) }),
+                    ("move to the Mac", { try FileOperations.transfer($0[0], companions: Array($0[1...]), toFolder: self.keep,
                                                                       copy: false) }),
-                    ("trash", { try FileOperations.trash(urls[0], companions: Array(urls[1...])) }),
+                    ("trash", { try FileOperations.trash($0[0], companions: Array($0[1...])) }),
                 ]
                 for (what, change) in changes {
                     FileOperations.trashFolder = nil  // the volume's own
-                    let done = try change()
+                    let (urls, before) = try remake(), done = try change(urls)
                     XCTAssertEqual(done.failures, [], "\(what) of \(why)")
-                    XCTAssertEqual(letters(card).filter(before.contains), [], "\(what) of \(why)")
+                    XCTAssertEqual(letters(card).filter((before + named).contains), [], "\(what) of \(why)")
                     if what == "move to the Mac" { XCTAssertEqual(stored(keep), before, why) }
                     ops.record(done)
                     XCTAssertNotNil(try ops.undo(), "\(what) of \(why)")
-                    XCTAssertEqual(letters(card), before, "\(what) of \(why) undone")
+                    for _ in 1...2 where what == "move to the Mac" {
+                        XCTAssertNotNil(try ops.redo(), why)
+                        XCTAssertEqual(stored(keep), before, "\(what) of \(why) redone")
+                        XCTAssertNotNil(try ops.undo(), why)
+                    }
+                    XCTAssertEqual(letters(card), named, "\(what) of \(why) undone")
                     XCTAssertEqual(FileOperations.tags(of: urls[1]).names, ["Pick"], "\(what) of \(why) undone")
                 }
                 ops.trashesUndoneCopies = false
-                for folder in [selects, keep!] {
+                let (urls, before) = try remake()
+                for (folder, copies) in [(keep!, before), (selects, named)] {
                     let copied = try FileOperations.transfer(urls[0], companions: Array(urls[1...]), toFolder: folder, copy: true)
-                    XCTAssertEqual(letters(folder), before, why)
+                    XCTAssertEqual(letters(folder), copies, why)
                     ops.record(copied)
-                    _ = try ops.undo()
+                    // Also once the photo was elsewhere since, and has the letters of the card.
+                    ops.record(try changes[1].1(urls))
+                    for _ in 1...2 { XCTAssertNotNil(try ops.undo(), "copy of \(why)") }
                     XCTAssertEqual(letters(folder), [], "copy of \(why) undone")
+                    XCTAssertNotNil(try ops.redo(), "copy of \(why)")
+                    XCTAssertEqual(letters(folder), copies, "copy of \(why) redone")
+                    XCTAssertNotNil(try ops.undo(), "copy of \(why)")
                 }
                 XCTAssertEqual(try FolderScanner.scan(card).map(\.companions.count), [2], why)
                 for url in urls { XCTAssertEqual(unlink(try XCTUnwrap(FileOperations.Item(url)).path), 0, why) }
+                // Back beside another photo that has its name by now, it gets a number, and goes to the Mac again with that.
+                for files in [[names[0]], names] {
+                    let urls = try make(files, in: card), numbered = files.map { stem + " 2." + ($0 as NSString).pathExtension }
+                    ops.record(try FileOperations.transfer(urls[0], companions: Array(urls[1...]), toFolder: keep, copy: false))
+                    try make([other(stem) + ".JPG"], in: card)
+                    XCTAssertNotNil(try ops.undo(), why)
+                    XCTAssertNotNil(try ops.redo(), why)
+                    XCTAssertEqual(stored(keep), format == "HFS+" ? listed(numbered) : spelled(numbered),
+                                   "\(files.count) of \(why), numbered and redone")
+                    for name in self.names(keep.path) { unlink(keep.path + "/" + name) }
+                    XCTAssertEqual(unlink(card.path + "/" + other(stem) + ".JPG"), 0, why)
+                }
             }
+            // Each photo of a batch has its own letters again when that is redone.
+            let batch = ["\u{E9} 1.JPG", "\u{E9} 2.JPG", "\u{D55C} 3.JPG"], ops = FileOperations()
+            let moved = FileOperations.moveAll(try make(batch, in: card), toFolder: { _ in self.keep })
+            let first = format == "HFS+" ? listed(batch) : spelled(batch)
+            XCTAssertEqual(stored(keep), first, format)
+            ops.record(moved)
+            for _ in 1...2 {
+                XCTAssertNotNil(try ops.undo(), format)
+                XCTAssertEqual(stored(keep), [], format)
+                XCTAssertNotNil(try ops.redo(), format)
+                XCTAssertEqual(stored(keep), first, "a batch on \(format) redone")
+            }
+            for name in names(keep.path) { unlink(keep.path + "/" + name) }
+        }
+    }
+
+    /// Other apps rename and delete what is in `folder` on a card (#236), all of it: by the names that macOS lists, and by URLs.
+    private func othersTake(_ folder: URL, _ names: [String], deleting: Bool, _ why: String, line: UInt = #line) throws {
+        let there = try fm.contentsOfDirectory(atPath: folder.path).filter { !$0.hasPrefix("._") }.sorted()
+        XCTAssertEqual(there.map(spelled), listed(names), why, line: line)
+        for (i, name) in there.enumerated() {
+            let path = folder.path + "/" + name, url = folder.appendingPathComponent(name, isDirectory: false)
+            let x = folder.appendingPathComponent("x", isDirectory: false), byURL = (i + why.count) % 2 == 0
+            switch (deleting, byURL) {
+            case (true, false): XCTAssertNoThrow(try fm.removeItem(atPath: path), why, line: line)
+            case (true, true): XCTAssertNoThrow(try fm.removeItem(at: url), why, line: line)
+            case (false, false): XCTAssertNoThrow(try fm.moveItem(atPath: path, toPath: x.path), why, line: line)
+            case (false, true): XCTAssertNoThrow(try fm.moveItem(at: url, to: x), why, line: line)
+            }
+            try? fm.removeItem(at: x)
+        }
+        XCTAssertEqual(self.names(folder.path), [], why, line: line)  // no `._` file of its tags is left
+        for name in self.names(folder.path) { unlink(folder.path + "/" + name) }
+    }
+
+    /// Whatever gives a photo a name on a card, and its undo and its redo: other apps can rename and delete it there right away,
+    /// by the name that macOS lists. (By a composed one, exFAT would not delete it, nor FAT rename it.) A photo that comes back
+    /// to the Mac has the letters it had.
+    private func giveNames(on card: URL, _ format: String) throws {
+        typealias Rename = FileOperations.Rename
+        let renames: [(String, (FileOperations, [URL], URL) throws -> Void)] = [
+            ("rename", { ops, urls, _ in ops.record(try FileOperations.rename(Rename(url: urls[0], name: "한 é.JPG"))) }),
+            ("rename to its own name", { ops, urls, _ in
+                ops.record(try FileOperations.rename(Rename(url: urls[0], name: urls[0].lastPathComponent)))
+            }),
+            ("rename to its own name composed", { ops, urls, _ in
+                let name = urls[0].lastPathComponent.precomposedStringWithCanonicalMapping
+                ops.record(try FileOperations.rename(Rename(url: urls[0], name: name)))
+            }),
+            ("rename of a pair", { ops, urls, _ in
+                ops.record(try FileOperations.rename(Rename(url: urls[0], name: "한 é.JPG", companions: Array(urls[1...]))))
+            }),
+            ("rename of a batch by a template", { ops, urls, _ in
+                let files = try FolderScanner.scan(urls[0].deletingLastPathComponent())
+                let renames = try RenameTemplate("{stem}-é-{index}").renames(of: files, captures: CaptureIndex())
+                ops.record(FileOperations.renameAll(try XCTUnwrap(renames)))
+            }),
+        ]
+        let there = card.appendingPathComponent("shoot", isDirectory: true)
+        let selects = card.appendingPathComponent("선택", isDirectory: true)
+        for folder in [there, selects] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        for (n, (source, (way, change))) in (Self.ways.map { (shoot!, $0) } + (Self.ways + renames).map { (there, $0) }).enumerated() {
+            let stem = Self.stems[n % 2 * 2]  // composed
+            let names = way.contains(" of a ") ? [stem + ".JPG", stem + ".CR3", other(stem) + ".xmp"] : [stem + ".JPG"]
+            let renamed = switch way {
+            case "rename": ["한 é.JPG"]
+            case "rename of a pair": ["한 é.JPG", "한 é.CR3", "한 é.xmp"]
+            case "rename of a batch by a template": ["JPG", "CR3", "xmp"].map { "\(stem)-é-1.\($0)" }
+            default: names
+            }
+            for (state, deleting) in [("done", true), ("done", false), ("undone", format == "ExFAT"), ("redone", format == "ExFAT")] {
+                let why = "\(way) of \(spelled(stem)) \(source == shoot ? "from the Mac" : "there"), \(state), on \(format)"
+                let urls = try make(names, in: source), ops = FileOperations()
+                try FileOperations.write(FileOperations.Tags(names: ["Pick"]), to: urls[0])
+                ops.trashesUndoneCopies = false
+                try change(ops, urls, selects)
+                if state != "done" { XCTAssertNotNil(try ops.undo(), why) }
+                if state == "redone" { XCTAssertNotNil(try ops.redo(), why) }
+                let target = way.hasPrefix("rename") ? there : selects
+                let photo = (state == "undone" ? source : target)
+                    .appendingPathComponent(state == "undone" ? names[0] : renamed[0], isDirectory: false)
+                XCTAssertEqual(try String(contentsOf: photo, encoding: .utf8), "bytes of \(spelled(names[0]))", why)
+                if state != "undone" {
+                    try othersTake(target, renamed, deleting: deleting, why)
+                } else if source == there, !way.hasPrefix("copy") {
+                    try othersTake(there, names, deleting: deleting, why)
+                }
+                if source == shoot, state == "undone" || way.hasPrefix("copy") {
+                    XCTAssertEqual(stored(shoot), spelled(names), why)
+                }
+                for url in urls { if let left = FileOperations.Item(url) { XCTAssertEqual(unlink(left.path), 0, why) } }
+                for folder in [shoot!, there, selects] { XCTAssertEqual(stored(folder), [], why) }
+            }
+        }
+    }
+
+    /// A card that was just put in knows a file by the form it is looked for by first (exFAT deletes it by no other, and FAT renames
+    /// it by no other). So what Peekaboo looks for there does not keep other apps from it either: a copy that is there already, a
+    /// name that is taken, a sidecar beside. (What was there before is made by the listed names: whoever follows the events of
+    /// files, Spotlight say, looks each up as it was made, also seconds later, on the card that is in again.) Before that, what
+    /// gets a name there (`giveNames`).
+    func testCardsStayOpenToOtherApps() throws {
+        typealias Rename = FileOperations.Rename
+        for (format, stem) in [("ExFAT", Self.stems[2]), ("MS-DOS FAT32", Self.stems[0])] {
+            let volume = try TestVolume(format, in: root, name: format, for: self), card = volume.mountPoint
+            try giveNames(on: card, format)
+            let deleting = format == "ExFAT", names = [stem + ".JPG", stem + ".CR3"], ops = FileOperations()
+            /// Another shot's RAW, whose name is not of the photo's stem.
+            let apart = [stem.uppercased() + ".ARW"]
+            let urls = try make(names + apart), photo = urls[0], raw = urls[1]
+            let before = names.map(\.decomposedStringWithCanonicalMapping)
+            func folder(_ name: String) -> URL { card.appendingPathComponent(name, isDirectory: true) }
+            for name in ["copied", "held", "taken", "pair", "beside", "renamed", "undone", "rated", "left"] {
+                try fm.createDirectory(at: folder(name), withIntermediateDirectories: true)
+            }
+            XCTAssertEqual(FileOperations.copyAll([photo, raw], toFolder: folder("copied")).copied, 2)
+            XCTAssertEqual(FileOperations.copyAll([raw, urls[2]], toFolder: folder("held")).copied, 2)
+            for name in ["taken", "pair", "undone"] { try make(before, in: folder(name)) }
+            try make([before[1] + ".xmp"], in: folder("beside"))
+            try make(before + ["W.JPG"], in: folder("renamed"))
+            try make([before[1]], in: folder("rated"))
+            let undone = names.map { folder("undone").appendingPathComponent($0, isDirectory: false) }
+            ops.record(try FileOperations.rename(Rename(url: undone[0], name: "é.JPG", companions: [undone[1]])))
+            // Moved away as another app named them; a sidecar of the other shot's stays.
+            let left = try make(names + apart, in: folder("left")), stays = apart[0] + ".xmp"
+            try make([stays.decomposedStringWithCanonicalMapping], in: folder("left"))
+            ops.record(try FileOperations.transfer(left[0], companions: Array(left[1...]), toFolder: folder("gone"), copy: false))
+            // Its tags are in a file whose name is over 255 bytes.
+            let long = String(repeating: "한", count: 40) + ".JPG", tagged = FileOperations()
+            let marked = try make([long])[0]
+            try FileOperations.write(FileOperations.Tags(names: ["Pick"]), to: marked)
+            try tagged.move(marked, toFolder: folder("long"))
+            volume.detach()
+            try volume.attach()
+
+            let why = "\(spelled(stem)) on \(format)"
+            // Another app looks for that file by the composed name first.
+            var st = stat()
+            XCTAssertEqual(lstat(folder("long").path + "/._" + long, &st), 0, why)
+            XCTAssertNotNil(try tagged.undo(), why)
+            XCTAssertEqual(self.names(folder("long").path), [], why)
+            unlink(shoot.path + "/" + long)
+            // Copies that are there: of the photos, and of a photo's companions alone.
+            XCTAssertEqual(FileOperations.copyAll([photo, raw], toFolder: folder("copied")).alreadyThere, 2, why)
+            try othersTake(folder("copied"), names, deleting: deleting, "copied again, \(why)")
+            XCTAssertEqual(try FileOperations.transfer(photo, companions: [raw, urls[2]], toFolder: folder("held"), copy: true).failures, [])
+            try othersTake(folder("held"), names + apart, deleting: deleting, "copied beside its RAW, \(why)")
+            // Names that are taken: a number for one photo, and for a pair.
+            try FileOperations().copy(photo, toFolder: folder("taken"))
+            try othersTake(folder("taken"), names + [stem + " 2.JPG"], deleting: deleting, "copied beside another, \(why)")
+            _ = try FileOperations.transfer(photo, companions: [raw], toFolder: folder("pair"), copy: false)
+            try othersTake(folder("pair"), names + [stem + " 2.JPG", stem + " 2.CR3"], deleting: deleting,
+                           "a pair moved beside another, \(why)")
+            // A sidecar that the photo finds beside it, and a name that a rename wants.
+            try make(names)
+            _ = try FileOperations.transfer(photo, companions: [raw], toFolder: folder("beside"), copy: false)
+            try othersTake(folder("beside"), names + [stem + ".CR3.xmp"], deleting: deleting, "moved to a sidecar, \(why)")
+            let other = Rename(url: folder("renamed").appendingPathComponent("W.JPG", isDirectory: false), name: names[0])
+            XCTAssertNotNil(try FileOperations.renameConflict([other]), why)
+            XCTAssertThrowsError(try FileOperations.renameItem(other.url, as: names[0]), why)
+            try othersTake(folder("renamed"), names + ["W.JPG"], deleting: deleting, "a name that is taken, \(why)")
+            // The undo of a move and of a rename from before.
+            XCTAssertNotNil(try ops.undo(), why)
+            try othersTake(folder("left"), names + apart + [stays], deleting: deleting, "moved, put in again and undone, \(why)")
+            XCTAssertNotNil(try ops.undo(), why)
+            try othersTake(folder("undone"), names, deleting: deleting, "renamed, put in again and undone, \(why)")
+            // The sidecar that a rating makes, and one that it writes over: here another app's, by the composed name.
+            let rated = folder("rated").appendingPathComponent(names[1], isDirectory: false)
+            for stars in [3, 4] {
+                try XMPSidecar.write(XMPSidecar.Edit(rating: stars), for: rated)
+                XCTAssertEqual(letters(folder("rated")), listed([stem + ".CR3", stem + ".xmp"]), why)
+                let sidecar = folder("rated").path + "/" + stem + ".xmp"
+                if stars == 3 { XCTAssertEqual(rename(sidecar.decomposedStringWithCanonicalMapping, sidecar), 0, why) }
+            }
+            XCTAssertEqual(XMPSidecar.rating(for: rated), 4, why)
+            try othersTake(folder("rated"), [stem + ".CR3", stem + ".xmp"], deleting: deleting, "rated, \(why)")
+            // A folder that is not there yet, and one that an undo makes anew.
+            let new = folder("new").appendingPathComponent("선택", isDirectory: true), pair = try make(names)
+            ops.record(try FileOperations.transfer(pair[0], companions: [pair[1]], toFolder: new, copy: false))
+            try fm.moveItem(at: new, to: folder("moved"))
+            let there = names.map { folder("moved").appendingPathComponent($0, isDirectory: false) }
+            ops.record(try FileOperations.transfer(there[0], companions: [there[1]], toFolder: keep, copy: false))
+            try fm.removeItem(at: folder("moved"))
+            XCTAssertNotNil(try ops.undo(), why)
+            try othersTake(folder("moved"), names, deleting: deleting, "back in a folder made anew, \(why)")
+            // A batch to the Mac and to the card in turn: each volume has its own form. (A URL leaves some letters whole that Unicode
+            // takes apart, like this one from a Korean keyboard, and to a card that is another name.)
+            let four = (1...4).map { "\u{F914}\u{E9} \($0).JPG" }, batch = try make(four)
+            let moved = FileOperations.moveAll(batch, toFolder: { batch.firstIndex(of: $0)! % 2 == 0 ? self.keep : folder("batch") })
+            XCTAssertEqual(moved.failures, [], why)
+            XCTAssertEqual(stored(keep), spelled([four[0], four[2]]), why)
+            try othersTake(folder("batch"), [four[1], four[3]], deleting: deleting, "a batch to two volumes, \(why)")
+            for url in try fm.contentsOfDirectory(at: keep, includingPropertiesForKeys: nil) { unlink(url.path) }
+            for url in try fm.contentsOfDirectory(at: shoot, includingPropertiesForKeys: nil) { unlink(url.path) }
         }
     }
 
@@ -584,7 +811,8 @@ final class StoredNameTests: XCTestCase {
     }
 
     /// 90 Hangul letters are 274 bytes composed, which APFS takes, and more than 255 units in the form of a URL, by which nothing
-    /// opens the photo. One that another app stored so can be renamed and moved, and goes back; none becomes one.
+    /// opens the photo. One that another app stored so can be renamed and moved, and goes back; none becomes one, and none goes to
+    /// a card.
     func testANameTooLongForAURL() throws {
         let long = String(repeating: "한", count: 90) + ".JPG"
         try make([long])
@@ -598,22 +826,76 @@ final class StoredNameTests: XCTestCase {
         FileOperations.movesByCopying = true
         try ops.move(photo, toFolder: keep)
         try backAndForthLong(ops, long, done: { XCTAssertEqual(self.stored(self.keep), [self.spelled(long)]) })
+        // Another file with `._` before its name is just that where the tags are with the photo itself.
+        let near = String(repeating: "한", count: 83).decomposedStringWithCanonicalMapping + ".JPG"
+        try ops.move(try make([near, "._" + near])[0], toFolder: keep)
+        XCTAssertEqual(stored(shoot), spelled(["._" + near, long]))
+        XCTAssertEqual(unlink(shoot.path + "/._" + near), 0)
+        XCTAssertEqual(unlink(keep.path + "/" + near), 0)
         FileOperations.movesByCopying = false
 
         // On a card every name of 255 letters is reached: it does not go where it would not be.
-        let card = try TestVolume("ExFAT", in: root, for: self).mountPoint
-        try make([long], in: card)
-        let onCard = card.appendingPathComponent(long, isDirectory: false)
-        XCTAssertTrue(FileOperations.itemExists(onCard))
-        for copy in [false, true] {
-            XCTAssertThrowsError(try FileOperations.transfer(onCard, toFolder: keep, copy: copy)) {
-                XCTAssertEqual("\($0)", "Cannot \(copy ? "copy" : "move") \(long): File name too long")
+        for format in ["ExFAT", "MS-DOS FAT32"] {
+            let card = try TestVolume(format, in: root, name: format, for: self).mountPoint
+            try make([long], in: card)
+            let onCard = card.appendingPathComponent(long, isDirectory: false)
+            XCTAssertTrue(FileOperations.itemExists(onCard))
+            // Nor does it go to a card from the Mac, or to another folder there: no list that macOS makes would show it.
+            let selects = card.appendingPathComponent("Selects", isDirectory: true)
+            for (source, folder) in [(onCard, keep!), (onCard, selects), (photo, selects)] {
+                for copy in [false, true] {
+                    XCTAssertThrowsError(try FileOperations.transfer(source, toFolder: folder, copy: copy)) {
+                        XCTAssertEqual("\($0)", "Cannot \(copy ? "copy" : "move") \(long): File name too long")
+                    }
+                }
+                XCTAssertEqual(names(folder.path), [], format)
             }
+            XCTAssertEqual(stored(shoot), [spelled(long)])
+            ops.record(try FileOperations.rename(FileOperations.Rename(url: onCard, name: "W.JPG")))
+            XCTAssertNotNil(try ops.undo())
+            XCTAssertEqual(FileOperations.storedName(of: onCard).map(spelled), listed([long])[0])  // no list of a card has it
+            // One of more than 255 units that both list goes there and back.
+            let accents = String(repeating: "\u{E9}", count: 130) + ".JPG", short = try make([accents])[0]
+            try ops.move(short, toFolder: selects)
+            XCTAssertEqual(letters(selects), listed([accents]), format)
+            XCTAssertNotNil(try ops.undo())
+            XCTAssertEqual(stored(shoot), spelled([accents, long]))
+            XCTAssertEqual(names(selects.path), [], format)
+            XCTAssertNotNil(try ops.redo())
+            XCTAssertNoThrow(try fm.removeItem(at: selects.appendingPathComponent(accents, isDirectory: false)), format)
+            try takeAwayWithTags(from: card, format)
         }
-        XCTAssertEqual(stored(keep), [])
-        ops.record(try FileOperations.rename(FileOperations.Rename(url: onCard, name: "W.JPG")))
-        XCTAssertNotNil(try ops.undo())
-        XCTAssertEqual(FileOperations.storedName(of: onCard).map(spelled), spelled(long))  // no list of a card has it
+    }
+
+    /// A card has the tags of a photo in `._<name>` beside it, which macOS removes with the photo only while that name fits 255
+    /// bytes: 27 Hangul syllables of three letters in the form of a URL. What Peekaboo takes away from there leaves none of a longer
+    /// name either.
+    private func takeAwayWithTags(from card: URL, _ format: String) throws {
+        let folder = card.appendingPathComponent("Tagged", isDirectory: true)
+        for (letter, count, end) in [("한", 27, ".JPG"), ("한", 28, ".JPG"), ("한", 83, ".JPG"), ("\u{E9}", 82, "-001.JPG")] {
+            let name = String(repeating: letter, count: count) + end, why = "\(count) x \(spelled(letter)) on \(format)"
+            let photo = try make([name])[0], ops = FileOperations()
+            try FileOperations.write(FileOperations.Tags(names: ["Pick"]), to: photo)
+            ops.trashesUndoneCopies = false
+            try ops.move(photo, toFolder: folder)
+            XCTAssertEqual(names(folder.path).count, 2, why)
+            XCTAssertNotNil(try ops.undo(), why)
+            XCTAssertEqual(names(folder.path), [], "\(why), moved and undone")
+            try ops.copy(photo, toFolder: folder)
+            XCTAssertNotNil(try ops.undo(), why)
+            XCTAssertEqual(names(folder.path), [], "\(why), copied and undone")
+            // A copy that is dropped again, as the photo was written to meanwhile.
+            FileOperations.afterCopyingForMove = { utimes($0.path, nil) }
+            XCTAssertThrowsError(try ops.move(photo, toFolder: folder), why)
+            FileOperations.afterCopyingForMove = nil
+            XCTAssertEqual(names(folder.path), [], "\(why), not moved")
+            try ops.move(photo, toFolder: folder)
+            try ops.move(folder.appendingPathComponent(name, isDirectory: false), toFolder: keep)
+            XCTAssertEqual(names(folder.path), [], "\(why), moved to the Mac")
+            let kept = keep.appendingPathComponent(name, isDirectory: false)
+            XCTAssertEqual(FileOperations.tags(of: kept).names, ["Pick"], why)
+            XCTAssertEqual(unlink(kept.path), 0, why)
+        }
     }
 
     private func backAndForthLong(_ ops: FileOperations, _ long: String, done: () -> Void) throws {
