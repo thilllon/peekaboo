@@ -1247,7 +1247,8 @@ known yet.
   new file puts another one in its place: that one keeps the new name, and the toast says so.
 - **Meanwhile you can go on browsing and marking**: a rating or a flag reaches its photo (and its sidecar) whether the
   batch has come to it or not, and its undo comes before the batch's. What you share, drag out, open with another app or
-  hand to a command goes by the name the file has by then. A renamed photo is not trashed, deleted, moved or copied until
+  hand to a command goes by the name the file has by then; the pixels of a photo you copied are those of the file that has
+  its name when you paste. A renamed photo is not trashed, deleted, moved or copied until
   the folder is listed with its new name (at the end of a batch), and the toast says so; one that was not decoded yet
   cannot be opened until then. Nor is a photo marked or handed out that another app deleted while its name went to a
   renamed one (in another letter case too, where the volume ignores it): the toast says that it is no longer there.

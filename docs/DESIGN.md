@@ -670,6 +670,16 @@ viewers score 21–26 dB and alias 10–25× more.
   (`PickSet.rename`), so the picks-only view keeps its picks through that listing; the names and URLs come made from
   the job's queue (`Renames`). Nothing of it is built or run at launch or on the navigation path: the sheet (an
   `NSAlert` with a text field) is made when asked for.
+  What is read of a file by its name is the photo's that is listed by it, and a few listings later, once undos put names
+  back, the name can be another photo's. Within one listing `FileActions.current` is exact: no rename gives away a name
+  that a listed photo has left before the listing shows that. So a read that waits or runs while a listing takes renames
+  is dropped, and made again where it is still asked for (`FileActions.reading(of:)`, by a count of those listings: the
+  image list's pictures, tags, the AF point; the metadata window by the same count): two locks, no `stat`. In the
+  pipeline the file ID tells, with the size and the date (`FileStamp`, from the `stat`s that bracket every decode and
+  every read of the metadata sweep, and in the key of the decoder's probes), and a decode that began before the last but
+  one listing with renames is made again (`ImagePipeline.mayBeOfAnotherPhoto`): the name may have been another photo's
+  and be the photo's again between the two `stat`s. The sweep keeps nothing it read while names changed. A photo that an
+  app saves as a new file has a new ID: a new version of it, read once.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
   rating, so the read builds every marked file's marks and the counts (rejects, one per star level) off the main
@@ -729,11 +739,12 @@ viewers score 21–26 dB and alias 10–25× more.
   over (0.2 µs). The photo is found in the listing by one pass over its stamps: 0.7 µs for the 2,341st of 5,000,
   2.1 µs when it is not there, 4.4 µs when every file has one size and date (clones). The set then starts there, so the
   first decode is that photo's, and `show` posts the toast that says so after that photo's first frame (also when the
-  app runs on, where the decode lands turns after the listing). Only that very photo counts: its name with its size and
-  date, or its file ID with them (renamed). A photo gone or edited, a folder renamed or moved, and another folder at the
-  path (the next shoot imported into the same folder) open at the first image, and such a browse writes nothing until
-  the user moves to another photo, so the position stays for the folder that was there; so does a file opened on its
-  own (from Finder, Open Recent, a drop), which is not where a cull stopped.
+  app runs on, where the decode lands turns after the listing). Only that very photo counts: its file ID with its size
+  and date, under its name or another (renamed), else its name with these two (copied back). A photo gone or edited, a
+  folder renamed or moved, and another folder at the path (the next shoot imported into the same folder) open at the
+  first image, and such a browse writes nothing until the user moves to another photo, so the position stays for the
+  folder that was there; so does a file opened on its own (from Finder, Open Recent, a drop), which is not where a cull
+  stopped.
   Remembering costs navigation nothing: `updateHUD` asks for a pause when the photo on screen is not the one remembered
   (one branch while a pause is awaited); the pause comes 2 s later at a moment 0.5 s after the last navigation, so
   never in a skim or between quick steps. Then the main thread updates the positions (2.6 µs; 5.5 µs the first time,
@@ -857,10 +868,10 @@ viewers score 21–26 dB and alias 10–25× more.
   moves on. That is why `Wanted` is the browsing set and ranges of positions (375 `ImageFile`s copied into a list cost
   0.14 M alone), the cache a dictionary by file identity, date and size (as many look-ups in an `NSCache` took 0.97 M), and
   why a rename keeps a picture while a file written in place gets a new one. A file that cannot be read is tried once per
-  version; one that is not there is not remembered, and where the photo is wanted under another name by then (renamed while
-  the job waited or ran) it starts anew with that. The cache is bounded in bytes (the list's: 32 MB, some 1,300 rows), the
-  photos wanted longest ago let go first, those not wanted now under memory pressure and all when the list closes, freed
-  off the main thread.
+  version; one that is not there is not remembered, and where the photo is wanted under another name by then (another
+  app renamed it while the job waited or ran) it starts anew with that. The cache is bounded in bytes (the list's: 32
+  MB, some 1,300 rows), the photos wanted longest ago let go first, those not wanted now under memory pressure and all
+  when the list closes, freed off the main thread.
 - Face zoom (#105, `zoom.face`, `[view] face_zoom`): Vision's face rectangles (`VNDetectFaceRectanglesRequest`) on the
   screen tiers the pipeline already holds of the photo on screen and ±2 (`FaceIndex`), each as the pipeline's deferred
   idle work (`runWhenIdle(deferred:)`: it never starts beside a decode, one that runs when the user moves on finishes
