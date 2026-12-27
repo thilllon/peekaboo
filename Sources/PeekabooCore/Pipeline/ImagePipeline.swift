@@ -522,6 +522,7 @@ public final class ImagePipeline {
             navigation.reposition(to: target, now: Trace.now())
             arrive(at: target)
         } else {
+            navigation.startOver()
             navigate(to: target, isRepeat: false, heading: heading)
         }
     }
@@ -1537,8 +1538,9 @@ public final class ImagePipeline {
     }
 
     /// Compare the file at `url`, as `stat` just saw it, with what was decoded from it. Tiers of an older version are
-    /// dropped once nothing has been written for `quietMs` (until then they stay on screen); deferred tiers are
-    /// planned again then. Returns true when the plan changes.
+    /// dropped once nothing has been written for `quietMs`; until then they stay on screen, and the file stays listed as the
+    /// version they show: who shows them would take them for the new one, and not take that one later (#230). Deferred
+    /// tiers are planned again then. Returns true when the plan changes.
     private func revalidate(_ url: URL, observed: FileStamp?, observedAt: UInt64, wall: Double) -> Bool {
         guard let i = position(of: url, name: url.lastPathComponent) else { return false }
         guard observedAt >= max(listedAt, slots[i].stampedAt) else {
@@ -1552,17 +1554,18 @@ public final class ImagePipeline {
             if slots[i].unsettled || slots[i].deferred != 0 { scheduleRecheck(url, afterMs: tuning.recheckMs) }
             return false
         }
+        let writing = observed.written(within: tuning.quietMs / 1000, now: wall)
+        let isOutdated = slots[i].stamp.map { $0 != observed } ?? false
+        if isOutdated, writing {
+            scheduleRecheck(url, afterMs: tuning.recheckMs)
+            return false
+        }
         if FileStamp(files[i]) != observed {
             files[i] = files[i].restamped(observed)
             filesRevision &+= 1
             slots[i].stampedAt = observedAt
         }
-        let writing = observed.written(within: tuning.quietMs / 1000, now: wall)
-        if let decoded = slots[i].stamp, decoded != observed {
-            if writing {
-                scheduleRecheck(url, afterMs: tuning.recheckMs)
-                return false
-            }
+        if isOutdated {
             dropDecoded(i)
             return true
         }

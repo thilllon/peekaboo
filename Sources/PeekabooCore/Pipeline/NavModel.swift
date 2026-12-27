@@ -160,6 +160,10 @@ public struct NavModel: Sendable, Equatable {
         epoch &+= 1
     }
 
+    /// Another browsing set comes, and the navigation after this starts in it as the first one does: its places are not those
+    /// of the set before, so a photo one place from the cursor is no step (#231).
+    public mutating func startOver() { lastNav = 0 }
+
     /// Same image, new index (the browsing set changed around it).
     public mutating func reindex(to j: Int) { cursor = j }
 

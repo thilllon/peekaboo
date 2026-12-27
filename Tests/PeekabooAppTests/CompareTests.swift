@@ -294,6 +294,64 @@ final class CompareTests: ViewerTestCase {
         XCTAssertFalse(compare.panes.contains { $0.showsFailure })
     }
 
+    /// Another app saves the photo of a pane that is not the selected one: its new contents show, at their own size, and once
+    /// it is no picture any more the pane says so. The other panes and the selection stay as they are (#230).
+    func testAPhotoSavedAgainShowsInItsPane() throws {
+        let viewer = try makeViewer()
+        for count in [2, 4] {
+            let urls = writeSequence(4, in: folder.appendingPathComponent("\(count)"))
+            openAndWait(viewer, [urls[0]])
+            viewer.perform(.compare(count))
+            let compare = try panes(viewer)
+            XCTAssertTrue(spin(10) { self.allSharp(compare) })
+            let others = compare.panes.enumerated().filter { $0.offset != 1 }.map { $0.element.renderer.image?.pixels }
+
+            atomicallyReplace(urls[1], width: 900, height: 900, gray: 0.95, type: .jpeg)
+            XCTAssertTrue(spin(10) { compare.panes[1].renderer.image.map { $0.pixels.width == $0.pixels.height && $0.tier >= .screen } ?? false },
+                          "\(count) panes: the old picture stayed")
+            XCTAssertEqual(names(compare), urls.prefix(count).map(\.lastPathComponent))
+            XCTAssertEqual(compare.selected, 0)
+            for (old, pane) in zip(others, compare.panes.enumerated().filter { $0.offset != 1 }.map(\.element)) {
+                XCTAssertTrue(pane.renderer.image?.pixels === old, "\(count) panes: \(pane.file?.name ?? "-") was shown anew")
+            }
+
+            let bad = folder.appendingPathComponent("\(count)/.bad")
+            try Data("not a jpeg".utf8).write(to: bad)
+            XCTAssertEqual(rename(bad.path, urls[1].path), 0)
+            XCTAssertTrue(spin(10) { compare.panes[1].showsFailure && compare.panes[1].renderer.image == nil }, "\(count) panes")
+            viewer.perform(.escape)
+        }
+    }
+
+    /// Another app writes into the file of the next photo, and the user goes there, or compare mode puts it in a pane, before
+    /// it is quiet: the picture it had shows, and then the new one, though that is of the same tier.
+    func testAPhotoGoneToWhileItIsSavedShowsItsNewContents() throws {
+        let viewer = try makeViewer()
+        var config = viewer.pipeline.config
+        config.tuning.settleMs = 60_000  // looked at all along
+        config.tuning.recheckMs = 40
+        config.tuning.quietMs = 1500
+        config.tuning.fullMaxCostMs = 0  // as for a large photo: a full tier would hide it
+        viewer.pipeline.updateConfig(config)
+        for (name, action) in [("step", Action.next), ("compare", .compare(2))] {
+            let urls = writeSequence(3, in: folder.appendingPathComponent(name))
+            openAndWait(viewer, [urls[0]])
+            XCTAssertTrue(spin(10) { (viewer.pipeline.best(for: viewer.pipeline.files[1])?.tier ?? .preview) >= .screen }, name)
+            let new = try Data(contentsOf: writeImage(root.appendingPathComponent("\(name).jpg"), width: 900, height: 900, gray: 0.95))
+            let file = try FileHandle(forWritingTo: urls[1])
+            try file.truncate(atOffset: 0)
+            try file.write(contentsOf: new)
+            try file.close()
+            spin(0.3)
+            viewer.perform(action)
+            XCTAssertTrue(spin(10) {
+                let shown = action == .next ? self.renderer(viewer).image : viewer.comparePanesForTests?.panes[1].renderer.image
+                return shown.map { $0.pixels.width == $0.pixels.height && $0.tier >= .screen } ?? false
+            }, "\(name): the old picture stayed")
+        }
+        viewer.perform(.escape)
+    }
+
     /// Four panes settling at once (entering, a zoom settling, a resize) make at most `Renderer.canvasesPerFrame`
     /// canvases in a frame, the selected pane's first; the others draw the gesture path, and their canvases come in the
     /// frame after. Two panes make both at once.

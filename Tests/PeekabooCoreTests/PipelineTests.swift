@@ -213,6 +213,17 @@ final class PipelineTests: PipelineTestCase {
         pipeline.navigate(to: 7, isRepeat: false)
         pipeline.setFiles(Array(files.prefix(3)), index: 0)
         XCTAssertEqual(pipeline.navigation.direction, 1)
+        // Wherever the cursor was in the set before: the places of the two sets have nothing to do with each other (#231).
+        for (last, steps) in [(1, [1]), (0, [2, 1, 0]), (3, [4, 3]), (2, [3, 2])] {
+            pipeline.setFiles(files, index: 9)
+            for step in steps { pipeline.navigate(to: step, isRepeat: false) }
+            XCTAssertEqual(pipeline.index, last)
+            let other = (0..<10).map { ImageFile(url: URL(fileURLWithPath: "/other/\($0).jpg"), name: "\($0).jpg", byteSize: 1, modified: 1, fileID: 0) }
+            pipeline.setFiles(other, index: last == 1 || last == 0 ? 0 : 2)
+            XCTAssertEqual(pipeline.navigation.direction, 1, "from place \(last)")
+            XCTAssertTrue(pipeline.navigation.history.isEmpty, "from place \(last)")
+            XCTAssertEqual(pipeline.navigation.emaIntervalMs, 1000, "from place \(last)")
+        }
         XCTAssertTrue(pipeline.navigation.history.isEmpty)
     }
 
