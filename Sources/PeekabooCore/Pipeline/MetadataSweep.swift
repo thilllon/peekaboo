@@ -277,7 +277,9 @@ final class MetadataSweep: @unchecked Sendable {
             condition.unlock()
             if let set {
                 // The probes first: the set tells which of them, and of the entries, are of the files it lists.
-                for probe in fed { index.entries[probe.url] = CaptureIndex.Entry(stamp: probe.stamp, metadata: interned(probe.metadata)) }
+                for probe in fed where index.entries[probe.url]?.stamp != probe.stamp {
+                    index.entries[probe.url] = CaptureIndex.Entry(stamp: probe.stamp, metadata: interned(probe.metadata))
+                }
                 for old in moved { index.move(old) }
                 begin(set, from: start, generation: setGeneration)
             } else if !fed.isEmpty {
