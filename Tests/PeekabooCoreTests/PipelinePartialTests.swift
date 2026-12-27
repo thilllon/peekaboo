@@ -128,7 +128,9 @@ final class PipelinePartialTests: PipelineTestCase {
         XCTAssertTrue(spin { self.has(pipeline, files[2], .screen) })
         XCTAssertEqual(approximate, [files[2]])
         XCTAssertTrue(spin { self.has(pipeline, files[1], .screen) && self.has(pipeline, files[3], .screen) })
-        XCTAssertFalse(decoder.exact.calls.contains { $0.url == files[2].url }, "decoded again")
+        // (A look at it long enough, as on a slow machine, has the full tier decoded too, under the listed name.)
+        let tiers = decoder.exact.calls.filter { $0.url == url || $0.url == files[2].url }.map(\.tier)
+        XCTAssertEqual(tiers.count, Set(tiers).count, "decoded again: \(tiers)")
         XCTAssertEqual(pipeline.stats.wasted, 0)
         XCTAssertEqual(pipeline.index(of: url), 2)
         // In a folder opened later the name means nothing.

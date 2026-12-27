@@ -1307,11 +1307,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// `files` of the open's listing without those the app has taken away since (`takenWhileListing`): by name and folder, as
-    /// only what exists loses its `/private` (`standardizedFileURL`).
+    /// only what exists loses its `/private` (`standardizedFileURL`). A RAW opened by its name that the listing did not find went
+    /// with its JPEG, which is all that a redo names.
     private func withoutTaken(_ files: ArraySlice<ImageFile>) -> [ImageFile] {
-        let taken = Dictionary(grouping: takenWhileListing, by: \.name)
         func folder(_ file: ImageFile) -> URL { file.url.deletingLastPathComponent().standardizedFileURL }
-        return files.filter { file in taken[file.name]?.contains { folder($0) == folder(file) } != true }
+        func stem(_ file: ImageFile) -> String { (file.name as NSString).deletingPathExtension }
+        let taken = Dictionary(grouping: takenWhileListing, by: \.name)
+        lazy var stems = Dictionary(grouping: takenWhileListing, by: stem)
+        return files.filter { file in
+            let gone = taken[file.name] ?? (file.fileID == 0 ? stems[stem(file)] : nil)
+            return gone?.contains { folder($0) == folder(file) } != true
+        }
     }
 
     /// The opened file before its folder is listed (size, date and inode not known yet).
@@ -2403,7 +2409,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 self.tagSummaries[url] = summary
                 // The read also says whether the file is a pick or a reject and how it is rated (e.g. one an undo
                 // brought back).
-                let marksChanged = self.configStore.config.ratingStorage == .finderTags && self.setMarks(file, marks)
+                let marksChanged = self.configStore.config.ratingStorage == .finderTags
+                    && (marks == CullMarks() || self.isOfThisOpen(file)) && self.setMarks(file, marks)
                 if changed || marksChanged, self.pipeline.currentFile?.url == url {
                     // Its line drawn ahead when it was a neighbour (a label or the stars changed on screen, which no
                     // count every line shows may follow) is not the one a step back to it must show.
@@ -4737,6 +4744,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .set(let set): return set.item(of: file.url) != nil
         case .none: return false
         }
+    }
+
+    /// `file` is one of the files browsed, or being opened: until the first of them shows, the photo of the set before is still
+    /// on screen, whose marks are not to be counted here.
+    private func isOfThisOpen(_ file: ImageFile) -> Bool {
+        if listingPending, case .set = browseSource { return setShown }  // (what is in the set is not known yet)
+        return isBrowsed(file)
     }
 
     // MARK: Animation
