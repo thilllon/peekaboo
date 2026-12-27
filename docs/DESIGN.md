@@ -676,10 +676,18 @@ viewers score 21–26 dB and alias 10–25× more.
   is dropped, and made again where it is still asked for (`FileActions.reading(of:)`, by a count of those listings: the
   image list's pictures, tags, the AF point; the metadata window by the same count): two locks, no `stat`. In the
   pipeline the file ID tells, with the size and the date (`FileStamp`, from the `stat`s that bracket every decode and
-  every read of the metadata sweep, and in the key of the decoder's probes), and a decode that began before the last but
-  one listing with renames is made again (`ImagePipeline.mayBeOfAnotherPhoto`): the name may have been another photo's
-  and be the photo's again between the two `stat`s. The sweep keeps nothing it read while names changed. A photo that an
-  app saves as a new file has a new ID: a new version of it, read once.
+  every read of the metadata sweep; the key of the decoder's probes, which keep nothing when it is another one after the
+  read), and a decode that began before the last but one listing with renames is made again
+  (`ImagePipeline.mayBeOfAnotherPhoto`): the name may have been another photo's and be the photo's again between the two
+  `stat`s. The sweep keeps nothing it read while names changed. The viewer compares what it shows with the listing by the
+  same stamp (`isShowing`: numbers, no `stat`), and so does a folder's rescan (`Rescan.sameVersions`): a photo that an
+  app saves as a new file has a new ID, also with the size and date it had: a new version of it, read once.
+  QuickLook opens the name some time after it was asked, and keeps the picture for the file that had the name when it was
+  asked, for the size asked for and across launches; no URL that names the file by its ID changes that. So a photo whose
+  name is left while QuickLook makes its preview is not asked for again (`ImagePipeline.leftQuickLook`, filled at the
+  listing with the rename, before another rename can give the name away): until the app quits it has its own decodes
+  only. When another photo did get the name within that request, QuickLook's own cache can keep the wrong picture, and a
+  later launch show it as a preview until the screen tier lands.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
   rating, so the read builds every marked file's marks and the counts (rejects, one per star level) off the main
