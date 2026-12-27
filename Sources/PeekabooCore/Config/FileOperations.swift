@@ -2798,22 +2798,26 @@ public final class FileOperations {
     /// now) keeps what is known of it while its size, modification time and inode are the same (writing a tag changes
     /// none of them). The others are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can
     /// drop the tags) and the `unknown` ones (a file moved out of the folder may come back), so a new listing of the
-    /// folder reads only what changed. One that cannot be found then keeps what is known too. `sidecars`: the camera RAWs'
-    /// XMP sidecar ratings too (`[rating] xmp`, #108); `place` as in `marks(of:star:sidecars:place:)`. Thread-safe; call it
+    /// folder reads only what changed. One that cannot be found then keeps what is known too, and an `unknown` one that is
+    /// the same the rating found in the file itself, of which the tags say nothing. `sidecars`: the camera RAWs' XMP sidecar
+    /// ratings too (`[rating] xmp`, #108); `place` as in `marks(of:star:sidecars:place:)`. Thread-safe; call it
     /// off the main thread.
     public static func readPicks(of listing: [ImageFile], previous: [ImageFile] = [], known: PickSet = PickSet(),
                                  unknown: Set<URL> = [], star: String = "★", sidecars: Bool = false,
                                  place: @Sendable (URL) -> URL = { $0 }) -> PicksRead {
         var found: [(file: ImageFile, marks: CullMarks)] = []
         var unread: [ImageFile] = []
+        var before = [URL: ImageFile](minimumCapacity: previous.count)
+        for file in previous { before[file.url] = file }
+        func isTheSame(_ file: ImageFile) -> Bool {
+            guard let old = before[file.url] else { return false }
+            return old.byteSize == file.byteSize && old.modified == file.modified && old.fileID == file.fileID
+        }
         if previous.isEmpty {
             unread = listing
         } else {
-            var before = [URL: ImageFile](minimumCapacity: previous.count)
-            for file in previous { before[file.url] = file }
             for file in listing {
-                if let old = before[file.url], old.byteSize == file.byteSize, old.modified == file.modified,
-                   old.fileID == file.fileID, !unknown.contains(file.url) {
+                if isTheSame(file), !unknown.contains(file.url) {
                     let marks = known.marks(of: file)
                     if !marks.isEmpty { found.append((file, marks)) }
                 } else {
@@ -2822,7 +2826,12 @@ public final class FileOperations {
             }
         }
         let read = Self.marks(of: unread, star: star.first ?? "★", sidecars: sidecars, place: place)
-        for (file, marks) in zip(unread, read) {
+        for (file, tags) in zip(unread, read) {
+            var marks = tags
+            if isTheSame(file) {
+                let before = known.marks(of: file)
+                if !before.fromSidecar { marks = marks.keepingFileRating(of: before) }
+            }
             guard marks.isEmpty else { found.append((file, marks)); continue }
             // None on a file that is not there now (its share hung up right after a rename, #125) says nothing of it.
             let before = known.marks(of: file)

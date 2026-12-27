@@ -4034,7 +4034,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return names
         } else if !joinsUndos, isRescanHeld ? action == nil : rescanInFlight || rescanQueued {
             what = "the folder"
-        } else if pendingBurstStep != nil || needsMetadata(command) && !isMetadataTaken {
+        } else if pendingBurstStep != nil || !browsingSet.isEmpty && needsMetadata(command) && !isMetadataTaken {
             what = "the photos' ratings and capture times"
         } else {
             return nil

@@ -623,6 +623,29 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(asked, 1)
     }
 
+    /// With no photo to read, what needs the capture times or the ratings in the files does not wait for them.
+    func testNothingToReadIsAnsweredAtOnce() throws {
+        for toml in ["[general]\nsort = \"captured\"\n", "[rating]\nxmp = true\n"] {
+            let viewer = try makeViewer(toml: toml)
+            viewer.confirm = { _, _, _ in true }
+            func check(_ answer: CommandAnswer, _ story: String) {
+                XCTAssertEqual(wait(list(viewer)), answer, "\(story), \(toml)")
+                for id in ["view.filter:rating:4", "nav.next_burst"] { XCTAssertEqual(run(viewer, id), answer, "\(story), \(id)") }
+            }
+            let nothing = CommandAnswer.failed("No image is open")
+            check(nothing, "nothing opened")
+            let gone = root.appendingPathComponent("gone", isDirectory: true)
+            viewer.open([gone])
+            check(.failed("Peekaboo cannot read “gone”\nNo such file or directory"), "a missing folder")
+            // The only photo leaves before the first look at the metadata.
+            let one = root.appendingPathComponent("one-\(toml.count)", isDirectory: true)
+            viewer.open([writeSequence(1, in: one)[0]])
+            XCTAssertEqual(run(viewer, "file.trash"), .text("Moved to Trash · ⌘Z"))
+            check(nothing, "its only photo in the Trash")
+            viewer.window?.close()
+        }
+    }
+
     /// A folder Peekaboo may not list says why, as the window does.
     func testARefusedFolderSaysWhy() throws {
         let viewer = try makeViewer()
@@ -1279,6 +1302,33 @@ final class CommandTests: ViewerTestCase {
         }
         viewer.perform(.filter("rating:4"))
         XCTAssertEqual(toastText(viewer), "Filter: ★4+ · 4", "a key counts it too")
+    }
+
+    /// A filter by the ratings in the files stays on when an undo reads the folder's tags again, which say nothing of these:
+    /// also when every photo it keeps has left the folder once before.
+    func testAFilterByTheRatingsInTheFilesOutlivesAnUndo() throws {
+        let viewer = try makeViewer(toml: "[rating]\nxmp = true\n" + slots)
+        for i in 0..<8 { try writePhoto("p\(i).jpg", rating: i % 2 == 0 ? 5 : nil) }
+        viewer.confirm = { _, _, _ in true }
+        viewer.open([folder.appendingPathComponent("p0.jpg")])
+        let rated = ["p0.jpg", "p2.jpg", "p4.jpg", "p6.jpg"]
+        XCTAssertEqual(names(wait(list(viewer, "rating:4"))), rated)
+        viewer.perform(.filter("rating:4"))
+        XCTAssertEqual(names(viewer), rated)
+        XCTAssertEqual(run(viewer, "batch.filtered:file.trash"), .text("Moved 4 photos to the Trash · ⌘Z"))
+        XCTAssertEqual(run(viewer, "app.undo"), .text("Undo: Move 4 photos to the Trash"))
+        XCTAssertEqual(names(wait(list(viewer, "rating:4"))), rated)
+        viewer.perform(.first)
+        viewer.perform(.filter("rating:4"))
+        XCTAssertEqual(toastText(viewer), "Filter: ★4+ · 4")
+        for _ in 0..<2 {
+            viewer.perform(.trash)
+            XCTAssertEqual(names(viewer).count, 3)
+            viewer.perform(.undo)
+            XCTAssertEqual(names(wait(list(viewer, "rating:4"))), rated)
+            XCTAssertEqual(toastText(viewer), "Undo: Move to Trash")
+            XCTAssertEqual(names(viewer), rated, "the filter is still on")
+        }
     }
 
     /// The only photo of a folder, gone and back: its tags are known again, for a command and for a key.

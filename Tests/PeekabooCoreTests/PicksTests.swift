@@ -172,6 +172,24 @@ final class PicksTests: XCTestCase {
         XCTAssertEqual(FileOperations.readPicks(of: [renamed], previous: fourth.listing, known: known).picks, [])
     }
 
+    /// The tags of a file read again say nothing of the rating in the file itself (#108): it stays while the file is the same,
+    /// and goes with another version of it. One a sidecar said is read there, or is gone with it.
+    func testAFileReadAgainKeepsTheRatingInTheFile() throws {
+        let a = try make("shoot/a.jpg"), b = try make("shoot/b.jpg"), c = try make("shoot/c.jpg")
+        let before = [a, b, c].map(file)
+        var known = PickSet()
+        known.set(before[0], marks: CullMarks(pick: true, fileRating: 5))
+        known.set(before[1], marks: CullMarks(fileRating: 4))
+        known.set(before[2], marks: CullMarks().sidecarRating(3))
+        try tag(a, ["Red\n6"])
+        try Data("b, edited".utf8).write(to: b)
+        let read = FileOperations.readPicks(of: [a, b, c].map(file), previous: before, known: known, unknown: [a, b, c],
+                                            sidecars: true)
+        XCTAssertEqual(read.read, 3)
+        XCTAssertEqual([a, b, c].map { read.marks.marks(of: $0) },
+                       [CullMarks(labels: ColorLabels(number: 6), fileRating: 5), CullMarks(), CullMarks()])
+    }
+
     func testReadingFiveThousandFilesIsQuick() throws {
         var files: [ImageFile] = []
         for i in 0..<5000 {
