@@ -640,9 +640,15 @@ viewers score 21–26 dB and alias 10–25× more.
   a name of more than 255 UTF-16 units decomposed by a URL's path (it takes them composed from other apps, and no URL
   opens them; Peekaboo makes none). On exFAT and FAT every name is stored composed, and macOS lists it decomposed and
   calls the item by the form it was made or first looked up by since the card was put in: by the other one FAT renames
-  nothing and exFAT deletes nothing. From a card that was just put in, a name so reaches the Mac decomposed. `Process`
-  decomposes the environment and the arguments, so an `exec:` command's go there spelled in ASCII for the shell's
-  `printf`.
+  nothing and exFAT deletes nothing. From a card that was just put in, a name so reaches the Mac decomposed. There
+  Peekaboo makes files, and looks for them, by the form of a URL, which is what other apps go by (#236):
+  `StemIndex.spelled` decides it for a move, a copy, a rename, their undo and redo, and a sidecar, with one `statfs` per
+  folder and operation, and none for an ASCII name. A name of more than 765 bytes in that form is refused, as macOS lists
+  it cut short on exFAT and not at all on FAT. The names that an undo and a redo give on the Mac stay as they were: the
+  entry of a redo keeps the first letters of a photo that is on a card meanwhile (`StemIndex.letters`). macOS removes the
+  `._` file of a photo along with it only while that name fits 255 bytes, which it often does not in the form of a URL (from
+  28 Hangul syllables of three letters on); `removeFile` removes it then. `Process` decomposes the environment and the arguments, so an
+  `exec:` command's go there spelled in ASCII for the shell's `printf`.
 - Folders as typed (#228): `createDirectory` decomposes a name as well. The letters of a slot or a path stay in the URL
   that `FileOperations.destination` makes of it (percent-encoded from the path itself: such a URL is not `==` to the usual
   one, so what tells folders apart compares paths; an ASCII target gets the usual one), and only `makeFolder` reads them
