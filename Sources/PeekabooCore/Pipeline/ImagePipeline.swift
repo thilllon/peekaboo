@@ -326,6 +326,9 @@ public final class ImagePipeline {
     private var listedAt: UInt64 = 0
     /// When the last set after renames of the app's (`setFiles(renamed:)`) was given, and the one before that.
     private var renamedAt = (last: UInt64(0), before: UInt64(0))
+    /// The name a photo was opened by before its folder was listed, in another letter case than its own, to its own (#217):
+    /// the decodes that run under it are the photo's (`position(of:name:)`).
+    private var openedAs: [URL: URL] = [:]
     /// The photos (file IDs) whose previews QuickLook was making when a set with renames came (all of them: which names passed
     /// on meanwhile is not looked up): it is not asked for them again. It opens the name a moment after it was asked and
     /// keeps the picture for the file that had the name then, so another photo that got the name in between (#125) would be
@@ -427,7 +430,8 @@ public final class ImagePipeline {
     /// `heading`: the way browsing goes on from such a jump (`NavModel.navigate`), where the set alone would not tell:
     /// the first images of a tree whose subfolders are still listing go on forwards from their last one, which is no end
     /// of the set. `renamed`: files the app renamed (#125), old URL to new: each keeps the pixels and the metadata it holds
-    /// under its new name, as long as it is the same version of the file.
+    /// under its new name, as long as it is the same version of the file. With another folder (`settingAside` false): the name
+    /// its photo was opened by, whose running decodes go on too (`openedAs`).
     public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil,
                          settingAside: Bool = true, renamed: [URL: URL] = [:]) {
         let previous = currentFile
@@ -447,6 +451,7 @@ public final class ImagePipeline {
         filesRevision &+= 1
         listedAt = Trace.now()
         if !renamed.isEmpty { renamedAt = (listedAt, renamedAt.last) }
+        if !settingAside { openedAs = renamed }
         rebuildPosition()
         if settingAside {
             moveSelection(from: oldFiles, renamed: renamed)
@@ -1208,7 +1213,10 @@ public final class ImagePipeline {
     /// Index of the file at `url` in the browsing set; `name` is its last path component (`ImageFile.name`). A name
     /// several folders share is followed through the files of that name (as many as the folders that have it).
     private func position(of url: URL, name: String) -> Int? {
-        guard var p = positionByName[name] else { return nil }
+        guard var p = positionByName[name] else {
+            guard !openedAs.isEmpty, let own = openedAs[url] else { return nil }
+            return position(of: own, name: own.lastPathComponent)
+        }
         while true {
             let i = place(p)
             if files[i].url == url { return i }
@@ -1340,6 +1348,11 @@ public final class ImagePipeline {
         var partial: Set<JobKey> = []
         if !isCached(index, .screen) { partial.insert(JobKey(url: current, tier: .screen)) }
         if fullRequested == current, !isCached(index, .full) { partial.insert(JobKey(url: current, tier: .full)) }
+        // Its decodes may still run under the name it was opened by.
+        if !openedAs.isEmpty, let opened = openedAs.first, opened.value == current, !isCached(index, .screen) {
+            visible.formUnion([JobKey(url: opened.key, tier: .preview), JobKey(url: opened.key, tier: .screen)])
+            partial.insert(JobKey(url: opened.key, tier: .screen))
+        }
         for planned in plan.jobs {
             let j = planned.index
             let file = files[j]

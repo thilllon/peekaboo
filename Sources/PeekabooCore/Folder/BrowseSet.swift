@@ -420,7 +420,7 @@ public struct BrowseSet: Sendable {
 extension BrowseSet {
     /// The paths of folder `url` with its symbolic links resolved (~25 µs): with each name as the disk spells it
     /// (`realpath`, `/private/tmp/…`: what Finder, `fsgetpath` and FSEvents give), and without `/private` (`/tmp/…`).
-    /// File-system access: never on the main thread.
+    /// File-system access: off the main thread, but for the few folders of a file operation that a listing asks about (#217).
     public static func resolvedPaths(_ url: URL) -> [String] {
         var paths = [url.resolvingSymlinksInPath().path]
         if let real = realpath(url.path, nil) {

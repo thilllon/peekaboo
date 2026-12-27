@@ -53,15 +53,14 @@ final class RejectsTests: ViewerTestCase {
     }
 
     /// Run `action` (a batch, its undo or redo) and wait until it has ended and the listing it asks for at its end has
-    /// been compared (none runs before: counted from the action on), so that what the set shows is what the folder holds.
+    /// been compared, so that what the set shows is what the folder holds.
     /// `meanwhile` runs right after the action, before the batch can end.
     private func runBatch(_ viewer: ViewerWindowController, _ action: Action, meanwhile: () -> Void = {},
                           line: UInt = #line) {
         let compared = viewer.rescanStats.compared
         viewer.perform(action)
         meanwhile()
-        XCTAssertTrue(spin(60) { !viewer.isRunningFileOperation }, "\(action.id) did not end", line: line)
-        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > compared }, "no listing after \(action.id)", line: line)
+        waitForListing(after: action.id, in: viewer, since: compared, line: line)
         // The folder events of its last files may list the folder once more.
         spin(0.2)
     }
@@ -366,6 +365,8 @@ final class RejectsTests: ViewerTestCase {
         waitForTags(viewer)
         let kept = ["img00.jpg", "img03.jpg", "img05.jpg", "img07.jpg"]
         for action in [Action.moveRejects("./_rejects"), .undo, .redo] {
+            // One that the folder events of the action before brought is no listing halfway: none begins from here on.
+            XCTAssertTrue(spin(30) { !viewer.isListingAgainForTests }, "\(action.id): still listing")
             let compared = viewer.rescanStats.compared
             held.mutate { $0 = action == .redo }
             viewer.perform(action)
@@ -384,7 +385,7 @@ final class RejectsTests: ViewerTestCase {
                 return false
             }, "\(action.id) did not end")
             XCTAssertEqual(halfway, [], "\(action.id): listed halfway")
-            XCTAssertTrue(spin(30) { viewer.rescanStats.compared > compared }, "no listing after \(action.id)")
+            waitForListing(after: action.id, in: viewer, since: compared)
             if action == .undo {
                 XCTAssertTrue(spin(10) { self.names(viewer).count == 8 }, "\(names(viewer))")
                 XCTAssertEqual(listing(folder.appendingPathComponent("_rejects")), [])

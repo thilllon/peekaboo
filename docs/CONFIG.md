@@ -290,6 +290,14 @@ companion that cannot follow (it is locked, say) stays where it is, and the toas
 too. Pairs are matched by name at listing time, off the main thread: navigation sees one
 entry per pair, and a folder of pairs lists half as many photos.
 
+Right after a photo is opened its folder is still being listed, and its RAW and sidecars are not known yet: for that moment
+the Trash, a delete, a move and a copy do nothing, and the toast says to try again. So do a rating, a label and a flag of a
+RAW, whose JPEG would take them, and with [`[rating] xmp`](#xmp-ratings) those of any photo, which its RAW's sidecar
+takes too. What is about the photo's own file alone goes ahead: sharing it, dragging it out, Reveal in Finder, `exec:`.
+The same holds for the photos of a folder, a subfolder included, opened while a move, an undo or a batch is still taking
+photos in or out of it, until that is done: a photo goes before its RAW, which may still be on its way. The toast then
+says what is running.
+
 Only folder listings pair files. Files opened on their own (several selected in Finder, or dropped together) are each a
 photo of their own, without companions: the Trash, a move or a [rename](#rename) takes only that file (a renamed JPEG's
 RAW keeps its name, and the toast says so). Open the folder, or one photo of it, to browse its pairs.

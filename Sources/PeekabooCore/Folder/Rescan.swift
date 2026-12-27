@@ -22,8 +22,10 @@ public struct Rescan: Sendable {
     /// The new set without the unlisted file, for when the user has moved on from it: nil when there is none, or when
     /// the listing has it.
     public let withoutUnlisted: Outcome?
-    /// The listing of the unlisted file's own folder has it now: it is a file of the set like the others.
-    public let listsUnlisted: Bool
+    /// The unlisted file as the listing of its own folder has it now (`named`): a file of the set like the others. Nil when it
+    /// does not have it, or when there is none.
+    public let unlistedNow: ImageFile?
+    public var listsUnlisted: Bool { unlistedNow != nil }
     /// A set of several (`init(set:)`): the folders whose files were replaced, and those that could be listed, by item
     /// in item order. Empty for one folder.
     public let replaced: [Int]
@@ -50,13 +52,12 @@ public struct Rescan: Sendable {
             guard always || !Self.sameVersions(files, browsing) else { return .unchanged }
             return .changed(files: files, shown: Self.place(of: shown, in: files))
         }
-        guard let unlisted, !listing.contains(unlisted) else {
-            listsUnlisted = unlisted != nil
+        unlistedNow = unlisted.flatMap { Self.named($0, in: listing) }.map { listing[$0] }
+        guard let unlisted, unlistedNow == nil else {
             outcome = compared(listing)
             withoutUnlisted = nil
             return
         }
-        listsUnlisted = false
         outcome = compared(FolderScanner.order.sort(listing + [browsing.first { $0 == unlisted } ?? unlisted]))
         withoutUnlisted = compared(listing)
     }
@@ -79,14 +80,14 @@ public struct Rescan: Sendable {
         var files = wasMerged ? set.apart(browsing) : browsing
         var replaced: [Int] = []
         var readable: [Int] = []
-        var listsUnlisted = false
+        var unlistedNow: ImageFile?
         for (k, result) in listed.reversed() {
             guard case .success(var listing) = result else { continue }  // still not readable: as it was
             readable.insert(k, at: 0)
             let range = set.range(of: k, in: files)
             if k == own, let unlisted {
-                if listing.contains(unlisted) {
-                    listsUnlisted = true
+                if let i = Self.named(unlisted, in: listing) {
+                    unlistedNow = listing[i]
                 } else if let i = set.insertionIndex(for: unlisted, in: listing) {
                     listing.insert(files[range].first { $0 == unlisted } ?? unlisted, at: i)
                 }
@@ -97,7 +98,7 @@ public struct Rescan: Sendable {
         }
         self.replaced = replaced
         self.readable = readable
-        self.listsUnlisted = listsUnlisted
+        self.unlistedNow = unlistedNow
         var changed = !replaced.isEmpty
         if merges {
             let timeline = set.timeline(files)
@@ -112,7 +113,7 @@ public struct Rescan: Sendable {
         changed = changed || renamed || always || readable.contains(where: set.refused.contains)
         outcome = changed ? .changed(files: files, shown: Self.place(of: shown, in: files)) : .unchanged
         // Taking it out is a new set even when nothing else changed, as for one folder.
-        guard !listsUnlisted, let unlisted, let i = set.index(of: unlisted.url, in: files) else {
+        guard unlistedNow == nil, let unlisted, let i = set.index(of: unlisted.url, in: files) else {
             withoutUnlisted = nil
             return
         }
@@ -163,11 +164,19 @@ public struct Rescan: Sendable {
         }
     }
 
-    /// Where `file` is in `files`: under its URL, else under a new name (renamed in Finder or by another app: the same
+    /// Where `file` is in `files` by its name: under its URL, else in the pair it is the RAW of (#107), when it was opened, or
+    /// listed until now, on its own, or in another letter case, as it was opened (#217).
+    static func named(_ file: ImageFile, in files: [ImageFile]) -> Int? {
+        if let i = files.firstIndex(of: file) { return i }
+        let folder = file.url.deletingLastPathComponent().path
+        return files.firstIndex { $0.goes(by: file.name) && $0.url.deletingLastPathComponent().path == folder }
+    }
+
+    /// Where `file` is in `files`: by its name (`named`), else under a new one (renamed in Finder or by another app: the same
     /// file ID and size). Nil when it is gone, or nil.
     public static func place(of file: ImageFile?, in files: [ImageFile]) -> Int? {
         guard let file else { return nil }
-        if let i = files.firstIndex(of: file) { return i }
+        if let i = named(file, in: files) { return i }
         guard file.fileID != 0 else { return nil }
         return files.firstIndex { $0.fileID == file.fileID && $0.byteSize == file.byteSize }
     }

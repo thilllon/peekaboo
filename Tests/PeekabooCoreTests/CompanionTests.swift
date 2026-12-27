@@ -43,6 +43,13 @@ final class CompanionTests: XCTestCase {
 
     // MARK: Listing
 
+    /// The entries of a folder that lists `names`, in this order: also names that this volume takes for one.
+    private func listed(_ names: [String], pairs: Bool = true) -> [String] {
+        entries(FolderScanner.images(names.map {
+            ImageFile(url: shoot.appendingPathComponent($0, isDirectory: false), name: $0, byteSize: 1, modified: 0, fileID: 1)
+        }, pairs: pairs, order: .name))
+    }
+
     /// A photo by the names after a rename (#125), without a listing: with the RAW and the sidecar that were renamed when it
     /// was, or like it were not.
     func testTheNamesAfterARename() {
@@ -87,6 +94,14 @@ final class CompanionTests: XCTestCase {
         let opened = try FolderScanner.browse([shoot.appendingPathComponent("IMG_0004.ARW")])
         XCTAssertEqual(opened.files[opened.index].name, "IMG_0004.jpg")
         XCTAssertFalse(opened.unlisted)
+        // By a name in another letter case too, where the volume ignores it.
+        guard pathconf(shoot.path, _PC_CASE_SENSITIVE) != 1 else { return }
+        for name in ["img_0004.JPG", "img_0004.arw", "IMG_0004.arw.XMP"] {
+            let opened = try FolderScanner.browse([shoot.appendingPathComponent(name)])
+            XCTAssertEqual(opened.files[opened.index].name, "IMG_0004.jpg", name)
+            XCTAssertEqual(entries(opened.files), entries(files), name)
+            XCTAssertFalse(opened.unlisted, name)
+        }
     }
 
     /// A camera RAW goes by its name's extension, in any case; the companion that is one is the pair's RAW.
@@ -111,6 +126,81 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(entries(try FolderScanner.scan(shoot)), ["IMG_0001.JPG + IMG_0001.CR3 + IMG_0001.xmp", "IMG_0002.JPG"])
     }
 
+    /// Another stem may sort between a RAW and its JPEG (#219): Finder order compares numbers by value and leaves letter
+    /// case, accents and `ß` to the last, and `IMG.edit.jpg` goes between `IMG.CR3` and `IMG.JPG`. Such a pair is one
+    /// entry too, at its JPEG's place, with its sidecars.
+    func testAPairThatFinderOrderKeepsApartIsOneEntry() {
+        XCTAssertEqual(listed(["01.cr3", "1.jpeg", "01.jpeg"]), ["1.jpeg", "01.jpeg + 01.cr3"])
+        XCTAssertEqual(listed(["01.cr3", "1.jpeg", "01.jpeg", "01.xmp", "1.xmp"]),
+                       ["1.jpeg + 1.xmp", "01.jpeg + 01.cr3 + 01.xmp"])
+        XCTAssertEqual(listed(["01.cr3", "1.jpeg", "01.jpeg", "01.cr3.xmp", "01.jpeg.xmp"]),
+                       ["1.jpeg", "01.jpeg + 01.cr3 + 01.cr3.xmp + 01.jpeg.xmp"])
+        XCTAssertEqual(listed(["IMG_1.CR3", "IMG_1.edit.jpg", "IMG_1.JPG", "IMG_1.xmp"]),
+                       ["IMG_1.edit.jpg", "IMG_1.JPG + IMG_1.CR3 + IMG_1.xmp"])
+        for (one, other) in [("strasse", "straße"), ("Cafe", "Café"), ("かき", "がき"), ("shot", "Shot"),
+                             (String(repeating: "か", count: 56), String(repeating: "か", count: 55) + "が")] {
+            let names = [one, other].flatMap { ["\($0).CR3", "\($0).JPG"] }
+            XCTAssertEqual(Set(listed(names)), ["\(one).JPG + \(one).CR3", "\(other).JPG + \(other).CR3"])
+            XCTAssertEqual(Set(listed(names + ["\(one).xmp", "\(other).xmp"])),
+                           ["\(one).JPG + \(one).CR3 + \(one).xmp", "\(other).JPG + \(other).CR3 + \(other).xmp"])
+        }
+        // On the disk, as far as its volume takes the names.
+        XCTAssertNoThrow(try make("01.cr3", "1.jpeg", "01.jpeg", "01.xmp"))
+        XCTAssertEqual(try entries(FolderScanner.scan(shoot)), ["1.jpeg", "01.jpeg + 01.cr3 + 01.xmp"])
+    }
+
+    /// The comparison Finder order rests on contradicts itself for a few long names (some emoji with many variation
+    /// selectors here), so their order changes with the order the volume lists them in: the pairs are the same each time.
+    func testThePairsDoNotDependOnTheOrderTheNamesAreListedIn() {
+        let stems = (0..<6).map { place in
+            String(repeating: "\u{FE0F}", count: place * 12) + "🏶" + String(repeating: "\u{FE0F}", count: 70 - place * 12)
+        }
+        let names = stems.flatMap { ["\($0).CR3", "\($0).JPG"] }
+        for turn in names.indices {
+            XCTAssertEqual(Set(listed(Array(names[turn...] + names[..<turn]))), Set(stems.map { "\($0).JPG + \($0).CR3" }))
+        }
+    }
+
+    /// Only the exact stem matches, and neighbours of one stem make one pair: what they leave over beside it stays a photo
+    /// of its own, as do files of one kind.
+    func testOnlyAnExactStemMatchesWhatNeighboursLeaveOver() {
+        XCTAssertEqual(listed(["01.cr3", "1.jpeg", "001.nef"]), ["01.cr3", "1.jpeg", "001.nef"])
+        XCTAssertEqual(listed(["a.cr3", "a.jpeg", "a.jpg", "a.nef", "b.cr3", "c.jpg"]),
+                       ["a.jpeg + a.cr3", "a.jpg", "a.nef", "b.cr3", "c.jpg"])
+        XCTAssertEqual(listed(["01.cr3", "1.png", "01.png"]), ["01.cr3", "1.png", "01.png"])
+        // The first of each kind, as among neighbours.
+        XCTAssertEqual(listed(["01.arw", "01.cr3", "1.jpeg", "01.jpeg", "01.jpg"]),
+                       ["01.cr3", "1.jpeg", "01.jpeg + 01.arw", "01.jpg"])
+        XCTAssertEqual(listed(["01.arw", "1.arw", "01.cr3", "1.cr3", "01.jpg", "1.jpg"]),
+                       ["1.cr3", "01.cr3", "1.jpg + 1.arw", "01.jpg + 01.arw"])
+    }
+
+    /// A sidecar goes with the pair or the RAW of its stem, and with neither of two images of its stem, also when another
+    /// stem sorts between them.
+    func testASidecarFindsItsPhotoWhenAnotherStemSortsBetween() {
+        let names = ["01.cr3", "1.jpeg", "01.jpeg", "01.xmp", "1.xmp"]
+        XCTAssertEqual(listed(names, pairs: false), ["01.cr3 + 01.xmp", "1.jpeg + 1.xmp", "01.jpeg"])
+        for pairs in [true, false] {
+            XCTAssertEqual(listed(["01.nef", "1.png", "01.png", "01.xmp"], pairs: pairs), ["01.nef + 01.xmp", "1.png", "01.png"])
+            XCTAssertEqual(listed(["01.gif", "1.jpeg", "01.png", "01.xmp"], pairs: pairs), ["01.gif", "1.jpeg", "01.png"])
+        }
+        // A pair of neighbours keeps its sidecar beside another JPEG of its stem.
+        XCTAssertEqual(listed(["01.cr3", "01.jpeg", "1.jpg", "01.jpg", "01.xmp"]),
+                       ["01.jpeg + 01.cr3 + 01.xmp", "1.jpg", "01.jpg"])
+        // Two RAWs of a stem: the first has the sidecar, but a pair comes before a RAW alone, wherever it sorts, and the
+        // sidecar that names a pair's RAW goes with that pair.
+        for pairs in [true, false] {
+            XCTAssertEqual(listed(["01.cr3", "1.heic", "01.nef", "01.xmp"], pairs: pairs), ["01.cr3 + 01.xmp", "1.heic", "01.nef"])
+        }
+        XCTAssertEqual(listed(["01.CR3", "1.HEIC", "01.JPG", "01.NEF", "01.xmp", "01.NEF.xmp", "01.CR3.xmp"]),
+                       ["01.CR3 + 01.CR3.xmp", "1.HEIC", "01.JPG + 01.NEF + 01.NEF.xmp + 01.xmp"])
+        XCTAssertEqual(listed(["IMG_1.ARW", "IMG_1.bw.jpg", "IMG_1.dng", "IMG_1.jpg", "IMG_1.xmp", "IMG_1.dng.xmp"]),
+                       ["IMG_1.ARW", "IMG_1.bw.jpg", "IMG_1.jpg + IMG_1.dng + IMG_1.dng.xmp + IMG_1.xmp"])
+        // (Two pairs of a stem: that of neighbours has it, `1.jpe` sorts between the other two.)
+        XCTAssertEqual(listed(["01.cr3", "1.jpe", "01.jpe", "1.jpg", "01.jpg", "01.nef", "01.xmp", "01.cr3.xmp"]),
+                       ["1.jpe", "01.jpe + 01.cr3 + 01.cr3.xmp", "1.jpg", "01.jpg + 01.nef + 01.xmp"])
+    }
+
     /// A RAW or a sidecar that comes or goes is a change of the folder: the rescan's comparison sees it, for one folder
     /// and for a set of several.
     func testARescanSeesACompanionComeAndGo() throws {
@@ -125,6 +215,47 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(rescan.outcome, .changed(files: after, shown: 1))
         XCTAssertEqual(after[0].companions, ["IMG_0001.CR3"])
         XCTAssertTrue(Rescan.sameVersions(after, try FolderScanner.scan(shoot)))
+    }
+
+    /// The RAW of a pair opened on its own before its folder was listed again (#217): the listing has it, as its JPEG's, in
+    /// one folder, a set and a tree, and the pair takes its place on screen. The RAW of another folder's pair is no such file.
+    func testARescanListsTheRAWOfAPairAsThePair() throws {
+        let sub = shoot.appendingPathComponent("sub", isDirectory: true)
+        try make("IMG_0001.JPG", "IMG_0002.CR3", "IMG_0002.JPG")
+        try make("IMG_0002.CR3", "IMG_0002.JPG", "IMG_0003.CR3", in: sub)
+        let listing = try FolderScanner.scan(shoot), inner = try FolderScanner.scan(sub)
+        XCTAssertEqual(entries(listing), ["IMG_0001.JPG", "IMG_0002.JPG + IMG_0002.CR3"])
+        let raw = FileOperations.imageFile(at: shoot.appendingPathComponent("IMG_0002.CR3", isDirectory: false))
+        let withRAW = [listing[0], raw, listing[1]]
+
+        let folder = Rescan(folder: listing, browsing: withRAW, unlisted: raw, shown: raw)
+        XCTAssertEqual(folder.unlistedNow, listing[1])
+        XCTAssertEqual(folder.outcome, .changed(files: listing, shown: 1))
+        XCTAssertNil(folder.withoutUnlisted)
+
+        let set = BrowseSet(items: [.folder(sub), .folder(shoot)])
+        for browsing in [inner + withRAW, inner + [listing[0], raw]] {
+            let rescan = Rescan(set: [(1, .success(listing))], browsing: browsing, in: set, unlisted: raw, shown: raw)
+            XCTAssertEqual(rescan.unlistedNow, listing[1])
+            XCTAssertEqual(rescan.outcome, .changed(files: inner + listing, shown: 3))
+            XCTAssertNil(rescan.withoutUnlisted)
+        }
+
+        let places: [FolderTree.Place] = [.init(url: shoot, relative: "", depth: 0), .init(url: sub, relative: "sub", depth: 1)]
+        let tree = BrowseSet(tree: places, rootPaths: BrowseSet.resolvedPaths(shoot), spansFolders: true)
+        let more = try make("IMG_0004.JPG", in: shoot.appendingPathComponent("sub2", isDirectory: true))
+        let grown = try XCTUnwrap(FolderTree.regrown(tree, listed: [(0, tree.listTree(0))], browsing: withRAW + inner,
+                                                     skips: FolderTree.Skips(), unlisted: raw))
+        XCTAssertEqual(grown.unlistedNow, listing[1])
+        XCTAssertEqual(entries(grown.files), entries(listing + inner) + [more[0].lastPathComponent])
+        XCTAssertEqual(Rescan(tree: grown, browsing: withRAW + inner, unlisted: raw, shown: raw).outcome,
+                       .changed(files: grown.files, shown: 1))
+
+        // Another folder's RAW of the same name, and one that no pair has.
+        let other = FileOperations.imageFile(at: sub.appendingPathComponent("IMG_0002.CR3", isDirectory: false))
+        XCTAssertNil(Rescan.place(of: other, in: listing))
+        XCTAssertFalse(Rescan(folder: listing, browsing: listing, unlisted: other, shown: other).listsUnlisted)
+        XCTAssertNil(Rescan.place(of: inner[1], in: listing))
     }
 
     // MARK: File operations

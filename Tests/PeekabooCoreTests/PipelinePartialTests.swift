@@ -6,6 +6,8 @@ import XCTest
 /// does for progressive JPEGs), then decodes the exact tier like `FakeDecoder`.
 final class PartialDecoder: ImageDecoder, @unchecked Sendable {
     let exact = FakeDecoder(latencyMs: [.preview: 2, .screen: 60, .full: 80])
+    /// Runs on the decoding thread before a sink is consulted.
+    var beforeAsking: (@Sendable (URL) -> Void)?
     private let lock = NSLock()
     private var _asked: [(URL, Tier, Bool)] = []
 
@@ -21,6 +23,7 @@ final class PartialDecoder: ImageDecoder, @unchecked Sendable {
     func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, partial: PartialSink?) throws
         -> DecodedImage {
         if let partial {
+            beforeAsking?(url)
             let wanted = partial.wanted()
             lock.lock(); _asked.append((url, tier, wanted)); lock.unlock()
             if wanted, let pixels = pool.make(width: 128, height: 96, layout: .bgra8, alpha: .opaque,
@@ -98,6 +101,39 @@ final class PipelinePartialTests: PipelineTestCase {
         pipeline.setFiles(files, index: 2)
         XCTAssertTrue(spin { self.has(pipeline, files[2], .screen) })
         XCTAssertEqual(approximate, [files[2]], "the early rendition of the opened file was dropped")
+    }
+
+    /// So it is for a file opened by its name in another letter case (#217), which the listing gives its own name: what is
+    /// being decoded goes on, none of it again, its rendition shows, and the neighbours wait for it.
+    func testTheDecodesOfAFileOpenedInAnotherLetterCaseGoOn() {
+        let decoder = PartialDecoder()
+        let files = makeFiles(6)
+        let url = files[2].url.deletingLastPathComponent().appendingPathComponent(files[2].name.uppercased())
+        let opened = ImageFile(url: url, name: url.lastPathComponent, byteSize: 0, modified: 0, fileID: 0)
+        let began = DispatchSemaphore(value: 0), planned = DispatchSemaphore(value: 0)
+        decoder.beforeAsking = {
+            guard $0 == url else { return }
+            began.signal()
+            _ = planned.wait(timeout: .now() + 3)
+        }
+        let pipeline = makePipeline(decoder)
+        var approximate: [ImageFile] = []
+        pipeline.onDecoded = { file, image in if image.isApproximate { approximate.append(file) } }
+        pipeline.setFiles([opened], index: 0)
+        XCTAssertEqual(began.wait(timeout: .now() + 3), .success)
+        pipeline.setFiles(files, index: 2, settingAside: false, renamed: [url: files[2].url])
+        spin(for: 0.1)  // the plan of the whole folder
+        XCTAssertEqual(Set(decoder.exact.calls.map(\.url)), [url], "a neighbour, or the file again, while it is decoded")
+        planned.signal()
+        XCTAssertTrue(spin { self.has(pipeline, files[2], .screen) })
+        XCTAssertEqual(approximate, [files[2]])
+        XCTAssertTrue(spin { self.has(pipeline, files[1], .screen) && self.has(pipeline, files[3], .screen) })
+        XCTAssertFalse(decoder.exact.calls.contains { $0.url == files[2].url }, "decoded again")
+        XCTAssertEqual(pipeline.stats.wasted, 0)
+        XCTAssertEqual(pipeline.index(of: url), 2)
+        // In a folder opened later the name means nothing.
+        pipeline.setFiles(files, index: 0, settingAside: false)
+        XCTAssertNil(pipeline.index(of: url))
     }
 
     /// A rendition that arrives after the user moved on is dropped (deliveries reach the main thread only when its run

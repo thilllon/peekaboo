@@ -1956,14 +1956,15 @@ final class RenameViewerTests: ViewerTestCase {
         openAndWait(viewer, [folder], file: "a02.jpg")
         XCTAssertTrue(spin(20) { self.names(viewer) == ["a02.jpg", "a01.jpg", "a00.jpg", "b02.jpg", "b01.jpg", "b00.jpg"] })
         spin(0.5)
-        // Finder opens a photo saved into card B a moment ago: that card is listed again.
-        viewer.open([writeImage(cards[1].appendingPathComponent("b03.jpg"), width: 600, height: 400, gray: 0.5)])
-        viewer.perform(.next)
+        viewer.perform(.jump(3))
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "b02.jpg")
         func inFlight() -> Bool { property(viewer, "rescanInFlight") ?? false }
-        XCTAssertTrue(inFlight())
         let hold = RenameHold(before: "b02.jpg")
         defer { hold.release() }
+        // Another app saved a photo into card B.
+        writeImage(cards[1].appendingPathComponent("b03.jpg"), width: 600, height: 400, gray: 0.5)
+        viewer.rescanFolder()
+        XCTAssertTrue(inFlight())
         viewer.perform(.rename("W"))
         var config = AppConfig.default
         config.sort = .name

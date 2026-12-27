@@ -45,8 +45,7 @@ final class PairsTests: ViewerTestCase {
 
     /// Until the file operations have ended and the listing after them has been compared.
     private func settle(_ viewer: ViewerWindowController, since compared: Int, line: UInt = #line) {
-        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation }, "the file operation did not end", line: line)
-        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > compared }, "no listing after it", line: line)
+        waitForListing(after: "the file operation", in: viewer, since: compared, line: line)
         spin(0.2)
     }
 

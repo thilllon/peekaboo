@@ -156,6 +156,15 @@ class ViewerTestCase: XCTestCase {
     /// Runs the main run loop for `seconds`.
     func spin(_ seconds: TimeInterval) { _ = spinMainRunLoop(to: Date().addingTimeInterval(seconds)) }
 
+    /// Run `act` in the turn of the main thread that makes `condition` true: what that turn began has not answered yet.
+    func asSoonAs(_ condition: @escaping () -> Bool, line: UInt = #line, _ act: @escaping () -> Void) {
+        var done = false
+        func look() { DispatchQueue.main.async { if condition() { act(); done = true } else { look() } } }
+        look()
+        XCTAssertTrue(spin(20) { done }, "it did not come to that", line: line)
+        if !done { act() }  // (what it holds is let go)
+    }
+
     /// Runs the main run loop until every block queued on the main queue before this call has run: a marker queued
     /// now runs after them (the queue is serial). Spinning for a while promises no such thing: on a busy machine one
     /// turn of the run loop can outlast the whole spin and serve another source (#82).
@@ -163,6 +172,15 @@ class ViewerTestCase: XCTestCase {
         var drained = false
         DispatchQueue.main.async { drained = true }
         XCTAssertTrue(spin(10) { drained }, "the main queue did not drain", file: file, line: line)
+    }
+
+    /// Waits until the file operation `name`, begun when `rescanStats.compared` was `compared`, has ended, the listing after
+    /// it has been compared and none is under way or due any more: the folder events of what came before bring listings of
+    /// their own. What the operation asks for at its end is under way, or due, by the time it has ended.
+    func waitForListing(after name: String, in viewer: ViewerWindowController, since compared: Int, line: UInt = #line) {
+        XCTAssertTrue(spin(60) { !viewer.isRunningFileOperation }, "\(name) did not end", line: line)
+        XCTAssertTrue(spin(30) { viewer.rescanStats.compared > compared && !viewer.isListingAgainForTests },
+                      "no listing after \(name)", line: line)
     }
 
     /// Closes the windows of an app delegate the test made, once the main-queue work it queued has run: a launch
@@ -346,5 +364,12 @@ extension ViewerWindowController {
 
     var isListingPendingForTests: Bool {
         (Mirror(reflecting: self).children.first { $0.label == "listingPending" }?.value as? Bool) ?? false
+    }
+
+    /// A listing of the folder (or folders) browsed is under way or due, after the open's own.
+    var isListingAgainForTests: Bool {
+        Mirror(reflecting: self).children.contains {
+            ($0.label == "rescanInFlight" || $0.label == "rescanQueued") && $0.value as? Bool == true
+        }
     }
 }
