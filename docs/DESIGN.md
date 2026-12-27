@@ -1102,6 +1102,28 @@ viewers score 21–26 dB and alias 10–25× more.
   layer; drawn off the main thread now): rejects show ✗, a glyph of the font (picks still show the fallback ⚑). The
   window's title follows the photo once browsing pauses for 1.5 s, and at once when the Window menu opens: setting it
   cost a step 2 ms in a later turn.
+  The size of its text, `[hud] font_size` (#128), is part of what a box is drawn for (`HUDStyle` in `HUDBoxKey` and
+  `HUDState`), read when a box is laid out and never per frame: a change draws the line, the details and the neighbours'
+  again, once each. Fonts, padding and corners are the design's at 12 points times size / 12. The badge is one line in
+  half the row at most; a toast too long wraps; the badge, the details, a toast, the message and a pane's reason that
+  would not fit their place are set smaller, by half points; so is the help, which lists every key. Wrapped text gets
+  the breaks and the height of Core Text's lines: a text layer's are as tall as the fonts that draw them (Hangul, an
+  emoji: taller than TextKit says), and left to itself it breaks some earlier; either cut the last line. The help's size
+  is found from the widths of its lines, measured once, and only that size is laid out (one half a point smaller too
+  where it just misses), a Core Text line per row: 2 ms of the main thread to open it at 1280×820, where a TextKit
+  layout of all rows took 24. A resize that leaves its columns as they are moves the panel.
+- VoiceOver (#128; `VoiceOver.swift`): the viewer view is an accessibility image whose label is the photo's name as the
+  HUD shows it and whose value says its position, its place in a burst (if the bursts are made: asking makes none), its
+  marks, that it is a RAW+JPEG pair and why it cannot be shown; with no photo it reads the message in the middle. The
+  info line whole, full mode's details and auto-advance's badge are its More Content. In compare mode the view is a
+  group with an image per pane, the selected one named so, and with the help open one of the help's lines. All of it is
+  worked out when VoiceOver asks, nothing is kept up to date. What it would have to be told, it is: once stepping has
+  paused for 0.25 s, one announcement of the last toast (a batch's progress left out) and of the photo on screen if it
+  is another, so a skim says the photo it ends on alone. A toast that steps have left behind is said as an earlier
+  photo's while it is on screen and not at all after that. What the photo's words lacked, because the folder was being
+  listed or tags were being read, is said when it is there; after an undo of a mark, the photo's marks are. The object
+  that does so exists only while `NSWorkspace.isVoiceOverEnabled` holds, observed from a second after launch: otherwise
+  a step pays the check of a nil optional.
 - Full screen: instant borderless (notch-aware) by default; native as an option.
 - Updates (no Sparkle): `latest.json` of the latest GitHub release, read 11 s after launch (the updater is set up 1 s
   after launch, behind the first frame and its sharp tier), every 6 h and when the network returns (≥ 1 h apart), on a

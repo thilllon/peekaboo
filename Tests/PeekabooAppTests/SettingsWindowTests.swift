@@ -617,6 +617,36 @@ final class SettingsWindowTests: ViewerTestCase {
         }
     }
 
+    /// Viewer › Display: the size of the HUD's text (#128), written in place in the full file (a file of the generation
+    /// before gets it at the end of `[hud]`); a size out of 9…36 is not written.
+    func testTheTextSizeFieldWritesItsSetting() throws {
+        let generation = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["hud", "font_size"] }).generation
+        for text in [ConfigFile.defaultText, ConfigFile.text(.current, generation: generation - 1)] {
+            let controller = try makeController(toml: text)
+            controller.select(.viewer)
+            let view = controller.pane(.viewer).view
+            let field = try XCTUnwrap(controls(NSTextField.self, in: view).first { $0.isEditable && $0.toolTip == "9–36" })
+            XCTAssertEqual(field.stringValue, "12")
+            func commit(_ text: String) throws {
+                field.stringValue = text
+                try XCTUnwrap(field.delegate as? FieldCommitter)
+                    .controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+            }
+            try commit("18")
+            XCTAssertTrue(spin(10) { self.store.config.hudFontSize == 18 }, "written and applied")
+            try commit("40")
+            XCTAssertFalse(spin(0.3) { self.store.config.hudFontSize != 18 }, "out of range: not written")
+            let lines = fileText().components(separatedBy: "\n").filter { $0.hasPrefix("font_size = ") }
+            XCTAssertEqual(lines.count, 1, fileText())
+            XCTAssertTrue(lines.first?.hasPrefix("font_size = 18.0 ") ?? false, "\(lines)")
+            let written = fileText()
+            func place(_ line: String) throws -> String.Index { try XCTUnwrap(written.range(of: "\n" + line)).lowerBound }
+            XCTAssertLessThan(try place("mode = \"minimal\""), try place("font_size"))
+            XCTAssertLessThan(try place("font_size"), try place("[cache]"))
+            controller.window?.close()
+        }
+    }
+
     /// Viewer › Zoom: the high-quality pass's kernel, sharpness and anti-ringing (#114), written in place in the full file
     /// (a file of the generation before gets them at the end of `[view]`); a sharpness out of −2…+2 is not written.
     func testTheResamplingControlsWriteTheirSettings() throws {

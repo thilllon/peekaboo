@@ -162,7 +162,7 @@ final class HUDOverlayTests: XCTestCase {
     private func textBox(_ string: NSAttributedString, maxWidth: CGFloat, at origin: CGPoint, scale: CGFloat) -> CALayer {
         let box = TextBox()
         box.setScale(scale)
-        box.set(string, maxWidth: maxWidth)
+        box.set(maxWidth: maxWidth) { _ in string }
         box.box.frame.origin = origin
         box.box.isHidden = false
         return box.box
@@ -379,8 +379,6 @@ final class HUDOverlayTests: XCTestCase {
                               height: (cut.size.height - 10) * scale)
             let base = read(plain)
             XCTAssertGreaterThan(difference(ours, base, in: tail, threshold: 0.3).count, 0, "the ellipsis @\(Int(scale))x")
-            let reference = textBox(HUDBox.attributed(.line(line)), maxWidth: 300, at: origin, scale: scale)
-            XCTAssertEqual(reference.bounds.size, cut.size, "the box's size, as before")
         }
     }
 

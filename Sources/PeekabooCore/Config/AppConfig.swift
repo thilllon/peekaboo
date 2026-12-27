@@ -27,6 +27,8 @@ public struct AppConfig: Sendable, Equatable {
     /// `black`, `gray` or `checker`.
     public var background: String = "black"
     public var hud: HUDMode = .minimal
+    /// `hud.font_size`: points of the info line; everything else the HUD draws follows in proportion (#128).
+    public var hudFontSize = 12.0
     public var fullscreen: FullscreenMode = .instant
     /// Fit the image below the camera housing on notched displays in full screen.
     public var avoidNotch = true
