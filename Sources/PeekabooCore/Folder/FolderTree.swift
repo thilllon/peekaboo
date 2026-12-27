@@ -32,9 +32,11 @@ public enum FolderTree {
 
         /// The place of its subfolder `name`.
         func child(_ name: String) -> Place {
-            Place(url: url.appendingPathComponent(name, isDirectory: true),
-                  relative: relative.isEmpty ? name : relative + "/" + name, depth: depth + 1)
+            Place(url: url.appendingPathComponent(name, isDirectory: true), relative: path(of: name), depth: depth + 1)
         }
+
+        /// The path of its subfolder `name` under the root.
+        func path(of name: String) -> String { relative.isEmpty ? name : relative + "/" + name }
     }
 
     /// A folder as the listing found it: its place and its images, in Finder order.
@@ -187,11 +189,13 @@ public enum FolderTree {
         private var pending: [Place] = []
         private var seen: Set<Identity> = []
         private var packages: [String: Bool] = [:]
-        /// Images and folders listed so far, the root's included.
+        /// Images and folders listed so far, the root's (or the rest of the tree's) included.
         public private(set) var images = 0
         public private(set) var folders = 0
-        /// The tree holds more than `maximumImages` images or `maximumFolders` folders: the listing stopped there.
-        public private(set) var capped = false
+        /// The tree holds more than `maximumImages` images or `maximumFolders` folders: the folder the listing stopped
+        /// before and those it had yet to list, in order, as paths under the root (their own subfolders are not known).
+        public private(set) var beyond: [String] = []
+        public var capped: Bool { !beyond.isEmpty }
 
         private struct Identity: Hashable {
             let device: Int64
@@ -207,10 +211,12 @@ public enum FolderTree {
             self.maximumFolders = maximumFolders
         }
 
-        /// A lister of `place`'s subtree (a folder a rescan found new), within what is left of the bounds; `rules` are
-        /// the tree's.
-        init(subtree place: Place, rules: Rules, maximumImages: Int, maximumFolders: Int) {
+        /// A lister of `place`'s subtree (a folder a rescan adds) in a tree that has `images` and `folders` already;
+        /// `rules` are the tree's.
+        init(subtree place: Place, rules: Rules, images: Int, folders: Int, maximumImages: Int, maximumFolders: Int) {
             root = place
+            self.images = images
+            self.folders = folders
             config = .default
             extraSkips = Skips()
             self.rules = rules
@@ -246,17 +252,23 @@ public enum FolderTree {
                 push(FolderTree.children(names, of: root, rules: rules, packages: &packages), of: root)
             }
             while let place = pending.popLast() {
-                guard folders < maximumFolders else { return stop() }
+                guard folders < maximumFolders else { return stop(at: place) }
                 guard let (files, entries) = try? FolderScanner.scanTree(place.url),
                       seen.insert(Identity(device: entries.device, inode: entries.inode)).inserted else { continue }
                 // The folder that would take the tree past its bound is left out, with everything after it.
-                guard images + files.count <= maximumImages else { return stop() }
+                guard Self.fits(files.count, after: images, within: maximumImages) else { return stop(at: place) }
                 images += files.count
                 folders += 1
                 push(FolderTree.children(entries.subfolders, of: place, rules: rules, packages: &packages), of: place)
                 return Folder(place: place, files: files)
             }
             return nil
+        }
+
+        /// A folder of `count` images fits in a tree that has `images`: never one that would take it past `bound`, but for the
+        /// first that has any (a large folder alone in the one opened shows, as when it is opened itself).
+        static func fits(_ count: Int, after images: Int, within bound: Int) -> Bool {
+            count == 0 || images == 0 || images + count <= bound
         }
 
         /// The folders the listing leaves out (worked out once, at the first `next`: the keymap's walk, the root's
@@ -270,8 +282,8 @@ public enum FolderTree {
             return made
         }
 
-        private mutating func stop() -> Folder? {
-            capped = true
+        private mutating func stop(at place: Place) -> Folder? {
+            beyond = [place.relative] + pending.reversed().map(\.relative)
             pending.removeAll()
             return nil
         }

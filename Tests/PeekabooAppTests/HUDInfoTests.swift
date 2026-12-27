@@ -676,18 +676,30 @@ final class HUDInfoTests: ViewerTestCase {
         let log = frameLog(viewer)
         let root = try XCTUnwrap(viewer.window?.contentView as? ViewerRootView)
         let view = root.viewerView
-        let before = try XCTUnwrap(shown(viewer))
-        viewer.viewer(view, scrollBy: CGVector(dx: 0, dy: 1), at: CGPoint(x: view.bounds.midX, y: view.bounds.midY),
-                      precise: false, modifiers: [], phase: [])
-        let line = content(viewer).line
-        XCTAssertNotEqual(line, before, "the zoom % changed")
-        let notch = Date()
-        XCTAssertTrue(spin(1) { self.shown(viewer) == line }, "the new zoom % was not drawn")
-        // A wheel notch's frame for its line waits about a refresh, for a next notch that would draw it.
-        spin(0.03)
-        guard Date().timeIntervalSince(notch) < 0.08 else { throw XCTSkip("too slow here: the refine could draw it first") }
-        XCTAssertTrue(renderer(viewer).isInteracting, "the wheel's gesture ended")
-        XCTAssertEqual(log.last, line, "the new zoom % waited for another frame")
+        // Neither the refine nor the gesture's end comes here: a frame that shows the line is the line's own.
+        renderer(viewer).settings.refineDelayMs = 60_000
+        var gate: InteractionGate?
+        defer { gate?.release() }
+        // Its delay: the shortest of a few notches, on a machine that may be busy.
+        var delay = Double.infinity
+        for _ in 0..<8 where delay >= 60 {
+            let before = try XCTUnwrap(shown(viewer))
+            viewer.viewer(view, scrollBy: CGVector(dx: 0, dy: 1), at: CGPoint(x: view.bounds.midX, y: view.bounds.midY),
+                          precise: false, modifiers: [], phase: [])
+            if gate == nil {
+                let made: InteractionGate = try XCTUnwrap(property(viewer, "$__lazy_storage_$_gate"))
+                made.acquire()
+                gate = made
+            }
+            let line = content(viewer).line
+            XCTAssertNotEqual(line, before, "the zoom % changed")
+            XCTAssertTrue(spin(1) { self.shown(viewer) == line }, "the new zoom % was not drawn")
+            let landed = Trace.now()
+            guard spin(1, until: { log.last == line }) else { return XCTFail("the new zoom % waited for another frame") }
+            delay = min(delay, Trace.ms(since: landed))
+            XCTAssertTrue(renderer(viewer).isInteracting, "the wheel's gesture ended")
+        }
+        XCTAssertLessThan(delay, 60, "ms from the line's landing to its frame")
     }
 
     private func writeGIF(_ url: URL, delay: Double, frames: Int = 4) throws -> URL {
@@ -751,9 +763,11 @@ final class HUDInfoTests: ViewerTestCase {
         func frameRow(_ rows: [HUDContent.Row]?) -> String? { rows?.first { $0.label == "Frame" }?.value }
         var last: Int? = property(viewer, "shownFrame") ?? nil
         var checked = 0
+        settle(viewer)
         let deadline = giveUp(after: 8)
         while Date() < deadline, checked < 6 {
-            if let due = playing.deadline, CACurrentMediaTime() >= due - 1.0 / 120 {
+            // However long the next frame's details take to be drawn here.
+            if !hud(viewer).isDrawing, let due = playing.deadline, CACurrentMediaTime() >= due - 1.0 / 120 {
                 clock.onTick?(CACurrentMediaTime() + 1.0 / 120, 1.0 / 120)   // as the display link at the deadline
                 let now: Int? = property(viewer, "shownFrame") ?? nil
                 if let now, now != last {

@@ -24,22 +24,41 @@ extension FolderTree {
     }
 
     /// The tree of `set` after new listings of some of its folders (`listed`, by item), when the subfolders of any of
-    /// them changed: its folders depth first again, each new one listed whole (within what is left of the bounds),
-    /// those that stay with their own subfolders, and its images (the listed folders' new ones, the others' from
-    /// `browsing`, the set's files when the listing began). A listed folder the tree leaves out now (`skips` gained it:
+    /// them changed, or when there is room now for the first folder that a bound left out (`Tree.beyond`): its folders depth
+    /// first again, those that stay with their own subfolders, each new one listed whole, and so are those left out: in
+    /// order, up to the first that does not fit, as at an open (what is in the tree stays, also after a new folder that does
+    /// not fit); and its images (the listed folders' new ones, the others'
+    /// from `browsing`, the set's files when the listing began). A listed folder the tree leaves out now (`skips` gained it:
     /// photos were moved or copied into it, which held none of the set's) goes, with its subfolders. The unlisted file
     /// (one the listing leaves out, which the set keeps while it is on screen) stays among its folder's files until that
-    /// folder's listing has it, as in `Rescan(set:)`. Nil when no listed folder's subfolders changed: the set stays, and
-    /// `Rescan(set:)` compares the files. File-system access for the new folders: off the main thread.
+    /// folder's listing has it, as in `Rescan(set:)`. Nil when neither is so: the set stays, and `Rescan(set:)` compares the
+    /// files. File-system access for the new folders and the first one left out: off the main thread.
     /// A merged set's images (#205) are taken apart by folder first; the regrown ones lie folder after folder.
     public static func regrown(_ set: BrowseSet, listed: [(item: Int, result: Result<Listing, Error>)],
-                               browsing: [ImageFile], skips: Skips, unlisted: ImageFile? = nil) -> Regrown? {
+                               browsing: [ImageFile], skips: Skips, unlisted: ImageFile? = nil,
+                               maximumImages: Int = FolderTree.maximumImages,
+                               maximumFolders: Int = FolderTree.maximumFolders) -> Regrown? {
         guard let tree = set.tree else { return nil }
         var packages: [String: Bool] = [:]
         var changes: [Int: (files: [ImageFile], children: [String])] = [:]
         var regrows = false
         var leftOut = Set<Int>()
         let rules = Rules(skips, rootPaths: [tree.root.path] + tree.rootPaths)
+        // The names of the folders a bound left out, by the folder each is in. One the tree leaves out by now makes way.
+        var waiting: [String: [String]] = [:]
+        for relative in tree.beyond {
+            guard rules.isEmpty || !rules.contains(relative.lowercased()) else {
+                regrows = true
+                continue
+            }
+            waiting[folder(ofRelative: relative), default: []].append(name(ofRelative: relative))
+        }
+        /// The subfolders of item `k` known before, in order.
+        func known(_ k: Int) -> [String] {
+            let names = tree.children(of: k).map { name(ofRelative: tree.places[$0].relative) }
+            guard let others = waiting[tree.places[k].relative] else { return names }
+            return NaturalSort.sort(names + others, by: { $0 })
+        }
         for (k, result) in listed where tree.places.indices.contains(k) {
             if k > 0, !rules.isEmpty, rules.contains(tree.places[k].relative.lowercased()) {
                 leftOut.insert(k)
@@ -48,11 +67,34 @@ extension FolderTree {
             }
             guard case .success(let listing) = result else { continue }
             let children = FolderTree.children(listing.subfolders, of: tree.places[k], rules: rules, packages: &packages)
-            if children != tree.children(of: k).map({ name(of: tree.places[$0]) }) { regrows = true }
+            if children != known(k) { regrows = true }
             changes[k] = (listing.files, children)
         }
-        guard regrows else { return nil }
+        guard regrows || !tree.beyond.isEmpty else { return nil }
         let browsing = set.isMerged ? set.apart(browsing) : browsing
+        // What stays counts first (a folder that is gone, or has another name now, makes room): the set, but for what goes.
+        var images = browsing.count, folders = tree.places.count
+        for (k, change) in changes { images += change.files.count - set.range(of: k, in: browsing).count }
+        if regrows {
+            var gone = Set<Int>()
+            func leave(_ k: Int) {
+                guard gone.insert(k).inserted else { return }
+                folders -= 1
+                images -= changes[k]?.files.count ?? set.range(of: k, in: browsing).count
+                tree.children(of: k).forEach(leave)
+            }
+            leftOut.forEach(leave)
+            for (k, change) in changes {
+                let names = Set(change.children)
+                for c in tree.children(of: k) where !names.contains(name(ofRelative: tree.places[c].relative)) { leave(c) }
+            }
+        } else if let first = tree.beyond.first {
+            // Photos went, from the tree or from that folder. (One that does not list may be on a disk that went away: the
+            // listing of the folder it is in tells whether it is gone.)
+            guard folders < maximumFolders,
+                  let files = try? FolderScanner.scanTree(tree.root.appendingPathComponent(first, isDirectory: true)).files,
+                  Lister.fits(files.count, after: images, within: maximumImages) else { return nil }
+        }
         let own = unlisted.flatMap { set.item(of: $0.url) }
         let order = FolderScanner.order
         var listsUnlisted = false
@@ -61,8 +103,7 @@ extension FolderTree {
         places.reserveCapacity(tree.places.count)
         files.reserveCapacity(browsing.count)
         var withImages = 0
-        var imagesLeft = max(FolderTree.maximumImages - browsing.count, 0)
-        var foldersLeft = max(FolderTree.maximumFolders - tree.places.count, 0)
+        var beyond: [String] = []
         func add(_ place: Place, _ own: some Collection<ImageFile>) {
             places.append(place)
             files.append(contentsOf: own)
@@ -87,24 +128,30 @@ extension FolderTree {
                 add(place, browsing[set.range(of: k, in: browsing)])
             }
             let old = tree.children(of: k)
-            guard let names = change?.children else { return old.forEach(grow) }
+            guard let names = change?.children ?? (waiting[place.relative] == nil ? nil : known(k)) else {
+                return old.forEach(grow)
+            }
             var byName: [String: Int] = [:]
-            for c in old { byName[name(of: tree.places[c])] = c }
+            for c in old { byName[name(ofRelative: tree.places[c].relative)] = c }
             for name in names {
                 if let c = byName[name] {
                     grow(c)
                     continue
                 }
-                // A new folder: listed whole, depth first.
-                var lister = Lister(subtree: place.child(name), rules: rules, maximumImages: imagesLeft,
-                                    maximumFolders: foldersLeft)
+                // A new folder, or one left out before: listed whole, depth first, if none before it was left out.
+                guard beyond.isEmpty else {
+                    beyond.append(place.path(of: name))
+                    continue
+                }
+                var lister = Lister(subtree: place.child(name), rules: rules, images: images, folders: folders,
+                                    maximumImages: maximumImages, maximumFolders: maximumFolders)
                 while let folder = lister.next() { add(folder.place, folder.files) }
-                imagesLeft = max(imagesLeft - lister.images, 0)
-                foldersLeft = max(foldersLeft - lister.folders, 0)
+                (images, folders, beyond) = (lister.images, lister.folders, lister.beyond)
             }
         }
         grow(0)
-        let regrownSet = BrowseSet(tree: places, rootPaths: tree.rootPaths, spansFolders: withImages > 1)
+        let regrownSet = BrowseSet(tree: places, rootPaths: tree.rootPaths, spansFolders: withImages > 1,
+                                   beyond: beyond)
         return Regrown(set: regrownSet, files: files, listsUnlisted: listsUnlisted)
     }
 
@@ -113,7 +160,9 @@ extension FolderTree {
     /// with `growing`, the tree they make (`Regrown`: its images, then theirs, each subfolder listed whole). File-system
     /// access: off the main thread.
     public static func relisted(_ root: URL, browsing: [ImageFile], skips: Skips, unlisted: ImageFile?,
-                                growing: Bool = true) throws -> (files: [ImageFile], hasSubfolders: Bool, tree: Regrown?) {
+                                growing: Bool = true, maximumImages: Int = FolderTree.maximumImages,
+                                maximumFolders: Int = FolderTree.maximumFolders)
+        throws -> (files: [ImageFile], hasSubfolders: Bool, tree: Regrown?) {
         let (files, entries) = try FolderScanner.scanTree(root)
         guard !entries.subfolders.isEmpty else { return (files, false, nil) }
         let place = Place(url: root, relative: "", depth: 0)
@@ -126,14 +175,15 @@ extension FolderTree {
         guard growing else { return (files, true, nil) }
         let alone = BrowseSet(tree: [place], rootPaths: rootPaths, spansFolders: false)
         let grown = regrown(alone, listed: [(0, .success(Listing(files: files, subfolders: entries.subfolders)))],
-                            browsing: browsing, skips: skips, unlisted: unlisted)
+                            browsing: browsing, skips: skips, unlisted: unlisted, maximumImages: maximumImages,
+                            maximumFolders: maximumFolders)
         return (files, true, grown)
     }
 
     /// The last component of a folder's path under the root.
-    private static func name(of place: Place) -> String {
-        guard let slash = place.relative.lastIndex(of: "/") else { return place.relative }
-        return String(place.relative[place.relative.index(after: slash)...])
+    private static func name(ofRelative path: String) -> String {
+        guard let slash = path.lastIndex(of: "/") else { return path }
+        return String(path[path.index(after: slash)...])
     }
 }
 

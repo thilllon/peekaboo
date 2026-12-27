@@ -513,8 +513,10 @@ viewers score 21–26 dB and alias 10–25× more.
   folders come, and the picks' read, the filters (the picks-only view's included) and the watcher wait for the whole
   set. Another open stops the listing between two folders, the search for the first images and the folders up to a
   resumed photo included, and drops the watchers of the set before (their items are another set's). A tree stops at
-  100,000 images (the root's own always list) or 10,000 folders, and says so in a toast. A refused folder opens again,
-  with its subfolders, once it may be read.
+  100,000 images (the first folder that has any always lists) or 10,000 folders, and says so in a toast. Its set keeps the
+  paths of the folders left out (`BrowseSet.Tree.beyond`): a rescan that finds other subfolders, or room for the first of
+  those (photos went), adds them and the new ones in order, up to the first that does not fit. What is in the tree stays, also
+  after a new folder that does not fit. A refused folder opens again, with its subfolders, once it may be read.
   One FSEvents stream watches the tree (a vnode watcher per folder would hold a descriptor each), from the event taken
   before its subfolders are listed (at launch right after the first frame: it asks fseventsd, ~10 µs, 0.1–0.2 ms the
   first time in a process), so nothing that changed meanwhile is missed. It reports files, and drops on its queue an

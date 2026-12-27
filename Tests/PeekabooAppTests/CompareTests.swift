@@ -366,8 +366,13 @@ final class CompareTests: ViewerTestCase {
             XCTAssertTrue(spin(5) { !compare.renderers.contains(where: \.deferredRaster) })
             viewer.perform(.next)
             spin(0.2)
-            for r in compare.renderers { r.discardCanvas() }
-            viewer.redraw()
+            // (A pane that gets no drawable in time, on a slow machine, skips the frame: only one that all of them drew counts.)
+            XCTAssertTrue(spin(10) {
+                let before = compare.renderers.map(\.frames)
+                for r in compare.renderers { r.discardCanvas() }
+                viewer.redraw()
+                return zip(compare.renderers, before).allSatisfy { $0.frames > $1 }
+            }, "\(count) panes: no frame")
             let rasterised = compare.renderers.filter(\.lastFrameRasterised)
             XCTAssertEqual(rasterised.count, min(count, Renderer.canvasesPerFrame), "\(count) panes")
             XCTAssertTrue(compare.selectedRenderer.lastFrameRasterised, "the selected pane's canvas first")

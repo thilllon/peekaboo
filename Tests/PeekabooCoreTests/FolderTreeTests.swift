@@ -229,6 +229,155 @@ final class FolderTreeTests: XCTestCase {
         XCTAssertEqual(set.insertionIndex(for: back, in: [files[0], files[2], files[3]]), 1)
     }
 
+    /// The tree as the viewer opens it, with these bounds: its set and its images.
+    private func open(_ images: Int, _ folders: Int = 1000) throws -> (set: BrowseSet, files: [ImageFile]) {
+        var lister = FolderTree.Lister(root: root, maximumImages: images, maximumFolders: folders)
+        var places = [lister.root], files = try lister.listRoot()
+        while let next = lister.next() {
+            places.append(next.place)
+            files += next.files
+        }
+        return (BrowseSet(tree: places, rootPaths: BrowseSet.resolvedPaths(root), spansFolders: true, beyond: lister.beyond), files)
+    }
+
+    /// A tree at a bound, listed again after a change: what a new open of the folder would list, whichever of its folders
+    /// the rescan looks into. So it takes no folder after one that does not fit, remembers those it left out, and gives the
+    /// room of a folder that is gone or renamed, and of photos that went, to the next.
+    func testARescanOfATreeAtABoundListsWhatANewOpenWould() throws {
+        struct Opened: Equatable {
+            var folders: [String], images: [String], beyond: [String]
+        }
+        func opened(_ set: BrowseSet, _ files: [ImageFile]) -> Opened {
+            Opened(folders: set.tree?.places.map(\.relative) ?? [], images: files.map { String($0.url.path.dropFirst(root.path.count)) },
+                   beyond: set.tree?.beyond ?? [])
+        }
+        /// `tree` (images per folder) opened, then for each step its change made and `listed` (nil: every folder) listed again.
+        func check(_ what: String, _ tree: KeyValuePairs<String, Int>, images: Int = 1000, folders: Int = 1000, left: [String],
+                   steps: [(listed: [String]?, change: () throws -> Void)], line: UInt = #line) throws {
+            try FileManager.default.removeItem(at: root)
+            try folder("")
+            for (path, count) in tree { try fill(path, count) }
+            var (set, files) = try open(images, folders)
+            for (k, step) in steps.enumerated() {
+                try step.change()
+                let places = try XCTUnwrap(set.tree?.places)
+                let items = places.indices.filter { step.listed?.contains(places[$0].relative) ?? true }
+                if let grown = FolderTree.regrown(set, listed: items.map { ($0, set.listTree($0)) }, browsing: files,
+                                                  skips: FolderTree.Skips(), maximumImages: images, maximumFolders: folders) {
+                    (set, files) = (grown.set, grown.files)
+                }
+                let fresh = try open(images, folders)
+                XCTAssertEqual(opened(set, files), opened(fresh.set, fresh.files), "\(what), step \(k)", line: line)
+                let all = set.items.indices.map { ($0, set.listTree($0)) }
+                XCTAssertNil(FolderTree.regrown(set, listed: all, browsing: files, skips: FolderTree.Skips(), maximumImages: images,
+                                                maximumFolders: folders), "\(what): a new set for no change", line: line)
+            }
+            XCTAssertEqual(set.tree?.beyond, left, what, line: line)
+        }
+        func fill(_ path: String, _ count: Int) throws {
+            try folder(path, (0..<count).map { "\($0).jpg" })
+        }
+        func move(_ from: String, _ to: String) throws {
+            try FileManager.default.moveItem(at: root.appendingPathComponent(from), to: root.appendingPathComponent(to))
+        }
+        try check("stopped in a subfolder, the root alone listed", ["": 1, "A/x": 1, "A/y": 3, "B": 1], images: 4,
+                  left: ["A/y", "B"], steps: [([""], {}), ([""], { try fill("0", 1) })])
+        try check("the folder it stopped in renamed", ["2024/1": 2, "2024/2": 2, "2024/3": 2, "2024/4": 2, "2024/5": 2], images: 7,
+                  left: ["2024 trip/4", "2024 trip/5"], steps: [([""], { try move("2024", "2024 trip") }), (nil, {})])
+        try check("a folder renamed past the one it stopped at", ["": 1, "A": 4, "B": 3, "C": 1], images: 6,
+                  left: ["Z"], steps: [([""], { try move("A", "Z") }), ([""], {})])
+        try check("a bound reached by a rescan", ["": 1, "A": 1], images: 6, left: ["B/y", "C"], steps: [
+            (nil, { try fill("B/x", 1); try fill("B/y", 4); try fill("C", 1) }), ([""], {}),
+        ])
+        try check("a large folder renamed, within the bounds", ["": 1, "B": 6, "C": 1], images: 10, left: [], steps: [
+            ([""], { try move("B", "B2"); try fill("D", 1) }), ([""], {}),
+        ])
+        try check("a folder renamed at the bound of folders", ["": 1, "A": 1, "B": 1, "C": 1], folders: 4, left: [],
+                  steps: [([""], { try move("B", "B2") })])
+        try check("a new folder at the bound of folders", ["": 1, "A": 1, "B": 1], folders: 3, left: ["C"],
+                  steps: [([""], { try fill("C", 1) })])
+        try check("the folder it stopped at gone", ["": 1, "A": 1, "B": 9, "C": 1], images: 4, left: [],
+                  steps: [([""], { try remove("B") })])
+        try check("photos gone", ["": 2, "A": 2, "B": 3, "C": 1], images: 6, left: ["C"], steps: [
+            ([""], {}), (["A"], { try remove("A/0.jpg") }), (nil, {}),
+        ])
+        try check("photos gone from the folder it stopped at", ["": 2, "B": 4, "C": 1], images: 5, left: [], steps: [
+            ([""], { try remove("B/0.jpg") }), (nil, { try remove("B/1.jpg") }),
+        ])
+        try check("folders without images past the bound", ["": 6], images: 4, left: ["C", "D"], steps: [
+            ([""], { try fill("A", 0); try fill("B/x", 0) }), (nil, { try fill("C", 1); try fill("D", 0) }),
+        ])
+        func remove(_ path: String) throws { try FileManager.default.removeItem(at: root.appendingPathComponent(path)) }
+    }
+
+    /// A folder left out at a bound that the tree leaves out by now (photos are moved into it) is not in the others' way.
+    func testAFolderNoLongerOfTheTreeMakesWayAtItsBound() throws {
+        try folder("", ["a.jpg"])
+        try folder("_keep", (0..<5).map { "\($0).jpg" })
+        try folder("A", ["b.jpg"])
+        let (set, files) = try open(4)
+        XCTAssertEqual(set.tree?.beyond, ["_keep", "A"])
+        var skips = FolderTree.Skips()
+        skips.add("./_keep")
+        let grown = try XCTUnwrap(FolderTree.regrown(set, listed: [(0, set.listTree(0))], browsing: files, skips: skips,
+                                                     maximumImages: 4))
+        XCTAssertEqual(grown.files.map(\.name), ["a.jpg", "b.jpg"])
+        XCTAssertEqual(grown.set.tree?.beyond, [])
+        // Nor is one that was in the tree, listed again alone: its place goes to the next.
+        let (before, had) = try open(6)
+        XCTAssertEqual(before.tree?.places.map(\.relative), ["", "_keep"])
+        let after = try XCTUnwrap(FolderTree.regrown(before, listed: [(1, before.listTree(1))], browsing: had, skips: skips,
+                                                     maximumImages: 6))
+        XCTAssertEqual(after.files.map(\.name), ["a.jpg", "b.jpg"])
+    }
+
+    /// A disk that goes away takes no folder off those left out: the tree is still a part when the disk is back. Nor does one
+    /// that goes while the folders are listed. (A folder that is gone goes once the one it is in is listed.)
+    func testATreeAtItsBoundIsStillAPartOnceItsDiskIsBack() throws {
+        try folder("A", ["1.jpg", "2.jpg", "3.jpg"])
+        try folder("B", ["1.jpg", "2.jpg"])
+        try folder("C", ["1.jpg"])
+        let (set, files) = try open(4)
+        XCTAssertEqual(set.tree?.beyond, ["B", "C"])
+        let before = set.items.indices.map { ($0, set.listTree($0)) }
+        let away = root.appendingPathExtension("away")
+        try FileManager.default.moveItem(at: root, to: away)
+        defer { try? FileManager.default.removeItem(at: away) }
+        for listed in [set.items.indices.map { ($0, set.listTree($0)) }, before] {
+            XCTAssertNil(FolderTree.regrown(set, listed: listed, browsing: files, skips: FolderTree.Skips(), maximumImages: 4))
+        }
+        try FileManager.default.moveItem(at: away, to: root)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("B"))
+        let grown = try XCTUnwrap(FolderTree.regrown(set, listed: [(0, set.listTree(0))], browsing: files,
+                                                     skips: FolderTree.Skips(), maximumImages: 4))
+        XCTAssertEqual(grown.set.tree?.places.map(\.relative), ["", "A", "C"])
+        XCTAssertEqual(grown.set.tree?.beyond, [])
+    }
+
+    /// What is in the tree stays when folders come before it for which there is no room: these are left out, though a new open
+    /// would show them first.
+    func testATreeAtItsBoundKeepsWhatItHas() throws {
+        try folder("B", ["1.jpg", "2.jpg", "3.jpg"])
+        let (set, files) = try open(4)
+        try folder("A", ["1.jpg", "2.jpg"])
+        try folder("C", ["1.jpg"])
+        let grown = try XCTUnwrap(FolderTree.regrown(set, listed: [(0, set.listTree(0))], browsing: files,
+                                                     skips: FolderTree.Skips(), maximumImages: 4))
+        XCTAssertEqual(grown.set.tree?.places.map(\.relative), ["", "B"])
+        XCTAssertEqual(grown.files.count, 3)
+        XCTAssertEqual(grown.set.tree?.beyond, ["A", "C"])
+    }
+
+    /// The first folder that has images lists whole, however many: a large folder alone in the one opened shows, as it does
+    /// opened itself.
+    func testAFirstFolderPastTheBoundListsWhole() throws {
+        try folder("A", ["1.jpg", "2.jpg", "3.jpg", "4.jpg"])
+        try folder("B", ["b.jpg"])
+        let listed = try list(maximumImages: 3)
+        XCTAssertEqual(listed.images.count, 4)
+        XCTAssertEqual(listed.lister.beyond, ["B"])
+    }
+
     /// A rescan of a folder whose subfolders changed regrows the tree: a new folder is listed whole at its place, one
     /// gone goes with its subfolders, a rename is both; the folders not listed keep the images the set had. A new folder
     /// the tree leaves out (a move's `_keep`) changes nothing.
