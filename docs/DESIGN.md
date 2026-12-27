@@ -683,10 +683,10 @@ viewers score 21–26 dB and alias 10–25× more.
   same stamp (`isShowing`: numbers, no `stat`), and so does a folder's rescan (`Rescan.sameVersions`): a photo that an
   app saves as a new file has a new ID, also with the size and date it had: a new version of it, read once.
   QuickLook opens the name some time after it was asked, and keeps the picture for the file that had the name when it was
-  asked, for the size asked for and across launches; no URL that names the file by its ID changes that. So a photo whose
-  name is left while QuickLook makes its preview is not asked for again (`ImagePipeline.leftQuickLook`, filled at the
-  listing with the rename, before another rename can give the name away): until the app quits it has its own decodes
-  only. When another photo did get the name within that request, QuickLook's own cache can keep the wrong picture, and a
+  asked, for the size asked for and across launches; no URL that names the file by its ID changes that. So the photos
+  whose previews QuickLook is making when a listing with renames comes are not asked for again
+  (`ImagePipeline.leftQuickLook`, filled before another rename can give a name away): until the app quits they have their
+  own decodes only. When another photo did get the name within that request, QuickLook's own cache can keep the wrong picture, and a
   later launch show it as a preview until the screen tier lands.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
