@@ -423,7 +423,7 @@ final class PerformancePane: SettingsForm, SettingsPane {
         let hdr = checkbox("Decode HDR photos in HDR (gain maps, PQ / HLG)", "decode", "hdr", default: false)
         row("", hdr)
         note(ImageIODecoder.hdrForcedByEnvironment ? "On for this session: PEEKABOO_HDR is set."
-            : "Photos with a gain map (iPhone) and 10-bit PQ / HLG files (cameras, HDR AVIF) show their full brightness on HDR displays; off, they are tone-mapped to SDR. Costs 10–15× the decode time of the SDR picture.")
+            : "Photos with a gain map (iPhone) and 10-bit PQ / HLG files (cameras, HDR AVIF) show their full brightness on HDR displays; off, they are tone-mapped to SDR. Costs 10–15× the decode time of the SDR picture. ⌥D switches the photo on screen alone.")
         let fast = checkbox("Use the fast decode path (ImageIO IOSurface)", "decode", "fast_path", default: true)
         row("", fast)
         note(!ImageIODecoder.fastPathAvailable ? "Not available: PEEKABOO_NO_IOSURFACE_SPI is set, or this macOS lacks it."

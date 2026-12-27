@@ -80,6 +80,7 @@ value it lists is the one in effect.
 | 24 | `"zoom.af_point" = "shift+a"`, the key of the [AF point zoom](#af-point-zoom) |
 | 25 | `"file.rename" = "f2"` and `"batch.picks:file.rename" = "shift+f2"`, the keys of [renaming](#rename) |
 | 26 | `[general] merge_folders = false` ([one timeline](#one-timeline-from-several-folders)) |
+| 27 | `"view.hdr" = "opt+d"`, the key of [HDR for one photo](#hdr-for-one-photo) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -209,8 +210,8 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`26` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
-| `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `PEEKABOO_HDR=1` turns it on regardless |
+| `[keymap]` `generation` | none (`27` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `opt+d` (`view.hdr`) switches the photo on screen alone ([HDR for one photo](#hdr-for-one-photo)). `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
 | `[debug]` `trace` | `false` | timestamped trace lines on stderr (decode paths and times, scheduling, frames). `PEEKABOO_TRACE=1` turns it on regardless, from the first line of the launch |
@@ -435,6 +436,22 @@ too).
 
 With the [vim layer](#vim-layer) on, `j` pans down while zoomed in (and with `defaults = true` goes to the next image):
 bind another key for `view.raw` if you use both.
+
+### HDR for one photo
+
+`opt+d` (`view.hdr`, View › Show This Photo in HDR) shows the photo on screen in HDR and leaves every other one in SDR,
+which `[decode] hdr = true` would decode in HDR as well. The SDR picture stays until the HDR one is decoded, which takes
+about a second for 24 MP, then the HDR one takes its place at the same zoom and pan; at 100 % that is the full
+resolution at once. `opt+d` again shows the SDR picture, which is still there (zoomed in since, in full resolution as soon
+as that is decoded, which follows the HDR one). So does moving on: the HDR picture is let go of (it takes twice the
+memory), and the way back shows the photo in SDR. A photo saved again by another app meanwhile is shown as it is now, in
+SDR. With `[decode] hdr = true` the key is the other way round: it shows the photo on screen in SDR.
+
+A photo has HDR to show with a gain map (iPhone, Apple gain-map JPEG and HEIC) or with PQ / HLG pixels (10-bit HEIF from
+cameras, HDR AVIF and PNG). Any other says "No HDR in this photo" and decodes nothing: a camera RAW never has it, and of a
+[RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) the JPEG may, not the RAW's decode. An animation, [compare](#compare)'s panes,
+a photo nothing is decoded of yet and a display that shows no HDR say so too. When the HDR decode fails, at fit or at
+100 %, the key says that and the photo is shown in SDR. Full mode's `Shown` row says `HDR` while it is.
 
 ### Face zoom
 
@@ -687,6 +704,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.sync_clock` | take the photo on screen's capture time as the reference, or, on a photo of another camera, line that camera's clock up with it for the [capture-time order](#capture-time-order); twice on one photo, its camera's clock as it was |
 | `view.metadata` | open or close the [metadata window](#metadata-window): every EXIF, IPTC and XMP field of the photo on screen, and a map where it has GPS |
 | `view.raw` | show the camera RAW on screen at full resolution from its RAW decode, or from the camera's full-size JPEG again; a RAW+JPEG pair from its RAW's decode, or its JPEG again (see [RAW at 100 %](#raw-at-100-)) |
+| `view.hdr` | show the photo on screen in HDR, or in SDR with `[decode] hdr = true`, until you leave it; again, as every photo ([HDR for one photo](#hdr-for-one-photo)) |
 | `view.help` | the key cheat sheet |
 
 The **image list** (`view.image_list`, `t`, View › Show Image List) shows every image being browsed at the right edge
@@ -845,6 +863,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.sync_clock` | `shift+o` |
 | `view.histogram` / `view.clipping` / `view.focus_peaking` / `view.exposure_boost` | `opt+h` / `opt+c` / `opt+f` / `opt+e` |
 | `view.metadata` | `cmd+i` |
+| `view.hdr` | `opt+d` |
 | `view.rotate_cw` / `view.rotate_ccw` | `r` `cmd+r` `>` / `shift+r` `cmd+l` `<` |
 | `view.flip_h` / `view.flip_v` | `\|` / `_` |
 | `view.play_pause` / `view.frame_prev` / `view.frame_next` | `k` / `,` / `.` |

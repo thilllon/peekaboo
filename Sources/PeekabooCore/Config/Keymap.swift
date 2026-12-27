@@ -221,6 +221,9 @@ public struct Keymap: Sendable, Equatable {
                 // The metadata window (#121), on Preview's key for its inspector: generation 23, so a full file of 1 to 22
                 // gets it once.
                 n(.metadata, "cmd+i").since(23),
+                // The photo on screen in HDR, or in SDR again (#130), with ⌥ as the overlays (D for its dynamic range):
+                // generation 27, so a full file of 1 to 26 gets it once.
+                n(.hdr, "opt+d").since(27),
                 n(.rotateClockwise, "r", "cmd+r", ">"),
                 n(.rotateCounterClockwise, "shift+r", "cmd+l", "<"),
                 n(.flipHorizontal, "|"),

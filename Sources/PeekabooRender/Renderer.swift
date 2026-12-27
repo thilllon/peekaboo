@@ -737,15 +737,17 @@ public final class Renderer {
     // MARK: Content
 
     /// Show `image`. A different `key` (another file) resets rotation and — unless `keepZoom` — the view;
-    /// the same key with a better tier swaps pixels in place without moving anything.
-    public func setImage(_ image: DecodedImage?, key: AnyHashable?) {
+    /// the same key with a better tier swaps pixels in place without moving anything. `kept` false: an image for as long as
+    /// it is shown and no longer (the photo switched to HDR, #130), which takes no place among the prepared ones: they stay
+    /// ready, the photo's own tier with them, and its memory goes when another image is shown.
+    public func setImage(_ image: DecodedImage?, key: AnyHashable?, kept: Bool = true) {
         let isNewFile = key != imageKey
         let hadImage = self.image != nil
         if hadImage { relativeCenter = center / displaySize }
         self.image = image
         imageKey = key
         let previous = gpu
-        gpu = image.map { gpuImage(for: $0) }
+        gpu = image.map { gpuImage(for: $0, kept: kept) }
         if let previous, previous !== gpu, !prepared.contains(where: { $0.gpu === previous }) {
             previous.cancel()
             Retire.later(previous)   // its last reference may be this one
@@ -776,7 +778,7 @@ public final class Renderer {
             // their size, not the top-left corner a centre of an image-less view clamps to.
             center = relativeCenter * displaySize
         }
-        configureDynamicRange(hdr: image?.isHDR ?? false)
+        updateDynamicRange()
         clampCenter()
     }
 
@@ -890,6 +892,9 @@ public final class Renderer {
         g.onLevelReady = { [weak self, weak g] _ in
             guard let self, let g else { return }
             if g === self.gpu, self.waitingForLevel { self.requestDisplay() }
+            // An HDR screen tier is not drawn again once the full one's pyramid is there, and nothing else keeps it (#130): no
+            // frame may come for a while that lets go of it.
+            if g === self.gpu, g.readyLevel >= g.maxLevel, self.previousTier?.image.isHDR == true { self.previousTier = nil }
             if g.wantsFitCanvas, g.fitCanvas == nil { self.renderFitCanvas(g) }
         }
         g.onColorReady = { [weak self, weak g] in
@@ -902,11 +907,11 @@ public final class Renderer {
     }
 
     /// The GPU image of `image`: the shown or a prepared one, else made now (a navigation to an image not prepared).
-    private func gpuImage(for image: DecodedImage) -> GPUImage {
+    private func gpuImage(for image: DecodedImage, kept: Bool) -> GPUImage {
         if let known = touch(image) { return known }
         let made = GPUImage(image: image, context: context)
         preparedStats.made += 1
-        insert(made)
+        if kept { insert(made) }
         return made
     }
 
@@ -924,6 +929,13 @@ public final class Renderer {
             preparedStats.evicted += 1
             Retire.now(evicted)   // the last reference here: freed before the next image's pyramid is built
         }
+    }
+
+    /// The range the next frame is drawn in: the shown image's, but HDR as long as the HDR image an SDR one took the place of
+    /// is drawn (`drawsPreviousTier`): in an SDR layer it would be cut off at white, and far too bright.
+    private func updateDynamicRange() {
+        let drawsHDR = previousTier?.image.isHDR == true && drawsPreviousTier(drawable: drawableSize)
+        configureDynamicRange(hdr: image?.isHDR == true || drawsHDR)
     }
 
     /// EDR for HDR images (macOS 26 API: `preferredDynamicRange` + `contentsHeadroom` tag the drawables, so the
@@ -1189,6 +1201,7 @@ public final class Renderer {
 
     /// Encode and present a frame now.
     public func render() {
+        if hdrActive, image?.isHDR != true { updateDynamicRange() }   // the SDR image's pyramid level may be there now
         let drawable: CAMetalDrawable?
         switch drawableAhead.take() {
         case .taken(let taken): drawable = taken
@@ -1300,12 +1313,13 @@ public final class Renderer {
         // (same geometry) instead of an aliased frame; redraw when the level is ready.
         if let current = g {
             if current.readyLevel >= current.maxLevel { previousTier = nil }
-            let f = 1 / effectiveScaleFor(drawable: D)
-            current.rebuildLevels(for: f, context: context)   // levels a critical `trim` freed, once read again
-            if levelMissing(current, f: f), let prev = previousTier, prev.isUsable,
-               !levelMissing(prev, f: f) || prev.image.tier == .preview {
-                g = prev
+            // Levels a critical `trim` freed, once read again.
+            current.rebuildLevels(for: 1 / effectiveScaleFor(drawable: D), context: context)
+            if drawsPreviousTier(drawable: D) {
+                g = previousTier
                 waitingForLevel = true
+            } else if previousTier?.image.isHDR == true, !current.image.isHDR {
+                previousTier = nil   // back in SDR: twice the memory of another tier, and not drawn again
             }
         }
 
@@ -1883,6 +1897,13 @@ public final class Renderer {
 
     private var drawableSize: SIMD2<Double> {
         SIMD2(Double(viewSize.width * backingScale), Double(viewSize.height * backingScale))
+    }
+
+    /// A frame of size `D` draws the previous tier of the file: the level it reads of the shown one is not built yet.
+    private func drawsPreviousTier(drawable D: SIMD2<Double>) -> Bool {
+        guard let prev = previousTier, prev.isUsable, let current = gpu, current.isUsable else { return false }
+        let f = 1 / effectiveScaleFor(drawable: D)
+        return levelMissing(current, f: f) && (!levelMissing(prev, f: f) || prev.image.tier == .preview)
     }
 
     /// The HQ pass of `g` at reduction `f` (full-resolution pixels per device pixel) needs a level not built yet.

@@ -919,9 +919,9 @@ final class ConfigFileTests: XCTestCase {
     /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), the AF point zoom's `shift+a` (#117), `'`,
     /// compare's `shift+s` and `shift+d` (#104),
     /// the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (#116), the metadata window's `cmd+i` (#121), the
-    /// share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119), renaming's `f2` and `shift+f2` (#125) and
-    /// the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing changes in effect, and a second
-    /// launch changes nothing more.
+    /// HDR key's `opt+d` (#130), the share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119), renaming's
+    /// `f2` and `shift+f2` (#125) and the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing
+    /// changes in effect, and a second launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
@@ -935,7 +935,8 @@ final class ConfigFileTests: XCTestCase {
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
                        [["opt+right"], ["opt+left"], ["j"], ["`"], ["shift+a"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
-                        ["shift+o"], ["opt+h"], ["opt+c"], ["opt+f"], ["opt+e"], ["cmd+i"], ["cmd+shift+s"], ["f2"],
+                        ["shift+o"], ["opt+h"], ["opt+c"], ["opt+f"], ["opt+e"], ["cmd+i"], ["opt+d"],
+                        ["cmd+shift+s"], ["f2"],
                         ["shift+b"], ["shift+f2"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
@@ -947,7 +948,8 @@ final class ConfigFileTests: XCTestCase {
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
                         "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.sync_clock\" = \"shift+o\"",
                         "\"view.histogram\" = \"opt+h\"", "\"view.clipping\" = \"opt+c\"", "\"view.focus_peaking\" = \"opt+f\"",
-                        "\"view.exposure_boost\" = \"opt+e\"", "\"view.metadata\" = \"cmd+i\"", "\"file.share\" = \"cmd+shift+s\"",
+                        "\"view.exposure_boost\" = \"opt+e\"", "\"view.metadata\" = \"cmd+i\"", "\"view.hdr\" = \"opt+d\"",
+                        "\"file.share\" = \"cmd+shift+s\"",
                         "\"file.rename\" = \"f2\"", "\"view.bursts\" = \"shift+b\"",
                         "\"batch.picks:file.rename\" = \"shift+f2\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
@@ -1209,6 +1211,44 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+i"), context: .normal), .actions([.reveal]))
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(own))
         XCTAssertFalse(kept.contains("view.metadata"), kept)
+    }
+
+    /// The HDR key (#130: `opt+d`, `view.hdr`): free in every layer, for the normal and the zoomed context alike. A full
+    /// file of the generation before has it at once and gets it once, at the end of `[keys]`, with the vim layer on or off;
+    /// a line of its own on `opt+d` is kept.
+    func testAFileOfTheGenerationBeforeGetsTheHDRKey() throws {
+        let bindings = Keymap.defaultBindings.filter { $0.actions == [.hdr] }
+        XCTAssertEqual(bindings.map(\.keys), [["opt+d"]])
+        XCTAssertEqual(Action(id: "view.hdr"), .hdr)
+        XCTAssertEqual(Action.hdr.id, "view.hdr")
+        let generation = bindings[0].generation
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(seq("opt+d")))
+            XCTAssertTrue(Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance).conflicts().isEmpty)
+        }
+        let key = "\"view.hdr\" = \"opt+d\""
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"view.metadata\" = \"cmd+i\"\n" + key + "\n"), "in the View group")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("view.hdr"))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("opt+d"), context: .normal), .actions([.hdr]), "vim \(vim)")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("opt+d"), context: .zoomed), .actions([.hdr]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["opt+d"]], "vim \(vim)")
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertEqual(appendedKeys(upgraded).filter { $0.hasPrefix("\"view.hdr\"") }, [key], upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        let own = before.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"opt+d\" = \"file.reveal\"\n\n[keys.zoomed]")
+        let reading = try AppConfig.read(toml: own)
+        XCTAssertEqual(reading.config.keymap.resolve(seq("opt+d"), context: .normal), .actions([.reveal]))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(own))
+        XCTAssertFalse(kept.contains("view.hdr"), kept)
     }
 
     /// The AF point zoom's key (#117: `shift+a`, `zoom.af_point`): a full file of the generation before has it at once

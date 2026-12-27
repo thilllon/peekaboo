@@ -143,6 +143,7 @@ enum KeyLabels {
         case .imageList: return "Show Image List"
         case .metadata: return "Show Metadata"
         case .raw: return "Show RAW Decode at 100 %"
+        case .hdr: return "Show This Photo in HDR"
         case .pixelGrid: return "Show Pixel Grid"
         case .histogram: return "Show Histogram"
         case .clipping: return "Show Clipping"
@@ -229,7 +230,7 @@ enum KeyLabels {
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
              .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare, .slideshow,
-             .syncClock, .histogram, .clipping, .focusPeaking, .exposureBoost, .metadata: return 3
+             .syncClock, .histogram, .clipping, .focusPeaking, .exposureBoost, .hdr, .metadata: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share,
              .rename:
             return 4

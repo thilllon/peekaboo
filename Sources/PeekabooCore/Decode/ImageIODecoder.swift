@@ -31,7 +31,8 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
     /// `.screen`/`.full`. Off by default: the HDR rendition costs 10–15× the SDR decode (1.4–2.1 vs
     /// 21–27 ms on a 384×512 Apple gain-map JPEG: gain-map application plus a converting draw; see
     /// `peekaboo-bench decode`), above the 2× budget. Set from `[decode] hdr` when the config is applied;
-    /// `PEEKABOO_HDR=1` turns it on regardless.
+    /// `PEEKABOO_HDR=1` turns it on regardless. A decode of one photo in the range asked for (`decode(…hdr:)`) does not
+    /// read it.
     nonisolated(unsafe) public static var decodeHDR = hdrForcedByEnvironment
 
     /// `PEEKABOO_HDR` is set: HDR decoding is on whatever the config says (`getenv`, like `Trace.forcedByEnvironment`:
@@ -120,6 +121,24 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
                 hdr = hdrDecode(probe, target: target, pool: pool)
             }
             let output = try hdr ?? decode(probe, url: url, tier: tier, target: target, pool: pool, early: early, fromRAW: fromRAW)
+            return decoded(output, url: url, tier: tier, info: probe.info, since: start)
+        }
+    }
+
+    public func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool, hdr: Bool) throws -> DecodedImage {
+        let start = Trace.now()
+        return try autoreleasepool {
+            let probe = try DecodeProbe.make(url: url, cache: probes)
+            let target = tier == .full ? 0 : max(16, targetLongSide)
+            let output: Output
+            if hdr {
+                guard probe.info.hasHDRRendition, let rendition = hdrDecode(probe, target: target, pool: pool) else {
+                    throw DecodeError.unsupported(probe.info.typeIdentifier)
+                }
+                output = rendition
+            } else {
+                output = try decode(probe, url: url, tier: tier, target: target, pool: pool, early: nil, fromRAW: false)
+            }
             return decoded(output, url: url, tier: tier, info: probe.info, since: start)
         }
     }
@@ -681,7 +700,8 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
     static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
     static let extendedLinearDisplayP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
 
-    /// HDR rendition of a gain-map or PQ / HLG image as extended-linear Display P3 half floats (behind `decodeHDR`).
+    /// HDR rendition of a gain-map or PQ / HLG image as extended-linear Display P3 half floats (behind `decodeHDR`, or asked
+    /// for: `decode(…hdr:)`).
     private func hdrDecode(_ probe: DecodeProbe, target: Int, pool: PixelBufferPool) -> Output? {
         let factor = subsample(probe, target)
         var options: [CFString: Any] = [kCGImageSourceShouldCache: false,

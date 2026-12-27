@@ -5,6 +5,15 @@ import Foundation
 struct JobKey: Hashable, Sendable {
     let url: URL
     let tier: Tier
+    /// The dynamic range the photo on screen was switched to (`ImagePipeline.switchRange`, #130), for its decodes alone; nil:
+    /// as `[decode] hdr` says.
+    var hdr: Bool?
+
+    /// Without `hdr`, which is nil in nearly every key.
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(url)
+        hasher.combine(tier)
+    }
 }
 
 struct DecodeJob: Sendable {
@@ -495,8 +504,11 @@ final class DecodeScheduler: @unchecked Sendable {
                 })
             result = Result {
                 try autoreleasepool {
-                    try decoder.decode(url, tier: job.key.tier, targetLongSide: job.targetLongSide, pool: pool,
-                                       partial: partial, fromRAW: job.fromRAW)
+                    if let hdr = key.hdr {
+                        return try decoder.decode(url, tier: tier, targetLongSide: job.targetLongSide, pool: pool, hdr: hdr)
+                    }
+                    return try decoder.decode(url, tier: tier, targetLongSide: job.targetLongSide, pool: pool,
+                                              partial: partial, fromRAW: job.fromRAW)
                 }
             }.map { image in
                 // A pair's RAW (#107) is the RAW's pixels to the pair's switch, whatever rendition it gave.

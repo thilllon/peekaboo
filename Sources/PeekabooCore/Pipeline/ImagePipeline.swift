@@ -143,9 +143,11 @@ public final class ImagePipeline {
     public private(set) var navigation = NavModel()
 
     /// A tier of `file` finished decoding (main thread). Fires for prefetched files too, and for early renditions of the
-    /// current image (`DecodedImage.isApproximate`, never cached) while its exact tier decodes.
+    /// current image (`DecodedImage.isApproximate`, never cached) while its exact tier decodes. While the current image is
+    /// shown in the range it was switched to (`switchRange`), its tiers of the usual range are for the way back
+    /// (`isSwitched` tells them apart).
     public var onDecoded: ((ImageFile, DecodedImage) -> Void)?
-    /// Decoding `file` failed (main thread).
+    /// Decoding `file` failed (main thread); `RangeUnavailable`: in the range it was switched to alone.
     public var onFailed: ((ImageFile, Error) -> Void)?
     /// `file` is gone, and a rename of the app's (#125) gave its name to another photo, which the next listing shows by it:
     /// until then the name stays the one's that is gone, with the pixels it has, or none, so that who acts on `file` is not
@@ -301,6 +303,33 @@ public final class ImagePipeline {
     /// touches none of the others, where the lookup's dictionary would be walked or built again.
     private var removedPositions: [Int] = []
     private var fullRequested: URL?
+
+    /// The photo on screen in the other dynamic range than `[decode] hdr` gives every photo (`switchRange`, #130). Its tiers
+    /// are held here, beside those of its slot: the slot's are what anything else that asks for the photo gets, and what the
+    /// way back shows. An object: while there is none, a step and a tier asked for test one pointer.
+    private final class SwitchedRange {
+        var url: URL
+        let hdr: Bool
+        /// The view shows more detail than a screen tier holds.
+        var wantsFull: Bool
+        var screen: DecodedImage?
+        var full: DecodedImage?
+        /// Whether a screen tier in this range is the whole image (nil: none came yet).
+        var screenIsWhole: Bool?
+        /// The version of the file they show (nil: none is there yet, or the file could not be stat'ed).
+        var version: FileStamp?
+
+        init(url: URL, hdr: Bool, wantsFull: Bool) {
+            self.url = url
+            self.hdr = hdr
+            self.wantsFull = wantsFull
+        }
+
+        var best: DecodedImage? { full ?? screen }
+    }
+
+    /// Of the current file; nil, as nearly always: it is shown as every photo is.
+    private var switched: SwitchedRange?
     /// Compare mode (#104, `setCompared`): the other files on screen, whether their full tiers are wanted, and their
     /// positions in `files` (the cursor's left out), looked up again before each plan and budget pass.
     private var comparedFiles: [ImageFile] = []
@@ -491,6 +520,7 @@ public final class ImagePipeline {
                 setAside[k].file = setAside[k].file.following(renamed)
             }
             if let url = fullRequested, let to = renamed[url] { fullRequested = to }
+            if let range = switched, let to = renamed[range.url] { range.url = to }
         }
         // Files set aside before that are back: their slot again if the set lists the same file (another file ID is
         // another file under that name; the stamps are compared as for every file), else they stay set aside. The
@@ -536,6 +566,11 @@ public final class ImagePipeline {
         }
         look(at: looks)
         for tier in Tier.allCases { tierBytes[tier.rawValue] += setAsideBytes[tier.rawValue] }
+        countSwitched(1)
+        if let range = switched, let version = range.version, let j = position(of: range.url, name: range.url.lastPathComponent),
+           let listed = FileStamp(files[j]), listed != version {
+            resetRange()  // saved anew, by a rename over it as most editors do: its tiers show the version before
+        }
         if let url = fullRequested, position(of: url, name: url.lastPathComponent) == nil { fullRequested = nil }
         recountBytes()
         if Trace.enabled, back > 0 || !leaving.isEmpty {
@@ -551,6 +586,7 @@ public final class ImagePipeline {
         joinEnds()
         guard !files.isEmpty else {
             self.index = 0
+            resetRange()
             scheduler.submit([], visible: [])
             return
         }
@@ -791,6 +827,7 @@ public final class ImagePipeline {
     /// current file, counted as a prefetch hit or miss, and the plan follows.
     private func arrive(at target: Int) {
         if files[target].url != currentFile?.url { fullRequested = nil }
+        if let range = switched, range.url != files[target].url { resetRange() }
         self.index = target
         // Rewritten in place since it was decoded? That raises no directory event: `stat` it on arrival (off-main).
         if slots[target].hasDecoded { scheduleRecheck(files[target].url, afterMs: 0) }
@@ -807,6 +844,13 @@ public final class ImagePipeline {
     /// all prefetch. Ignored until the screen tier is cached (a preview on screen always "wants" more pixels; the view
     /// asks again when the screen tier is shown).
     public func requestFullResolution() {
+        if let range = switched {
+            if !range.wantsFull {
+                range.wantsFull = true
+                replan()
+            }
+            if range.best != nil { return }  // what is on screen: the slot's full tier would not show
+        }
         guard let file = currentFile, isCached(index, .screen), !isCached(index, .full), fullRequested != file.url else { return }
         fullRequested = file.url
         replan()
@@ -893,6 +937,110 @@ public final class ImagePipeline {
         replan()
     }
 
+    // MARK: One photo in the other dynamic range (#130)
+
+    /// Decode the current file again in HDR (`hdr`) or in SDR, whatever `[decode] hdr` says, which every other decode
+    /// follows as before. The choice travels with the decode's key. Its tiers come through `onDecoded` once they are ready
+    /// (`best(for:)` until then: the ones it has), the screen tier, or with `full` (the view shows more detail than that one
+    /// holds) the full one at once: a screen tier would blur what is on screen. They end, and free their memory, with
+    /// `resetRange()`, when another file becomes the current one, and when this one changes on disk (before the first of them
+    /// is there, the new version's come instead). A tier that cannot be decoded in that range ends it too, and `onFailed`
+    /// says so (`RangeUnavailable`).
+    public func switchRange(toHDR hdr: Bool, full: Bool) {
+        guard let file = currentFile else { return }
+        resetRange()
+        switched = SwitchedRange(url: file.url, hdr: hdr, wantsFull: full)
+        replan()
+    }
+
+    /// The range the current file was switched to (`switchRange`): HDR (true) or SDR; nil: as `[decode] hdr` says.
+    public var switchedToHDR: Bool? { switched?.hdr }
+
+    /// `image` is a tier of the current file in the range it was switched to.
+    public func isSwitched(_ image: DecodedImage?) -> Bool {
+        guard let switched, let image else { return false }
+        return image.pixels === switched.full?.pixels || image.pixels === switched.screen?.pixels
+    }
+
+    /// The current file in the range of every photo again: `best(for:)` is its tier of that range, decoded already.
+    public func resetRange() {
+        guard let range = switched else { return }
+        countSwitched(-1)
+        switched = nil
+        releaser.add(range.screen)
+        releaser.add(range.full)
+        (range.screen, range.full) = (nil, nil)  // the releaser's are the last references, off the main thread
+        recountBytes()
+        flushReleases()
+        scheduleReplan()  // a decode of it still queued goes
+    }
+
+    /// Take the bytes of the switched range's tiers into those cached (`sign` 1), or out of them (−1).
+    private func countSwitched(_ sign: Int) {
+        guard let switched else { return }
+        tierBytes[Tier.screen.rawValue] += sign * (switched.screen?.pixels.allocatedBytes ?? 0)
+        tierBytes[Tier.full.rawValue] += sign * (switched.full?.pixels.allocatedBytes ?? 0)
+    }
+
+    /// The decode the switched range waits for, if any: once the file's own sharp tier is there (or cannot come), which
+    /// the way back shows, and the file is not being written.
+    private func switchedJob() -> DecodeJob? {
+        guard let switched, !awaitsSharp(index), slots[index].deferred == 0 else { return nil }
+        // A screen tier that is the whole image, below twice the screen's size, is the one decode either way. The photo's own
+        // tells, until one in this range came: it may have been decoded for another screen, as when a display is unplugged.
+        let isWhole = switched.screenIsWhole ?? (slots[index].screen.map(Self.isFullResolution) == true)
+        let tier = switched.wantsFull && !isWhole ? Tier.full : .screen
+        guard switched.full == nil, tier == .full || switched.screen == nil else { return nil }
+        let info = slots[index].info
+        let target = tier == .full ? info.map { max($0.pixelWidth, $0.pixelHeight) } : nil
+        // HDR is one core's work for most of a second (24 MP), and goes on when the user steps on meanwhile: not in the place
+        // of one of the two hardware engines, which the next photos need.
+        return DecodeJob(key: JobKey(url: files[index].url, tier: tier, hdr: switched.hdr), file: files[index], prio: -2,
+                         kind: .visible, lane: switched.hdr ? .general : lane(index, tier),
+                         targetLongSide: target ?? config.screenLongSide, estimateMs: estimate(index, tier), info: info)
+    }
+
+    /// A decode of `file` in the range `hdr` landed, of the version of the file its slot has.
+    private func handleSwitched(_ outcome: DecodeOutcome, hdr: Bool, file: ImageFile) {
+        let tier = outcome.job.key.tier
+        // Another photo is on screen, or this one is as every photo again; or its full tier came first.
+        guard let range = switched, range.url == file.url, range.hdr == hdr, range.full == nil,
+              tier == .full || range.screen == nil else {
+            stats.wasted += 1
+            return
+        }
+        if tier == .screen, case .success(let image) = outcome.result { range.screenIsWhole = Self.isFullResolution(image) }
+        switch outcome.result {
+        case .success(let image)
+            where tier == .screen && range.wantsFull && isCached(index, .full) && !Self.isFullResolution(image):
+            // The view was zoomed in meanwhile: it would take the place of the photo's own full tier, and blur the picture,
+            // until the full tier in this range is there.
+            stats.wasted += 1
+        case .success(let image):
+            stats.decodes += 1
+            countSwitched(-1)
+            if tier == .full {
+                releaser.add(range.screen)
+                range.screen = nil
+                range.full = image
+                // What the way back shows at this zoom, if the view was at a lower one when the photo was switched.
+                if !isCached(index, .full) { fullRequested = file.url }
+            } else {
+                range.screen = image
+            }
+            range.version = FileStamp(file)
+            countSwitched(1)
+            enforceBudgets()
+            onDecoded?(file, image)
+        case .failure(let error):
+            stats.failures += 1
+            Trace.log("decode failed \(file.name) tier=\(tier) \(hdr ? "HDR" : "SDR"): \(error)")
+            // A full tier too: the view is zoomed in, where the photo's own is sharp and the screen tier left would not be.
+            resetRange()
+            onFailed?(file, RangeUnavailable(hdr: hdr))
+        }
+    }
+
     /// Launch fast path: block the main thread for at most `timeout` until a tier of the current file is decoded and
     /// deliver it (with every other finished decode) synchronously through `onDecoded`, instead of waiting for a
     /// main-queue turn (during `NSApplication.finishLaunching` that turn comes ~70 ms late). Returns true when the
@@ -913,6 +1061,7 @@ public final class ImagePipeline {
     /// Best tier decoded so far for `file`.
     public func best(for file: ImageFile) -> DecodedImage? {
         guard let i = slotIndex(of: file) else { return nil }
+        if let range = switched, i == index, let best = range.best { return best }
         return slots[i].full ?? slots[i].screen ?? slots[i].preview
     }
 
@@ -968,8 +1117,10 @@ public final class ImagePipeline {
         recountBytes()
         // The view asks again once the new sharp tier is on screen. A full tier the change leaves alone stays requested
         // (a queued decode of it would otherwise be dropped, and nothing would ask again).
-        if fullRequested != nil, slots.indices.contains(index), let info = slots[index].info, stale(info, .full) {
+        if fullRequested != nil || switched != nil, slots.indices.contains(index), let info = slots[index].info,
+           stale(info, .full) {
             fullRequested = nil
+            resetRange()
         }
         flushReleases()
         replan()
@@ -1302,7 +1453,7 @@ public final class ImagePipeline {
         let snapshot = scheduler.snapshot()
         // Running / undelivered keys as index → tier bits (a handful of URL lookups per pass).
         var busyBits: [Int: UInt8] = [:]
-        for key in snapshot.busy {
+        for key in snapshot.busy where key.hdr == nil {
             if let i = position(of: key.url, name: key.url.lastPathComponent) { busyBits[i, default: 0] |= 1 << key.tier.rawValue }
         }
         let underPressure = now < pressureUntil
@@ -1380,6 +1531,8 @@ public final class ImagePipeline {
                 estimateMs: estimate(j, planned.tier), quickLook: planned.quickLook, info: slots[j].info,
                 fromRAW: planned.tier == .full && wantsRAW(j)))
         }
+        // (The pointer first: the call alone, which returns a whole job, costs every step ~2,000 instructions.)
+        if switched != nil, let job = switchedJob() { jobs.append(job) }
         // The plan of a skim is followed by one at its end (`Plan.wakeAfterMs`), which lets the idle work go.
         let skimming = navigation.isSkimming(now: now, tuning: tuning)
         scheduler.submit(jobs, visible: visible, partial: partial, skimming: skimming, sweepFollows: plan.sweepFollows)
@@ -1451,6 +1604,8 @@ public final class ImagePipeline {
     private func handle(_ outcome: DecodeOutcome) {
         if outcome.partial { return handlePartial(outcome) }
         let key = outcome.job.key
+        // Shown or dropped below, twice the size of every other buffer: nothing else would take it from the pool.
+        if key.hdr != nil, case .success(let image) = outcome.result { image.pixels.leavePool() }
         scheduler.acknowledge(key)
         defer { scheduleReplan() }
         guard let i = position(of: key.url, name: outcome.job.file.name), !mayBeOfAnotherPhoto(outcome) else {
@@ -1495,7 +1650,8 @@ public final class ImagePipeline {
             return
         }
         let file = files[i]
-        if slots[i].info == nil, outcome.job.source == nil, let info = outcome.info {
+        // (A decode in the switched range has it from the slot: gone now, it is of the version before.)
+        if slots[i].info == nil, outcome.job.source == nil, key.hdr == nil, let info = outcome.info {
             slots[i].info = info
             slots[i].megapixels = CostModel.megapixels(info)
             slots[i].rawKind = nil  // its size bucket
@@ -1506,6 +1662,7 @@ public final class ImagePipeline {
             stats.wasted += 1
             return
         }
+        if let hdr = key.hdr { return handleSwitched(outcome, hdr: hdr, file: file) }
         switch outcome.result {
         case .success(let image):
             stats.decodes += 1
@@ -1556,7 +1713,8 @@ public final class ImagePipeline {
     private func handlePartial(_ outcome: DecodeOutcome) {
         let key = outcome.job.key
         guard case .success(let image) = outcome.result, let i = position(of: key.url, name: outcome.job.file.name),
-              i == index, !isCached(i, key.tier), !isStale(outcome, at: i), !mayBeOfAnotherPhoto(outcome) else { return }
+              i == index, !isCached(i, key.tier), switched?.best == nil, !isStale(outcome, at: i),
+              !mayBeOfAnotherPhoto(outcome) else { return }
         if let listed = FileStamp(files[i]), let decoded = outcome.stamp ?? FileStamp(outcome.job.file), decoded != listed {
             return
         }
@@ -1734,6 +1892,8 @@ public final class ImagePipeline {
                 releaser.add(image)
             }
         }
+        // Switched to the other range a moment ago and not shown in it yet: the new version will be.
+        if j == index, switched?.best != nil { resetRange() }
         slots[j] = Slot()
         slots[j].stampedAt = old.stampedAt
         slots[j].family = old.family
@@ -1982,6 +2142,12 @@ public final class ImagePipeline {
         source.resume()
         pressureSource = source
     }
+}
+
+/// The current file could not be decoded in the range it was switched to (`ImagePipeline.switchRange`): it is as every
+/// photo again.
+public struct RangeUnavailable: Error {
+    public let hdr: Bool
 }
 
 /// Frees dropped pixels off the main thread. The last release of a 90–240 MB IOSurface or buffer unmaps it in the

@@ -121,6 +121,8 @@ final class SettingsWindowTests: ViewerTestCase {
         let view = controller.pane(.performance).view
         let hdr = try checkbox("Decode HDR photos in HDR (gain maps, PQ / HLG)", in: view)
         XCTAssertEqual(hdr.state, .off)
+        XCTAssertTrue(controls(NSTextField.self, in: view).contains { $0.stringValue.contains("⌥D switches the photo on screen") },
+                      "the key for one photo (#130)")
         hdr.performClick(nil)
         XCTAssertTrue(spin(3) { self.store.config.decodeHDR }, "the click was written and applied")
         XCTAssertEqual(fileText(), "# mine\n[view]\nbackground = \"gray\"   # keep\n\n[decode]\nhdr = true\n")
