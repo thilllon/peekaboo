@@ -109,6 +109,11 @@ public enum ConfigFile {
             .bool($0.avoidNotch)
         },
         Setting("hud", "mode", "off | minimal | full   (cycle with i)") { .string($0.hud.rawValue) },
+        // Generation 28 (#128): full files written before get it appended once, at the end of [hud].
+        Setting("hud", "font_size", "9 ... 36: points of the info line; toasts, messages and the help follow in proportion",
+                generation: 28) {
+            .float($0.hudFontSize)
+        },
         Setting("cache", "memory_mb", "decoded-image budget in MB, or \"auto\" (derived from installed memory)") {
             $0.cacheBudgetMB.map(TOMLValue.integer) ?? .string("auto")
         },
@@ -195,7 +200,8 @@ public enum ConfigFile {
     /// 25: renaming's `f2` (`file.rename`) and `shift+f2` (`batch.picks:file.rename`, #125).
     /// 26: `general.merge_folders` (#205).
     /// 27: the photo on screen in HDR, `opt+d` (`view.hdr`, #130).
-    public static let generation = 27
+    /// 28: the HUD's text size, `hud.font_size` (#128).
+    public static let generation = 28
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
@@ -263,8 +269,7 @@ public enum ConfigFile {
         "# Planned, not read yet (skipped with a warning if set): general.include_hidden,",
         "# general.open_multiple, general.keep_running, general.escape,",
         "# the [loading] table, view.actual, fullscreen.hide_cursor_ms, hud.position, hud.autohide_ms,",
-        "# hud.font_size, hud.toast_ms, cache.prefetch_ahead, cache.prefetch_behind and",
-        "# cache.preview_count.",
+        "# hud.toast_ms, cache.prefetch_ahead, cache.prefetch_behind and cache.preview_count.",
     ]
 
     private static let slotExamples = [

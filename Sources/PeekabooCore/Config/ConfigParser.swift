@@ -166,6 +166,7 @@ private struct ConfigReader {
             case "fullscreen.avoid_notch": if let v = bool(entry) { config.avoidNotch = v }
             case "hud.mode":
                 if let v = choice(entry, AppConfig.HUDMode.allCases.map(\.rawValue)) { config.hud = AppConfig.HUDMode(rawValue: v)! }
+            case "hud.font_size": if let v = number(entry, 9...36) { config.hudFontSize = v }
             case "cache.memory_mb":
                 if case .string("auto") = entry.value { config.cacheBudgetMB = nil } else if let v = integer(entry, 64...1_048_576, orAuto: true) {
                     config.cacheBudgetMB = v

@@ -29,11 +29,14 @@ private let noActions: [String: CAAction] = [
 final class TextBox {
     let box = CALayer()
     let text = CATextLayer()
-    var padding = CGSize(width: 9, height: 5)
+    /// At 12 points (`HUDStyle`).
+    private let cornerRadius: CGFloat
+    private let padding: CGSize
 
-    init(cornerRadius: CGFloat = 6, alpha: CGFloat = 0.55) {
+    init(cornerRadius: CGFloat = HUDBox.cornerRadius, alpha: CGFloat = 0.55, padding: CGSize = HUDBox.padding) {
+        self.cornerRadius = cornerRadius
+        self.padding = padding
         box.backgroundColor = CGColor(gray: 0, alpha: alpha)
-        box.cornerRadius = cornerRadius
         box.actions = noActions
         text.actions = noActions
         text.isWrapped = true
@@ -48,16 +51,21 @@ final class TextBox {
         box.isHidden = true
     }
 
-    /// Set the text and size the box to fit (at most `maxWidth` wide), measured as the info overlay's boxes are
-    /// (`HUDBox.textSize`). Returns the box size.
-    @discardableResult
-    func set(_ string: NSAttributedString, maxWidth: CGFloat) -> CGSize {
-        let (size, _, singleLine) = HUDBox.textSize(string, maxWidth: maxWidth, paddingWidth: padding.width)
-        text.isWrapped = !singleLine
-        text.string = string
-        text.frame = CGRect(x: padding.width, y: padding.height, width: size.width, height: size.height)
+    /// Set the text and size the box to fit, measured as the info overlay's boxes are (`HUDBox.textSize`): at most
+    /// `maxWidth` wide, where it wraps (`wraps`: false for one line), and `maxHeight` tall, with smaller text than
+    /// `style`'s where it would not fit.
+    func set(style: HUDStyle = HUDStyle(), maxWidth: CGFloat, maxHeight: CGFloat = .infinity, wraps: Bool = true,
+             _ string: (HUDStyle) -> NSAttributedString) {
+        let padding = style.padding(padding)
+        let (size, singleLine, text) = HUDBox.textSize(string(style), maxWidth: maxWidth, paddingWidth: padding.width)
+        if size.height + 2 * padding.height > maxHeight || !wraps && !singleLine, let smaller = style.smaller {
+            return set(style: smaller, maxWidth: maxWidth, maxHeight: maxHeight, wraps: wraps, string)
+        }
+        self.text.isWrapped = !singleLine
+        self.text.string = text
+        self.text.frame = CGRect(x: padding.width, y: padding.height, width: size.width, height: size.height)
         box.bounds = CGRect(x: 0, y: 0, width: size.width + 2 * padding.width, height: size.height + 2 * padding.height)
-        return box.bounds.size
+        box.cornerRadius = style.scaled(cornerRadius)
     }
 
     func setScale(_ scale: CGFloat) {
@@ -83,9 +91,14 @@ final class HUD {
     /// (~36 µs per HUD update with its commit).
     private var spareBadge: TextBox?
     private let toast = TextBox(cornerRadius: 8, alpha: 0.7)
-    private let message = TextBox(cornerRadius: 10, alpha: 0.0)
+    private let message = TextBox(cornerRadius: 10, alpha: 0.0, padding: CGSize(width: 16, height: 10))
     private let help = CALayer()
     private var helpColumns: [CATextLayer] = []
+    /// The open help's lines as measured, and the panel they are laid out in.
+    private var helpText: HelpText?
+    private var helpPanel: HelpPanel?
+    /// Panels laid out so far (tests).
+    private(set) var helpLayouts = 0
     private let progress = CALayer()
     private let progressBar = CALayer()
 
@@ -101,8 +114,11 @@ final class HUD {
     private(set) var toastGeneration = 0
     /// The last toast's text: what a command of another app is answered with (#134).
     private(set) var toastText = ""
-    private var messageText: String?
-    private var helpSections: [(title: String, lines: [(keys: String, title: String)])]?
+    /// Told every toast but a batch's progress while VoiceOver runs (#128); nil: nobody listens.
+    var onToast: ((_ text: String, _ seconds: TimeInterval) -> Void)?
+    private(set) var messageText: String?
+    private(set) var helpSections: HelpSections?
+    typealias HelpSections = [(title: String, lines: [(keys: String, title: String)])]
 
     // The info overlay (drawn in the frame).
     private let device: MTLDevice
@@ -136,8 +152,6 @@ final class HUD {
     var drawsInfo: Bool { !hidesAll && mode != .off }
 
     private static let badgeColor = NSColor(calibratedRed: 1, green: 0.84, blue: 0.45, alpha: 1)
-    private static let toastFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
-    private static let messageFont = NSFont.systemFont(ofSize: 15, weight: .medium)
 
     init(parent: CALayer, device: MTLDevice = RenderContext.shared.device) {
         self.device = device
@@ -146,7 +160,6 @@ final class HUD {
         parent.addSublayer(root)
         for layer in [badge.box, toast.box, message.box, help, progress] { root.addSublayer(layer) }
         help.backgroundColor = CGColor(gray: 0, alpha: 0.78)
-        help.cornerRadius = 12
         help.actions = noActions
         help.isHidden = true
         progress.actions = noActions
@@ -155,14 +168,32 @@ final class HUD {
         progressBar.backgroundColor = CGColor(gray: 1, alpha: 0.75)
         progressBar.actions = noActions
         progress.addSublayer(progressBar)
-        message.padding = CGSize(width: 16, height: 10)
+        message.text.alignmentMode = .center
     }
 
     // MARK: Geometry
 
+    /// The text's size (`[hud] font_size`): a change lays out and draws everything shown again.
+    var style = HUDStyle() {
+        didSet {
+            guard style != oldValue else { return }
+            transaction {
+                layoutMessage()
+                layoutToast()
+            }
+            refreshInfo(relayout: true)
+            if helpSections != nil { renderHelp() }
+        }
+    }
+
+    /// The size of a compare pane while there are some (#104): the info line and the details, which the selected pane
+    /// draws, keep to it instead of the view's.
+    var paneSize: CGSize? { didSet { if paneSize != oldValue { refreshInfo(relayout: true) } } }
+
     func layout(size: CGSize, topInset: CGFloat, scale: CGFloat) {
         let scaleChanged = scale != self.scale
         let widthChanged = abs(size.width - self.size.width) >= 1
+        let heightChanged = size.height != self.size.height
         self.size = size
         self.topInset = topInset
         self.scale = scale
@@ -181,11 +212,20 @@ final class HUD {
         }
         // The boxes on screen move with the size; the line truncates to the new width (and is drawn at a new scale).
         publishOverlay()
-        if widthChanged || scaleChanged { refreshInfo(relayout: true) }
+        if widthChanged || scaleChanged { refreshInfo(relayout: true) } else if heightChanged { refreshInfo() }
         if helpSections != nil { renderHelp() }
     }
 
     private static let margin: CGFloat = 12
+    /// Between the info line and the details above it.
+    private static let detailsGap: CGFloat = 6
+    /// Between the info line and the badge.
+    private static let badgeGap: CGFloat = 8
+    /// The row at the bottom of the view, or of a compare pane, that is the info line's, where something keeps clear of it
+    /// (points): the margin, and a little more than its box takes.
+    static func lineRow(_ style: HUDStyle) -> CGFloat { margin + style.whole(28) }
+    /// What the info overlay is laid out in: the view, or a compare pane.
+    private var infoSize: CGSize { paneSize ?? size }
 
     /// The badge at the other end of the info line's row.
     private func layoutBadge() {
@@ -194,14 +234,33 @@ final class HUD {
                                          y: size.height - Self.margin - badgeSize.height)
     }
 
+    /// The message in the middle, clear of the info line's row.
     private func layoutMessage() {
+        guard let messageText else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        message.set(style: style, maxWidth: min(size.width - 40, style.scaled(520)),
+                    maxHeight: size.height - 2 * Self.lineRow(style)) { style in
+            paragraph.lineSpacing = style.scaled(3)
+            return NSAttributedString(string: messageText, attributes: [
+                .font: NSFont.systemFont(ofSize: style.scaled(15), weight: .medium),
+                .foregroundColor: NSColor(white: 1, alpha: 0.72), .paragraphStyle: paragraph,
+            ])
+        }
         let s = message.box.bounds.size
         message.box.frame.origin = CGPoint(x: ((size.width - s.width) / 2).rounded(), y: ((size.height - s.height) / 2).rounded())
     }
 
+    /// The toast below the title bar, clear of the info line's row.
     private func layoutToast() {
-        let s = toast.box.bounds.size
-        toast.box.frame.origin = CGPoint(x: ((size.width - s.width) / 2).rounded(), y: max(topInset, 0) + 40)
+        guard !toast.box.isHidden else { return }
+        let y = max(topInset, 0) + 40
+        toast.set(style: style, maxWidth: size.width - 40, maxHeight: size.height - y - Self.lineRow(style)) { style in
+            NSAttributedString(string: toastText, attributes: [
+                .font: NSFont.systemFont(ofSize: style.scaled(13), weight: .semibold), .foregroundColor: NSColor.white,
+            ])
+        }
+        toast.box.frame.origin = CGPoint(x: ((size.width - toast.box.bounds.width) / 2).rounded(), y: y)
     }
 
     // MARK: Info
@@ -240,8 +299,8 @@ final class HUD {
         return true
     }
 
-    /// `relayout`: the size or scale changed, so the badge is measured again even if it did not change. `interim`: see
-    /// `setContent(_:frameFollows:interim:)`.
+    /// `relayout`: the width, the scale or the text's size changed, so the badge is measured again even if it did not
+    /// change. `interim`: see `setContent(_:frameFollows:interim:)`.
     private func refreshInfo(relayout: Bool = false, interim interimContent: HUDContent? = nil) {
         if relayout {
             laidOutBadge = nil
@@ -263,17 +322,29 @@ final class HUD {
         applyWanted()
     }
 
-    /// The boxes `content` shows at the current layout (nil: none).
-    private func keys(for content: HUDContent, showBadge: Bool) -> (line: HUDBoxKey?, details: HUDBoxKey?) {
+    /// The boxes `content` shows at the current layout (nil: none). `underMessage`: with the message now in the middle, if
+    /// there is one.
+    private func keys(for content: HUDContent, showBadge: Bool,
+                      underMessage: Bool = true) -> (line: HUDBoxKey?, details: HUDBoxKey?) {
         guard scale > 0, !hidesAll, mode != .off, !content.line.isEmpty else { return (nil, nil) }
-        let badgeRoom = showBadge ? badge.box.bounds.width + 8 : 0
-        let line = HUDBoxKey(text: .line(content.line), maxWidth: size.width - 24 - badgeRoom, scale: scale)
+        let width = infoSize.width - 2 * Self.margin
+        let badgeRoom = showBadge ? badge.box.bounds.width + Self.badgeGap : 0
+        let line = HUDBoxKey(text: .line(content.line), maxWidth: width - badgeRoom, scale: scale, style: style)
         guard mode == .full, !content.details.isEmpty else { return (line, nil) }
-        return (line, HUDBoxKey(text: .details(content.details), maxWidth: min(size.width - 24, 560), scale: scale))
+        // Between the title bar, or the message in the middle, and the line.
+        let top = messageText == nil || !underMessage ? max(topInset, 0) + Self.margin
+            : (size.height + message.box.bounds.height) / 2 + Self.detailsGap
+        let height = infoSize.height - top - Self.detailsGap - Self.lineRow(style)
+        // None in a window without room for a row each at the smallest text (8 points).
+        guard height >= CGFloat(content.details.count + 1) * 8 else { return (line, nil) }
+        return (line, HUDBoxKey(text: .details(content.details), maxWidth: min(width, style.scaled(560)), maxHeight: height,
+                                scale: scale, style: style))
     }
 
     /// Draw ahead the boxes of `contents` that are not drawn (the neighbours' lines: a navigation to one only swaps its
-    /// line in). `pin`: these are all the neighbours' lines now; their boxes are kept until the next pinning call.
+    /// line in). `pin`: these are all the neighbours' lines now; their boxes are kept until the next pinning call. They
+    /// are drawn for a view without the message now in the middle, which is the photo's on screen and goes with it (a
+    /// neighbour that cannot be opened has one too, and so few details that they fit under it as they are).
     func prepare(_ contents: [HUDContent], pin: Bool = true) {
         guard drawsInfo else { return }
         var slots: [HUDBoxKey] = []
@@ -290,17 +361,19 @@ final class HUD {
             draw(key)
         }
         for next in contents {
-            let keys = keys(for: next, showBadge: next.badge != nil)
+            let keys = keys(for: next, showBadge: next.badge != nil, underMessage: false)
             want(keys.line)
             want(keys.details)
         }
         if pin { pinned = slots }
     }
 
-    /// Where the box of `key` is kept: one per text and scale, whatever the width.
-    private static func slot(_ key: HUDBoxKey) -> HUDBoxKey { HUDBoxKey(text: key.text, maxWidth: 0, scale: key.scale) }
+    /// Where the box of `key` is kept: one per text, scale and text size, whatever the room.
+    private static func slot(_ key: HUDBoxKey) -> HUDBoxKey {
+        HUDBoxKey(text: key.text, maxWidth: 0, scale: key.scale, style: key.style)
+    }
 
-    /// The box drawn for `key`: one of its text and scale whose width it fits (the same box at any width it fits in).
+    /// The box drawn for `key`: one of its text, scale and text size whose room it fits (the same box in any it fits in).
     private func box(for key: HUDBoxKey) -> HUDBox? {
         let slot = Self.slot(key)
         guard let box = drawn[slot], box.fits(key) else { return nil }
@@ -375,14 +448,15 @@ final class HUD {
     }
 
     /// The shown boxes on the frame: the line at the bottom left, the details above it. Boxes drawn for the backing
-    /// scale before a change show scaled until the ones drawn for the new scale land (a frame or two later).
+    /// scale before a change show scaled until the ones drawn for the new scale land (a frame or two later); those of the
+    /// text size before a change as they are.
     private func publishOverlay() {
         var boxes: [Renderer.OverlayBox] = []
         if let line = shown.line {
             let y = size.height - Self.margin - line.size.height
             boxes.append(line.overlay(at: CGPoint(x: Self.margin, y: y), scale: scale))
             if let details = shown.details {
-                boxes.append(details.overlay(at: CGPoint(x: Self.margin, y: y - 6 - details.size.height), scale: scale))
+                boxes.append(details.overlay(at: CGPoint(x: Self.margin, y: y - Self.detailsGap - details.size.height), scale: scale))
             }
         }
         onOverlay?(boxes)
@@ -407,20 +481,19 @@ final class HUD {
         guard let line = shown.line else { return (nil, nil) }
         let y = size.height - Self.margin - line.size.height
         let lineFrame = CGRect(origin: CGPoint(x: Self.margin, y: y), size: line.size)
-        return (lineFrame, shown.details.map { CGRect(origin: CGPoint(x: Self.margin, y: y - 6 - $0.size.height), size: $0.size) })
+        return (lineFrame, shown.details.map {
+            CGRect(origin: CGPoint(x: Self.margin, y: y - Self.detailsGap - $0.size.height), size: $0.size)
+        })
     }
 
     /// The badge shows `text` now: in the box shown if it holds nothing measured yet, else in the spare box (drawn
     /// there unless it holds `text` already), which swaps places with the box shown.
     private func setBadge(_ text: String) {
         defer { laidOutBadge = text }
-        guard let shownText = laidOutBadge else {
-            badge.set(Self.badgeString(text), maxWidth: size.width - 24)
-            return
-        }
+        guard let shownText = laidOutBadge else { return draw(text, in: badge) }
         let shown = badge
         let spare = spareBadge ?? makeSpareBadge()
-        if spareBadgeText != text { spare.set(Self.badgeString(text), maxWidth: size.width - 24) }
+        if spareBadgeText != text { draw(text, in: spare) }
         shown.box.isHidden = true
         badge = spare
         spareBadge = shown
@@ -434,8 +507,12 @@ final class HUD {
         return box
     }
 
-    private static func badgeString(_ text: String) -> NSAttributedString {
-        NSAttributedString(string: text, attributes: [.font: HUDBox.lineFont, .foregroundColor: badgeColor])
+    /// `text` in badge box `box`: one line, in half the info line's row at most (that of a compare pane too, whose line may
+    /// be in the corner the badge is in), so that both always fit.
+    private func draw(_ text: String, in box: TextBox) {
+        box.set(style: style, maxWidth: ((infoSize.width - 2 * Self.margin - Self.badgeGap) / 2).rounded(.down), wraps: false) {
+            NSAttributedString(string: text, attributes: [.font: $0.lineFont, .foregroundColor: Self.badgeColor])
+        }
     }
 
     // MARK: Toast
@@ -443,11 +520,12 @@ final class HUD {
     /// The toast `showToast` returned `generation` for is still the one shown: no other toast replaced it.
     func isShowingToast(_ generation: Int) -> Bool { toastGeneration == generation }
 
-    /// Show `text` for `seconds` (1.2 confirms an action) at the same spot (replaces the previous toast). Returns the
-    /// toast's generation.
+    /// Show `text` for `seconds` (1.2 confirms an action) at the same spot (replaces the previous toast). `isProgress`:
+    /// how far a batch is, which VoiceOver leaves out. Returns the toast's generation.
     @discardableResult
-    func showToast(_ text: String, seconds: TimeInterval = 1.2) -> Int {
+    func showToast(_ text: String, seconds: TimeInterval = 1.2, isProgress: Bool = false) -> Int {
         Trace.log("toast: \(text)")
+        if !isProgress { onToast?(text, seconds) }
         toastGeneration += 1
         toastText = text
         let generation = toastGeneration
@@ -455,9 +533,6 @@ final class HUD {
             toast.box.removeAllAnimations()
             toast.box.opacity = 1
             toast.box.isHidden = false
-            toast.set(NSAttributedString(string: text, attributes: [
-                .font: Self.toastFont, .foregroundColor: NSColor.white,
-            ]), maxWidth: size.width - 40)
             layoutToast()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
@@ -507,87 +582,225 @@ final class HUD {
         messageText = text
         transaction {
             message.box.isHidden = text == nil
-            if let text {
-                let paragraph = NSMutableParagraphStyle()
-                paragraph.alignment = .center
-                paragraph.lineSpacing = 3
-                message.text.alignmentMode = .center
-                message.set(NSAttributedString(string: text, attributes: [
-                    .font: Self.messageFont, .foregroundColor: NSColor(white: 1, alpha: 0.72), .paragraphStyle: paragraph,
-                ]), maxWidth: min(size.width - 40, 520))
-                layoutMessage()
-            }
+            layoutMessage()
         }
+        refreshInfo()  // the details keep clear of it
     }
 
     // MARK: Help
 
-    func setHelp(_ sections: [(title: String, lines: [(keys: String, title: String)])]?) {
+    /// Show `sections` over the view (nil: close the help). The same ones again change nothing.
+    func setHelp(_ sections: HelpSections?) {
+        if let sections, let shown = helpSections, sections.elementsEqual(shown, by: {
+            $0.title == $1.title && $0.lines.elementsEqual($1.lines, by: ==)
+        }) { return }
         helpSections = sections
-        if sections == nil {
-            transaction { help.isHidden = true }
-        } else {
-            renderHelp()
+        helpText = sections.map(HelpText.init)
+        helpPanel = nil
+        if sections == nil { transaction { help.isHidden = true } } else { renderHelp() }
+    }
+
+    /// The help in the middle of the view, at the text's size if every column fits the view, else at the largest that
+    /// does, its keys' columns no wider than their keys. The size is found from the lines' widths, measured once: only
+    /// that one is laid out (seldom the next one too), and a resize that leaves the columns as they are only moves the panel.
+    private func renderHelp() {
+        guard let text = helpText else { return }
+        let room = CGSize(width: size.width - 20, height: size.height - 20)
+        var style = style, tight = false
+        func fits(_ panel: HelpPanel) -> Bool { panel.size.width <= room.width && panel.size.height <= room.height }
+        /// The panel at that size, if it fits, or if nothing does.
+        func panel(isLast: Bool) -> HelpPanel? {
+            let columns = text.columns(style: style, height: room.height, tight: tight)
+            guard isLast || text.width(of: columns, style: style, tight: tight) <= room.width else { return nil }
+            if let helpPanel, helpPanel.isOf(columns, style: style, tight: tight), isLast || fits(helpPanel) { return helpPanel }
+            helpLayouts += 1
+            let panel = HelpPanel(columns, of: text, style: style, tight: tight)
+            return isLast || fits(panel) ? panel : nil
+        }
+        var fitting = panel(isLast: false)
+        while fitting == nil {
+            if tight { style = style.smaller ?? style }
+            tight = true
+            fitting = panel(isLast: style.smaller == nil)
+        }
+        guard let panel = fitting else { return }
+        transaction {
+            if panel !== helpPanel {
+                for column in helpColumns { column.removeFromSuperlayer() }
+                helpColumns = panel.columns.map { text, frame in
+                    let layer = CATextLayer()
+                    layer.actions = noActions
+                    layer.contentsScale = scale
+                    layer.isWrapped = false
+                    layer.string = text
+                    layer.frame = frame
+                    help.addSublayer(layer)
+                    return layer
+                }
+                help.cornerRadius = style.scaled(12)
+                helpPanel = panel
+            }
+            let width = min(panel.size.width, room.width), height = min(panel.size.height, room.height)
+            help.frame = CGRect(x: ((size.width - width) / 2).rounded(), y: ((size.height - height) / 2).rounded(),
+                                width: width, height: height)
+            help.isHidden = false
         }
     }
 
-    private func renderHelp() {
-        guard let sections = helpSections else { return }
-        let keyFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)
-        let titleFont = NSFont.systemFont(ofSize: 12, weight: .regular)
-        let headFont = NSFont.systemFont(ofSize: 12.5, weight: .bold)
-        let lineHeight: CGFloat = 17
-        let available = max(size.height - 80, 200)
-        let maxLines = max(Int(available / lineHeight), 8)
-        // Greedy column fill; sections are not split unless one is taller than a column.
-        var columns: [[(String, Bool, String)]] = [[]]
-        for section in sections {
-            let needed = section.lines.count + 2
-            if !columns[columns.count - 1].isEmpty, columns[columns.count - 1].count + needed > maxLines { columns.append([]) }
-            columns[columns.count - 1].append((section.title, true, ""))
-            for line in section.lines {
-                if columns[columns.count - 1].count >= maxLines { columns.append([]) }
-                columns[columns.count - 1].append((line.keys, false, line.title))
-            }
-            columns[columns.count - 1].append(("", false, ""))
+    /// Where line `index` of the open help is in the view (each section's title, then its lines); nowhere, when it is outside
+    /// the panel, which a very small window cuts.
+    func helpLineFrame(_ index: Int) -> CGRect {
+        guard let lines = helpPanel?.lines, lines.indices.contains(index) else { return .zero }
+        let shown = lines[index].offsetBy(dx: help.frame.minX, dy: help.frame.minY).intersection(help.frame)
+        return shown.isNull ? .zero : shown
+    }
+
+    /// The help's lines, with the widths a layout is chosen by.
+    private struct HelpText {
+        struct Line {
+            var keys = "", title = ""
+            var kind = Kind.line
+            /// Characters of `keys`; the title's width at 12 points.
+            var keyCount = 0, titleWidth: CGFloat = 0
+            enum Kind { case head, line, blank }
         }
-        let keyWidth = min(sections.flatMap { $0.lines.map(\.keys.count) }.max() ?? 8, KeyLabels.helpKeyWidth)
-        transaction {
-            for column in helpColumns { column.removeFromSuperlayer() }
-            helpColumns.removeAll()
-            var x: CGFloat = 20
-            var height: CGFloat = 0
-            for column in columns where !column.isEmpty {
-                let text = NSMutableAttributedString()
-                for (keys, isHead, title) in column {
-                    if isHead {
-                        text.append(NSAttributedString(string: keys + "\n", attributes: [.font: headFont, .foregroundColor: NSColor.white]))
-                    } else if keys.isEmpty && title.isEmpty {
-                        text.append(NSAttributedString(string: "\n", attributes: [.font: titleFont]))
-                    } else {
-                        let padded = keys.count > keyWidth ? String(keys.prefix(keyWidth - 1)) + "…" : keys.padding(toLength: keyWidth, withPad: " ", startingAt: 0)
-                        text.append(NSAttributedString(string: padded + "  ", attributes: [
-                            .font: keyFont, .foregroundColor: NSColor(calibratedRed: 1, green: 0.84, blue: 0.45, alpha: 1),
-                        ]))
-                        text.append(NSAttributedString(string: title + "\n", attributes: [.font: titleFont, .foregroundColor: NSColor.white]))
-                    }
+
+        private let sections: [[Line]]
+        /// The width of a character of the keys at 12 points.
+        private let character: CGFloat
+        /// Characters the longest keys of all take.
+        private let widest: Int
+        /// The widest title: how much wider or narrower than its size says text is set, at each size.
+        private let sample: Line
+
+        init(_ sections: HelpSections) {
+            let design = HUDStyle(fontSize: 12), font = design.helpTitleFont
+            self.sections = sections.map { section in
+                [Line(title: section.title, kind: .head)] + section.lines.map {
+                    Line(keys: $0.keys, title: $0.title, keyCount: $0.keys.count, titleWidth: Self.width($0.title, font))
                 }
-                let rect = text.boundingRect(with: CGSize(width: 520, height: 10_000), options: [.usesLineFragmentOrigin, .usesFontLeading])
-                let layer = CATextLayer()
-                layer.actions = noActions
-                layer.contentsScale = scale
-                layer.isWrapped = false
-                layer.string = text
-                layer.frame = CGRect(x: x, y: 18, width: ceil(rect.width) + 4, height: ceil(rect.height) + 2)
-                help.addSublayer(layer)
-                helpColumns.append(layer)
-                x += ceil(rect.width) + 28
-                height = max(height, ceil(rect.height) + 2)
             }
-            let width = min(x - 8, size.width - 20)
-            let h = min(height + 36, size.height - 20)
-            help.frame = CGRect(x: ((size.width - width) / 2).rounded(), y: ((size.height - h) / 2).rounded(), width: width, height: h)
-            help.isHidden = false
+            character = Self.width("0", design.helpKeyFont)
+            widest = Self.keyWidth(self.sections.joined())
+            sample = self.sections.joined().max { $0.titleWidth < $1.titleWidth } ?? Line()
+        }
+
+        private static func width(_ text: String, _ font: NSFont) -> CGFloat {
+            HUDBox.lineSize(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))).width
+        }
+
+        private static func keyWidth(_ lines: some Sequence<Line>) -> Int {
+            min(lines.map(\.keyCount).max() ?? 8, KeyLabels.helpKeyWidth)
+        }
+
+        /// Characters the keys of `column` are set in. `tight`: as many as its own longest take, not the longest of all.
+        func keyWidth(of column: [Line], tight: Bool) -> Int { tight ? Self.keyWidth(column) : widest }
+
+        /// The lines in columns of a panel at most `room` points tall. Greedy; sections are not split unless one is taller
+        /// than a column. `tight`: a column has as many lines as really fit.
+        func columns(style: HUDStyle, height room: CGFloat, tight: Bool) -> [[Line]] {
+            // Points of a section's title and of a line, and of a column of them; else lines.
+            var head: CGFloat = 1, line: CGFloat = 1, limit = max(room - style.scaled(60), style.scaled(200)) / style.scaled(17)
+            if tight {
+                head = HelpPanel.lineHeight([style.helpHeadFont])
+                line = HelpPanel.lineHeight([style.helpKeyFont, style.helpTitleFont])
+                limit = room - style.whole(36) - 4
+            }
+            limit = max(limit, 8 * line)
+            var columns: [[Line]] = [[]], height: CGFloat = 0
+            func begin() {
+                columns.append([])
+                height = 0
+            }
+            for section in sections {
+                let needed = head + CGFloat(section.count - 1) * line + (tight ? 0 : line)  // the blank line after it
+                if height > 0, height + needed > limit { begin() }
+                for text in section {
+                    if height + line > limit { begin() }
+                    columns[columns.count - 1].append(text)
+                    height += text.kind == .head ? head : line
+                }
+                columns[columns.count - 1].append(Line(kind: .blank))
+                height += line
+            }
+            return columns.filter { !$0.isEmpty }
+        }
+
+        /// About the width of a panel of `columns`.
+        func width(of columns: [[Line]], style: HUDStyle, tight: Bool) -> CGFloat {
+            let title = Self.width(sample.title, style.helpTitleFont) / max(sample.titleWidth, 1)
+            return columns.reduce(style.whole(20) - style.whole(8)) { width, column in
+                let keys = CGFloat(keyWidth(of: column, tight: tight) + 2) * character
+                return width + ceil(style.scaled(keys) + title * (column.map(\.titleWidth).max() ?? 0)) + style.whole(28)
+            }
+        }
+    }
+
+    /// The help's columns laid out in a panel.
+    private final class HelpPanel {
+        /// Each column's text and its place in the panel.
+        private(set) var columns: [(text: NSAttributedString, frame: CGRect)] = []
+        private(set) var size = CGSize.zero
+        /// Each line's place in the panel, but the blank ones'.
+        private(set) var lines: [CGRect] = []
+        private let style: HUDStyle, tight: Bool, counts: [Int]
+
+        /// It is the panel of these columns of the same text.
+        func isOf(_ columns: [[HelpText.Line]], style: HUDStyle, tight: Bool) -> Bool {
+            style == self.style && tight == self.tight && counts == columns.map(\.count)
+        }
+
+        init(_ columns: [[HelpText.Line]], of help: HelpText, style: HUDStyle, tight: Bool) {
+            (self.style, self.tight, counts) = (style, tight, columns.map(\.count))
+            let keyFont = style.helpKeyFont, titleFont = style.helpTitleFont, headFont = style.helpHeadFont
+            // TextKit's lines are whole points apart: the room the columns were designed with.
+            let designed: (NSFont) -> CGFloat = tight ? { _ in 0 } : NSLayoutManager().defaultLineHeight(for:)
+            let headRoom = designed(headFont), titleRoom = designed(titleFont), lineRoom = max(designed(keyFont), titleRoom)
+            let blankHeight = Self.lineHeight([titleFont])
+            let top = style.whole(18)
+            var x = style.whole(20)
+            var height: CGFloat = 0
+            for column in columns {
+                let keyWidth = help.keyWidth(of: column, tight: tight)
+                let text = NSMutableAttributedString()
+                // The text layer sets the lines one below the other, each as tall as its fonts say.
+                var width: CGFloat = 0, y: CGFloat = 0, room = titleRoom
+                for line in tight && column.last?.kind == .blank ? column.dropLast() : column[...] {
+                    let row = NSMutableAttributedString()
+                    switch line.kind {
+                    case .blank:
+                        text.append(NSAttributedString(string: "\n", attributes: [.font: titleFont]))
+                        y += blankHeight
+                        room += titleRoom
+                        continue
+                    case .head:
+                        row.append(NSAttributedString(string: line.title, attributes: [.font: headFont, .foregroundColor: NSColor.white]))
+                        room += headRoom
+                    case .line:
+                        let keys = line.keyCount > keyWidth ? line.keys.prefix(keyWidth - 1) + "…"
+                            : line.keys + String(repeating: " ", count: keyWidth - line.keyCount)
+                        row.append(NSAttributedString(string: keys + "  ", attributes: [.font: keyFont, .foregroundColor: badgeColor]))
+                        row.append(NSAttributedString(string: line.title, attributes: [.font: titleFont, .foregroundColor: NSColor.white]))
+                        room += lineRoom
+                    }
+                    let (rowWidth, rowHeight) = HUDBox.lineSize(CTLineCreateWithAttributedString(row))
+                    lines.append(CGRect(x: x, y: top + y, width: rowWidth, height: rowHeight))
+                    width = max(width, rowWidth)
+                    y += rowHeight
+                    row.mutableString.append("\n")
+                    text.append(row)
+                }
+                let size = CGSize(width: ceil(width) + 4, height: ceil(max(y, room)) + 2)
+                self.columns.append((text, CGRect(origin: CGPoint(x: x, y: top), size: size)))
+                x += ceil(width) + style.whole(28)
+                height = max(height, size.height)
+            }
+            size = CGSize(width: x - style.whole(8), height: height + style.whole(36))
+        }
+
+        /// Points from one line of a text layer in `fonts` to the next.
+        static func lineHeight(_ fonts: [NSFont]) -> CGFloat {
+            fonts.map(\.ascender).max()! - fonts.map(\.descender).min()! + fonts.map(\.leading).max()!
         }
     }
 

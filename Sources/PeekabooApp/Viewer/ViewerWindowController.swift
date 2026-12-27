@@ -30,8 +30,11 @@ struct FileTags: Equatable {
     var labelNumber = 0
 
     /// HUD text, e.g. `★★★ ⚑ Pick ● Red` (computed once when the tags are read).
-    var summary: String {
-        guard !names.isEmpty || labelNumber != 0 else { return "" }
+    var summary: String { parts.joined(separator: " ") }
+
+    /// Its parts, which VoiceOver says one by one.
+    var parts: [String] {
+        guard !names.isEmpty || labelNumber != 0 else { return [] }
         var parts: [String] = []
         // Stars are a tag made of 1–5 copies of one symbol (★ by default, configurable).
         if let stars = names.first(where: { name in
@@ -47,7 +50,7 @@ struct FileTags: Equatable {
         } else if let color = names.first(where: { labels.dropFirst().contains($0) }) {
             parts.append("● \(color)")
         }
-        return parts.joined(separator: " ")
+        return parts
     }
 
     /// Localized Finder label names (index = label number); read once.
@@ -65,7 +68,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The single view's renderer; while compare mode is on it keeps its state and draws nothing.
     private let mainRenderer: Renderer
     /// Compare mode (#104; nil: off): 2 or 4 photos side by side, made when it begins.
-    private var compare: ComparePanes?
+    private var compare: ComparePanes? { didSet { hud.paneSize = compare?.paneSize } }
     /// The frame for the panes' canvases held back by the last one (`renderDeferredPanes`).
     private var deferredPanesFrame: DispatchWorkItem?
     /// The renderer of the photo on screen: the single view's, or in compare mode the selected pane's, which the other
@@ -522,6 +525,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// until the next open (`pipelineConfig(_:base:closed:)`).
     private var isClosed = false
     private var observers: [NSObjectProtocol] = []
+    /// Speaks the photo on screen and the toasts (#128); nil while VoiceOver is off.
+    private var voiceOver: VoiceOver?
+    private var voiceOverObserver: NSKeyValueObservation?
 
     /// The name the window's frame is saved and restored under: none when headless, so that no test's resize sizes
     /// the next tests' windows (#182).
@@ -675,6 +681,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.mode = config.hud
             lastAppliedHUDMode = config.hud
         }
+        hud.style = HUDStyle(fontSize: config.hudFontSize)
+        compare?.textStyle = hud.style
         if lastAppliedAutoAdvance != config.autoAdvance {
             lastAppliedAutoAdvance = config.autoAdvance
             autoAdvance = config.autoAdvance
@@ -1726,8 +1734,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if !isShowing(file) || shownTier != nil {
             setShown(file, nil)
             setLoading(false)
+            updateInfo()   // in the frame; before the message, for which the details of the photo left would be drawn again
             hud.setMessage("Cannot open “\(file.name)”\n\(reason)")
-            updateInfo()   // in the frame
             renderFrame()
             afterHUD()
             return
@@ -1800,6 +1808,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func beginNavigation() { navigationStart = Trace.now() }
 
+    /// Counts the steps from photo to photo (what a folder's listing does to the photo on screen is none), for VoiceOver.
+    private var steps: UInt64 = 0
+
     /// `heading`: the way Home, End or a jump moves, which sets the direction of travel; `acrossEnd`: a step round the end
     /// of a set that wraps (`NavModel.navigate`).
     private func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil, acrossEnd: Bool = false) {
@@ -1824,6 +1835,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         guard target != pipeline.index || shownFile == nil else { return }
         beginNavigation()
+        steps &+= 1
         pendingZoom = nil
         if target != pipeline.index { holdsPosition = false }  // browsing: the folder is left on the photo gone to
         progressToast = nil  // back to judging photos: a copy's progress toasts stop covering them (its summary comes)
@@ -1913,9 +1925,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             hud.setContent(HUDContent())
             return
         }
-        let onScreen = isShowing(file) ? renderer.image : nil
-        let built = hudContent(for: file, at: pipeline.index, onScreen: onScreen, tier: shownTier,
-                               zoom: renderer.effectiveScale, direction: pipeline.navigation.direction)
+        let built = hudContent(ofCurrent: file)
         hudTitle = (built.name, built.position)
         let builtAt = tracing ? Trace.now() : 0
         hud.setContent(built.content)
@@ -1923,6 +1933,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             lastHUDSplit.content = Double(builtAt &- started) / 1e6
             lastHUDSplit.info = Trace.ms(since: builtAt)
         }
+    }
+
+    /// The HUD of `file`, the photo on screen, as it is shown now.
+    private func hudContent(ofCurrent file: ImageFile) -> (content: HUDContent, name: String, position: String) {
+        hudContent(for: file, at: pipeline.index, onScreen: isShowing(file) ? renderer.image : nil, tier: shownTier,
+                   zoom: renderer.effectiveScale, direction: pipeline.navigation.direction)
     }
 
     /// After the info overlay: the title, the pause that remembers the photo on screen, the image list (all in the same
@@ -1933,6 +1949,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         titleMayHaveChanged()
         // The metadata window follows the photo on screen at a pause (#121): closed, this is one branch.
         if metadataOpen { metadataMayHaveChanged() }
+        // VoiceOver says it at a pause too (#128): off, this is one branch.
+        voiceOver?.sceneMayHaveChanged()
         // Another photo on screen is remembered at the next pause: while one is awaited, this is one branch.
         if resumeStore != nil, !pauseScheduled, !holdsPosition, let file = pipeline.currentFile,
            !Self.sameStamp(file, rememberedFile), configStore.config.resume {
@@ -2050,6 +2068,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var autoAdvance = false, mode = AppConfig.HUDMode.minimal
         /// The burst view's bursts (`burstsChanges`; -1 with the view off, whose lines name no burst).
         var bursts = -1
+        /// What the lines are laid out for besides the view: a compare pane's width, and the text's size.
+        var pane: CGSize?, style = HUDStyle()
         var drawable = CGSize.zero, keepZoom = false, zoom = ZoomMode.fit
         /// The filter no longer keeps the photo on screen (one un-picked in the picks-only view): the next step takes it
         /// out of the filtered set (`navigate`), and the neighbours' lines are drawn as they read after that.
@@ -2075,7 +2095,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                         filter: filter == nil ? "" : filterName, picksKnown: picksKnown, picks: picks.count,
                         rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
                         target: configStore.config.cullTarget, minRating: minRating, autoAdvance: autoAdvance, mode: hud.mode,
-                        bursts: burstView ? burstsChanges : -1,
+                        bursts: burstView ? burstsChanges : -1, pane: hud.paneSize, style: hud.style,
                         drawable: viewerView.metalLayer.drawableSize, keepZoom: renderer.keepZoom,
                         zoom: renderer.keepZoom ? renderer.zoomMode : renderer.fit,
                         leaves: filter != nil && pipeline.currentFile.map { !matches($0) } == true)
@@ -2237,6 +2257,122 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func autoAdvanceBadge(direction: Int) -> String? {
         guard autoAdvance else { return nil }
         return direction < 0 ? "Auto-advance ←" : "Auto-advance →"
+    }
+
+    // MARK: VoiceOver (#128)
+
+    /// Follow VoiceOver being turned on and off (KVO, 0.2 ms to set up): from a second after launch, never on the launch
+    /// path. `workspace`: tests pass their own.
+    func followVoiceOver(_ workspace: NSWorkspace = .shared) {
+        voiceOverObserver = workspace.observe(\.isVoiceOverEnabled, options: .initial) { [weak self] workspace, _ in
+            let isOn = workspace.isVoiceOverEnabled
+            DispatchQueue.main.async { self?.setVoiceOver(isOn) }
+        }
+    }
+
+    /// `post` tells VoiceOver (tests listen themselves).
+    func setVoiceOver(_ isOn: Bool, post: ((VoiceOver.Event) -> Void)? = nil) {
+        guard isOn else {
+            voiceOver = nil
+            hud.onToast = nil
+            return
+        }
+        guard voiceOver == nil else { return }
+        voiceOver = VoiceOver(
+            scene: { [weak self] in
+                guard let self, !self.isClosed else { return nil }
+                return .init(photo: self.pipeline.currentFile?.url, message: self.hud.messageText,
+                             panes: self.compare?.count ?? 0, help: self.hud.isHelpVisible, awaits: self.awaitedWords,
+                             step: self.steps)
+            },
+            photo: { [weak self] in self.map { $0.viewer($0.viewerView, photoIn: nil).sentence } ?? "" },
+            sinceStep: { [pipeline] in pipeline.navigation.msSinceNav(now: Trace.now()) },
+            post: post ?? { [weak viewerView] event in viewerView.map { VoiceOver.post(event, of: $0) } })
+        hud.onToast = { [weak self] text, seconds in
+            guard let self else { return }
+            self.voiceOver?.toastShown(self.inWords(text), seconds: seconds)
+        }
+    }
+
+    private func inWords(_ text: String, counts: Bool = false) -> String {
+        VoiceOver.words(text, star: config.starCharacter, counts: counts)
+    }
+
+    /// What the words of the photo on screen lack yet: its place while the set is listed or the filter's tags are read, its
+    /// marks while its own are.
+    private var awaitedWords: VoiceOver.Awaited {
+        var awaited: VoiceOver.Awaited = []
+        if listingPending || treeListing != nil || filter != nil && !picksKnown { awaited.insert(.count) }
+        if let file = pipeline.currentFile, tagReadSerials[file.url] != nil { awaited.insert(.marks) }
+        return awaited
+    }
+
+    /// Worked out at each call: VoiceOver asks when it reads, and a pause says it. The state says what the info line does
+    /// of this photo: its position, its place in a burst if the bursts are made, its marks, why it cannot be shown.
+    func viewer(_: ViewerView, photoIn pane: Int?) -> PhotoInWords {
+        let index = pane.map { (compare?.first ?? 0) + $0 } ?? pipeline.index
+        var photo = PhotoInWords(name: "No photo")
+        if let pane, let compare, compare.frames.indices.contains(pane) {
+            photo.isSelected = pane == compare.selected
+            photo.frame = compare.frames[pane]
+        }
+        guard pipeline.files.indices.contains(index) else {
+            if pane == nil, let message = hud.messageText { photo.name = inWords(message) }
+            return photo
+        }
+        let file = pipeline.files[index]
+        photo.name = displayName(of: file)
+        var parts = [positionInWords(of: file, at: index)]
+        if let bursts = burstsAsMade, bursts.state(of: index) == .timed {
+            let place = bursts.number(of: index)
+            if place.count > 1 { parts.append("\(place.number) of \(place.count) in its burst") }
+        }
+        parts += (tags[file.url]?.parts ?? []).map { inWords($0) }
+        if config.ratingXMP, let stars = fileRatingText(of: file) { parts.append(inWords(stars)) }
+        if file.pairedRAW != nil { parts.append("RAW and JPEG") }
+        if let reason = failureReason(for: file) ?? FileActions.gone(file) { parts.append("cannot be opened: \(reason)") }
+        photo.state = parts.joined(separator: ", ")
+        return photo
+    }
+
+    /// The info line's position of `file`, photo `index` of the set, in words: `42 of 5,000`, `3 of 40 in Yellow`.
+    private func positionInWords(of file: ImageFile, at index: Int) -> String {
+        func number(_ n: Int) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
+        if listingPending { return "still listing the folder" }
+        if filter != nil, !matches(file) { return filter == .picks ? "not a pick" : "filtered out" }
+        let count = refusedListing == nil && (filter == nil || picksKnown) ? pipeline.files.count : nil
+        let position = "\(number(index + 1)) of \(count.map(number) ?? "an unknown number")"
+        if filter == .picks { return position + (count.map { $0 == 1 ? " pick" : " picks" } ?? " of picks") }
+        if filter != nil { return position + " in " + inWords(filterName) }
+        return position + (treeListing == nil ? "" : " so far")
+    }
+
+    func viewerParts(_: ViewerView) -> [ViewerView.Part] {
+        if let help = hud.helpSections {
+            let lines = help.flatMap { section in
+                [section.title] + section.lines.map { "\(inWords($0.title)): \(VoiceOver.keys($0.keys))" }
+            }
+            return lines.enumerated().map { .line($0.offset, $0.element) }
+        }
+        return (0..<(compare?.count ?? 0)).map { .pane($0) }
+    }
+
+    func viewer(_: ViewerView, frameOfHelpLine line: Int) -> CGRect { hud.helpLineFrame(line) }
+
+    func viewerDetails(_: ViewerView) -> [(label: String, value: String)] {
+        guard let file = pipeline.currentFile else { return [] }
+        // The name as it is, the counts after it in words; of the details only the animation's frame is a count.
+        let (content, name, _) = hudContent(ofCurrent: file)
+        var details = [(label: "Info", value: name + inWords(String(content.line.dropFirst(name.count)), counts: true))]
+        let image = isShowing(file) ? renderer.image : nil
+        details += detailRows(file, pipeline.info(for: file), image, tier: shownTier).map {
+            ($0.label, inWords($0.value, counts: $0.label == "Frame"))
+        }
+        if autoAdvance {
+            let direction = pipeline.navigation.direction < 0 ? "previous" : "next"
+            details.append(("Auto-advance", "on, to the \(direction) photo"))
+        }
+        return details
     }
 
     // MARK: Title
@@ -3290,7 +3426,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let result = run()
         holdsUndos = held
         switch action {
-        case .undo, .redo: if result.failed { dropWaitingUndos(Self.undoBeforeFailed) }
+        case .undo, .redo:
+            if result.failed { dropWaitingUndos(Self.undoBeforeFailed) }
+            // The toast says no more than that tags are undone.
+            if case .changed(let file, _) = result.outcome, file.url == pipeline.currentFile?.url { voiceOver?.marksChanged() }
         case .configFile, .reloadConfig, .makeDefault: break
         default: if !result.failed { dropWaitingUndos() }
         }
@@ -3995,7 +4134,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 // A batch runs (#124): Esc stops it before its next photo, and does nothing else.
                 hud.showToast("Stopping…")
             } else if hud.isHelpVisible {
-                hud.setHelp(nil)
+                setHelp(nil)
             } else if compare != nil {
                 leaveCompare()
             } else if instantFullscreen != nil {
@@ -4388,7 +4527,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     private func toggleHelp() {
-        if hud.isHelpVisible { hud.setHelp(nil) } else { hud.setHelp(KeyLabels.helpSections(config.keymap)) }
+        setHelp(hud.isHelpVisible ? nil : KeyLabels.helpSections(config.keymap))
+    }
+
+    private func setHelp(_ sections: [(title: String, lines: [(keys: String, title: String)])]?) {
+        hud.setHelp(sections)
+        voiceOver?.sceneMayHaveChanged()
     }
 
     /// A move or a copy puts photos into `folder` (`made`: it made the folder, or the folder panel did): the folders of
@@ -4499,7 +4643,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // Only while the progress toast is still the one on screen: another toast, or a move to another photo, ends
             // them, so they never cover what the user did meanwhile.
             guard let shown = progressToast, hud.isShowingToast(shown) else { return }
-            progressToast = hud.showToast(toast)
+            progressToast = hud.showToast(toast, isProgress: true)
         case nil:
             hud.showToast(toast, seconds: result.toastSeconds ?? 1.2)
         }
@@ -5433,6 +5577,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let view = mainRenderer.sharedView
         let panes = ComparePanes(count: count, in: viewerView)
         for renderer in panes.renderers { Self.copyViewOptions(from: mainRenderer, to: renderer) }
+        panes.textStyle = hud.style
         panes.onNeedsDisplay = { [weak self] in self?.setNeedsRender() }
         panes.layout(size: viewerView.bounds.size, scale: window?.backingScaleFactor ?? 2,
                      flipped: viewerView.overlayLayer.isGeometryFlipped)
@@ -7376,6 +7521,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let scale = window?.backingScaleFactor ?? 2
         mainRenderer.setViewSize(view.bounds.size, backingScale: scale)
         compare?.layout(size: view.bounds.size, scale: scale, flipped: view.overlayLayer.isGeometryFlipped)
+        hud.paneSize = compare?.paneSize
         hud.layout(size: view.bounds.size, topInset: instantFullscreen == nil ? 28 : 0, scale: scale)
         updateInfo()
         renderFrame()

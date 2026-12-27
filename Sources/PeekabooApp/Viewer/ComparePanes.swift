@@ -62,6 +62,9 @@ final class ComparePanes {
             renderer.rename(key: key)
         }
 
+        /// The size of that text (`[hud] font_size`).
+        var textStyle = HUDStyle() { didSet { if textStyle != oldValue { layoutFailure() } } }
+
         /// Say why its photo cannot be shown (nil: take that away).
         func setFailure(_ reason: String?) {
             guard let reason, let file else {
@@ -78,11 +81,28 @@ final class ComparePanes {
             CATransaction.commit()
         }
 
-        /// The reason in the middle of the pane, at its scale (after a resize too).
+        /// The reason in the middle of the pane, at its scale (after a resize too) and at the text's size, or smaller
+        /// where that is too tall for the pane; above its bottom row, which is the info line's, where they would meet.
         func layoutFailure() {
-            guard let label = failureLabel, !label.isHidden else { return }
+            guard let label = failureLabel, !label.isHidden, let text = label.string as? String else { return }
+            let pane = layer.bounds.height
+            // The room is the same at every setting (what the largest info line leaves, or half of a small pane), so that a
+            // larger setting never ends in a smaller reason.
+            let room = max(pane - 2 * HUD.lineRow(HUDStyle(fontSize: HUDStyle.largest)), pane / 2)
+            func height(_ style: HUDStyle) -> CGFloat {
+                let string = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: style.scaled(13))])
+                return HUDBox.textSize(string, maxWidth: layer.bounds.width, paddingWidth: 16).size.height
+            }
+            var style = textStyle, needed = height(style)
+            while needed > room, let smaller = style.smaller {
+                style = smaller
+                needed = height(style)
+            }
+            label.fontSize = style.scaled(13)
             label.contentsScale = layer.contentsScale
-            label.frame = layer.bounds.insetBy(dx: 16, dy: max((layer.bounds.height - 44) / 2, 0))
+            needed = max(needed, style.scaled(44))
+            label.frame = CGRect(x: 16, y: max(min((pane - needed) / 2, pane - HUD.lineRow(textStyle) - needed), 0),
+                                 width: max(layer.bounds.width - 32, 0), height: min(needed, pane))
         }
 
         var showsFailure: Bool { failureLabel.map { !$0.isHidden } ?? false }
@@ -91,7 +111,6 @@ final class ComparePanes {
             let label = CATextLayer()
             label.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "hidden": NSNull()]
             label.font = NSFont.systemFont(ofSize: 13)
-            label.fontSize = 13
             label.foregroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
             label.alignmentMode = .center
             label.isWrapped = true
@@ -130,7 +149,7 @@ final class ComparePanes {
     private var border: [Renderer.OverlayBox] = []
     /// Its width (points).
     static let borderWidth: CGFloat = 2
-    private var frames: [CGRect] = []
+    private(set) var frames: [CGRect] = []
     private var size = CGSize(width: 1, height: 1)
     private var scale: CGFloat = 2
 
@@ -139,6 +158,16 @@ final class ComparePanes {
 
     /// A pane's renderer wants a frame (a pyramid level built, a refine due): its pane is drawn in the next one.
     var onNeedsDisplay: (() -> Void)?
+
+    /// The size of the HUD's text (`[hud] font_size`), which the panes' reasons follow.
+    var textStyle = HUDStyle() {
+        didSet {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for pane in panes { pane.textStyle = textStyle }
+            CATransaction.commit()
+        }
+    }
 
     /// Every pane draws its next frame (`ViewerWindowController.redraw`).
     func invalidate() { for pane in panes { pane.needsFrame = true } }

@@ -42,6 +42,14 @@ protocol ViewerViewDelegate: AnyObject {
     func viewer(_: ViewerView, dragOutFileAt point: CGPoint) -> URL?
     /// A right-click or a control-click at `point`: the context menu, made now (#122); nil for none.
     func viewer(_: ViewerView, menuAt point: CGPoint) -> NSMenu?
+    /// VoiceOver asks for the photo on screen, or the one in compare mode's pane `pane` (#128), in words.
+    func viewer(_: ViewerView, photoIn pane: Int?) -> PhotoInWords
+    /// It asks what is in the view besides the photo on screen: compare mode's panes, the open help's lines.
+    func viewerParts(_: ViewerView) -> [ViewerView.Part]
+    /// It asks where line `line` of the open help is, to outline it.
+    func viewer(_: ViewerView, frameOfHelpLine line: Int) -> CGRect
+    /// It asks for what else the HUD says of the photo on screen.
+    func viewerDetails(_: ViewerView) -> [(label: String, value: String)]
 }
 
 /// `CAMetalLayer` that can report when each drawable it vends reaches the glass.
@@ -200,6 +208,8 @@ final class ViewerView: NSView, NSDraggingSource {
     /// Container for HUD / toast / help layers (origin top-left, sized to the view).
     let overlayLayer = CALayer()
     let dropOutline = CALayer()
+    /// The elements VoiceOver was given last (`accessibilityChildren`).
+    var elements: [ViewerElement] = []
 
     override init(frame: NSRect) {
         super.init(frame: frame)

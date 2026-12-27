@@ -121,6 +121,8 @@ final class ViewerPane: SettingsForm, SettingsPane {
         row("Info overlay:", popup([("Off", "off"), ("Minimal", "minimal"), ("Full (EXIF details)", "full")],
                                    "hud", "mode", default: "minimal"))
         note("i cycles it while viewing.")
+        row("Text size:", number("hud", "font_size", default: 12, range: 9...36, step: 1, integer: false,
+                                 unit: "pt (info overlay, toasts, messages and the help)"))
         section("Folders")
         row("", checkbox("Show the photos of a folder's subfolders too", "general", "recursive", default: true))
         note("Its own photos first, then each subfolder's; ⌥↓ and ⌥↑ go to the next and previous folder.")

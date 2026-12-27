@@ -1342,6 +1342,32 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertThrowsError(try AppConfig(toml: "[general]\nmerge_folders = \"yes\"\n"))
     }
 
+    /// The generation of `[hud] font_size` (#128), read from the setting: a full file of the generation before keeps the
+    /// size it had and gets the setting once, at the end of `[hud]` after `mode`; its header still names it as planned, a
+    /// new file's does not. A value the file sets already is kept.
+    func testAFileOfTheGenerationBeforeGetsTheHUDFontSize() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["hud", "font_size"] })
+        let mode = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["hud", "mode"] })
+        XCTAssertLessThanOrEqual(setting.generation, ConfigFile.generation)
+        let line = ConfigFile.commented("font_size = 12.0", setting.comment) + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(ConfigFile.commented("mode = \"minimal\"", mode.comment) + "\n" + line))
+        XCTAssertFalse(ConfigFile.defaultText.contains("hud.font_size"), "read now, not planned")
+        let before = ConfigFile.text(.current, generation: setting.generation - 1)
+        XCTAssertFalse(before.contains("font_size"))
+        let reading = try AppConfig.read(toml: before)
+        XCTAssertEqual(reading.config.hudFontSize, 12)
+        let (upgraded, _) = try XCTUnwrap(ConfigStore.upgraded(before))
+        XCTAssertEqual(upgraded.components(separatedBy: line).count, 2, upgraded)
+        XCTAssertLessThan(upgraded.range(of: line)!.lowerBound, upgraded.range(of: "\n[cache]")!.lowerBound)
+        XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        var editor = ConfigEditor(text: before)
+        try editor.set("font_size", in: "hud", to: .float(18.5))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(editor.text))
+        XCTAssertEqual(kept.components(separatedBy: "\nfont_size = ").count, 2, kept)
+        XCTAssertEqual(try AppConfig.read(toml: kept).config.hudFontSize, 18.5)
+    }
+
     /// The slideshow's generation (#123: `[slideshow] interval`, `loop`, `shuffle` and `cmd+shift+f`), read from the
     /// settings: a full file of the generation before, as the version before wrote it, plays at the defaults and has
     /// the key at once, and gets them once: `[slideshow]` as a new table at the end of the file, the key at the end of

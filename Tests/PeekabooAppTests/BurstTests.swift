@@ -54,18 +54,27 @@ final class BurstTests: ViewerTestCase {
         (viewer.builtHUDContentForTests?.line ?? "").components(separatedBy: "  ·  ")
     }
 
+    /// What VoiceOver reads of the photo on screen besides its name (#128).
+    private func spoken(_ viewer: ViewerWindowController) -> String? {
+        (property(viewer, "viewerView") as ViewerView?)?.accessibilityValue() as? String
+    }
+
     /// ⌥→ and ⌥← go to the first photo of the next and previous burst, from anywhere in one; at the ends they stay and
-    /// say so. Nothing is made before the first burst key: browsing without them costs nothing.
+    /// say so. Nothing is made before the first burst key: browsing without them costs nothing, nor does VoiceOver, which
+    /// reads a photo's place in its burst once they are made.
     func testTheNextAndPreviousBurst() throws {
         let viewer = try makeViewer()
         let urls = writePhotos()
         open(viewer, at: 1, urls: urls)
         viewer.perform(.next)
+        XCTAssertEqual(spoken(viewer), "3 of 9")
         spin(0.3)
         XCTAssertNil(viewer.burstsForTests, "bursts were made before a burst key asked for them")
         perform(viewer, .nextBurst, expect: 3)
         XCTAssertEqual(viewer.burstsForTests?.starts, [0, 3, 5, 6])
+        XCTAssertEqual(spoken(viewer), "4 of 9, 1 of 2 in its burst")
         perform(viewer, .nextBurst, expect: 5)
+        XCTAssertEqual(spoken(viewer), "6 of 9")
         perform(viewer, .nextBurst, expect: 6)
         perform(viewer, .nextBurst, expect: 6)
         XCTAssertEqual(toastText(viewer), "Last burst")

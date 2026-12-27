@@ -114,6 +114,17 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(errors("[hud]\npixel_grid = true\n"), ["config.toml:2: unknown key \"hud.pixel_grid\" (it belongs under [view])"])
     }
 
+    /// `[hud] font_size` (#128): 12 points by default, a number of 9…36.
+    func testTheHUDFontSize() throws {
+        XCTAssertEqual(AppConfig.default.hudFontSize, 12)
+        XCTAssertEqual(try AppConfig(toml: "[hud]\nfont_size = 14\n").hudFontSize, 14)
+        XCTAssertEqual(try AppConfig(toml: "[hud]\nfont_size = 36\n").hudFontSize, 36)
+        XCTAssertEqual(try AppConfig(toml: "[hud]\nfont_size = 9.0\n").hudFontSize, 9)
+        for value in ["8.9", "36.5", "\"large\""] {
+            XCTAssertEqual(errors("[hud]\nfont_size = \(value)\n"), ["config.toml:2: hud.font_size must be a number in 9.0…36.0"], value)
+        }
+    }
+
     /// `[view] exposure_boost` (#116): 1 stop by default, a number of 0.25…4 stops, and a key of `[view]` only.
     func testTheExposureBoostSetting() throws {
         XCTAssertEqual(AppConfig.default.exposureBoost, 1)

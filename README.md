@@ -97,6 +97,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 - Pinch/scroll zoom around the pointer, pixel-exact 100 %, and a pixel grid when you zoom in to 800 % or more (`'`
   turns it off and on); never at fit or fill, so an icon enlarged that far to fit the window opens without it.
 - A choice of resampling kernel for the sharp re-render (Lanczos-3, crisp or soft), with sharpness and anti-ringing.
+- VoiceOver reads the photo on screen (its name, position, stars, flag and label), each photo of the side-by-side view
+  and the help, and says the next photo once you stop on it; the size of the overlay's text is a setting.
 - Face zoom for checking focus on the eyes: ⇧F shows the photo's first face at 100 %, ⇧F again the next one. Faces are
   found in the background (Vision, on the pixels already decoded for the photo on screen and the two on each side,
   never while you skim); `[view] face_zoom = false` turns it off.

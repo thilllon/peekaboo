@@ -126,6 +126,25 @@ class ViewerTestCase: XCTestCase {
         return url
     }
 
+    /// Writes an animation of 96 × 64 pixels whose `frames` show for `delay` seconds each.
+    func writeGIF(_ url: URL, delay: Double, frames: Int = 4) throws -> URL {
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "com.compuserve.gif" as CFString, frames, nil))
+        CGImageDestinationSetProperties(destination, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        for i in 0..<frames {
+            let context = try XCTUnwrap(CGContext(data: nil, width: 96, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+                                                  space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            let v = CGFloat(i) / CGFloat(frames)
+            context.setFillColor(CGColor(colorSpace: space, components: [v, 1 - v, 0.5, 1])!)
+            context.fill(CGRect(x: 0, y: 0, width: 96, height: 64))
+            CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()),
+                                       [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay,
+                                                                        kCGImagePropertyGIFUnclampedDelayTime: delay]] as CFDictionary)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return url
+    }
+
     /// `count` JPEGs named `prefix00.jpg`, `prefix01.jpg`, … in `directory`, each with its own gray.
     @discardableResult
     func writeSequence(_ count: Int, in directory: URL? = nil, prefix: String = "img", width: Int = 1200,

@@ -139,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         // In-app updates start a second after launch, behind the first frame and its sharp tier; the first check
         // waits 10 s more. The first launch's folder-access prompts start then too, a copy just installed from a disk
-        // image ejects the disk images then, and config.toml is brought up to date.
+        // image ejects the disk images then, config.toml is brought up to date, and the viewer hears of VoiceOver.
         if selfTest == nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 self?.startUpdates()
@@ -147,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 self?.requestFolderAccess()
                 self?.ejectDiskImages()
                 self?.upgradeConfigFile()
+                self?.followVoiceOver()
             }
         }
     }
@@ -157,6 +158,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func upgradeConfigFile() {
         guard presentation == .interactive else { return }
         configStore.upgradeFile()
+    }
+
+    /// From a second after launch: the viewer speaks while VoiceOver runs (#128). Never headless: a test says nothing.
+    private func followVoiceOver() {
+        guard presentation == .interactive else { return }
+        let started = Trace.now()
+        viewer?.followVoiceOver()
+        Trace.log(String(format: "VoiceOver: followed in %.3f ms", Trace.ms(since: started)))
     }
 
     /// From a second after launch: a newer Peekaboo on a disk image the user opens is staged on a utility queue; the next
