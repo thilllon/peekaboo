@@ -73,6 +73,27 @@ final class BatchTests: ViewerTestCase {
         return urls
     }
 
+    /// Photos of two folders, one opened by a URL that spells their parent as it is stored (Finder's) and one by the usual one,
+    /// go to one folder beside both (#228): it is made once, and the summary says that it is new.
+    func testAFolderBesideTwoFoldersIsOneHoweverTheyAreSpelled() throws {
+        let viewer = try makeViewer(), shoot = root.path + "/caf\u{E9}"
+        XCTAssertEqual(mkdir(shoot, 0o755), 0)
+        let a = writeSequence(2, in: URL(fileURLWithPath: shoot + "/a", isDirectory: true), prefix: "a", width: 300, height: 200)
+        let b = writeSequence(2, in: URL(fileURLWithPath: shoot + "/b", isDirectory: true), prefix: "b", width: 300, height: 200)
+        try mark([a[0], b[0]])
+        let encoded = try XCTUnwrap((shoot + "/a/").addingPercentEncoding(withAllowedCharacters: .urlPathAllowed))
+        let stored = try XCTUnwrap(URL(string: "file://" + encoded))
+        XCTAssertNotEqual(stored, a[0].deletingLastPathComponent())
+        viewer.open([stored, b[0].deletingLastPathComponent()])
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 4 && viewer.shownTierForTests != nil })
+        waitForTags(viewer)
+        XCTAssertTrue(spin(10) { (self.property(viewer, "picks") as PickSet?)?.count == 2 })
+        runBatch(viewer, .batch(.picks, .move("../\u{D55C}")))
+        XCTAssertEqual(toastText(viewer), "Moved 2 picks to \u{D55C} (new folder) · ⌘Z")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shoot).sorted().map { Array($0.utf8) },
+                       ["a", "b", "\u{D55C}"].map { Array($0.utf8) })
+    }
+
     /// An `exec:` on the picks runs once per pick, in their order, `{index}` and `{count}` counting among them. Its
     /// outputs land in the folder browsed while it runs, a file every 50 ms: the rescans wait for its end, which lists the
     /// folder once and brings them all in (gate 2), where each output would have listed it again.

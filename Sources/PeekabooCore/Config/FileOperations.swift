@@ -139,7 +139,8 @@ public final class FileOperations {
         var rejoins = false
         /// A rest's (`Work.rest`), and its undo's: where the photo that it goes with is back.
         var photo: URL?
-        /// The disks it was made on, when there are any but the startup disk: one for the whole change, on its stack.
+        /// The disks it was made on and the letters of its folders, when there is anything to note: one for the whole change, on
+        /// its stack.
         var disks: Disks?
 
         init(change: Change, stamp: Stamp?, was: Stamp? = nil, name: String? = nil) {
@@ -267,7 +268,8 @@ public final class FileOperations {
     /// The disks that the files of a change are on, by where each is really mounted (a share can be some folders below
     /// `/Volumes`, and that can hold plain folders and links too), and the identity (UUID) of each: a card can be out when the
     /// change is undone, or another one be in its place, with the same photos under the same file IDs and the same device
-    /// number (#216). Read once for a change, off the thread that records it.
+    /// number (#216). And the letters of those folders, for the undo or the redo that makes one anew (#228). Read once for a
+    /// change, off the thread that records it.
     fileprivate final class Disks: Equatable, Sendable {
         private struct Found {
             /// Until they are read.
@@ -275,12 +277,16 @@ public final class FileOperations {
             /// By folder of the change, where its disk is mounted.
             var folders: [String: String] = [:]
             var identities: [String: String?] = [:]
+            /// By folder of the change, its URL with the letters it has (`folderURL`).
+            var spelled: [String: URL] = [:]
         }
 
         /// The main thread may wait for it (an undo right after the change): a lock that lends its priority.
         private let found: OSAllocatedUnfairLock<Found>
 
-        init(of entry: Entry) {
+        /// nil when there is nothing to note.
+        init?(of entry: Entry) {
+            guard entry.isBatch || entry.places(undo: false).contains(where: Self.isNoted) else { return nil }
             found = OSAllocatedUnfairLock(initialState: Found(entry: entry))
             DispatchQueue.global(qos: .utility).async { _ = self.read() }
         }
@@ -289,10 +295,17 @@ public final class FileOperations {
             found.withLock { found in
                 guard let entry = found.entry else { return found }
                 found.entry = nil
+                // By their bytes, as thousands of files share a folder and comparing letters costs ten times as much.
+                var seen: Set<[UInt8]> = []
                 for part in entry.isBatch ? entry.parts : [entry] {
-                    for place in part.places(undo: false) where FileOperations.isBelowVolumes(place) {
-                        let folder = place.deletingLastPathComponent().path
-                        guard found.folders[folder] == nil, let disk = FileOperations.mountPoint(of: folder) else { continue }
+                    for place in part.places(undo: false) {
+                        let path = place.path.utf8
+                        guard seen.insert(Array(path[..<(path.lastIndex(of: UInt8(ascii: "/")) ?? path.endIndex)])).inserted,
+                              Self.isNoted(place) else { continue }
+                        let url = place.deletingLastPathComponent(), folder = url.path
+                        found.spelled[folder] = FileOperations.asStored(url)
+                        guard folder.hasPrefix(FileOperations.mounts),
+                              let disk = FileOperations.mountPoint(of: folder) else { continue }
                         found.folders[folder] = disk
                         if found.identities[disk] == nil {
                             found.identities[disk] = .some(ResumePositions.uuid(ofVolumeAt: disk))
@@ -319,11 +332,19 @@ public final class FileOperations {
             return missing.isEmpty ? missing : found.folders.compactMapValues { missing[$0] }
         }
 
+        /// `folder`, a folder of the change, with the letters it had then.
+        func spelled(_ folder: URL) -> URL { read().spelled[folder.path] ?? folder }
+
+        /// The item at `url` is below `/Volumes` (on another disk than the startup one, most likely), or in a folder whose name
+        /// can be stored in two ways.
+        private static func isNoted(_ url: URL) -> Bool {
+            let path = url.path
+            return path.hasPrefix(FileOperations.mounts)
+                || path.utf8.reversed().drop { $0 != UInt8(ascii: "/") }.contains { $0 >= 0x80 }
+        }
+
         static func == (a: Disks, b: Disks) -> Bool { a === b }
     }
-
-    /// `url` is below `/Volumes`: on another disk than the startup one, most likely.
-    private static func isBelowVolumes(_ url: URL) -> Bool { url.path.hasPrefix(mounts) }
 
     /// Where the disk that the item at `path` is on is mounted (`/Volumes/EOS_DIGITAL`); nil when nothing is there. One
     /// `getattrlist`, answered from memory.
@@ -446,6 +467,12 @@ public final class FileOperations {
             (error as? Failure)?.isInBoth == false ? away(entry) : nil
         }
 
+        /// `folder`, one of the change's, as `makeFolder` makes it anew when it is gone: with the letters it had.
+        func spelled(_ folder: URL) -> URL {
+            guard let disks, !FileOperations.itemExists(folder) else { return folder }
+            return disks.spelled(folder)
+        }
+
         /// The undo of `companion`, one of the files of `entry`, failed.
         mutating func failed(_ companion: Entry, of entry: Entry, _ error: Error) {
             guard let away = away(companion, after: error) else { return failures.append("\(error)") }
@@ -536,7 +563,7 @@ public final class FileOperations {
         func back(_ file: Item, as name: String, _ companion: Entry?) throws -> Entry {
             // To the changes before this one a file that was written to stays another one, through every redo and undo of this.
             let isSame = !written.contains(file.url), was = isSame ? companion?.stamp : Stamp(file.path)
-            let there = try restore(file, in: folder, as: name) { work.away(entry) != nil }
+            let there = try restore(file, in: folder, as: name) { work.away(entry) == nil ? work.spelled(folder) : nil }
             let done = Entry(change: change(file, from: there), stamp: Stamp(there.path), was: was, name: there.name)
             if isSame { work.files.add(companion?.was ?? companion?.stamp, done.stamp) }
             return done
@@ -617,10 +644,10 @@ public final class FileOperations {
         case .moved(let from, let to):
             let photo = try check(entry.stamp, at: from, missing: "is no longer there", since: "moved back")
             done = try transfer(from, companions: companions(of: photo, since: "moved back"),
-                                toFolder: to.deletingLastPathComponent(), copy: false)
+                                toFolder: work.spelled(to.deletingLastPathComponent()), copy: false)
         case .copied(let from, let to):
             done = try transfer(from, companions: companions(of: requireItem(from), since: "copied"),
-                                toFolder: to.deletingLastPathComponent(), copy: true)
+                                toFolder: work.spelled(to.deletingLastPathComponent()), copy: true)
         case .tagged(let url, _, let after):
             _ = try requireItem(url)
             try write(after, to: url)
@@ -727,7 +754,7 @@ public final class FileOperations {
     /// Push `entry` onto the undo stack, below the `recordedSince` changes on top of it.
     private func push(_ entry: Entry, below recordedSince: Int = 0) {
         var entry = entry
-        if entry.isBatch || entry.places(undo: false).contains(where: Self.isBelowVolumes) { entry.disks = Disks(of: entry) }
+        entry.disks = Disks(of: entry)
         undoEntries.insert(entry, at: max(0, undoEntries.count - recordedSince))
         if !redoEntries.isEmpty {
             // The changes that can no longer be redone may hold thousands of files (a batch): freed off this thread.
@@ -1086,17 +1113,18 @@ public final class FileOperations {
     }
 
     /// `name`: the name to give it there (a companion that follows its photo's new name, #107); its own by default.
-    /// `opened`: the item as it was opened before (`copyWhole`).
-    private static func transfer(_ item: Item, toFolder folder: URL, mode: Mode, as newName: String? = nil,
+    /// `opened`: the item as it was opened before (`copyWhole`). `typed`: a folder that is made has its letters; the change names
+    /// the folder by its usual URL.
+    private static func transfer(_ item: Item, toFolder typed: URL, mode: Mode, as newName: String? = nil,
                                  opened: Opened? = nil) throws -> Entry {
         let copy = mode == .copy
         let verb = copy ? "copy" : "move"
-        let folder = folder.standardizedFileURL
+        let folder = typed.standardizedFileURL
         if !copy, isSameDirectory(folder, item.url.deletingLastPathComponent()) {
             throw Failure("\(item.name) is already in \(folder.lastPathComponent)")
         }
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try makeFolder(folder, as: typed)
         } catch {
             throw Failure("Cannot \(verb) \(item.name): cannot create the folder \(folder.lastPathComponent) (\(reason(error)))")
         }
@@ -1254,7 +1282,7 @@ public final class FileOperations {
     private static func freeName(for photo: String, companions: [String], in folder: URL,
                                  ignoring: (_ companion: Int, _ target: Item) -> Bool = { _, _ in false }) -> String? {
         guard !companions.isEmpty else { return nil }
-        let stem = Self.stem(photo)
+        let folder = folder.standardizedFileURL, stem = Self.stem(photo)
         let followers = companions.indices.filter { companions[$0].hasPrefix(stem) }
         var n = 1
         while true {
@@ -1935,6 +1963,7 @@ public final class FileOperations {
     public static func copyAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: URL,
                                stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in }) -> BatchCopy {
         var result = BatchCopy()
+        let usual = folder.standardizedFileURL
         for (i, url) in urls.enumerated() {
             if stop() {
                 result.stopped = urls.count - i
@@ -1943,7 +1972,7 @@ public final class FileOperations {
             defer { progress(i + 1) }
             do {
                 let photo = try requireItem(url)
-                if isSameDirectory(folder, url.deletingLastPathComponent()) || holdsCopy(of: photo, in: folder) {
+                if isSameDirectory(usual, url.deletingLastPathComponent()) || holdsCopy(of: photo, in: usual) {
                     result.alreadyThere += 1
                     continue
                 }
@@ -2028,15 +2057,16 @@ public final class FileOperations {
     }
 
     /// Put `item` back in `folder` as `name` (or "name 2.ext" if that name was taken meanwhile). A folder that is gone is made
-    /// anew, unless its disk `isAway`.
-    private static func restore(_ item: Item, in folder: URL, as name: String, isAway: () -> Bool) throws -> Item {
+    /// `anew`, as this URL spells it: none when its disk is away.
+    private static func restore(_ item: Item, in folder: URL, as name: String, anew: () -> URL?) throws -> Item {
         func put() throws -> Placed { try place(item, as: name, in: folder, mode: .move, back: true) }
         let placed: Placed
         do {
             do {
                 placed = try put()
-            } catch let failure as PlaceFailure where failure.code == ENOENT && !isAway() {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            } catch let failure as PlaceFailure where failure.code == ENOENT {
+                guard let typed = anew() else { throw failure }
+                try makeFolder(folder, as: typed)
                 placed = try put()
             }
         } catch let failure as PlaceFailure {
@@ -2385,6 +2415,48 @@ public final class FileOperations {
         return stored
     }
 
+    /// The folder at `path` (absolute) by a URL that keeps its letters, as `URL(fileURLWithPath:)` does not: what says how a
+    /// folder is to be spelled when it is made (`makeFolder`, #228), and what `destination` takes `.` and `..` out of. Only for
+    /// that, as it is not `==` to the usual one that every file in the folder has.
+    private static func folderURL(_ path: String) -> URL {
+        var url = URLComponents()
+        (url.scheme, url.host, url.path) = ("file", "", path + "/")
+        let spelled = path.utf8.contains { $0 >= 0x80 } ? url.url : nil
+        return spelled ?? URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    /// `folder` with the letters that its name and those of its parents are stored in, and their letter case (`folderURL`). A
+    /// lookup for each that can be spelled in two ways; an ASCII name that was reached in another case than its own stays so.
+    private static func asStored(_ folder: URL) -> URL {
+        folderURL(folder.pathComponents.dropFirst().reduce(into: "") { path, name in
+            path += "/"
+            let hasOneForm = name.utf8.allSatisfy { $0 < 0x80 }
+            path += hasOneForm ? name : storedName(of: URL(fileURLWithPath: path + name, isDirectory: true)) ?? name
+        })
+    }
+
+    /// Make `folder`, with the parents it misses, unless it is there: in the letters of `typed`, the same folder as `folderURL`
+    /// spells it. Everything else goes by `folder`, its usual URL.
+    private static func makeFolder(_ folder: URL, as typed: URL) throws {
+        var st = stat(), volume = statfs()
+        let code = stat(folder.path, &st) == 0 ? 0 : errno
+        if code == 0, st.st_mode & S_IFMT == S_IFDIR { return }
+        var path = typed.standardized.path, missing: [String] = []
+        while statfs(path, &volume) != 0, errno == ENOENT, path.utf8.count > 1 {
+            missing.append(path)
+            path = (path as NSString).deletingLastPathComponent
+        }
+        // Only APFS keeps the letters it is given. Others have one way for all names, and what is made composed on an exFAT card
+        // no app can delete by the name that macOS lists, until the card is put in again.
+        if withUnsafeBytes(of: volume.f_fstypename, { $0.starts(with: "apfs".utf8) }) {
+            // No URL reaches one whose name or whole path is too long decomposed: it is not made, nor a parent for it.
+            guard code != ENAMETOOLONG, !typed.pathComponents.contains(where: isTooLong) else { throw POSIXError(.ENAMETOOLONG) }
+            for path in missing.reversed() { mkdir(path, 0o777) }
+        }
+        // What is not there now is made as any URL spells it, or this says why not.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
     /// No URL reaches `item`, there or not: composed its name fits the volume, decomposed it is too long.
     private static func isOutOfReach(_ item: Item) -> Bool {
         var st = stat()
@@ -2546,23 +2618,31 @@ public final class FileOperations {
 
     /// The folder for a `file.move:` / `file.copy:` target: a slot name (looked up in `slots`) or a path.
     /// `~` expands; relative paths resolve against the image's folder. The result is absolute with every
-    /// `.` and `..` resolved. Nil for an unknown slot or an empty target.
+    /// `.` and `..` resolved, and keeps the letters of the target, for the folder that is made (`folderURL`: compare its path).
+    /// Nil for an unknown slot or an empty target.
     public static func destination(for target: String, slots: [String: String], imageURL: URL) -> URL? {
         let raw: String
         if let slot = slots[target] { raw = slot } else if isPathLike(target) { raw = target } else { return nil }
-        let path = expanded(raw)
-        guard !path.isEmpty else { return nil }
-        if path.hasPrefix("/") { return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL }
-        return URL(fileURLWithPath: path, isDirectory: true,
-                   relativeTo: imageURL.deletingLastPathComponent()).absoluteURL.standardizedFileURL
+        let expanded = expanded(raw), parent = isAbsolute(expanded) ? nil : imageURL.deletingLastPathComponent()
+        guard !expanded.isEmpty else { return nil }
+        guard expanded.utf8.contains(where: { $0 >= 0x80 }) else {
+            return URL(fileURLWithPath: expanded, isDirectory: true, relativeTo: parent).absoluteURL.standardizedFileURL
+        }
+        // The same with the letters kept. Next to the photo `..` is taken as text, before `standardizingPath`, which would follow a
+        // symbolic link there: it leaves the folder that the photo was opened by, whatever lies beside the one a link leads to.
+        let path = parent.map { folderURL($0.path + "/" + expanded).standardized.path } ?? expanded
+        return folderURL((path as NSString).standardizingPath)
     }
 
     private static func expanded(_ raw: String) -> String {
         (raw.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
     }
 
+    /// By its first byte: as Swift sees it, `/` and an accent that begins a name are one letter.
+    private static func isAbsolute(_ path: String) -> Bool { path.utf8.first == UInt8(ascii: "/") }
+
     /// `slot`'s folder depends on the photo: `destination` resolves it against the image's folder.
-    public static func isRelative(slot: String) -> Bool { !expanded(slot).hasPrefix("/") }
+    public static func isRelative(slot: String) -> Bool { !isAbsolute(expanded(slot)) }
 
     /// `folder/name`, or the first free "stem 2.ext", "stem 3.ext", … (Finder's "Keep Both"). A dangling
     /// symbolic link counts as taken. Moves and copies re-check atomically, so this is only a forecast.
