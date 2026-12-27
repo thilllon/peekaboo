@@ -331,6 +331,7 @@ final class PipelineFileChangeTests: PipelineTestCase {
             let pipeline = makePipeline(decoder, quickLook: { url, _, _, pool, _ in quickLook.preview(url, pool) }) {
                 $0.sweepLanes = 4
                 $0.quickLookSweep = true
+                $0.previewBudget = 256 << 20  // however little memory this machine has: too little, and nothing is swept
                 $0.tuning.cheapPreviewMs = 0
                 $0.tuning.cheapPreviewRatio = 0
                 $0.tuning.fullMaxCostMs = 0
@@ -354,6 +355,51 @@ final class PipelineFileChangeTests: PipelineTestCase {
             XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, pipeline.currentFile!, .screen) }, "opened: \(isOpened)")
             XCTAssertEqual(Set(shown), [1], "opened: \(isOpened), the photo had the picture of the one that got its name")
             XCTAssertFalse(quickLook.asked.contains("o.jpg"), "opened: \(isOpened)")
+        }
+    }
+
+    /// Another app deletes a photo and a rename of the app's gives its name to another one: until the listing says so, the name
+    /// stays the one's that is gone, with the pixels it had, if any. Then it is the other one's, with the pixels that one had,
+    /// whether the photo that is gone was decoded, was looked for under its name meanwhile, or could not be decoded any more.
+    func testANameStaysThePhotosThatIsGoneUntilTheListingAfterTheRename() throws {
+        enum Before: CaseIterable { case decoded, unknown, failed }
+        for before in Before.allCases {
+            try? FileManager.default.removeItem(at: directory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for (byte, name) in [(1, "a.jpg"), (2, "b.jpg"), (3, "c.jpg")] { try writeFirst(UInt8(byte), name, count: 1000 + byte) }
+            let decoder = FirstByteDecoder()
+            let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = 0 }
+            let files = try FolderScanner.scan(directory)
+            var isRenamed = false, asked: Set<String> = []
+            pipeline.isGone = { asked.insert($0.name); return isRenamed && $0 == files[0] }
+            if before == .decoded {
+                pipeline.setFiles(files, index: 0)
+                XCTAssertTrue(spin(timeout: 10) { files.allSatisfy { self.has(pipeline, $0, .screen) } })
+                pipeline.navigate(to: 2, isRepeat: false)
+            }
+            try FileManager.default.removeItem(at: url("a.jpg"))
+            if before == .failed {
+                pipeline.setFiles(files, index: 0)
+                XCTAssertTrue(spin(timeout: 10) { pipeline.stats.failures > 0 && self.has(pipeline, files[1], .screen) })
+            }
+            try FileManager.default.moveItem(at: url("b.jpg"), to: url("a.jpg"))
+            isRenamed = true
+            if before == .unknown { pipeline.setFiles(files, index: 0) } else { pipeline.navigate(to: 0, isRepeat: false) }
+            let decodes = decoder.screens(of: "a.jpg")
+            spin(for: 0.4)
+            XCTAssertEqual(pipeline.files.map(\.fileID), files.map(\.fileID), "\(before)")
+            XCTAssertEqual(firstByte(pipeline, "a.jpg"), before == .decoded ? 1 : nil, "\(before)")
+            XCTAssertLessThanOrEqual(decoder.screens(of: "a.jpg") - decodes, before == .decoded ? 0 : 1, "\(before): decoded again and again")
+            XCTAssertTrue(asked.isSubset(of: ["a.jpg"]), "\(asked)")
+
+            isRenamed = false
+            let decoded = decoder.screens(of: "a.jpg"), hadPixels = pipeline.best(for: files[1]) != nil
+            pipeline.forgetFailures()  // as the viewer does
+            pipeline.setFiles(try FolderScanner.scan(directory), index: 0, keepingDirection: true, renamed: [url("b.jpg"): url("a.jpg")])
+            XCTAssertTrue(spin(timeout: 0.45) { self.firstByte(pipeline, "a.jpg") == 2 && self.has(pipeline, pipeline.files[0], .screen) },
+                          "\(before)")
+            if hadPixels { XCTAssertEqual(decoder.screens(of: "a.jpg"), decoded, "\(before): decoded again") }
+            XCTAssertEqual(pipeline.files.map(\.fileID), [files[1].fileID, files[2].fileID])
         }
     }
 

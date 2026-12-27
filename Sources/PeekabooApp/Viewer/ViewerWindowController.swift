@@ -566,6 +566,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         hud.onNeedsFrame = { [weak self] in self?.overlayChanged() }
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
+        pipeline.isGone = { FileActions.gone($0) != nil }
         // A batch of capture times and ratings (at most every 0.5 s while the sweep reads, #168): the ratings it found
         // (#108), the bursts, if asked for (#106), and the capture-time order once every time is read (#119).
         pipeline.onCaptureMetadata = { [weak self] in

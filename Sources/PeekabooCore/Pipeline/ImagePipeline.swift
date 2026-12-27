@@ -128,6 +128,10 @@ public final class ImagePipeline {
     public var onDecoded: ((ImageFile, DecodedImage) -> Void)?
     /// Decoding `file` failed (main thread).
     public var onFailed: ((ImageFile, Error) -> Void)?
+    /// `file` is gone, and a rename of the app's (#125) gave its name to another photo, which the next listing shows by it:
+    /// until then the name stays the one's that is gone, with the pixels it has, or none, so that who acts on `file` is not
+    /// handed the other. Asked on the main thread when `stat` saw another file under the name than the listed one, nothing else.
+    public var isGone: ((ImageFile) -> Bool)?
 
     /// The capture metadata of the set given to `sweepMetadata(of:)` as far as the sweep and the decodes' probes have
     /// read it (#168). Replaced, never changed in place, as batches land: a value other threads may take.
@@ -420,10 +424,14 @@ public final class ImagePipeline {
         for i in oldSlots.indices where oldSlots[i].hasState {
             var j = position(of: oldFiles[i].url, name: oldFiles[i].name)
             // Renamed: nothing has its old name now, or another file has.
-            if !renamed.isEmpty, j.map({ files[$0].fileID != oldFiles[i].fileID }) ?? true, let to = renamed[oldFiles[i].url] {
-                j = position(of: to, name: to.lastPathComponent)
-                // Its recheck asks for the old name.
-                if let j, oldSlots[i].unsettled || oldSlots[i].deferred != 0 { scheduleRecheck(files[j].url, afterMs: 0) }
+            if !renamed.isEmpty, j.map({ files[$0].fileID != oldFiles[i].fileID }) ?? true {
+                if let to = renamed[oldFiles[i].url] {
+                    j = position(of: to, name: to.lastPathComponent)
+                    // Its recheck asks for the old name.
+                    if let j, oldSlots[i].unsettled || oldSlots[i].deferred != 0 { scheduleRecheck(files[j].url, afterMs: 0) }
+                } else if oldFiles[i].fileID != 0, !oldSlots[i].hasPixels {
+                    j = nil  // gone (`isGone`): what waits for it says nothing of the photo that has its name now
+                }
             }
             if let j, !slots[j].hasState {
                 take(&oldSlots[i], at: j)
@@ -1361,6 +1369,12 @@ public final class ImagePipeline {
                 // The listing is stale (the file was written in place since, which raises no directory event), or it
                 // is newer than this decode.
                 guard outcome.stampedAt >= max(listedAt, slots[i].stampedAt) else { stats.wasted += 1; return }
+                guard !isAnothers(stamp, i) else {
+                    stats.wasted += 1
+                    slots[i].deferred |= bit
+                    scheduleRecheck(key.url, afterMs: tuning.recheckMs)
+                    return
+                }
                 files[i] = files[i].restamped(stamp)
                 filesRevision &+= 1
                 slots[i].stampedAt = outcome.stampedAt
@@ -1446,6 +1460,11 @@ public final class ImagePipeline {
     /// after: that takes several renames (#125), each with a listing of its own.
     private func mayBeOfAnotherPhoto(_ outcome: DecodeOutcome) -> Bool { outcome.started < renamedAt.before }
 
+    /// What `stat` saw under the name of file `i` is another photo, whose name it is from the next listing on (`isGone`).
+    private func isAnothers(_ stamp: FileStamp, _ i: Int) -> Bool {
+        files[i].fileID != 0 && stamp.fileID != files[i].fileID && isGone?(files[i]) == true
+    }
+
     /// The decode began before `redecode(where:)` made its tier stale: it shows the old rendition.
     private func isStale(_ outcome: DecodeOutcome, at i: Int) -> Bool {
         guard let stale = staleRendition, outcome.started < stale.since, let info = slots[i].info ?? outcome.info else {
@@ -1529,6 +1548,10 @@ public final class ImagePipeline {
         }
         guard let observed else { return false }  // gone: the folder watcher reports removals
         let tuning = config.tuning
+        if isAnothers(observed, i) {
+            if slots[i].unsettled || slots[i].deferred != 0 { scheduleRecheck(url, afterMs: tuning.recheckMs) }
+            return false
+        }
         if FileStamp(files[i]) != observed {
             files[i] = files[i].restamped(observed)
             filesRevision &+= 1

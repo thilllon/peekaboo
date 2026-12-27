@@ -251,9 +251,10 @@ final class RenameViewerTests: ViewerTestCase {
     func testAPhotoDecodedBetweenItsRenameAndTheListingIsDecodedAgain() throws {
         let decoder = HeldDecoder(first: "img00.jpg", second: "img01.jpg")
         let viewer = try makeViewer(decoder: decoder)
-        // Every preview is the decoder's, however slow this machine: none is QuickLook's.
+        // Every preview is the decoder's, however slow this machine, and all are swept, however little memory it has.
         var config = viewer.pipeline.config
         config.tuning.cheapPreviewMs = .infinity
+        config.previewBudget = 256 << 20
         viewer.pipeline.updateConfig(config)
         let urls = writeSequence(6)
         try pick(urls)
@@ -884,6 +885,8 @@ final class RenameViewerTests: ViewerTestCase {
             try FileManager.default.removeItem(at: folder.appendingPathComponent("A.JPG"))
             beforeTheListing(viewer, [.rename(new), .first]) {
                 XCTAssertEqual(self.names(viewer), ["A.JPG", "B.JPG", "X.JPG"])
+                // The pipeline, which looks at files again on its own time, leaves the name to the one that is gone.
+                XCTAssertEqual(viewer.pipeline.files.map { viewer.pipeline.isGone?($0) }, [true, false, false], new)
                 self.assertNothingTakes(viewer, "A.JPG is no longer there", "the one that is gone, for \(new)")
                 for action in [Action.rate(5), .label("red"), .flag("pick"), .share, .openWith("/System/Applications/Preview.app"),
                                .exec("touch '\(self.root.path)/ran'"), .copyPath] {
