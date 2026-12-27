@@ -100,6 +100,11 @@ final class LockedValue<Value>: @unchecked Sendable {
     func mutate(_ body: (inout Value) -> Void) { lock.lock(); body(&stored); lock.unlock() }
 }
 
+/// When a wait of `seconds` for a condition gives up. One of a second or more is for something that must happen: it ends when
+/// that has happened, and its limit only ends a test that fails, so it is half a minute at least (a thread of a busy Mac may
+/// get nothing done for seconds). A shorter one says how long something must not happen, and is taken as it is.
+func giveUp(after seconds: TimeInterval) -> Date { Date().addingTimeInterval(seconds < 1 ? seconds : max(seconds, 30)) }
+
 /// Shared helpers for pipeline tests (main-thread run-loop spinning, fake folders).
 class PipelineTestCase: XCTestCase {
     var device: MTLDevice!
@@ -137,7 +142,7 @@ class PipelineTestCase: XCTestCase {
 
     @discardableResult
     func spin(timeout: TimeInterval = 2, until condition: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = giveUp(after: timeout)
         while !condition() && Date() < deadline {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001))
         }
@@ -160,7 +165,19 @@ final class PipelineTests: PipelineTestCase {
         let pipeline = makePipeline(decoder)
         let files = makeFiles(20)
         var arrivals: [(ImageFile, Tier)] = []
-        pipeline.onDecoded = { file, image in arrivals.append((file, image.tier)) }
+        // The sharp tier takes until the preview, asked for beside it, is here (however late this machine gives its thread a
+        // turn), or as long as a wait here lasts.
+        let hasPreview = LockedValue(false), visible = files[0].url
+        decoder.hold = { url, tier in
+            guard url == visible, tier == .screen else { return false }
+            let deadline = Date().addingTimeInterval(10)
+            while !hasPreview.value, Date() < deadline { usleep(1000) }
+            return true
+        }
+        pipeline.onDecoded = { file, image in
+            arrivals.append((file, image.tier))
+            if file == files[0], image.tier == .preview { hasPreview.value = true }
+        }
         pipeline.setFiles(files, index: 0)
         XCTAssertTrue(spin { self.has(pipeline, files[0], .screen) })
         let first = arrivals.filter { $0.0 == files[0] }.map(\.1)

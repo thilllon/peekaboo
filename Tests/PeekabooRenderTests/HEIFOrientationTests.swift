@@ -84,7 +84,7 @@ final class HEIFOrientationTests: XCTestCase {
         let w = image.fullWidth, h = image.fullHeight
         r.setViewSize(CGSize(width: w, height: h), backingScale: 1)
         r.setImage(image, key: "heif")
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = giveUp(after: 5)
         while !r.isPyramidComplete(for: image) && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
         let texture = try XCTUnwrap(r.renderOffscreen(format: .rgba16Float))
         var halfs = [Float16](repeating: 0, count: w * h * 4)

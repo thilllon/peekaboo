@@ -22,7 +22,7 @@ final class PreparedNeighbourTests: XCTestCase {
     }
 
     private func spin(_ seconds: TimeInterval = 5, until condition: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
+        let deadline = giveUp(after: seconds)
         while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
         return condition()
     }

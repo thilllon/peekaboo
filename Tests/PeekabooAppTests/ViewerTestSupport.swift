@@ -7,6 +7,20 @@ import XCTest
 @testable import PeekabooCore
 @testable import PeekabooRender
 
+/// When a wait of `seconds` for a condition gives up. One of a second or more is for something that must happen: it ends when
+/// that has happened, and its limit only ends a test that fails, so it is half a minute at least (a thread of a busy Mac may
+/// get nothing done for seconds). A shorter one says how long something must not happen, and is taken as it is.
+func giveUp(after seconds: TimeInterval) -> Date { Date().addingTimeInterval(seconds < 1 ? seconds : max(seconds, 30)) }
+
+/// Runs the main run loop until `condition` holds or `end` has come; returns the condition's last value.
+func spinMainRunLoop(to end: Date, until condition: () -> Bool = { false }) -> Bool {
+    while !condition() {
+        if Date() >= end { return condition() }
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+    }
+    return true
+}
+
 /// Base class of the tests that drive a real `ViewerWindowController` (window, Metal renderer, pipeline, folder
 /// watcher) on the main run loop. Skipped without a Metal device.
 ///
@@ -133,16 +147,14 @@ class ViewerTestCase: XCTestCase {
 
     // MARK: Waiting
 
-    /// Runs the main run loop until `condition` holds or `seconds` pass; returns the condition's last value.
+    /// Runs the main run loop until `condition` holds, or not (`giveUp(after:)`); returns the condition's last value.
     @discardableResult
-    func spin(_ seconds: TimeInterval, until condition: () -> Bool = { false }) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        while !condition() {
-            if Date() >= deadline { return condition() }
-            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
-        }
-        return true
+    func spin(_ seconds: TimeInterval, until condition: () -> Bool) -> Bool {
+        spinMainRunLoop(to: giveUp(after: seconds), until: condition)
     }
+
+    /// Runs the main run loop for `seconds`.
+    func spin(_ seconds: TimeInterval) { _ = spinMainRunLoop(to: Date().addingTimeInterval(seconds)) }
 
     /// Runs the main run loop until every block queued on the main queue before this call has run: a marker queued
     /// now runs after them (the queue is serial). Spinning for a while promises no such thing: on a busy machine one

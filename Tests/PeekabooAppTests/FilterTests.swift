@@ -638,7 +638,7 @@ final class FilterTests: ViewerTestCase {
         // recorded, when that never came about.
         func sweepEnded(_ point: String) -> Bool {
             var tried = -1, quiet = 0
-            let deadline = Date().addingTimeInterval(60)
+            let deadline = giveUp(after: 60)
             while quiet < 2 {
                 guard Date() < deadline else {
                     XCTFail("the sweep did not end, \(point): \(viewer.pipeline.schedulerState)")

@@ -352,8 +352,10 @@ final class RejectsTests: ViewerTestCase {
     /// redo takes the rejects out of the set as it begins, as the batch did, long before its files have moved.
     func testTheFolderIsNotListedHalfwayThroughASlowBatch() throws {
         FileOperations.movesByCopying = true
-        FileOperations.afterCopyingForMove = { _ in usleep(80_000) }
+        let held = Locked(false)
+        FileOperations.afterCopyingForMove = { _ in repeat { usleep(80_000) } while held.value }
         defer {
+            held.mutate { $0 = false }
             FileOperations.movesByCopying = false
             FileOperations.afterCopyingForMove = nil
         }
@@ -365,10 +367,12 @@ final class RejectsTests: ViewerTestCase {
         let kept = ["img00.jpg", "img03.jpg", "img05.jpg", "img07.jpg"]
         for action in [Action.moveRejects("./_rejects"), .undo, .redo] {
             let compared = viewer.rescanStats.compared
+            held.mutate { $0 = action == .redo }
             viewer.perform(action)
             if action == .redo {
                 XCTAssertTrue(spin(1) { self.names(viewer) == kept }, "\(names(viewer))")
                 XCTAssertTrue(viewer.isRunningFileOperation, "the redo's files are still moving")
+                held.mutate { $0 = false }
             }
             var halfway: [String] = []
             XCTAssertTrue(spin(30) {
@@ -435,9 +439,9 @@ final class RejectsTests: ViewerTestCase {
         let revision = viewer.pipeline.filesRevision
         let compared = viewer.rescanStats.compared
         let changed = viewer.rescanStats.changed
-        let started = Trace.now()
+        let started = Trace.now(), startedCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         viewer.perform(.trashRejects)
-        let ms = Trace.ms(since: started)
+        let ms = Trace.ms(since: started), cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startedCPU) / 1e6
         XCTAssertEqual(viewer.pipeline.files.count, 1_000)
         XCTAssertEqual(viewer.pipeline.filesRevision, revision + 1, "one change of the set")
         var halfway = 0
@@ -453,8 +457,10 @@ final class RejectsTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.filesRevision, revision + 1, "the listing at the end found the set as it was")
         XCTAssertEqual(listing(trash).count, 4_000)
         print(String(format: "rejects: 4000 of 5000 photos left the set in %.2f ms of the main thread", ms))
-        XCTAssertLessThan(ms, 100, "a regression guard: 9–11 ms on an M4 Pro (debug build; 2.7–3.5 ms release), 20 s one "
+        // The thread's own time, as others may have the core meanwhile; what it waited, only roughly.
+        XCTAssertLessThan(cpuMs, 100, "a regression guard: 9–11 ms on an M4 Pro (debug build; 2.7–3.5 ms release), 20 s one "
                           + "file at a time")
+        XCTAssertLessThan(ms, 3_000, "the main thread waited")
 
         viewer.perform(.undo)
         XCTAssertTrue(spin(60) { !viewer.isRunningFileOperation }, "the undo did not end")

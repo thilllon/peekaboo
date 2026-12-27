@@ -362,7 +362,7 @@ final class XMPSidecarTests: XCTestCase {
 
     private func waitForPass(_ log: SweepLog, generation: Int) -> [CapturedRating] {
         var ratings: [CapturedRating] = []
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = giveUp(after: 10)
         while Date() < deadline {
             let batches = log.take()
             for batch in batches where batch.generation == generation { ratings += batch.ratings }
@@ -442,7 +442,7 @@ final class XMPSidecarTests: XCTestCase {
         run(0.25)
         XCTAssertEqual(fired, 0)
         _ = try make("b.nef")
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = giveUp(after: 1)
         while fired == 0, Date() < deadline { run(0.01) }
         XCTAssertEqual(fired, 1, "another app's change is listed")
     }

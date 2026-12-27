@@ -13,6 +13,7 @@ final class RAWDecoder: ImageDecoder, @unchecked Sendable {
     var withoutScreenJPEG: Set<String> = []
     /// How long a full tier takes from the full-size JPEG and from the RAW data (the cost model learns them).
     var fullJPEGMs = 0.0, fullRAWMs = 0.0
+    var fullSize = (width: 4000, height: 3000)
 
     var fullDecodes: [(name: String, fromRAW: Bool)] { lock.withLock { calls } }
     /// Full-tier decodes of this kind (`fromRAW`) wait on their thread until it is nil again.
@@ -22,7 +23,7 @@ final class RAWDecoder: ImageDecoder, @unchecked Sendable {
     }
 
     func probe(_ url: URL) throws -> ImageInfo {
-        ImageInfo(pixelWidth: 4000, pixelHeight: 3000, orientation: .up, typeIdentifier: "com.nikon.raw-image", hasAlpha: false,
+        ImageInfo(pixelWidth: fullSize.width, pixelHeight: fullSize.height, orientation: .up, typeIdentifier: "com.nikon.raw-image", hasAlpha: false,
                   hasGainMap: false, frameCount: 1, colorProfileName: nil, exif: [:])
     }
 
@@ -45,8 +46,8 @@ final class RAWDecoder: ImageDecoder, @unchecked Sendable {
         let side = tier == .preview ? 64 : tier == .screen ? 128 : 256
         guard let pixels = pool.make(width: side, height: side * 3 / 4, layout: .bgra8, alpha: .opaque,
                                      colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) else { throw DecodeError.outOfMemory }
-        return DecodedImage(pixels: pixels, tier: tier, fullWidth: 4000, fullHeight: 3000, orientation: .up, isHDR: false,
-                            decodeNanos: 1_000_000, rawSource: source)
+        return DecodedImage(pixels: pixels, tier: tier, fullWidth: fullSize.width, fullHeight: fullSize.height, orientation: .up,
+                            isHDR: false, decodeNanos: 1_000_000, rawSource: source)
     }
 }
 
@@ -175,12 +176,14 @@ final class PipelineRAWTests: PipelineTestCase {
     func testTheSpeculativeFullTierEstimatesARAWByItsKind() {
         let decoder = RAWDecoder()
         decoder.fullJPEGMs = 5
-        decoder.fullRAWMs = 300
+        decoder.fullRAWMs = 1200
+        decoder.fullSize = (12_000, 9000)  // a RAW decode not measured yet is estimated at 2 s
         decoder.withoutJPEG = ["d.raf", "e.raf"]
         decoder.withoutScreenJPEG = ["f.arw"]
         let pipeline = makePipeline(decoder) { config in
             config.tuning.fullDwellMs = 50  // and no rhythm: the speculative full tier 50 ms into every pause
             config.tuning.fullDwellRhythm = 0
+            config.tuning.fullMaxCostMs = 600  // the JPEG's 5 ms can be 200 on a loaded machine
         }
         let files = files(["a.nef", "b.nef", "c.nef", "d.raf", "e.raf", "f.arw"])
         func decodes(_ name: String) -> [Bool] { decoder.fullDecodes.filter { $0.name == name }.map(\.fromRAW) }

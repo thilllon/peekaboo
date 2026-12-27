@@ -751,7 +751,7 @@ final class HUDInfoTests: ViewerTestCase {
         func frameRow(_ rows: [HUDContent.Row]?) -> String? { rows?.first { $0.label == "Frame" }?.value }
         var last: Int? = property(viewer, "shownFrame") ?? nil
         var checked = 0
-        let deadline = Date().addingTimeInterval(8)
+        let deadline = giveUp(after: 8)
         while Date() < deadline, checked < 6 {
             if let due = playing.deadline, CACurrentMediaTime() >= due - 1.0 / 120 {
                 clock.onTick?(CACurrentMediaTime() + 1.0 / 120, 1.0 / 120)   // as the display link at the deadline
@@ -786,7 +786,7 @@ final class HUDInfoTests: ViewerTestCase {
         var shown: [(index: Int, row: String?)] = []
         var last: Int? = property(viewer, "shownFrame") ?? nil
         var lastTick = CACurrentMediaTime()
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = giveUp(after: 10)
         while Date() < deadline, shown.count < 8 {
             if CACurrentMediaTime() >= lastTick + 0.15 {
                 // The details drawn ahead have landed (a slow runner: the frame comes later still, as late ones do).
@@ -825,7 +825,7 @@ final class HUDInfoTests: ViewerTestCase {
         /// Ticks at each deadline (the display link emulated) until `count` more frames have shown.
         func play(_ count: Int, line: UInt = #line) {
             var frames = 0
-            let deadline = Date().addingTimeInterval(5)
+            let deadline = giveUp(after: 5)
             while Date() < deadline, frames < count {
                 if let due = playing.deadline, CACurrentMediaTime() >= due - 1.0 / 120 {
                     clock.onTick?(CACurrentMediaTime() + 1.0 / 120, 1.0 / 120)
@@ -867,7 +867,7 @@ final class HUDInfoTests: ViewerTestCase {
         var last: Int? = property(viewer, "shownFrame") ?? nil
         func play(_ count: Int, line: UInt = #line) {
             var frames = 0
-            let deadline = Date().addingTimeInterval(5)
+            let deadline = giveUp(after: 5)
             while Date() < deadline, frames < count {
                 if let due = playing.deadline, CACurrentMediaTime() >= due - 1.0 / 120 {
                     clock.onTick?(CACurrentMediaTime() + 1.0 / 120, 1.0 / 120)

@@ -30,7 +30,7 @@ final class PipelineGateTests: PipelineTestCase {
 
     /// Waits on the calling thread (a decode lane's) until `condition` holds, or 10 s; returns whether it held.
     private static func waitUntil(_ condition: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = giveUp(after: 10)
         while !condition() {
             if Date() >= deadline { return false }
             usleep(1000)

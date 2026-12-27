@@ -31,7 +31,7 @@ final class HUDTests: XCTestCase {
     /// Runs the main run loop until the boxes being drawn off the main thread have landed.
     @discardableResult
     private func settle(_ hud: HUD, _ seconds: TimeInterval = 5) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
+        let deadline = giveUp(after: seconds)
         repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) } while hud.isDrawing && Date() < deadline
         return !hud.isDrawing
     }

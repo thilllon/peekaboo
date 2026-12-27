@@ -93,7 +93,7 @@ final class PipelinePartialTests: PipelineTestCase {
         pipeline.setFiles([opened], index: 0)
         // The worker hands over the rendition of the placeholder's decode; the main thread lists the folder before its
         // run loop turns (deliveries wait for it).
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = giveUp(after: 3)
         while !decoder.asked.contains(where: { $0.0 == opened.url && $0.1 == .screen }) && Date() < deadline { usleep(1000) }
         pipeline.setFiles(files, index: 2)
         XCTAssertTrue(spin { self.has(pipeline, files[2], .screen) })

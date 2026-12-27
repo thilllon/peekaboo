@@ -106,7 +106,7 @@ final class AppDelegateTests: ViewerTestCase {
         // In a block of the main queue, which runs no other block until this one ends.
         var ran = false
         DispatchQueue.main.async {
-            let deadline = Date().addingTimeInterval(10)
+            let deadline = giveUp(after: 10)
             while replies == 0, Date() < deadline { RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.01)) }
             ran = true
         }

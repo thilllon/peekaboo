@@ -235,12 +235,12 @@ final class FolderTests: XCTestCase {
             fired += 1
         })
         for i in 0..<5 { try touch("new\(i).jpg") }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = giveUp(after: 1)
         while fired == 0 && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
         XCTAssertEqual(fired, 1, "a burst of changes yields one callback")
         try FileManager.default.removeItem(at: directory.appendingPathComponent("new0.jpg"))
-        let second = Date().addingTimeInterval(1)
+        let second = giveUp(after: 1)
         while fired == 1 && Date() < second { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         XCTAssertEqual(fired, 2)
         watcher.cancel()

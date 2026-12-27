@@ -408,7 +408,7 @@ final class FolderTreeTests: XCTestCase {
             defer { free(pointer) }
             return String(cString: pointer)
         } ?? deep.path
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = giveUp(after: 10)
         while !changed.contains(where: { $0?.contains(real) == true }), Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }

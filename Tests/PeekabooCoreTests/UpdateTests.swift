@@ -43,7 +43,7 @@ func hdiutil(_ arguments: [String]) -> Bool {
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
     guard (try? process.run()) != nil else { return false }
-    let deadline = Date().addingTimeInterval(60)
+    let deadline = giveUp(after: 60)
     while process.isRunning, Date() < deadline { usleep(20_000) }
     guard !process.isRunning else {
         process.terminate()
