@@ -522,6 +522,7 @@ public final class ImagePipeline {
             navigation.reposition(to: target, now: Trace.now())
             arrive(at: target)
         } else {
+            navigation.startOver()
             navigate(to: target, isRepeat: false, heading: heading)
         }
     }

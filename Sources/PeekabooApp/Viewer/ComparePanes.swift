@@ -42,6 +42,8 @@ final class ComparePanes {
 
         /// Show `image` (nil: nothing) of `file` under `key` (the viewer's: another key is another image to the renderer).
         func show(_ image: DecodedImage?, of file: ImageFile?, key: AnyHashable?) {
+            // Another version of the photo is another image too, as in the single view (`setShown`).
+            if let file, showsOldVersion(of: file) { renderer.setImage(nil, key: nil) }
             renderer.setImage(image, key: key)
             needsFrame = true
             if image != nil || file?.url != self.file?.url { setFailure(nil) }
@@ -50,6 +52,9 @@ final class ComparePanes {
             approximate = image?.isApproximate ?? false
             rawSource = image?.rawSource
         }
+
+        /// It shows this very version of its photo: one opened before its folder was listed had no size and date.
+        fileprivate func listed(as file: ImageFile) { self.file = file }
 
         /// Its photo was renamed to `file`: it shows it as before.
         fileprivate func rename(to file: ImageFile, key: AnyHashable) {
@@ -95,9 +100,15 @@ final class ComparePanes {
             return label
         }
 
-        /// Whether `image` of its photo is better than what it shows (`ViewerWindowController.improves`).
-        func wants(_ image: DecodedImage) -> Bool {
-            guard let tier else { return true }
+        /// `file`, its photo, was saved anew since what it shows was decoded.
+        func showsOldVersion(of file: ImageFile) -> Bool {
+            guard let shown = self.file, shown.url == file.url, let old = FileStamp(shown), let new = FileStamp(file) else { return false }
+            return old != new
+        }
+
+        /// Whether `image` of `file`, its photo, is better than what it shows (`ViewerWindowController.improves`), or newer.
+        func wants(_ image: DecodedImage, of file: ImageFile) -> Bool {
+            guard let tier, !showsOldVersion(of: file) else { return true }
             return ViewerWindowController.improves(image, on: tier, approximate: approximate, rawSource: rawSource)
         }
     }
@@ -264,14 +275,18 @@ final class ComparePanes {
         let wanted: [ImageFile?] = (0..<count).map { files.indices.contains(first + $0) ? files[first + $0] : nil }
         var free = panes
         var placed: [Pane?] = Array(repeating: nil, count: count)
+        var changed = false
         for (k, file) in wanted.enumerated() {
             guard let file, let i = free.firstIndex(where: { $0.file?.url == file.url }) else { continue }
             let pane = free.remove(at: i)
-            // The same photo, listed anew (its size or date): its pixels as the pipeline has them now.
-            if pane.file != file { pane.show(image(file), of: file, key: key(file)) }
             placed[k] = pane
+            if !pane.showsOldVersion(of: file) {
+                pane.listed(as: file)
+            } else if let pixels = image(file), pixels.pixels !== pane.renderer.image?.pixels {
+                pane.show(pixels, of: file, key: key(file))  // else the old picture stays until the new one is decoded (`offer`)
+                changed = true
+            }
         }
-        var changed = false
         for k in 0..<count where placed[k] == nil {
             let pane = free.removeFirst()
             if pane.file != wanted[k] || wanted[k] == nil && pane.renderer.image != nil {
@@ -337,14 +352,16 @@ final class ComparePanes {
 
     /// `file` cannot be decoded: its pane says why. True when a pane shows it.
     func failed(_ file: ImageFile, reason: String) -> Bool {
-        guard let pane = panes.first(where: { $0.file?.url == file.url }), pane.renderer.image == nil else { return false }
+        guard let pane = panes.first(where: { $0.file?.url == file.url }) else { return false }
+        if pane.showsOldVersion(of: file) { pane.show(nil, of: file, key: nil) }
+        guard pane.renderer.image == nil else { return false }
         pane.setFailure(reason)
         return true
     }
 
     /// A tier of `file` landed: its pane shows it if it is better than what it shows. True when it did.
     func offer(_ image: DecodedImage, of file: ImageFile, key: AnyHashable) -> Bool {
-        guard let pane = panes.first(where: { $0.file?.url == file.url }), pane.wants(image) else { return false }
+        guard let pane = panes.first(where: { $0.file?.url == file.url }), pane.wants(image, of: file) else { return false }
         pane.show(image, of: file, key: key)
         return true
     }
