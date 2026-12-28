@@ -1270,6 +1270,18 @@ final class MergedFoldersTests: ViewerTestCase {
         }
     }
 
+    /// Every photo of the set is decoded, and the one on screen is there again. Each is shown for it: a decode a few photos
+    /// away that has not begun soon after a step is left until the user comes nearer.
+    private func decodeAll(_ viewer: ViewerWindowController, line: UInt = #line) {
+        let start = viewer.pipeline.index
+        for i in viewer.pipeline.files.indices {
+            viewer.perform(.jump(i - viewer.pipeline.index))
+            XCTAssertTrue(spin(10) { viewer.pipeline.best(for: viewer.pipeline.files[i])?.tier ?? .preview >= .screen },
+                          viewer.pipeline.files[i].name, line: line)
+        }
+        viewer.perform(.jump(start - viewer.pipeline.index))
+    }
+
     /// Flags the photos at `paths` Pick, as the action does; skips the test where the volume stores no tags.
     private func pick(_ paths: [String]) throws {
         for url in paths.map(url) {
@@ -1403,7 +1415,7 @@ final class MergedFoldersTests: ViewerTestCase {
         waitForPicks(viewer, 4)
         viewer.perform(.jump(4))
         XCTAssertEqual(shown(viewer), "CamA/IMG_3.jpg")
-        XCTAssertTrue(spin(10) { Set(decoder.decoded).count == 8 })
+        decodeAll(viewer)
         // One card after the other it would count A1, A2, B3, B4.
         let names = ["CamA/W1.jpg", "CamB/W2.jpg", "CamA/W3.jpg", "CamB/W4.jpg"]
         let renamed = renaming(byTime, Dictionary(uniqueKeysWithValues: zip(picked, names)))
@@ -1435,7 +1447,7 @@ final class MergedFoldersTests: ViewerTestCase {
         try writeCards()
         try pick(["CamA/IMG_1.jpg", "CamA/IMG_3.jpg", "CamB/IMG_2.jpg"])
         let decoder = LoggingDecoder()
-        let viewer = try makeViewer(toml: merging, decoder: decoder)
+        let viewer = try makeViewer(toml: merging + "[cache]\nmemory_mb = 4096\n", decoder: decoder)
         // Two photos of card A, which no listing of a folder shows, and card B.
         viewer.open([url("CamA/IMG_3.jpg"), url("CamA/IMG_1.jpg"), folder.appendingPathComponent("CamB", isDirectory: true)])
         let merged = ["CamA/IMG_1.jpg", "CamB/IMG_1.jpg", "CamB/IMG_2.jpg", "CamA/IMG_3.jpg", "CamB/IMG_3.jpg",
@@ -1443,7 +1455,7 @@ final class MergedFoldersTests: ViewerTestCase {
         waitFor(viewer, merged)
         waitForPicks(viewer, 3)
         XCTAssertEqual(shown(viewer), "CamA/IMG_3.jpg")
-        XCTAssertTrue(spin(10) { Set(decoder.decoded).count == 6 })
+        decodeAll(viewer)
         let one = renaming(merged, ["CamA/IMG_3.jpg": "CamA/aaa.jpg"])
         rename(viewer, one) { viewer.perform(.rename("aaa")) }
         XCTAssertEqual(Array(hudParts(viewer).prefix(2)), ["CamA › aaa.jpg", "4/6"])

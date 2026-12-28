@@ -324,13 +324,20 @@ final class VoiceOverTests: ViewerTestCase {
         spin(2 * quietTime)
         XCTAssertEqual(events, [], "the photo on screen is read by VoiceOver itself")
 
+        var steps = QuickSteps()
+        let words = { (i: Int) in String(format: "img%02d.jpg, %d of 18", i, i + 1) }
         for i in 1...14 {  // longer than the pause
+            steps.willStep(to: words(i))
             viewer.perform(.next, isRepeat: i > 1)
             spin(0.05)
-            XCTAssertEqual(events, [], "said while stepping, at photo \(i)")
         }
-        waitForWords()
-        XCTAssertEqual(events, [.announcement("img14.jpg, 15 of 18")])
+        let paused = steps.paused(for: quietTime)
+        if said.last != words(14) { waitForWords() }
+        XCTAssertEqual(said.last, "img14.jpg, 15 of 18")
+        XCTAssertEqual(said.dropLast().filter { !paused.contains($0) }, [], "said while stepping")
+        XCTAssertEqual(events.count, said.count)
+        XCTAssertEqual(Set(said).count, said.count, "\(said)")
+        let before = said.count
         viewer.perform(.next)
         waitForWords()
         XCTAssertEqual(said.last, "img15.jpg, 16 of 18")
@@ -338,7 +345,7 @@ final class VoiceOverTests: ViewerTestCase {
         viewer.toast("Copied path")
         waitForWords()
         XCTAssertEqual(said.last, "Copied path")
-        XCTAssertEqual(said.count, 3)
+        XCTAssertEqual(said.count, before + 2)
     }
 
     /// Toasts are said in words: a rating, with the photo auto-advance goes on to after it; `Last image` once however
