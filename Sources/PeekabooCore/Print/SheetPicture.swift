@@ -3,14 +3,19 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// A photo to print (#133).
+/// A photo to print (#133), as it was when the print was asked for.
 public struct SheetPhoto: Sendable {
     public let url: URL
+    /// What its caption calls it.
+    public let name: SheetName
+    public let marks: CullMarks
     /// The turn and flips it has on screen.
     public let turn: CGImagePropertyOrientation
 
-    public init(url: URL, turn: CGImagePropertyOrientation = .up) {
+    public init(url: URL, name: SheetName, marks: CullMarks = CullMarks(), turn: CGImagePropertyOrientation = .up) {
         self.url = url
+        self.name = name
+        self.marks = marks
         self.turn = turn
     }
 }

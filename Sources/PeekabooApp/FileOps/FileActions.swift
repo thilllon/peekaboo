@@ -1996,15 +1996,16 @@ final class FileActions {
     /// as a PDF named `title`. Once it is closed, AppKit asks for the pages in the background (`PrintPages`), and toasts tell
     /// how far they are and how it ended. From the panel on, nothing else runs that goes by the photos' names (a rename, a
     /// batch) and no app update installs; Esc stops the job, a quit too, and nothing of it is printed or saved.
-    /// `isLandscape`: the paper starts out on its side.
-    func print(_ photos: [SheetPhoto], isLandscape: Bool, title: String, pipeline: ImagePipeline, window: NSWindow) {
+    /// `isLandscape`: the paper starts out on its side. `layout`: what the panel starts with; `remember` gets the one printed.
+    func print(_ photos: [SheetPhoto], layout: SheetLayout, isLandscape: Bool, title: String, pipeline: ImagePipeline,
+               window: NSWindow, remember: @escaping (SheetLayout) -> Void) {
         let job = ProgressJob(busy: "printing", joinsUndo: false) { page, total in
             total == 1 ? "Printing…" : "Printing page \(max(page, 1)) of \(total)…"
         }
         self.job = job
         let followed = began()
         let owner = WeakFileActions(self), work = work
-        let pages = PrintPages(photos, pipeline: pipeline)
+        let pages = PrintPages(photos, layout: layout, pipeline: pipeline)
         // (Not asked of `pages`, which would hold itself.)
         let isStopped = { job.isCancelled || work.isStopping }
         pages.isStopped = isStopped
@@ -2023,6 +2024,7 @@ final class FileActions {
             if end.pages != nil { work.end() }
             DispatchQueue.main.async {
                 job.timer?.invalidate()
+                if end.succeeded { remember(end.layout) }
                 guard let actions = owner.value else { return }
                 actions.job = nil
                 defer { actions.ended(followed) }

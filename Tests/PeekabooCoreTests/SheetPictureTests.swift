@@ -71,7 +71,7 @@ final class SheetPictureTests: XCTestCase {
     }
 
     private func picture(_ url: URL, _ turn: CGImagePropertyOrientation = .up, longSide: Int) throws -> CGImage {
-        let picture = SheetPicture(SheetPhoto(url: url, turn: turn), decoder: ImageIODecoder(), pool: pool) { _ in longSide }
+        let picture = SheetPicture(SheetPhoto(url: url, name: SheetName(""), turn: turn), decoder: ImageIODecoder(), pool: pool) { _ in longSide }
         return try XCTUnwrap(picture?.image())
     }
 
@@ -89,7 +89,7 @@ final class SheetPictureTests: XCTestCase {
         for (turn, size) in [(CGImagePropertyOrientation.up, CGSize(width: 2400, height: 1600)),
                              (.right, CGSize(width: 1600, height: 2400))] {
             var asked: [CGSize] = []
-            _ = SheetPicture(SheetPhoto(url: large, turn: turn), decoder: ImageIODecoder(), pool: pool) {
+            _ = SheetPicture(SheetPhoto(url: large, name: SheetName(""), turn: turn), decoder: ImageIODecoder(), pool: pool) {
                 asked.append($0)
                 return 100
             }
@@ -131,7 +131,7 @@ final class SheetPictureTests: XCTestCase {
         let url = directory.appendingPathComponent("text.jpg")
         try Data("not a photo".utf8).write(to: url)
         for url in [url, directory.appendingPathComponent("gone.jpg")] {
-            XCTAssertNil(SheetPicture(SheetPhoto(url: url), decoder: ImageIODecoder(), pool: pool) { _ in 400 })
+            XCTAssertNil(SheetPicture(SheetPhoto(url: url, name: SheetName("")), decoder: ImageIODecoder(), pool: pool) { _ in 400 })
         }
     }
 
@@ -142,7 +142,7 @@ final class SheetPictureTests: XCTestCase {
         var box = CGRect(x: 0, y: 0, width: 595, height: 842)
         let pdf = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &box, nil))
         pdf.beginPDFPage(nil)
-        SheetLayout().draw(jpeg, in: box, into: pdf)
+        SheetLayout().draw(SheetPhoto(url: url, name: SheetName("")), jpeg, in: box, into: pdf)
         pdf.endPDFPage()
         pdf.closePDF()
         let document = try XCTUnwrap(CGPDFDocument(url as CFURL)), page = try XCTUnwrap(document.page(at: 1)?.dictionary)

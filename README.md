@@ -81,8 +81,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   placeholders (`{date}_{camera}_{index:3}`, its RAW and sidecars along, never over another file, one undo), take a 5,000-photo shoot down to its keepers, over as many sittings as it takes: a folder opens again at the
   photo you left it on, and File › Open Recent (and the Dock menu) lists the folders and files you opened. Then show the
   picks to the client: a slideshow (⇧⌘F) plays what is browsed, every few seconds, looping or shuffled, each next photo
-  decoded ahead; or print them, one a page, or save them as a PDF (⇧⌘P; ⌘P the photo on screen), in the background while
-  you go on browsing.
+  decoded ahead; or print them, or save them as a PDF (⇧⌘P; ⌘P the photo on screen): contact sheets of up to 12 by
+  12 with file names, or one a page, in the background while you go on browsing.
 - An image list at the right edge (`t`): the thumbnail and name of every image, picks flagged, the image on screen
   selected; a click shows another. With it open, a change of image only moves the highlight, and a step past the rows
   in view moves them by one row, which was drawn ahead (after a jump past the rows in view, the list follows once the
@@ -188,7 +188,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⌘⌫ · ⌘Z | move to Trash · undo |
 | `m` · `c` · ⌥1–9 | move / copy to a slot |
 | ⌘C · ⌥⌘C · ⇧⌘R · `e` | copy image · copy path · reveal in Finder · open in editor |
-| ⌘P · ⇧⌘P | print the photo · every pick, one a page, or save them as a PDF |
+| ⌘P · ⇧⌘P | print the photo · every pick, on contact sheets or one a page, or save them as a PDF |
 | ⇧⌘S · ⌥-drag · right-click | share sheet (File › Share All Picks… shares every pick) · drag the photo out into Finder or another app · file actions and marks |
 
 Every binding is configurable, and swipes, clicks and mouse buttons can be bound like keys (`swipe_left`, `mouse4`;
