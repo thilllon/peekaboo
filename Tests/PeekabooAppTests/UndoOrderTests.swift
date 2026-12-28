@@ -2235,11 +2235,13 @@ final class UndoOrderTests: ViewerTestCase {
         let viewer = try makeViewer(toml: "[slots]\nout = \"\(out.path)\"\n")
         let urls = try pairs(2)
         openAndWait(viewer, [urls[0]])
-        try FileManager.default.removeItem(at: folder.appendingPathComponent("P0.CR3"))
-        XCTAssertEqual(viewer.pipeline.currentFile?.companions, ["P0.CR3", "P0.xmp"])
+        // Once the copy has begun: a listing that knew of it before would leave nothing to say.
+        let raw = folder.appendingPathComponent("P0.CR3")
+        ChangedFolders.whileLookingUp = { [out] in if $0.path == out.path { try? FileManager.default.removeItem(at: raw) } }
         var answer: CommandAnswer?
         viewer.run("file.copy:out") { answer = $0 }
         XCTAssertTrue(spin(20) { answer != nil })
+        ChangedFolders.whileLookingUp = nil
         XCTAssertEqual(answer, .failed("Copied to out without P0.CR3 · ⌘Z · P0.CR3 is no longer there"))
         XCTAssertEqual(listing(out), ["P0.JPG", "P0.xmp"])
         viewer.perform(.undo)
