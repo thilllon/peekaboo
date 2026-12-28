@@ -444,8 +444,9 @@ viewers score 21–26 dB and alias 10–25× more.
   folder, the first folder of a set, the whole set, a tree's later subfolders, one question is asked of the folders it
   brings: those the app changed since the open, or changes now, are listed once more, when nothing has photos halfway
   there, and until then their photos wait (`outdated`). So do those of a folder of a set into which Finder opened a photo
-  the set had not listed, and of one whose photo came back because a redo, or the move or the trash of a photo with
-  companions, failed. The photos of the other folders do not. A photo opened by its name in another letter case is the
+  the set had not listed. The photos of the other folders do not. When a photo came back because a redo, or the move or the
+  trash of a photo with companions, failed, its folder is listed again too, but only that photo waits (`outdatedPhotos`): the
+  listing of the others is good, and this one may be held for long. A photo opened by its name in another letter case is the
   one its folder lists (`ImageFile.goes(by:)`); in a folder browsed alone what is decoded of it is kept, or why it cannot
   be, and the decodes that run go on (`ImagePipeline.openedAs`). Its tags are read again by the name it is listed by
   (`readTagsAgain`), so that a mark set before counts, and once, and the undo of one finds the photo (`listed`). A move or
@@ -631,8 +632,7 @@ viewers score 21–26 dB and alias 10–25× more.
   the file work (`trashAll`, `moveAll`, `copyAll`) runs on a utility queue and notes each file's identity (`Stamp`, one
   `lstat`) right after its change, so that recording it is O(1) on the main thread; its undo and redo are taken off the
   stack and run there too (`takeSlowUndo`, `perform`, `finish`), each file with the checks of its own change: one that
-  can never come back is dropped and named, one that may (a read-only folder) stays on the stack as a smaller batch.
-  A batch's change goes below the changes recorded while it ran (`record(_:since:)`): those came after it. A copy on a
+  can never come back is dropped and named, one that may (a read-only folder) stays on the stack as a smaller batch. A copy on a
   volume without a Trash can never be put away: its undo leaves it and drops the change, which would otherwise stay on
   top and fail every ⌘Z after it. An undo or a redo that gives a file back as a new one (copied from another volume, or
   copied once more) hands its new identity to the other changes on both stacks that are about that very file
@@ -642,9 +642,54 @@ viewers score 21–26 dB and alias 10–25× more.
   on by a later change. And not always on a nearly full card, which can give the ID of a photo that was moved away to the
   next one that comes back: of two photos of exactly one size that had one ID in turn, the undo of one's rename is refused
   as if the photo had been replaced.
+- The order of the undos (#229): what runs off the main thread (a copy, a move to another volume, a photo with its
+  companions, a batch, a slow undo or redo) takes its place on the undo stack as it begins (`FileOperations.begin`): an
+  entry that only holds it, until `record(_:at:)` puts the change there, below those recorded since, or `drop` takes it
+  away. An undo that comes to such a place waits (`undoAwaits`, one flag for the usual press): it joins the line of those
+  that wait for a rename (`waitingUndos`, below), for `commandPatience` at most. An undo or a redo that fails drops the whole
+  line. When nothing comes of another change, the undo in line for it goes, or the redo of what was undone before it, with all
+  behind that, which would change older things; those before it stay (`since`: what came after the change, that is how many
+  undos and redos are not for it). What was passed over drops none, as no undo in line is for it, and none becomes one for it:
+  when it ends while undos wait, it keeps its place as if it still ran (`undosWait`), and is on the stacks once the line is
+  empty. A quit that waits for a photo drops the line, as the app would end in the middle of the next one.
+- What does not get on is passed over (`passOver`): the photo that an undo has waited for, or a batch, an undo or a redo that
+  has done no file for as long (these refuse an undo rather than keep it waiting). An undo then goes on to the newest change
+  before it that is not about its files, and off the main thread whatever it is, as its disk may be the one that does not
+  answer. The changes about its files stay where they are, by every name and folder these have had: the walk down the stack
+  collects them (`Walk`, a set: a batch has thousands). A redo that is about its files is refused until it ends
+  (`redoAwaits`), as it would take a photo apart that is still on its way; one about others goes ahead. Nor does what is
+  passed over hold the folder's rescans any more (`isChangingFolders`): what it has halfway is still held by name
+  (`stillCopies`, `stillParts`), and the folders are listed again when it ends. From then on only its photos wait for that
+  listing (`listedHalfway`), as one of them may have been listed without its RAW.
+- The redo stack is in the order the changes were undone, on the clock of the undo stack: an undo that was passed over and
+  ends late is still redone in its order. A change that is made drops what was undone before it began. While it is only being
+  made that is out of reach, and can be redone again when nothing comes of it.
+- What runs is listed once (`FileActions.InFlight`): its place, what it is doing in the words of the toasts, the files it
+  holds and the folders it changes. Why an undo, a batch or a rename cannot start now, and whether the rescans wait, is
+  read from that list (`busy`, `busyBatch`, `isChangingFolders`). A print (#133) is not in it, as it changes nothing: a batch
+  and a rename wait for it, and an undo or a redo that renames photos (`printing`). While a photo is being copied, or is on
+  its way with its RAW, what would take one of its files away or rename it is refused (`stillCopies`, #244), before a question
+  is asked and again after the answer; a batch, and an undo or a redo of one, holds the photos it has yet to do. Where a photo
+  is being taken away or put back, or comes with its RAW, it is not copied nor marked either (`stillParts`): it may be listed
+  there without its RAW; the undo of its mark comes before that of the change that takes it away, and would find no photo; and
+  a move to another volume fails when its file changes meanwhile. Where it is only copied from it is whole; and a photo that is
+  renamed keeps its marks and their undo. The copy of the picks, which reads the flags again on its own thread, asks there
+  again (`mayCopy`), as another app may have flagged one since. A photo is known by the URLs of its files where they are and
+  where they come to, with a number when that name was taken, and by its file ID (`PhotosOnTheWay`: dictionaries that the
+  operation's own thread makes, no disk is asked). One of the same name whose folder is open by another path than the
+  operation's (a link, another letter case) is asked about once more by the operation's own (`respelled`,
+  `ChangedFolders.others`): only that asks a disk on the main thread, the one of the photo's own folder, and not where the
+  operation has the folder by this path too. A copy leaves out a RAW that the folder holds already (`copyWhole`), so none
+  starts in a folder where an undo, a redo, a rename or what takes photos away still changes files (`stillChanges`): the undo
+  of the first copy would delete the RAW that the second one counted on, and leave the JPEG alone. Folders are told apart by
+  their resolved paths, or by their names while the operation's own thread still looks these up (`ChangedFolders.lookUp`): it
+  may stand still there (a share that hangs), and the main thread never waits for it. Nor does it ask again for a folder that
+  photos are on their way to: another one goes there in the background, and its own thread finds out whether something changes
+  that folder by another name.
 - A copy opens all of a photo's files before it copies the first (`FileOperations.copyWhole`, #218) and copies from the
-  descriptors: to a card the RAW waits seconds for its turn, and a Trash, a move or a rename of the photo meanwhile
-  would take it away from a copy by path. On one APFS volume it is `fclonefileat`, the instant clone it was; across
+  descriptors: to a card the RAW waits seconds for its turn, and another app that trashes, moves or renames the photo
+  meanwhile would take it away from a copy by path. A companion that is gone before that is named in the toast
+  (`Grouped.left`). On one APFS volume it is `fclonefileat`, the instant clone it was; across
   volumes `fcopyfile` keeps what `copyfile(COPYFILE_CLONE)` keeps (a test compares the two on APFS, HFS+ and exFAT), and
   a file whose size or date changed meanwhile is thrown away rather than left as half of two versions. exFAT, FAT and
   some shares have no extended attributes: macOS keeps the tags of `IMG_1.CR3` in a file `._IMG_1.CR3`, which goes with
@@ -749,11 +794,11 @@ viewers score 21–26 dB and alias 10–25× more.
   goes through the rejects' batch (`FileActions.removeAll`, none skipped), a copy through the picks' copy, an open with
   is one request with every file, and an `exec:` runs its command once per photo at utility QoS
   (`Process.qualityOfService`: a child does not inherit the queue's, and at default QoS a `sips` competes with the
-  decodes), each waited for (`FileOperations.execAll`). Each is a job that holds the folder's rescans (`changesFolders`)
-  and ends with one listing (`.batchEnded`): 5 outputs written into the folder browsed, 50 ms apart, list it once where
-  they listed it 6 times without the hold. Esc sets the job's flag, which the loops read before each file, and
-  terminates the command that runs (`killpg`: a `Process` leads its own group); the key's turn pays one check of it, and
-  nothing else of the batch is on the navigation path.
+  decodes), each waited for (`FileOperations.execAll`). Each is a job that holds the folder's rescans
+  (`InFlight.holdsListings`) and ends with one listing (`.batchEnded`): 5 outputs written into the folder browsed, 50 ms
+  apart, list it once where they listed it 6 times without the hold. Esc sets the job's flag, which the loops read before
+  each file, and terminates the command that runs (`killpg`: a `Process` leads its own group); the key's turn pays one check
+  of it, and nothing else of the batch is on the navigation path.
   Printing (#133, `file.print`, `batch.*:file.print`) is a job that changes nothing: undo and redo do not wait for it,
   but for those that rename photos (`renamesNext`), as it goes by their names. macOS's print panel is a sheet on the
   window in front (`NSPrintOperation.runModal`), and with it closed AppKit asks for the pages on a thread of its own
@@ -1396,8 +1441,10 @@ viewers score 21–26 dB and alias 10–25× more.
   goes on, needs the whole sweep: a rating filter with `[rating] xmp`, a list or a batch rename in capture-time order, a
   burst step. A list also needs the rescan that a batch holds until it has moved its photos. What goes by the names of
   files (`goesByNames`) waits where a key is refused (#125, `oldNames`): for a rename to end and be listed, and for the
-  undos that wait. An undo or redo waits for a rename in the line of the keys (`waitingUndos`), so that what the user does
-  next drops it, and says so. After a minute the command is refused
+  undos that wait. What takes photos (`takesPhotos`: `file.…`, `meta.…`, a batch) also waits while one that came back, or was
+  passed over and has ended, awaits its folder's listing (`outdatedPhotos`, #229), whichever photo it is about; a key is
+  refused for that one alone. An undo or redo waits for a rename, or for the photo it would bring back (#229), in the line of
+  the keys (`waitingUndos`), so that what the user does next drops it, and says so. After a minute the command is refused
   with what is missing and nothing runs, so none is ever about a photo or a set that is not known; the app's own
   actions (`app.config`), which are about neither, wait for an open menu only. Commands keep their order. One means
   what was open when it came (`openGeneration`) and, if it is about the photo on screen, the one there when its turn
@@ -1411,11 +1458,11 @@ viewers score 21–26 dB and alias 10–25× more.
   (`FileActionResult.ending`), a refusal goes through `refuse`, and what the action leaves to end later is its `Work`,
   so another copy's failure or the user's next toast is never its answer: background work, the open panel, and a zoom, a
   burst step, an undo or a rename's sheet that waits (`Pending`, which tells its command when another action drops it).
-  The same ending says whether the undos that wait go too: not when half of a change was done or what failed is none that
-  they wait for (`incomplete`: the copy of a photo without companions; they do wait for one with them, and go when it
-  fails), which is an error for a script all the same. The files of a list are
-  sent off the main thread (5,000 cost macOS 0.2 s, a sandbox extension each). Past 25 MB macOS drops the reply and the
-  script gets a bare -1741, so a list that may come near is refused with the number that fits (`ViewerCommand.tooMany`);
+  The same ending says whether the undos that wait go too: not when half of a change was done (`incomplete`), which is an
+  error for a script all the same. When a copy, a move, the Trash or a rename fails, the one that was for it goes, and those
+  behind it (`endsUndos`). The files of a list are sent off the main thread (5,000 cost macOS 0.2 s, a sandbox extension each).
+  Past 25 MB macOS drops the reply and the script gets a bare -1741, so a list that may come near is refused with the
+  number that fits (`ViewerCommand.tooMany`);
   a set with a folder that did not list or a tree past its bounds is refused too, never listed in part. Another open
   ends what the folder before was waiting for, its rescans
   included (`endTree`), so a share that sleeps or a tree still listing holds no command of the next one. A copy that

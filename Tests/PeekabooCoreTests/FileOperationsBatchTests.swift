@@ -238,17 +238,17 @@ final class FileOperationsBatchTests: XCTestCase {
         let photos = try (1...2).map { try make("shoot/s\($0).jpg") }
         let other = try make("shoot/other.jpg")
         let ops = FileOperations()
-        let since = ops.recordedChanges
+        let place = ops.begin()
         let batch = FileOperations.trashAll(photos)  // as on its queue
         let flagged = try ops.setTags(FileOperations.Tags(names: ["Reject"]), of: other)  // meanwhile
-        ops.record(batch, since: since)
+        ops.record(batch, at: place)
         XCTAssertEqual(ops.undoStack, [.batch(batch.changes), flagged])
         XCTAssertEqual(try ops.undo(), flagged, "the change made meanwhile first")
         XCTAssertEqual(try ops.undo()?.isBatch, true)
         XCTAssertTrue(photos.allSatisfy(exists))
         // Nothing recorded meanwhile: on top, as `record(_:)` puts it.
-        let again = FileOperations.trashAll(photos)
-        ops.record(again, since: ops.recordedChanges)
+        let next = ops.begin(), again = FileOperations.trashAll(photos)
+        ops.record(again, at: next)
         XCTAssertEqual(ops.undoStack, [.batch(again.changes)])
         XCTAssertEqual(ops.redoStack, [])
     }

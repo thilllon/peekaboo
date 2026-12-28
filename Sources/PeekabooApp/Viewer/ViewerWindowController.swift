@@ -83,12 +83,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Work that finishes later (exec:, open-with, make-default) still updates the list and shows its toast.
         actions.onLateResult = { [weak self] result in
             guard let self else { return }
-            // What they wait for failed (#125): they go too, and its toast stays.
-            if result.failed { self.dropWaitingUndos(Self.undoBeforeFailed) }
+            // What they wait for failed (#125, #229): they go too, and its toast stays.
+            if let since = result.endsUndos {
+                self.dropWaitingUndos(since)
+            } else if result.failed {
+                self.dropWaitingUndos(Self.undoBeforeFailed)
+            }
+            self.tellMarks(result)
             self.handle(result, late: true)
             self.takeWaitingUndos()
         }
         actions.onIdle = { [weak self] in self?.onFileOperationsEnded?() }
+        actions.patience = { [weak self] in self?.commandPatience ?? 60 }
         actions.onSidecarWriteBegins = { [weak self] folder in self?.watcher(of: folder)?.ownChangeBegins() }
         actions.onSidecarWritten = { [weak self] write in self?.sidecarWritten(write) }
         // A listing under way may see some of a rename's names (#125): stale, it lists again after the rename.
@@ -135,8 +141,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// volumes, copying the picks, trashing or moving every reject, and the undo or redo of such a batch.
     var isRunningFileOperation: Bool { fileActions.isBusy }
 
-    /// The app quits: see `FileActions.stopForQuit`.
-    func stopFileOperationsForQuit(_ done: @escaping @Sendable () -> Void) -> Bool { fileActions.stopForQuit(done) }
+    /// The app quits: see `FileActions.stopForQuit`. When it waits, no undo that waits begins after what it waits for: the app
+    /// would end in the middle of it.
+    func stopFileOperationsForQuit(_ done: @escaping @Sendable () -> Void) -> Bool {
+        guard fileActions.stopForQuit(done) else { return false }
+        dropWaitingUndos("Peekaboo quit before it ended")
+        return true
+    }
     private let hud: HUD
     private lazy var gate = InteractionGate(
         begin: { [weak self] in self?.renderer.beginInteraction() },
@@ -224,8 +235,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The folders of the set (by item; the folder browsed alone, and the first images of a set: 0) whose photos may lack their
     /// RAW or a sidecar (#217, `awaitsCompanions`) until the folder is listed again, which is asked for: the open's listing may
     /// have read it before the app changed files there, or halfway (`landed`), a photo came into the set without one
-    /// (`openUnlistedFileOfSet`), or came back from a redo that failed.
+    /// (`openUnlistedFileOfSet`), or came back from a redo that failed while the open's was under way.
     private var outdated: Set<Int> = []
+    /// Of the other folders, the photos that may lack them until the listing asked for is here: one that could not go and came
+    /// back, and those of what was passed over (#229), whose folder may have been listed with one of them halfway there.
+    private var outdatedPhotos: [ListedHalfway] = []
     /// What changed files since the open while its listing was under way, a tree's subfolders included.
     private var changedWhileListing: [ChangedFolders] = []
     /// One rescan at a time of what is open (concurrent ones could finish out of order); changes meanwhile list again
@@ -253,9 +267,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The app's renames (#125) since the set was listed, in order: the next listing takes them, and until then all that is
     /// known by URL (marks, tags, decoded pixels) stays with the names listed (`takeRenames`).
     private var landedRenames: [Renames] = []
-    /// ⌘Z and ⇧⌘Z pressed while a rename runs, or before the listing after it (#125), in order: each comes after the change
-    /// before it (`takeWaitingUndos`). One that fails drops the rest, and so does another file action that goes ahead
-    /// (`runFileAction`), which would be the one undone, or a photo handed to another app (`handOut`), which goes by its name.
+    /// ⌘Z and ⇧⌘Z pressed while a rename runs, or before the listing after it (#125), or while the photo that the undo would
+    /// bring back is still on its way (#229), in order: each comes after the change before it (`takeWaitingUndos`). One that
+    /// fails drops the rest, at once or late. When it is that photo that fails, the undo for it goes and the rest behind it; what
+    /// was passed over drops none, and they all go past it, also once it has ended (`FileActions.undosWait`). Another file action
+    /// that goes ahead drops all (`runFileAction`), as it would be the one undone, and so does a photo handed to another app
+    /// (`handOut`), which goes by its name. None waits longer than `commandPatience`.
     private var waitingUndos: [Pending] = []
     /// A file action runs, and may ask where to or whether to: they wait for the answer too.
     private var holdsUndos = false
@@ -822,14 +839,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         takenWhileListing = []
         restoredWhileListing = []
         changedWhileListing = []
-        outdated = []
+        noneOutdated()
         refusedListing = nil
         if case .none = browseSource {} else {
             // The names the set before listed go with it (#125): this one lists its files as they are called from now on.
             // It is replaced below: what it holds (of a tree past its bounds, each folder left out) is not freed here.
             Retired.release(landedRenames, browseSource)
             landedRenames = []
-            dropWaitingUndos("A folder was opened first: nothing done")
+            if let dropped = dropWaitingUndos("A folder was opened first: nothing done") { hud.showToast(dropped, seconds: 3) }
             fileActions.renamesTaken()
         }
         forgetPicks(replacingFiles: true)
@@ -3117,6 +3134,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             refuse("No rejects: X rejects the photo on screen")
             return
         }
+        if let still = stillHeld(rejects) { return refuse(still) }  // before it asks
         let destination: FileActions.BatchDestination
         if let target {
             let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
@@ -3204,6 +3222,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
         switch action {
+        case .move, .trash, .rename:
+            if let still = stillHeld(files) { return refuse(still) }  // before it asks
+        default: break
+        }
+        switch action {
         case .copy(let target):
             copy(kept == .picks ? .picks : .filtered(kept), count: files.count, to: target)
         case .move(let target):
@@ -3254,8 +3277,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// keeps (`template` nil), or to what `template` makes of it without asking. It runs in the background with its RAW and
     /// sidecars (#107); the photo stays on screen under its new name, with what is decoded of it, and ⌘Z puts it back.
     private func rename(as template: String?) {
-        // Before the folder is listed, the photo's RAW and sidecars are not known, and would stay behind.
-        guard let file = pipeline.currentFile, listsPresentNames() else { return }
+        guard let file = pipeline.currentFile, canRename() else { return }
         guard let template else {
             let stem = (file.name as NSString).deletingPathExtension
             let ext = (file.name as NSString).pathExtension
@@ -3271,7 +3293,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 guard let self else { return }
                 // Return on the name as it is renames nothing: a no.
                 guard text != question.text else { return self.refuse(nil) }
-                guard self.listsPresentNames() else { return }
+                guard self.canRename() else { return }
                 // The photo it was asked for, as it is listed now (its RAW may have come; another app may have renamed it).
                 guard let shown = self.pipeline.currentFile,
                       shown == file || (file.fileID != 0 && shown.fileID == file.fileID && shown.byteSize == file.byteSize) else {
@@ -3283,6 +3305,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         rename(file, as: template)
+    }
+
+    /// Before the photo on screen is listed with them, its RAW and sidecars are not known, and would stay behind.
+    private func canRename() -> Bool {
+        guard listsPresentNames() else { return false }
+        guard !awaitsCompanions else {
+            refuse(stillReading)
+            return false
+        }
+        return true
     }
 
     /// Asks for a name or a template in the sheet, then runs `rename` with it. A command (#134) is answered once that has
@@ -3366,14 +3398,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Why the set may not list its files as they are called now, and what to wait for (`listsPresentNames`); nil when it does.
     private var oldNames: String? {
-        guard listingPending || !outdated.isEmpty || awaitsCompanions || !landedRenames.isEmpty || !waitingUndos.isEmpty else { return nil }
+        guard listingPending || !outdated.isEmpty || !landedRenames.isEmpty || !waitingUndos.isEmpty else { return nil }
         return stillReading
     }
 
     /// What waits for a listing says so, or names the file operation that the listing, or an undo, waits for.
     private var stillReading: String {
         let reads = listingPending || !landedRenames.isEmpty || (waitingUndos.isEmpty && !hasPhotosHalfway)
-        return (reads ? nil : fileActions.busy) ?? "Still reading the \(spansFolders ? "folders" : "folder"): try again in a moment"
+        let runs = reads ? nil : fileActions.holding ?? fileActions.undoAwaits.map { "Still \($0): wait for it to finish" }
+        return runs ?? "Still reading the \(spansFolders ? "folders" : "folder"): try again in a moment"
     }
 
     /// The open's listing is on screen (#217), of a tree the folders from item `first` on: those the app changed since the
@@ -3386,13 +3419,36 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// What the app changed since the open, or changes now: the open's listing may have read it before that, or halfway.
     private var changedMeanwhile: [ChangedFolders] { changedWhileListing + (fileActionsMade?.changing ?? []) }
 
-    /// The photos of `folders` (`outdated`) wait until these are listed again.
-    private func listAgain(_ folders: Set<Int>) {
-        outdated.formUnion(folders)
-        guard rescanQueued || !outdated.isEmpty else { return }
-        if case .set = browseSource, !rescanQueued { return rescanSet(Array(outdated)) }
+    /// The photos of `folders` (`outdated`), or only `photos` of them (`outdatedPhotos`), wait until these are listed again.
+    private func listAgain(_ folders: Set<Int>, for photos: ListedHalfway? = nil) {
+        if let photos {
+            guard !folders.isEmpty else { return }
+            outdatedPhotos.append(photos)
+        } else {
+            outdated.formUnion(folders)
+        }
+        guard rescanQueued || !outdated.isEmpty || !outdatedPhotos.isEmpty else { return }
+        if case .set = browseSource, !rescanQueued { return rescanSet(Array(outdated.union(folders))) }
         rescanQueued = false
         rescanFolder()
+    }
+
+    /// The listing asked for is here, so the photos have their companions now, or another set opens.
+    private func noneOutdated() {
+        if !outdatedPhotos.isEmpty { Retired.release(outdatedPhotos) }  // thousands of a batch
+        (outdated, outdatedPhotos) = ([], [])
+    }
+
+    /// One of `files` may lack its RAW or a sidecar until the listing asked for is here (`outdatedPhotos`).
+    private func awaitsListing(_ files: @autoclosure () -> [ImageFile]) -> Bool {
+        guard !outdatedPhotos.isEmpty else { return false }
+        let files = files()
+        return outdatedPhotos.contains { $0.has(oneOf: files) }
+    }
+
+    /// Why none of `files` can be taken away or renamed now: `FileActions.stillCopies`, or one waits for its folder's listing.
+    private func stillHeld(_ files: [ImageFile]) -> String? {
+        fileActions.stillCopies(files) ?? (awaitsListing(files) ? stillReading : nil)
     }
 
     /// The folders browsed that `changes` name, by item (the folder browsed alone: 0).
@@ -3414,14 +3470,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The rescans wait for the end of the file operation that runs: one that changes a folder browsed, and any other
     /// (`FileActions.isChangingFolders`) unless a photo waits for its folder's listing.
     private var holdsRescans: Bool {
-        (fileActionsMade?.isChangingFolders == true && outdated.isEmpty) || hasPhotosHalfway
+        (fileActionsMade?.isChangingFolders == true && outdated.isEmpty && outdatedPhotos.isEmpty) || hasPhotosHalfway
     }
 
     /// The RAW and the sidecars of the photo on screen are not known yet (#217): its folder is not listed, right after the
-    /// open, or its listing is out of date (`outdated`). A photo opened as a file of a set stands for itself (#91) and has
-    /// none, unless its own folder was opened with it, by any path (one `stat` each, asked for with a file action). Until the
-    /// first photo opened shows, the one on screen is left alone.
+    /// open, or its listing is out of date (`outdated`), or this photo in it (`outdatedPhotos`). A photo opened as a file of a
+    /// set stands for itself (#91) and has none, unless its own folder was opened with it, by any path (one `stat` each, asked
+    /// for with a file action). Until the first photo opened shows, the one on screen is left alone.
     private var awaitsCompanions: Bool {
+        if let file = pipeline.currentFile, awaitsListing([file]) { return true }
         guard let file = pipeline.currentFile, case .set(let set) = browseSource else { return listingPending || !outdated.isEmpty }
         guard listingPending else { return set.item(of: file.url).map(outdated.contains) ?? false }
         guard setShown, outdated.isEmpty else { return true }
@@ -3434,42 +3491,100 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return stat(a.path, &x) == 0 && stat(b.path, &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino
     }
 
-    /// Whether `action` would treat the photo on screen as if it had no RAW and no sidecar, which are not known yet
-    /// (`awaitsCompanions`). The Trash, a delete, a move and a copy would leave them behind. A mark goes to the photo's own
-    /// file, which is right for a JPEG, but not for the RAW of a pair (the pair has its JPEG's marks) nor with `[rating] xmp`
-    /// (they go to its RAW's sidecar too, which may be on its way). All else is about the file on screen alone, listed or not:
+    /// Why `action` waits, as it would treat the photo on screen as if it had no RAW and no sidecar, which are not known yet
+    /// (`awaitsCompanions`), or are on their way with it or without it (`FileActions.stillParts`); nil when it goes ahead. The
+    /// Trash, a delete, a move and a copy would leave them behind; the first three wait for a copy of the photo too
+    /// (`FileActions.stillCopies`). A mark goes to the photo's own file, which is right for a JPEG, but not for the RAW of a pair
+    /// (the pair has its JPEG's marks) nor with `[rating] xmp` (they go to its RAW's sidecar too, which may be on its way); on a
+    /// photo that is taken away or put back it waits in any case. All else is about the file on screen alone, listed or not:
     /// share, drag out, reveal, open with, `exec:`, the copied path, name and image.
-    private func waitsForCompanions(_ action: Action) -> Bool {
+    private func waitsForCompanions(_ action: Action) -> String? {
+        let isMark: Bool, takes: Bool
         switch action {
-        case .trash, .delete, .move, .copy: return awaitsCompanions
-        case .rate, .label, .flag:
-            return config.pairRawJPEG && (config.ratingXMP || pipeline.currentFile?.isRAW == true) && awaitsCompanions
-        default: return false
+        case .trash, .delete, .move: (isMark, takes) = (false, true)
+        case .copy: (isMark, takes) = (false, false)
+        case .rate, .label, .flag: (isMark, takes) = (true, false)
+        default: return nil
         }
+        let file = pipeline.currentFile
+        if !isMark || (config.pairRawJPEG && (config.ratingXMP || file?.isRAW == true)), awaitsCompanions { return stillReading }
+        guard let file, let actions = fileActionsMade else { return nil }
+        return takes ? actions.stillCopies([file]) : actions.stillParts([file])
     }
 
-    /// A listing or a file operation is done: the undo or redo that waited for it (#125), once nothing changes files any more
-    /// and the names after a rename are listed. The next one comes after it.
+    /// A listing or a file operation is done: the undo or redo that waited for it (#125, #229), once the names after a rename
+    /// are listed and the change before it is made. The next one comes after it.
     private func takeWaitingUndos() {
         guard !waitingUndos.isEmpty, !holdsUndos else { return }
         holdsUndos = true  // each comes here again
         defer { holdsUndos = false }
-        while !waitingUndos.isEmpty, landedRenames.isEmpty, fileActions.busy == nil {
-            let undo = waitingUndos.removeFirst()
+        while let undo = waitingUndos.first, !awaitsRename, fileActions.undoWaits(undo.action == .undo) == nil {
+            waitingUndos.removeFirst()
             land(undo) { perform(undo.action) }
+        }
+        fileActions.undosWait = !waitingUndos.isEmpty
+    }
+
+    /// A rename runs, or is not listed yet (#125).
+    private var awaitsRename: Bool { !landedRenames.isEmpty || fileActions.busyRename != nil }
+
+    /// What `action`, an undo or a redo, waits for in line if it is pressed now, as its toast says it: a rename; the photo it
+    /// would bring back, still on its way (#229), a redo behind the undos that wait for that. nil: for nothing, or it is
+    /// refused (a batch, an undo or a redo runs). Two flags when nothing runs.
+    private func whatHolds(_ action: Action) -> String? {
+        if awaitsRename { return "for the last rename" }
+        guard let doing = fileActions.undoAwaits, action == .undo || (!waitingUndos.isEmpty && !holdsUndos) else { return nil }
+        return "· still \(doing)"
+    }
+
+    /// `action`, an undo or a redo, waits in line for `what`; for `commandPatience` at most.
+    private func wait(_ action: Action, _ what: String) {
+        let undo = Pending(action, for: fileActions.followed)
+        waitingUndos.append(undo)
+        fileActions.undosWait = true
+        hud.showToast("\(action == .undo ? "Undo" : "Redo") waits \(what)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + commandPatience) { [weak self, weak undo] in
+            guard let self, let undo, waitingUndos.contains(where: { $0 === undo }) else { return }
+            // What it waits for may never end (a share that went away). None waits any more, as the toast says: the undos
+            // pass over a photo that is still on its way from now on, and the listing after a rename does not wait for one,
+            // but not over a rename that runs, whose names nobody knows yet.
+            let why = fileActions.passOverAwaited(lists: !landedRenames.isEmpty) ?? stillReading
+            dropWaitingUndos(why)
+            resumeHeldRescans()
+            hud.showToast(why, seconds: 6)
         }
     }
 
-    /// An undo or redo waits for a rename that runs or is not listed yet (#125).
-    private var undosWait: Bool { !landedRenames.isEmpty || fileActions.busyRename != nil }
-
     private static let undoBeforeFailed = "The change before it failed: nothing done"
 
-    /// They do nothing any more; the commands among them (#134) are told `why`.
-    private func dropWaitingUndos(_ why: String = Pending.superseded) {
+    /// They do nothing any more; the commands among them (#134) are told `why`. Returns what a toast says of it; nil when none
+    /// waited.
+    @discardableResult
+    private func dropWaitingUndos(_ why: String = Pending.superseded) -> String? {
+        guard !waitingUndos.isEmpty else { return nil }
         let dropped = waitingUndos
         waitingUndos = []
+        fileActions.undosWait = false
         for undo in dropped { undo.drop(why) }
+        let what = dropped.allSatisfy { $0.action == .redo } ? "redo" : "undo"
+        return dropped.count > 1 ? "The \(what)s that waited are dropped" : "The \(what) that waited is dropped"
+    }
+
+    /// Nothing came of a change that `since` came after: the undo in line for it goes, or the redo of what was undone before it,
+    /// with all behind that, which would change older things. Those before it, for newer changes, stay.
+    private func dropWaitingUndos(_ since: FileOperations.Since) {
+        var undone = 0  // by those looked at, less what they do again
+        let place = waitingUndos.firstIndex { undo in
+            let isUndo = undo.action == .undo
+            if undone == (isUndo ? since.undos : -since.redos) { return true }
+            undone += isUndo ? 1 : -1
+            return false
+        }
+        guard let place else { return }
+        let dropped = waitingUndos[place...]
+        waitingUndos.removeSubrange(place...)
+        fileActions.undosWait = !waitingUndos.isEmpty
+        for undo in dropped { undo.drop(Self.undoBeforeFailed) }
     }
 
     /// Runs a file action (`FileActions`), then the undos that wait (#125), unless it drops them (`waitingUndos`): one that did
@@ -3477,18 +3592,25 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func runFileAction(_ action: Action, _ run: () -> FileActionResult) {
         let held = holdsUndos
         holdsUndos = true
-        let result = run()
+        var result = run()
         holdsUndos = held
         switch action {
         case .undo, .redo:
             if result.failed { dropWaitingUndos(Self.undoBeforeFailed) }
-            // The toast says no more than that tags are undone.
-            if case .changed(let file, _) = result.outcome, file.url == pipeline.currentFile?.url { voiceOver?.marksChanged() }
+            tellMarks(result)
         case .configFile, .reloadConfig, .makeDefault: break
-        default: if !result.failed { dropWaitingUndos() }
+        default:
+            if !result.failed, let dropped = dropWaitingUndos() {
+                result.toast = result.toast.map { "\($0) · \(dropped.prefix(1).lowercased() + dropped.dropFirst())" } ?? dropped
+            }
         }
         handle(result)
         takeWaitingUndos()
+    }
+
+    /// `result` is of an undo or a redo: when it is a mark's, its toast says no more than that tags are undone.
+    private func tellMarks(_ result: FileActionResult) {
+        if case .changed(let file, _) = result.outcome, file.url == pipeline.currentFile?.url { voiceOver?.marksChanged() }
     }
 
     /// The browsing set's photos flagged Reject, in its order.
@@ -3529,7 +3651,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             refuse(gone)
             return nil
         }
-        dropWaitingUndos()  // one could give that name to another photo while the app has it
+        // One could give that name to another photo while the app has it.
+        if let dropped = dropWaitingUndos() { hud.showToast(dropped) }
         return FileActions.current(file.url)
     }
 
@@ -3643,15 +3766,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard listsPresentNames() else { return }
+        guard !awaitsListing(browsing(photos.filter)) else { return refuse(stillReading) }
+        if fileActions.busyBatch == nil, let still = fileActions.stillParts(browsing(photos.filter)) { return refuse(still) }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
         // What it asks about: a folder opened while the question is up (from Finder, by a script) is another matter.
-        let asked = (open: openGeneration, listing: browsingSet, picks: picks)
+        let asked = (open: openGeneration, listing: browsingSet, picks: picks, incomplete: outdatedPhotos)
         let folder: URL
         let made: Bool
         switch fileActions.copyDestination(target, count: count, of: photos, context: context) {
         case .folder(let url, let chosenNew):
             folder = url
-            made = chosenNew || !FileManager.default.fileExists(atPath: url.path)
+            made = chosenNew || !fileActions.isThere(url)
         case .none(let result):
             handle(result)
             return
@@ -3659,9 +3784,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // The copies are the copy's, not photos of the tree to cull (#120): before they are written.
         noteDestination(folder, made: made)
         guard asked.open == openGeneration else {
-            return handle(fileActions.copy(photos, of: asked.listing, count: count, to: folder, known: asked.picks) {
-                Retired.release($0)
-            })
+            return handle(fileActions.copy(photos, of: asked.listing, count: count, to: folder, known: asked.picks,
+                                           incomplete: asked.incomplete) { Retired.release($0) })
         }
         // The copy's read is the folder's newest: it replaces a read in flight, and what changes while it runs keeps
         // its newer state.
@@ -3669,7 +3793,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let generation = picksReadGeneration
         picks.beginRead()
         let started = Trace.now()
-        handle(fileActions.copy(photos, of: browsingSet, count: count, to: folder, known: picks) { [weak self] read in
+        handle(fileActions.copy(photos, of: browsingSet, count: count, to: folder, known: picks,
+                                incomplete: outdatedPhotos) { [weak self] read in
             guard let self, generation == self.picksReadGeneration else {
                 Retired.release(read)
                 return
@@ -3911,10 +4036,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Run what a key, a menu item or a script asks for, as the window in front means it: in the thumbnail grid a step goes
     /// the way its key points (`chord`), and what is about the picture is done in the viewer, which comes forward. The list
-    /// ends at a mark or a move that has to wait for the photo's companions (#217).
+    /// ends at a mark, a copy, a move, a delete or a Trash that is refused as the photo's companions are not known yet (#217), or
+    /// as the photo is on its way (#244).
     func run(_ actions: [Action], chord: KeyChord? = nil, isRepeat: Bool = false) {
         for action in actions {
-            let waits = waitsForCompanions(action)
+            let waits = waitsForCompanions(action) != nil
             if gridInFront {
                 performInGrid(action, chord: actions.count == 1 ? chord : nil, isRepeat: isRepeat)
             } else {
@@ -4074,14 +4200,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if slideshow != nil, action != .slideshow { stopSlideshow(toast: nil) }
         if action != pendingZoom?.action { pendingZoom = nil }  // another key: the zoom waiting for its photo's data is dropped
         if fileActions.handles(action) {
-            if action == .undo || action == .redo, undosWait {
-                // It may put another photo back under a name that a renamed one is still listed by (#125).
-                waitingUndos.append(Pending(action, for: fileActions.followed))
-                hud.showToast("\(action == .undo ? "Undo" : "Redo") waits for the last rename")
-                return
+            if action == .undo || action == .redo, let what = whatHolds(action) {
+                // It may put another photo back under a name that a renamed one is still listed by (#125), or it would take
+                // back the change before the one it is meant for (#229).
+                return wait(action, what)
             }
             if let file = pipeline.currentFile {
-                guard !waitsForCompanions(action) else { return refuse(stillReading) }
+                if let still = waitsForCompanions(action) { return refuse(still) }
                 runFileAction(action) {
                     fileActions.perform(action, context: FileActionContext(
                         file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow))
@@ -4339,8 +4464,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// In the order they came; a look at them is due while there are any (`runCommands`).
     private var commands: [Command] = []
-    /// How long a command waits at most, in seconds: less than the two minutes AppleScript waits for an answer (tests set
-    /// it).
+    /// How long a command, or an undo in line (`wait`), waits at most, in seconds: less than the two minutes AppleScript waits
+    /// for an answer (tests set it).
     var commandPatience: TimeInterval = 60
     /// No id and no filter is longer, in bytes: a longer text of another app is not looked into.
     static let longestCommand = 4_096
@@ -4486,8 +4611,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// a rescan on its way done; those not about that photo's file alone, the subfolders and the tags too, and some what
     /// the metadata sweep reads. A rescan is held until a batch has moved its photos: an action does not wait for that, a
     /// list does, or it would have a part of them. What goes by the names of files waits for those on their way (#125): of a
-    /// rename that runs or is not listed yet, of an undo that waits. An undo or redo itself waits for a rename in that line,
-    /// where what the user does next drops it.
+    /// rename that runs or is not listed yet, of an undo that waits. What takes photos waits while any
+    /// photo awaits its folder's listing (`outdatedPhotos`), as it may be about that one. An undo or redo itself waits for a
+    /// rename, or for the photo it would bring back, in that line, where what the user does next drops it.
     private func missing(for command: Command) -> String? {
         let action = command.action
         if action != nil, let mode = RunLoop.current.currentMode, mode != .default {
@@ -4495,7 +4621,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         guard !command.isAppAction, !isClosed else { return nil }
         let isFileAction = action.map(isAboutFile) ?? false
-        let joinsUndos = (action == .undo || action == .redo) && undosWait
+        let joinsUndos = action.map { ($0 == .undo || $0 == .redo) && whatHolds($0) != nil } ?? false
         let isRescanHeld = treeListing != nil || holdsRescans || slideshow?.shuffled != nil
         let what: String
         if listingPending || treeListing != nil && !isFileAction {
@@ -4506,6 +4632,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             what = "the \(spansFolders ? "folders'" : "folder's") tags"
         } else if !joinsUndos, action.map(goesByNames) ?? true, let names = oldNames ?? fileActions.busyRename {
             return names
+        } else if !outdatedPhotos.isEmpty, action.map(takesPhotos) == true {
+            return stillReading
         } else if !joinsUndos, isRescanHeld ? action == nil : rescanInFlight || rescanQueued {
             what = "the folder"
         } else if pendingBurstStep != nil || !browsingSet.isEmpty && needsMetadata(command) && !isMetadataTaken {
@@ -4572,8 +4700,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `action` takes files by their names, hands them out, or changes them.
     private func goesByNames(_ action: Action) -> Bool {
-        action == .undo || action == .redo || action == .slideshow || ["file", "meta", "batch"].contains(action.namespace)
+        action == .undo || action == .redo || action == .slideshow || takesPhotos(action)
     }
+
+    /// `action` is about the photo on screen as a file, or about many.
+    private func takesPhotos(_ action: Action) -> Bool { ["file", "meta", "batch"].contains(action.namespace) }
 
     /// Run `action`, for which nothing is `missing`, and tell its command how it ended (`runCommand` alone calls this).
     private func answer(_ action: Action, _ done: @escaping (CommandAnswer) -> Void) {
@@ -4596,16 +4727,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         var now = FileActionResult()
         let work = fileActions.follow { now = told { run([action]) } }
-        if pendingZoom?.serves(work) == true || waitingUndos.last?.serves(work) == true {
-            // It may wait for a file or a folder that never answers (a share that went away).
+        if pendingZoom?.serves(work) == true {
+            // It may wait for a file that never answers (a share that went away).
             DispatchQueue.main.asyncAfter(deadline: .now() + commandPatience) { [weak self] in
-                guard let self else { return }
-                if let pendingZoom, pendingZoom.serves(work) {
-                    pendingZoom.drop("Still reading the photo: try again in a moment")
-                    self.pendingZoom = nil
-                } else if let k = waitingUndos.firstIndex(where: { $0.serves(work) }), let oldNames {
-                    waitingUndos.remove(at: k).drop(oldNames)
-                }
+                guard let self, let pendingZoom, pendingZoom.serves(work) else { return }
+                pendingZoom.drop("Still reading the photo: try again in a moment")
+                self.pendingZoom = nil
             }
         }
         work.whenEnded {
@@ -4702,7 +4829,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 restoredWhileListing.append(file)
                 if result.failed, isInBrowsingSet(file) { outdated.insert(0) }  // (a set's first folder shows, say)
             } else if result.failed, let changed = result.changed {
-                listAgain(folders(of: [changed]))
+                let photos = PhotosOnTheWay { [PhotosOnTheWay.Photo(file, to: nil)] }
+                listAgain(folders(of: [changed]), for: ListedHalfway(photos: photos, folders: changed))
             }
         case .changed(let file, let marks):
             // The undo stack outlives a folder: an undo can reach a photo of the folder browsed before, whose tags are
@@ -4717,6 +4845,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             updateHUD()
         case .unchanged:
             break
+        }
+        if let photos = result.listedHalfway, !isListing, let changed = result.changed {
+            listAgain(folders(of: [changed]), for: ListedHalfway(photos: photos, folders: changed))
         }
         resumeHeldRescans()
         // The cull can stop here: say so when this action brought the picks to the target, from either side.
@@ -6425,7 +6556,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 }
                 // A file action during the scan: the listing may still hold a file just moved away, or a pair halfway.
                 let current = base.epoch == self.listingEpoch && !self.hasPhotosHalfway
-                if current { self.outdated = [] }  // the photos have their companions now
+                if current { self.noneOutdated() }
                 self.take(result, since: started) {
                     guard current else { return nil }
                     return keeps ? self.applyRescan($0, of: nil, shown: base.shown)
@@ -7001,7 +7132,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     self.setRescans.formUnion(items)  // a file action during the listing, or stale stamps: list again
                     if reorders { self.setReorders = true }
                 }
-                if current { self.outdated = [] }  // they were among `items`: their photos have their companions now
+                if current { self.noneOutdated() }  // they were among `items`
                 self.take(result, since: started) {
                     current ? self.applySetRescan($0, items: items, refusal: refusal, shown: base.shown) : nil
                 }

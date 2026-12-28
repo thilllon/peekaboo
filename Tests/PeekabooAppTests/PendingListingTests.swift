@@ -976,8 +976,9 @@ final class PendingListingTests: ViewerTestCase {
         trashed(viewer, ["A.CR3", "A.JPG", "A.xmp"])
     }
 
-    /// A batch may run for minutes: what waits for it are the photos of the folders it changes, opened meanwhile by any path,
-    /// and not their JPEGs' marks. Any other folder is browsed as if none ran.
+    /// A batch may run for minutes: what waits for it are the photos of the folders it changes, opened meanwhile by any path. A
+    /// JPEG is marked all the same, but for one that the batch, or its undo, has yet to take away (#229); a rename takes none.
+    /// Any other folder is browsed as if none ran.
     func testABatchHoldsThePhotosOfItsFoldersOnly() throws {
         let keep = root.appendingPathComponent("keep", isDirectory: true)
         let more = root.appendingPathComponent("more", isDirectory: true)
@@ -990,6 +991,12 @@ final class PendingListingTests: ViewerTestCase {
         try requireTags(try writePair("A"))
         let viewer = try makeHoldingViewer()
         viewer.confirm = { _, _, _ in true }
+        /// Whether the photo on screen takes a rating, which it loses again.
+        func isMarked() -> Bool {
+            viewer.perform(.rate(4))
+            defer { viewer.perform(.rate(0)) }
+            return toastText(viewer) == "★★★★"
+        }
         // (The folders named by links once, the one it makes among them; and a target taken from each photo's folder.)
         for (action, into) in [(Action.moveRejects(keepByLink.path), keep), (.batch(.picks, .move("../keep")), keep),
                                (.batch(.picks, .move("last")), keep), (.trashRejects, nil),
@@ -1059,9 +1066,16 @@ final class PendingListingTests: ViewerTestCase {
                         continue
                     }
                     openAndWait(viewer, [opened.appendingPathComponent(photo)])
-                    viewer.perform(.rate(4))
-                    XCTAssertEqual(toastText(viewer)?.hasPrefix("Still"), false, "\(what) \(opened.lastPathComponent)")
-                    viewer.perform(.rate(0))
+                    // (Halfway, a photo that arrives is known by the path it goes to: `UndoOrderTests`.)
+                    let isSource = opened == folder || opened == link, isRename = action == .batch(.picks, .rename("W{index}"))
+                    if isRename || isSource != undoing {
+                        XCTAssertEqual(isMarked(), isRename, "\(what) \(opened.lastPathComponent): \(toastText(viewer) ?? "")")
+                    }
+                    if isSource {
+                        openAndWait(viewer, [opened.appendingPathComponent("C.JPG")])
+                        XCTAssertTrue(isMarked(), "\(what) \(opened.lastPathComponent), not in it: \(toastText(viewer) ?? "")")
+                        openAndWait(viewer, [opened.appendingPathComponent(photo)])
+                    }
                     viewer.perform(.trash)
                     XCTAssertEqual(toastText(viewer)?.hasPrefix("Still "), true, "\(what) \(opened.lastPathComponent): \(toastText(viewer) ?? "")")
                     openAndWait(viewer, [more], file: "m01.jpg")

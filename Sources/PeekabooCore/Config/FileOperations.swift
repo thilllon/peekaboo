@@ -65,10 +65,10 @@ public final class FileOperations {
         public var description: String { message }
     }
 
-    /// Changes that can be undone, oldest first.
-    public var undoStack: [Change] { undoEntries.map(\.change) }
-    /// Undone changes that can be redone, oldest first.
-    public var redoStack: [Change] { redoEntries.map(\.change) }
+    /// Changes that can be undone, oldest first (not those still being made, `begin`).
+    public var undoStack: [Change] { undoEntries.filter { $0.pending == nil }.map(\.change) }
+    /// Undone changes that can be redone now, the one undone first first.
+    public var redoStack: [Change] { redoEntries.filter { $0.serial > making.last ?? 0 }.map(\.change) }
     /// Undoing a copy moves the copy to the Trash, as Finder does; false deletes it (tests).
     public var trashesUndoneCopies = true
     /// How undo puts a copy in the Trash (tests stand in a volume without one).
@@ -143,12 +143,22 @@ public final class FileOperations {
         /// The disks it was made on and the letters of its folders, when there is anything to note: one for the whole change, on
         /// its stack.
         var disks: Disks?
+        /// When it began, or was redone; on the redo stack when it was undone (`recordedCount`). Each stack is in this order.
+        var serial = 0
+        /// This entry only holds the place of a change that is still being made (`begin`).
+        var pending: Pending?
 
         init(change: Change, stamp: Stamp?, was: Stamp? = nil, name: String? = nil) {
             self.change = change
             self.stamp = stamp
             self.was = was
             self.name = name
+        }
+
+        init(holding place: Place) {
+            self.init(batch: [])
+            serial = place.serial
+            pending = place.holder
         }
 
         init(batch parts: [Entry]) {
@@ -189,6 +199,26 @@ public final class FileOperations {
             }
         }
 
+        /// One of its files is, or was before it, where `isAbout` says. Asked of thousands (a batch): it makes nothing.
+        func concerns(_ isAbout: (URL) -> Bool) -> Bool {
+            switch change {
+            case .trashed(let url, _), .tagged(let url, _, _):
+                if isAbout(url) { return true }
+            case .moved(let from, let to), .copied(let from, let to), .renamed(let from, let to):
+                if isAbout(from) || isAbout(to) { return true }
+            case .batch: break
+            }
+            return companions.contains { $0.concerns(isAbout) } || parts.contains { $0.concerns(isAbout) }
+        }
+
+        /// Everywhere that its files are, or were before it.
+        func addPlaces(to places: inout Set<URL>) {
+            _ = concerns {
+                places.insert($0)
+                return false
+            }
+        }
+
         /// A rename's file: the URL it leaves and the one it gets (`back`: undone).
         func renamed(back: Bool) -> (from: URL, to: URL)? {
             guard case .renamed(let from, let to) = change else { return nil }
@@ -208,7 +238,7 @@ public final class FileOperations {
         /// renamed them.
         func following(_ renames: [URL: URL]) -> Entry {
             var entry = isBatch ? Entry(batch: parts.map { $0.following(renames) }) : self
-            entry.disks = disks
+            (entry.disks, entry.serial) = (disks, serial)
             switch change {
             case .tagged(let url, let before, let after):
                 entry.change = .tagged(renames[url] ?? url, before: before, after: after)
@@ -239,6 +269,30 @@ public final class FileOperations {
             for i in companions.indices { companions[i].follow(files) }
             for i in parts.indices { parts[i].follow(files) }
         }
+    }
+
+    /// What an entry that holds the place of a change being made (`begin`) knows of it. Owning thread.
+    fileprivate final class Pending: Equatable, @unchecked Sendable {
+        /// Whether it is about the file at a URL.
+        let isAbout: (URL) -> Bool
+        /// It is being undone, and leaves the undo stack.
+        let isUndo: Bool
+        /// An undo goes on to the changes before it (`passOver`).
+        var isPassedOver = false
+
+        init(isUndo: Bool = false, _ isAbout: @escaping (URL) -> Bool) { (self.isUndo, self.isAbout) = (isUndo, isAbout) }
+
+        /// Of the undo or the redo of `entry`.
+        convenience init(of entry: Entry, isUndo: Bool) {
+            lazy var places: Set<URL> = {  // thousands for a batch: only an undo that goes past it asks
+                var places: Set<URL> = []
+                entry.addPlaces(to: &places)
+                return places
+            }()
+            self.init(isUndo: isUndo) { places.contains($0) }
+        }
+
+        static func == (a: Pending, b: Pending) -> Bool { a === b }
     }
 
     /// Files that an undo or a redo gave back as new ones, with another ID: copied back from another volume, or copied once
@@ -363,9 +417,32 @@ public final class FileOperations {
     }
 
     private var undoEntries: [Entry] = []
+    /// What was undone, those that cannot be redone while a change is being made (`making`) included.
     private var redoEntries: [Entry] = []
-    /// How many changes `record(_:)` has pushed (`finish(_:with:)` tells which came while it ran).
+    /// Goes up as a change begins, is undone or is redone: `Entry.serial`.
     private var recordedCount = 0
+    /// The serials of the changes being made (`begin`): what was undone before one of them cannot be redone, until nothing comes
+    /// of it.
+    private var making: [Int] = []
+    /// The highest serial of a change that was made: what was undone before it is never redone.
+    private var newest = 0
+    /// How many of those being made an undo passes over.
+    private var passedOver = 0
+    /// Undos wait in line (the viewer's), pressed since what was passed over was (`passOver`): that keeps holding its place when
+    /// it ends, as if it still ran, so that each of them is for the change it was pressed for. What came of it goes on the stacks
+    /// once none waits.
+    public var undosWait = false {
+        didSet {
+            guard !undosWait else { return }
+            let ended = ended
+            self.ended = []
+            for settle in ended { settle(self) }
+        }
+    }
+    /// What puts on the stacks what came of each that ended meanwhile, in the order they ended.
+    private var ended: [(FileOperations) -> Void] = []
+    /// There is one: the undos go past a change that is over.
+    public var keepsEnded: Bool { !ended.isEmpty }
 
     public init() {}
 
@@ -407,20 +484,21 @@ public final class FileOperations {
 
     /// Undo the most recent change. Returns the change as it now sits on the redo stack, with the
     /// restored location (a "name 2.ext" if the old name was taken meanwhile); nil when there is nothing
-    /// to undo. Throws when it cannot: a change whose item is gone (e.g. the Trash was emptied) or was
-    /// replaced or edited since the action is dropped, so that the next undo reaches the older changes;
-    /// any other failure (a card that is out, a read-only folder, a full disk) keeps it for another try. A batch is undone
+    /// to undo, or it is still being made (`undoAwaits`). Throws when it cannot: a change whose item is gone
+    /// (e.g. the Trash was emptied) or was replaced or edited since the action is dropped, so that the next undo
+    /// reaches the older changes; any other failure (a card that is out, a read-only folder, a full disk) keeps it for another try. A batch is undone
     /// here too, file after file, as is what `takeSlowUndo` would run off the owning thread: each file follows those rules,
     /// and the batch throws only when it put none back (`SlowResult.failures` says why for each file).
     public func undo() throws -> Change? {
-        guard let entry = undoEntries.popLast() else { return nil }
-        return try settleNow(slow(entry, undo: true))
+        guard let i = nextUndo.index else { return nil }
+        return try settleNow(slow(undoEntries.remove(at: i), undo: true))
     }
 
-    /// Redo the most recently undone change; returns the change as redone. Throws when it cannot, dropping
-    /// the change when its file is gone or was replaced or edited since it was put back (as `undo()` does).
+    /// Redo the most recently undone change; returns the change as redone, nil when there is none, or it has to wait
+    /// (`redoAwaits`). Throws when it cannot, dropping the change when its file is gone or was replaced or edited since it was put
+    /// back (as `undo()` does).
     public func redo() throws -> Change? {
-        guard let entry = redoEntries.popLast() else { return nil }
+        guard canRedo, redoAwaits == nil, let entry = redoEntries.popLast() else { return nil }
         return try settleNow(slow(entry, undo: false))
     }
 
@@ -717,36 +795,186 @@ public final class FileOperations {
         push(Entry(change: change, stamp: Self.stamp(undoing: change)))
     }
 
-    /// How many changes have been recorded so far: a batch that runs elsewhere notes it as it begins, for
-    /// `record(_:since:)`.
+    /// The changes that begin from now on have a higher serial (`Place`).
     public var recordedChanges: Int { recordedCount }
 
-    /// Push a batch made elsewhere (`trashAll`, `moveAll`, `copyAll`) onto the undo stack as one change, so that one undo
-    /// puts every file back; nothing when it changed no file. `since`: `recordedChanges` as the batch began. The changes
-    /// recorded since (a photo trashed or flagged while it ran) came after it, and stay above it: the next undo reaches
-    /// them first. (Nothing else changes the top of the stack meanwhile: undo and redo wait for the batch.) O(1) here:
-    /// the identity of each file its undo touches was noted as the batch ran. Those above a batch that renamed its files
-    /// (#125) name them as they are called now. The photos it split (`Split`) are a change of their own, undone first.
-    public func record(_ batch: Batch, since: Int? = nil) {
-        let entries = batch.parts.isEmpty ? [] : [batch.entry ?? Entry(batch: batch.parts)]
-        push(entries + Self.rejoining(batch.stuck), renamed: batch.renames, since: since)
+    /// The place on the undo stack of a change that is made elsewhere (#229).
+    public struct Place: Equatable, Sendable {
+        /// `recordedChanges` as it began: what was recorded since has a higher number, and is above it.
+        public let serial: Int
+        /// What holds it until the change is made; nil for one that is made at once.
+        fileprivate let holder: Pending?
     }
 
-    /// Push `entries`, whose work began as `since` changes were recorded, below those recorded meanwhile, which follow the
-    /// files it renamed.
-    private func push(_ entries: [Entry], renamed: [URL: URL], since: Int?) {
-        let recordedSince = since.map { recordedCount - $0 } ?? 0
-        follow(renamed, newest: recordedSince)
-        for entry in entries { push(entry, below: recordedSince) }
+    /// A change begins that is made off the owning thread: a copy, a move to another volume, a photo with its companions, a
+    /// batch. It takes its place on the undo stack now, until `record(_:at:)` puts there what came of it, or `drop(_:)`
+    /// nothing. What is recorded meanwhile came after it and is undone first, whichever is done first; an undo that comes to
+    /// it finds nothing yet (`undoAwaits`). `isAbout`: whether it is about the file at a URL.
+    public func begin(_ isAbout: @escaping (URL) -> Bool = { _ in false }) -> Place {
+        recordedCount += 1
+        let place = Place(serial: recordedCount, holder: Pending(isAbout))
+        undoEntries.append(Entry(holding: place))
+        making.append(recordedCount)
+        return place
+    }
+
+    /// Nothing came of the change that has `place`: the undo stack is as if it had never begun, and what could be redone
+    /// before it can be again, unless another change came after it.
+    public func drop(_ place: Place) { ends(place) { $0.leave(place) } }
+
+    /// The change that the next undo would take back is still being made (`begin`): its place. One flag, for a change that is
+    /// done.
+    public var undoAwaits: Place? { undoEntries.last?.pending == nil ? nil : nextUndo.awaits }
+
+    /// The change that was passed over and is about the files of the next redo: its place. That redo would take a photo apart
+    /// which is still on its way, so it waits until that is over. One flag when nothing is passed over.
+    public var redoAwaits: Place? {
+        guard passedOver > 0, canRedo, let next = redoEntries.last else { return nil }
+        let entry = undoEntries.last { $0.pending.map { $0.isPassedOver && next.concerns($0.isAbout) } == true }
+        return entry.map { Place(serial: $0.serial, holder: $0.pending) }
+    }
+
+    /// What came after a change that is being made: `undos` undos would take back what was done since, and `redos` redos do again
+    /// what was undone since, that by an undo which still runs included. One more undo is for the change itself, and one more
+    /// redo for what was undone before it.
+    public struct Since: Equatable, Sendable {
+        public let undos: Int, redos: Int
+        /// No undo comes to it, nor a redo to what was undone before it: it was passed over.
+        public static let beyond = Since(undos: .max, redos: .max)
+    }
+
+    /// nil when the change that has `place` was passed over, or has ended.
+    public func since(_ place: Place) -> Since? {
+        var walk = Walk(), undos = 0, redos = redoEntries.reversed().prefix { $0.serial > place.serial }.count
+        for entry in undoEntries.reversed() {
+            let isIt = entry.pending != nil && entry.pending === place.holder
+            if walk.goesPast(entry) {
+                if isIt { return nil }
+            } else if isIt {
+                return Since(undos: undos, redos: redos)
+            } else if entry.pending?.isUndo == true {
+                redos += 1
+            } else {
+                undos += 1
+            }
+        }
+        return nil
+    }
+
+    /// The change that has `place` may never be done (a share that does not answer): the undos go past it from now on, to the
+    /// newest change before it that is not about its files. It keeps its place, and is undone as any other once it is done and
+    /// no undo waits (`undosWait`).
+    /// Until then a redo about its files waits (`redoAwaits`), and every other one and every undo runs off the owning thread
+    /// (`takeSlowUndo`), as it may be on the same disk.
+    public func passOver(_ place: Place) {
+        guard let holder = place.holder, !holder.isPassedOver,
+              undoEntries.contains(where: { $0.pending === holder }) else { return }
+        holder.isPassedOver = true
+        passedOver += 1
+    }
+
+    /// The undos' way down their stack, past what is passed over.
+    private struct Walk {
+        private var isAbout: [(URL) -> Bool] = []
+        /// Everywhere that the files of the changes left where they are have been.
+        private var places: Set<URL> = []
+
+        /// Whether an undo goes past `entry`: it is passed over, or about the files of one that is. By the names they have, and
+        /// by those they had: the mark of a photo that was moved, then copied from there to a share that hangs, names the first.
+        mutating func goesPast(_ entry: Entry) -> Bool {
+            if let pending = entry.pending {
+                if pending.isPassedOver { isAbout.append(pending.isAbout) }
+                return pending.isPassedOver
+            }
+            guard !isAbout.isEmpty, entry.concerns({ url in places.contains(url) || isAbout.contains { $0(url) } }) else {
+                return false
+            }
+            entry.addPlaces(to: &places)
+            return true
+        }
+    }
+
+    /// The change that the next undo takes back: the newest one, unless it is still being made.
+    private var nextUndo: (index: Int?, awaits: Place?) {
+        var walk = Walk()
+        for i in undoEntries.indices.reversed() where !walk.goesPast(undoEntries[i]) {
+            return undoEntries[i].pending.map { (nil, Place(serial: undoEntries[i].serial, holder: $0)) } ?? (i, nil)
+        }
+        return (nil, nil)
+    }
+
+    /// The last change that was undone can be redone: no change has been made since, nor is one being made.
+    private var canRedo: Bool { redoEntries.last.map { $0.serial > making.last ?? 0 } ?? false }
+
+    /// The change that has `place` keeps it when it ends: undos in line went past it.
+    private func keeps(_ place: Place) -> Bool { undosWait && place.holder?.isPassedOver == true }
+
+    /// The change that has `place` has ended: `settle` puts what came of it on the stacks, now or once no undo waits that went
+    /// past it.
+    private func ends(_ place: Place, _ settle: @escaping (FileOperations) -> Void) {
+        if keeps(place) { ended.append(settle) } else { settle(self) }
+    }
+
+    /// The change that has `place` has ended, made or not: nothing holds it any more.
+    private func leave(_ place: Place) {
+        guard let pending = place.holder, let i = undoEntries.lastIndex(where: { $0.pending === pending }) else { return }
+        undoEntries.remove(at: i)
+        making.removeAll { $0 == place.serial }
+        if pending.isPassedOver { passedOver -= 1 }
+    }
+
+    /// A change that began as `serial` was made: nothing undone before that can be redone.
+    private func made(_ serial: Int) {
+        newest = max(newest, serial)
+        let dropped = redoEntries.firstIndex { $0.serial > serial } ?? redoEntries.count
+        guard dropped > 0 else { return }
+        free(Array(redoEntries[..<dropped]))
+        redoEntries.removeFirst(dropped)
+    }
+
+    /// Changes that can no longer be redone may hold thousands of files (a batch): freed off this thread.
+    private func free(_ dropped: [Entry]) {
+        guard !dropped.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { withExtendedLifetime(dropped) {} }
+    }
+
+    /// Push a batch made elsewhere (`trashAll`, `moveAll`, `copyAll`) onto the undo stack as one change, so that one undo
+    /// puts every file back; nothing when it changed no file. `place`: the one it took as it began. The changes recorded since
+    /// (a photo trashed or flagged while it ran) came after it, and stay above it: the next undo reaches them first. O(1)
+    /// here: the identity of each file its undo touches was noted as the batch ran. Those above a batch that renamed its files
+    /// (#125) name them as they are called now. The photos it split (`Split`) are a change of their own, undone first.
+    public func record(_ batch: Batch, at place: Place? = nil) {
+        let entries = batch.parts.isEmpty ? [] : [batch.entry ?? Entry(batch: batch.parts)]
+        record(entries + Self.rejoining(batch.stuck), renamed: batch.renames, at: place)
+    }
+
+    /// Put `entries` at `place`, or on top; what is above it follows the files it renamed.
+    private func record(_ entries: [Entry], renamed: [URL: URL], at place: Place?) {
+        guard let place else { return entries.forEach(push) }
+        let entries = entries.map { entry in
+            var entry = entry
+            entry.disks = Disks(of: entry)
+            return entry
+        }
+        ends(place) { stacks in
+            stacks.leave(place)
+            stacks.follow(renamed, since: place.serial)
+            for entry in entries { stacks.insert(entry, at: place) }
+            if !entries.isEmpty { stacks.made(place.serial) }
+        }
     }
 
     /// The one change that puts the photos of `stuck` (each one's files that kept a name) together again; none for none.
     private static func rejoining(_ stuck: [Entry]) -> [Entry] { stuck.count > 1 ? [Entry(batch: stuck)] : stuck }
 
-    /// The newest `count` changes of the undo stack follow the files renamed (old URL to new).
-    private func follow(_ renames: [URL: URL], newest count: Int) {
-        guard count > 0, !renames.isEmpty else { return }
-        for i in max(0, undoEntries.count - count)..<undoEntries.count { undoEntries[i] = undoEntries[i].following(renames) }
+    /// The changes of the undo stack that began after `serial` follow the files renamed (old URL to new).
+    private func follow(_ renames: [URL: URL], since serial: Int) {
+        guard !renames.isEmpty else { return }
+        for i in undoEntries.indices.reversed() {
+            guard undoEntries[i].serial > serial else { break }
+            guard undoEntries[i].pending == nil else { continue }
+            undoEntries[i] = undoEntries[i].following(renames)
+        }
     }
 
     /// The changes on both stacks go by what an undo or a redo made of their files. Before its own entry joins them.
@@ -756,35 +984,36 @@ public final class FileOperations {
         for i in redoEntries.indices { redoEntries[i].follow(files) }
     }
 
-    /// Push `entry` onto the undo stack, below the `recordedSince` changes on top of it.
-    private func push(_ entry: Entry, below recordedSince: Int = 0) {
+    /// Push `entry` onto the undo stack: a new change, after which nothing undone before can be redone.
+    private func push(_ entry: Entry) {
         var entry = entry
         entry.disks = Disks(of: entry)
-        undoEntries.insert(entry, at: max(0, undoEntries.count - recordedSince))
-        if !redoEntries.isEmpty {
-            // The changes that can no longer be redone may hold thousands of files (a batch): freed off this thread.
-            let dropped = redoEntries
-            redoEntries = []
-            DispatchQueue.global(qos: .utility).async { withExtendedLifetime(dropped) {} }
-        }
         recordedCount += 1
+        insert(entry, at: Place(serial: recordedCount, holder: nil))
+        made(recordedCount)
     }
 
-    /// Put the result of undoing (or redoing) `entry` where it belongs: the resulting entry on the other
-    /// stack, or `entry` back on its own after a failure that may pass. A change that can never be undone
+    /// Put `entry` on the undo stack at `place`, below the changes that began later.
+    private func insert(_ entry: Entry, at place: Place) {
+        var entry = entry
+        entry.serial = place.serial
+        undoEntries.insert(entry, at: undoEntries.lastIndex { $0.serial <= place.serial }.map { $0 + 1 } ?? 0)
+    }
+
+    /// Put the result of undoing (or redoing) a change where it belongs: the resulting entry on the other
+    /// stack, or the change back on its own after a failure that may pass. A change that can never be undone
     /// (its file is gone, or was replaced or edited) is dropped instead, so that the next undo reaches the
-    /// older changes rather than failing on it for the rest of the session. `recordedSince` changes were
-    /// recorded while the work ran (`finish(_:with:)`): they stay above it, and an undone change can no
-    /// longer be redone.
-    private func settle(_ entry: Entry, undo: Bool, _ result: Result<Entry, Error>, recordedSince: Int) throws -> Change {
+    /// older changes rather than failing on it for the rest of the session. What was recorded while the work ran stays above
+    /// it, and an undone change can no longer be redone then.
+    private func settle(_ slow: SlowChange, _ result: Result<Entry, Error>) throws -> Change {
         switch result {
         case .success(let done):
-            guard let own = joining(done, of: entry) else { return redoEntries.last?.change ?? done.change }
-            place(own, of: entry, done: true, undo: undo, recordedSince: recordedSince)
+            guard let own = joining(done, of: slow.entry) else { return redoEntries.last?.change ?? done.change }
+            place(own, of: slow, done: true)
             return done.change
         case .failure(let error):
             if let failure = error as? Failure, failure.permanent { throw failure }
-            place(entry, of: entry, done: false, undo: undo, recordedSince: recordedSince)
+            place(slow.entry, of: slow, done: false)
             throw error
         }
     }
@@ -792,25 +1021,26 @@ public final class FileOperations {
     /// What of `done`, the undo of `change`, is to be redone on its own: the rest of a photo that came back to it is of the photo's
     /// change again, so that one redo takes them all under one stem (#215). Unless that is no longer the next one to redo.
     private func joining(_ done: Entry, of change: Entry) -> Entry? {
-        guard let disks = change.disks, let photos = redoEntries.indices.last, redoEntries[photos].disks == disks else { return done }
+        guard let disks = change.disks, canRedo, let photos = redoEntries.indices.last, redoEntries[photos].disks == disks else {
+            return done
+        }
         func isOwn(_ entry: Entry) -> Bool { entry.photo.map { !redoEntries[photos].take(entry, of: $0) } ?? true }
         guard done.isBatch else { return isOwn(done) ? done : nil }
         let own = done.parts.filter(isOwn)
         return own.isEmpty ? nil : own.count == done.parts.count ? done : Entry(batch: own)
     }
 
-    /// Put an entry after its undo (`undo`) or redo: the result of the work (`done`) on the other stack, else the entry
-    /// back on its own, below the `recordedSince` changes recorded while the work ran. An undo then can no longer be
-    /// redone, nor a redo that failed be tried again. A photo put together again (`Entry.rejoins`) is never split by a redo.
-    /// `change`: the change it is (the rest) of, made on the same disks.
-    private func place(_ entry: Entry, of change: Entry, done: Bool, undo: Bool, recordedSince: Int) {
+    /// Put an entry after the undo or redo `slow`: the result of the work (`done`) on the other stack, else the entry back on
+    /// its own, each at its place in the order of that stack, also when others were undone while the work ran (`passOver`).
+    /// When a change was made meanwhile, an undone one can no longer be redone, nor a redo that failed be tried again. A photo
+    /// put together again (`Entry.rejoins`) is never split by a redo. The entry is of `slow`'s change, made on the same disks.
+    private func place(_ entry: Entry, of slow: SlowChange, done: Bool) {
         var entry = entry
-        entry.disks = change.disks
-        if done != undo {
-            undoEntries.insert(entry, at: max(0, undoEntries.count - recordedSince))
-        } else if recordedSince == 0, !entry.rejoins {
-            redoEntries.append(entry)
-        }
+        entry.disks = slow.entry.disks
+        guard done == slow.isUndo else { return insert(entry, at: slow.place) }
+        entry.serial = slow.isUndo ? slow.since : slow.entry.serial
+        guard !entry.rejoins, entry.serial > newest else { return free([entry]) }
+        redoEntries.insert(entry, at: redoEntries.lastIndex { $0.serial <= entry.serial }.map { $0 + 1 } ?? 0)
     }
 
     // MARK: Undo and redo off the main thread
@@ -821,7 +1051,10 @@ public final class FileOperations {
     public struct SlowChange: Sendable {
         fileprivate let entry: Entry
         public let isUndo: Bool
-        fileprivate let recordedBefore: Int
+        /// Its place on the undo stack: the one the change had, or gets when it is redone. It holds that until it is finished.
+        public let place: Place
+        /// Its serial (`recordedCount`): what is recorded while it runs has a higher one.
+        fileprivate let since: Int
         /// How an undone copy is put away (the stack owner's settings).
         fileprivate let removal: CopyRemoval
         /// The change as it stood on its stack.
@@ -829,37 +1062,83 @@ public final class FileOperations {
         /// It changes files of a folder one after another (a photo's companions too, #107, or a rename's, #125): no
         /// listing should see it halfway.
         public let changesFolder: Bool
+
+        /// The photos it changes, in the order it does them: the files of each, the photo's first and its companions' too, by
+        /// the names they have before and after it (of a redone copy, only the originals); whether these go from where they are
+        /// (not when they are only copied from there, marked or renamed); where it brings the photo (nil: nowhere); and the file
+        /// ID of the photo as it is now (0: not known).
+        public var photos: [(files: [URL], leaves: Bool, to: URL?, fileID: UInt64)] {
+            let photos = !entry.isBatch ? [entry] : isUndo ? entry.parts.reversed() : entry.parts
+            return photos.map { photo in
+                let leaves = switch photo.change {
+                case .trashed, .moved: true
+                case .copied: isUndo
+                case .tagged, .renamed, .batch: false
+                }
+                let files = ([photo] + photo.companions).flatMap { file in
+                    // A redone copy may get another name than it had: that is no file of this photo (`to` says where it comes).
+                    if !isUndo, case .copied = photo.change, let from = file.origin { [from] } else { file.places(undo: isUndo) }
+                }
+                return (files, leaves, destination(of: photo), photo.stamp?.inode ?? 0)
+            }
+        }
+
+        /// The folder it brings its photos to; nil: none. A batch's may be several: the one of the first photo it has.
+        public var folder: URL? { destination(of: entry.parts.first ?? entry)?.deletingLastPathComponent() }
+
+        private func destination(of photo: Entry) -> URL? {
+            switch photo.change {
+            case .trashed(let original, _): isUndo ? original : nil
+            case .moved(let from, let to): isUndo ? from : again(from, to)
+            case .copied(let from, let to): isUndo ? nil : again(from, to)
+            case .tagged, .renamed, .batch: nil
+            }
+        }
+
+        /// A redo looks for a free name again, from the one the photo has, whichever it had got.
+        private func again(_ from: URL, _ to: URL) -> URL {
+            to.deletingLastPathComponent().appendingPathComponent(from.lastPathComponent, isDirectory: false)
+        }
     }
 
-    private func slow(_ entry: Entry, undo: Bool, changesFolder: Bool = false) -> SlowChange {
-        SlowChange(entry: entry, isUndo: undo, recordedBefore: recordedCount, removal: copyRemoval, changesFolder: changesFolder)
+    /// An undo or a redo of `entry`, taken off its stack: a redone change comes on top. `elsewhere`: it runs off this thread,
+    /// so that something holds its place meanwhile.
+    private func slow(_ entry: Entry, undo: Bool, elsewhere: Bool = false, changesFolder: Bool = false) -> SlowChange {
+        recordedCount += 1
+        let holder = elsewhere ? Pending(of: entry, isUndo: undo) : nil
+        let place = Place(serial: undo ? entry.serial : recordedCount, holder: holder)
+        return SlowChange(entry: entry, isUndo: undo, place: place, since: recordedCount, removal: copyRemoval,
+                          changesFolder: changesFolder)
     }
 
-    /// Whether the next undo (or redo) gives photos other names.
+    /// Whether the next undo (or redo) gives photos other names. Not of an undo that waits for what is still being made.
     public func renamesNext(undo: Bool) -> Bool {
-        guard let entry = (undo ? undoEntries : redoEntries).last else { return false }
+        guard let entry = undo ? nextUndo.index.map({ undoEntries[$0] }) : redoEntries.last else { return false }
         return entry.isBatch ? entry.parts.contains(where: \.isRename) : entry.isRename
     }
 
     /// Take the next undo off the stack if it copies the file back across volumes, or if it is of several files (a batch, a
-    /// photo with companions or, by now, a sidecar); nil when the next undo is quick (use `undo()`) or there is none.
+    /// photo with companions or, by now, a sidecar); nil when the next undo is quick (use `undo()`) or there is none. While
+    /// a change that was passed over runs, any undo: its disk may not answer either, so nothing is asked of it here.
     public func takeSlowUndo() -> SlowChange? {
-        guard let entry = undoEntries.last else { return nil }
-        var several = entry.isBatch || entry.isRename || !entry.companions.isEmpty, copies = false
+        guard let i = nextUndo.index else { return nil }
+        let entry = undoEntries[i]
+        var several = passedOver > 0 || entry.isBatch || entry.isRename || !entry.companions.isEmpty, copies = false
         if !several, case .moved(let from, let to) = entry.change {
             several = Self.hasSidecar(to)
             copies = !several && Self.crossesVolumes(to, from.deletingLastPathComponent())
         }
         guard several || copies else { return nil }
-        undoEntries.removeLast()
-        return slow(entry, undo: true, changesFolder: several)
+        let slow = slow(entry, undo: true, elsewhere: true, changesFolder: several)
+        undoEntries[i] = Entry(holding: slow.place)
+        return slow
     }
 
-    /// Take the next redo off the stack if it copies (a move across volumes, or a copy), or if it is of several files; nil
-    /// otherwise.
+    /// Take the next redo off the stack if it copies (a move across volumes, or a copy), or if it is of several files, or
+    /// as `takeSlowUndo` while a change that was passed over runs; nil otherwise, and when it has to wait (`redoAwaits`).
     public func takeSlowRedo() -> SlowChange? {
-        guard let entry = redoEntries.last else { return nil }
-        var several = entry.isBatch || entry.isRename || !entry.companions.isEmpty, copies = false
+        guard canRedo, redoAwaits == nil, let entry = redoEntries.last else { return nil }
+        var several = passedOver > 0 || entry.isBatch || entry.isRename || !entry.companions.isEmpty, copies = false
         if !several {
             switch entry.change {
             case .trashed(let original, _): several = Self.hasSidecar(original)
@@ -872,7 +1151,9 @@ public final class FileOperations {
         }
         guard several || copies else { return nil }
         redoEntries.removeLast()
-        return slow(entry, undo: false, changesFolder: several)
+        let slow = slow(entry, undo: false, elsewhere: true, changesFolder: several)
+        undoEntries.append(Entry(holding: slow.place))
+        return slow
     }
 
     /// What `perform(_:)` did, for `finish(_:with:)`.
@@ -1027,26 +1308,27 @@ public final class FileOperations {
     /// one failed.
     @discardableResult
     public func finish(_ slow: SlowChange, with done: SlowResult) throws -> Change {
-        let recordedSince = recordedCount - slow.recordedBefore
-        follow(done.renames, newest: recordedSince)
+        guard !keeps(slow.place) else {
+            ended.append { _ = try? $0.finish(slow, with: done) }
+            return try done.result.get().change
+        }
+        leave(slow.place)
+        follow(done.renames, since: slow.since)
         follow(done.files)
         // On top of what failed: the next undo puts the photos it split together again.
         defer {
-            for entry in Self.rejoining(done.stuck) {
-                place(entry, of: slow.entry, done: true, undo: false, recordedSince: recordedSince)
+            for var entry in Self.rejoining(done.stuck) {
+                entry.disks = slow.entry.disks
+                insert(entry, at: slow.place)
             }
         }
         guard slow.entry.isBatch, case .success(let entry) = done.result else {
-            let change = try settle(slow.entry, undo: slow.isUndo, done.result, recordedSince: recordedSince)
-            for rest in done.kept { place(rest, of: slow.entry, done: false, undo: slow.isUndo, recordedSince: recordedSince) }
+            let change = try settle(slow, done.result)
+            for rest in done.kept { place(rest, of: slow, done: false) }
             return change
         }
-        if !entry.parts.isEmpty, let own = joining(entry, of: slow.entry) {
-            place(own, of: slow.entry, done: true, undo: slow.isUndo, recordedSince: recordedSince)
-        }
-        if !done.kept.isEmpty {
-            place(Entry(batch: done.kept), of: slow.entry, done: false, undo: slow.isUndo, recordedSince: recordedSince)
-        }
+        if !entry.parts.isEmpty, let own = joining(entry, of: slow.entry) { place(own, of: slow, done: true) }
+        if !done.kept.isEmpty { place(Entry(batch: done.kept), of: slow, done: false) }
         return entry.change
     }
 
@@ -1166,6 +1448,8 @@ public final class FileOperations {
         /// Why each companion could not follow, e.g. `Cannot move IMG_0042.CR3 to the Trash: …`; also what else there is to
         /// say of a rename (`Batch.notes`).
         public let failures: [String]
+        /// A copy's: the companions it was asked to take along and is without, by name (`failures` says why).
+        public fileprivate(set) var left: [String] = []
         /// A rename (#125) that failed halfway and could not be taken back whole (`failures` says so): its change is of the
         /// files that kept the new name, and its undo puts them back with the rest of the photo.
         public var isSplit: Bool { entry.rejoins }
@@ -1215,6 +1499,7 @@ public final class FileOperations {
     /// away. A companion whose copy is there already, under the name this one would get, is not copied again; which ones, only
     /// a look at the photo's own files can tell, so that comes first too.
     private static func copyWhole(_ photo: Item, companions: [URL], toFolder folder: URL, in folders: StemIndex) throws -> Grouped {
+        var left = companions.map(\.lastPathComponent)
         let (companions, gone) = present(companions)
         let opened = Dictionary(([photo] + companions).map { ($0.name, Opened($0)) }, uniquingKeysWith: { first, _ in first })
         let name = freeName(for: folders.name(of: photo), companions: companions.map(folders.name), in: folder, folders) {
@@ -1228,15 +1513,17 @@ public final class FileOperations {
         var failures = gone
         let entry = grouped(done, of: photo, companions: companions, in: folders, failures: &failures) { companion, name in
             let target = Item(name, in: folder).path
-            return held.contains(target) && itemExists(target) ? nil
+            let done = held.contains(target) && itemExists(target) ? nil
                 : try transfer(companion, toFolder: folder, mode: .copy, as: name, opened: opened[companion.name], in: folders)
+            left.removeAll { $0 == companion.url.lastPathComponent }
+            return done
         }
-        return Grouped(entry: entry, failures: failures)
+        return Grouped(entry: entry, failures: failures, left: left)
     }
 
-    /// Push a photo's change with its companions' onto the undo stack, as one change. `since`: as a batch's.
-    public func record(_ grouped: Grouped, since: Int? = nil) {
-        push([grouped.entry], renamed: grouped.renames, since: since)
+    /// Push a photo's change with its companions' onto the undo stack, as one change. `place`: as a batch's.
+    public func record(_ grouped: Grouped, at place: Place? = nil) {
+        record([grouped.entry], renamed: grouped.renames, at: place)
     }
 
     /// Those of `companions` that are there, and what to say of the others: nothing for the Trash, where they were going.

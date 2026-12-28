@@ -917,10 +917,10 @@ final class RenameTests: XCTestCase {
             try ops.setTags(FileOperations.Tags(names: [name]), of: url)
             guard FileOperations.tags(of: url).names == [name] else { throw XCTSkip("volume does not store Finder tags") }
         }
-        let since = ops.recordedChanges
+        let place = ops.begin()
         try tag(photo, "two stars")
         let batch = FileOperations.renameAll([FileOperations.Rename(url: photo, name: "W.jpg")])
-        ops.record(batch, since: since)
+        ops.record(batch, at: place)
         let renamed = root.appendingPathComponent("W.jpg")
         guard case .tagged(let url, _, _)? = try ops.undo() else { return XCTFail("the mark is undone first") }
         XCTAssertEqual(url, renamed)

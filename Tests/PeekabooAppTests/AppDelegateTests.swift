@@ -118,6 +118,49 @@ final class AppDelegateTests: ViewerTestCase {
         XCTAssertEqual(replies, 1)
     }
 
+    /// ⌘Z waits for a photo that is trashed with its RAW, and then the app quits: the quit waits for the photo, and the undo
+    /// does not begin after it, in the middle of which the app would end.
+    func testAQuitDropsTheUndoThatWaits() throws {
+        let trash = root.appendingPathComponent("Trash", isDirectory: true)
+        FileOperations.trashFolder = trash
+        let photo = writeImage(folder.appendingPathComponent("P0.JPG"), width: 90, height: 60, gray: 0.4)
+        writeImage(folder.appendingPathComponent("P1.JPG"), width: 90, height: 60, gray: 0.5)
+        try Data("raw".utf8).write(to: folder.appendingPathComponent("P0.CR3"))
+        let delegate = AppDelegate()
+        delegate.presentation = .headless
+        self.delegate = delegate
+        var replies = 0
+        delegate.replyToTerminate = { replies += 1 }
+        delegate.application(NSApp, open: [photo])
+        let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
+        XCTAssertTrue(spin(10) { viewer.pipeline.files.count == 2 && !viewer.isListingPendingForTests })
+        let reached = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+        FileOperations.afterTrashing = { url in
+            guard url.lastPathComponent == "P0.JPG" else { return }
+            FileOperations.afterTrashing = nil
+            reached.signal()
+            _ = go.wait(timeout: .now() + 30)
+        }
+        defer {
+            FileOperations.afterTrashing = nil
+            go.signal()
+            spin(0.1)
+            FileOperations.trashFolder = nil
+        }
+        viewer.perform(.trash)
+        XCTAssertTrue(spin(20) { reached.wait(timeout: .now()) == .success })
+        viewer.perform(.undo)
+        XCTAssertEqual(toastText(viewer), "Undo waits · still moving P0.JPG to the Trash")
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        go.signal()
+        XCTAssertTrue(spin(20) { replies == 1 && !viewer.isRunningFileOperation })
+        spin(0.3)
+        XCTAssertFalse(viewer.isRunningFileOperation)
+        let trashed = try FileManager.default.contentsOfDirectory(atPath: trash.path).sorted()
+        XCTAssertEqual(trashed, ["P0.CR3", "P0.JPG"], "whole, and left there")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["P1.JPG"])
+    }
+
     /// Opening the file that was just closed (Esc, then a double-click in Finder within 1.5 s) shows it again.
     func testReopeningTheSameFileRightAfterClosingShowsIt() throws {
         let delegate = AppDelegate()

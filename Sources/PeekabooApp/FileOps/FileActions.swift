@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import os
 import PeekabooCore
 import UniformTypeIdentifiers
 
@@ -80,6 +81,12 @@ struct FileActionResult: Equatable {
     var ending = Ending.done
     /// It is done, and changed files in these folders (#217): a listing under way may have read them before that.
     var changed: ChangedFolders?
+    /// Nothing came of a copy, a move, a trash or a rename, late: what came after it. What waits in line for the change itself,
+    /// or for what was before it, goes, with all behind that (#229). nil: `failed` says whether all goes, as for an undo.
+    var endsUndos: FileOperations.Since?
+    /// Of an operation that was passed over (`FileActions.passOver`): the folders that changed may have been listed with one of
+    /// its photos halfway there. Until they are listed again, that one may lack its RAW or a sidecar.
+    var listedHalfway: PhotosOnTheWay?
 
     /// `failed`: nothing came of it, refused or failed. `dismissed`: nor here: the user said no, or closed the picker.
     /// `incomplete`: an error for a command, but no reason to drop the undos that wait: a part of it failed or was stopped,
@@ -110,28 +117,264 @@ struct FileActionResult: Equatable {
     }
 }
 
-/// The folders a file operation takes photos from, brings them to or renames them in (#217).
+/// The folders a file operation takes photos from, brings them to or renames them in (#217), by their paths.
 final class ChangedFolders: Equatable, @unchecked Sendable {
+    private let folders: () -> Set<URL>
+    /// Its operation runs off the main thread, which alone asks the disks for them: one may not answer (a share that hangs).
+    private let isElsewhere: Bool
+    /// Held for as long as it takes to read or write what follows, never while a disk is asked.
     private let lock = NSLock()
-    private var folders: (() -> Set<URL>)?
+    /// Those it only copies photos from: nothing changes there, but `others` knows them. Let go of once called, with the thousands
+    /// of photos it may hold.
+    private var sources: (() -> Set<URL>)?
+    private var names: Set<String>?
     private var found: Set<String> = []
+    private var isFound = false
+    /// Of each folder, the sources' too, by the path the operation has for it: all its paths, none until they are looked up.
+    private var aliases: [String: Set<String>] = [:]
+    /// By each of these paths: the folders it leads to, by the paths the operation has for them.
+    private var owners: [String: [URL]] = [:]
+    /// Tests: runs as a folder is about to be looked up, on that thread (stands in for a share that does not answer).
+    nonisolated(unsafe) static var whileLookingUp: ((URL) -> Void)?
 
-    init(_ folders: @escaping () -> Set<URL>) { self.folders = folders }
+    /// `elsewhere`: of an operation that runs off the main thread, on which it calls `lookUp`.
+    init(elsewhere: Bool = false, copiedFrom sources: (() -> Set<URL>)? = nil, _ folders: @escaping () -> Set<URL>) {
+        (self.folders, self.sources, isElsewhere) = (folders, sources, elsewhere)
+    }
 
     /// Their resolved paths (`BrowseSet.resolvedPaths`); of one that is not there yet, by its parent's. Looked up when first
-    /// asked for, on any thread: file-system access, and thousands of names for a batch, so its own thread asks first.
+    /// asked for; of an operation that runs elsewhere, what its thread knows by now, and their names.
     var paths: Set<String> {
+        let (known, isKnown) = lock.withLock { (found, isFound) }
+        if isKnown { return known }
+        guard !isElsewhere else { return known.union(named) }
+        lookUp()
+        return lock.withLock { found }
+    }
+
+    /// Look them up: file-system access, and thousands of names for a batch.
+    func lookUp() {
+        guard !lock.withLock({ isFound }) else { return }
+        let named = named, folders = folders()
+        var from = lock.withLock { self.sources }
+        let sources = from?().subtracting(folders) ?? []
+        lock.withLock { self.sources = nil }
+        from = nil
         lock.withLock {
-            for folder in folders?() ?? [] {
-                found.formUnion(BrowseSet.resolvedPaths(folder))
-                found.formUnion(BrowseSet.resolvedPaths(folder.deletingLastPathComponent()).map { $0 + "/" + folder.lastPathComponent })
-            }
-            folders = nil
-            return found
+            found.formUnion(named)
+            for folder in folders.union(sources) where aliases[folder.path] == nil { aliases[folder.path] = [] }
         }
+        func lookUp(_ folder: URL) -> Set<String> {
+            let paths = Self.paths(of: folder)
+            lock.withLock {
+                aliases[folder.path] = paths
+                for path in paths { owners[path, default: []].append(folder) }
+            }
+            return paths
+        }
+        for folder in folders {
+            let paths = lookUp(folder)
+            lock.withLock { found.formUnion(paths) }
+        }
+        for folder in sources { _ = lookUp(folder) }
+        lock.withLock { isFound = true }
+    }
+
+    private var named: Set<String> {
+        if let names = lock.withLock({ names }) { return names }
+        let made = Set(folders().map(\.path))
+        lock.withLock { names = made }
+        return made
+    }
+
+    /// By its parent's paths too: `folder` may be a link itself, or not be there yet. Nor may its parent be, and so on.
+    private static func paths(of folder: URL) -> Set<String> {
+        whileLookingUp?(folder)
+        var paths = Set(BrowseSet.resolvedPaths(folder)), parent = folder, below = ""
+        repeat {
+            let up = parent.deletingLastPathComponent()
+            guard up.path.utf8.count < parent.path.utf8.count else { break }  // `/`; or `..`, which it does not take off
+            below = "/" + parent.lastPathComponent + below
+            parent = up
+            paths.formUnion(BrowseSet.resolvedPaths(parent).map { ($0 == "/" ? "" : $0) + below })
+        } while access(parent.path, F_OK) != 0
+        return paths
+    }
+
+    /// Whether `folder` is one of them; `byName`: going by its name alone, its disk is not asked.
+    func has(_ folder: URL, byName: Bool = false) -> Bool {
+        let paths = paths
+        return paths.contains(folder.path) || (!byName && !paths.isDisjoint(with: Self.paths(of: folder)))
+    }
+
+    /// `folder`, one of them or of the sources, by the other paths that the operation has for it (a link, another letter case).
+    /// None before its thread has begun, which has no photo halfway then. Asks the disk of `folder`, but not for one that the
+    /// operation has by this path too.
+    func others(for folder: URL) -> Set<URL> {
+        if !isElsewhere { lookUp() }
+        let (isBegun, known) = lock.withLock { (!aliases.isEmpty, aliases[folder.path]) }
+        guard isBegun else { return [] }
+        let paths = known ?? Self.paths(of: folder)
+        return Set(lock.withLock { paths.flatMap { owners[$0] ?? [] } }).filter { $0.path != folder.path }
     }
 
     static func == (a: ChangedFolders, b: ChangedFolders) -> Bool { a === b }
+}
+
+/// The photos that an operation copies, moves, trashes or puts back, in the order it does them: which of them a file belongs
+/// to. By URL and by file ID, no disk is asked. Made when it is first asked, on any thread: thousands for a batch, whose own
+/// thread asks first.
+final class PhotosOnTheWay: Equatable, @unchecked Sendable {
+    struct Photo {
+        /// Its files, its own first and its companions' too, where they are before and after it.
+        let files: [URL]
+        /// They go from there: it is not only copied, nor renamed.
+        let leaves: Bool
+        /// Where it comes to, unless that name is taken: it gets a number then, and its companions with it.
+        let to: URL?
+        /// Its own file's ID (0: not known).
+        let fileID: UInt64
+
+        init(files: [URL], leaves: Bool, to: URL?, fileID: UInt64) {
+            (self.files, self.leaves, self.to, self.fileID) = (files, leaves, to, fileID)
+        }
+
+        /// `file`, which comes to the folder `to` (nil: to none), and goes from its own (`leaves`).
+        init(_ file: ImageFile, leaves: Bool = false, to: URL?) {
+            self.init(files: [file.url] + file.companionURLs, leaves: leaves,
+                      to: to?.appendingPathComponent(file.name, isDirectory: false),  // or it asks the disk
+                      fileID: file.fileID)
+        }
+    }
+
+    private struct Found {
+        /// Of each photo: whether its files leave.
+        var leaves: [Bool] = []
+        /// `coming`: the paths they come to, and `parting`: those of photos with a RAW or a sidecar alone. Several may come by one
+        /// name (a batch from two folders): the last one counts.
+        var files: [URL: Int] = [:], coming: [String: Int] = [:], parting: [String: Int] = [:]
+        var ids: [UInt64: (photo: Int, name: String)] = [:]
+        /// The stems of all their names (`name`): a photo that shares a file with one of these has one of them.
+        var names: Set<String> = []
+    }
+
+    /// The main thread may wait for it: a lock that lends its priority.
+    private let found = OSAllocatedUnfairLock<Found?>(uncheckedState: nil)
+    private let photos: () -> [Photo]
+
+    init(_ photos: @escaping () -> [Photo]) { self.photos = photos }
+
+    static func == (a: PhotosOnTheWay, b: PhotosOnTheWay) -> Bool { a === b }
+
+    func find() { _ = found.withLockUnchecked { Self.find(&$0, photos) } }
+
+    private static func find(_ found: inout Found?, _ photos: () -> [Photo]) -> Found {
+        if let found { return found }
+        var made = Found()
+        for (k, photo) in photos().enumerated() {
+            let kind = photo.files.first?.pathExtension, hasCompanions = photo.files.contains { $0.pathExtension != kind }
+            made.leaves.append(photo.leaves)
+            for url in photo.files {
+                made.files[url] = k
+                made.names.insert(stem(of: url.lastPathComponent))
+            }
+            if let to = photo.to {
+                let stem = to.deletingPathExtension().path
+                for url in photo.files {
+                    let path = stem + "." + url.pathExtension
+                    made.coming[path] = k
+                    if hasCompanions { made.parting[path] = k }
+                }
+                made.names.insert(Self.stem(of: to.lastPathComponent))
+            }
+            if photo.fileID != 0, let own = photo.files.first { made.ids[photo.fileID] = (k, own.lastPathComponent) }
+        }
+        found = made
+        return made
+    }
+
+    /// `name` without the extension: what a photo and its companions share.
+    private static func stem(of name: String) -> String {
+        name.utf8.lastIndex(of: UInt8(ascii: ".")).map { String(name[..<$0]) } ?? name
+    }
+
+    /// `stem` without the number that a taken name got: `IMG_0042` of `IMG_0042 2`; nil when it has none.
+    private static func unnumbered(_ stem: String) -> String? {
+        guard let space = stem.utf8.lastIndex(of: UInt8(ascii: " ")),
+              stem.utf8[space...].dropFirst().allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }) else {
+            return nil
+        }
+        return String(stem[..<space])
+    }
+
+    /// The place in the order of the photo that the file at `url` is of: it is one of its files, by the names they have, or has
+    /// the name of one that comes there. The last one, when several come by one name. `parted`: only where it may be without its
+    /// RAW or a sidecar, or is a moment later: it goes from there, or comes there with them.
+    func photo(at url: URL, parted: Bool = false) -> Int? {
+        found.withLockUnchecked {
+            let found = Self.find(&$0, photos), path = url.path, comes = parted ? found.parting : found.coming
+            var there = found.files[url], coming = comes[path]
+            if there == nil, coming == nil, let stem = Self.unnumbered(Self.stem(of: path)) {
+                coming = comes[stem + "." + url.pathExtension]
+            }
+            if parted { there = there.flatMap { found.leaves[$0] ? $0 : nil } }
+            return [there, coming].compactMap { $0 }.max()
+        }
+    }
+
+    /// The same of `file`, its RAW and its sidecars. It may have been opened by another path (a link to its folder): then it is
+    /// known where it is now, but not where it comes to (`respelled`). Most of thousands are none of these, which their names
+    /// tell, for a thirtieth of what their URLs cost.
+    func photo(of file: ImageFile, parted: Bool = false) -> Int? {
+        let name = Self.stem(of: file.name)
+        let (isNamed, same) = found.withLockUnchecked {
+            let found = Self.find(&$0, photos)
+            let isNamed = Self.isNamed(name, in: found)
+            guard let same = found.ids[file.fileID], same.name == file.name, !parted || found.leaves[same.photo] else {
+                return (isNamed, nil as Int?)
+            }
+            return (isNamed, same.photo)
+        }
+        guard isNamed else { return nil }
+        return (([file.url] + file.companionURLs).map { photo(at: $0, parted: parted) } + [same]).compactMap { $0 }.max()
+    }
+
+    /// Whether a photo of this stem may be one of these.
+    private static func isNamed(_ stem: String, in found: Found) -> Bool {
+        found.names.contains(stem) || unnumbered(stem).map(found.names.contains) == true
+    }
+
+    /// Those of `files` that have the name of one of these, and that are in one of `folders` by another path to it: by the paths
+    /// the operation has for it, by which `photo(of:)` knows them. Asks the disk of each folder with such a name once, but of
+    /// none that the operation has by its own path (`others`).
+    func respelled(_ files: [ImageFile], in folders: ChangedFolders) -> [ImageFile] {
+        let named = found.withLockUnchecked {
+            let found = Self.find(&$0, photos)
+            return files.filter { Self.isNamed(Self.stem(of: $0.name), in: found) && found.files[$0.url] == nil }
+        }
+        var others: [URL: Set<URL>] = [:]
+        return named.flatMap { file in
+            let folder = file.url.deletingLastPathComponent()
+            let same = others[folder] ?? folders.others(for: folder)
+            others[folder] = same
+            return same.map {
+                ImageFile(url: $0.appendingPathComponent(file.name, isDirectory: false), name: file.name, byteSize: file.byteSize,
+                          modified: file.modified, fileID: file.fileID, companions: file.companions)
+            }
+        }
+    }
+}
+
+/// Photos of `folders` that a listing may have halfway, without their RAW or a sidecar.
+struct ListedHalfway {
+    let photos: PhotosOnTheWay
+    let folders: ChangedFolders
+
+    /// By any path to their folders.
+    func has(oneOf files: [ImageFile]) -> Bool {
+        files.contains { photos.photo(of: $0) != nil }
+            || photos.respelled(files, in: folders).contains { photos.photo(of: $0) != nil }
+    }
 }
 
 struct FileActionContext {
@@ -435,29 +678,140 @@ final class FileActions {
     /// A file operation runs in the background (an app update waits for it: `DiskImageUpdate`).
     var isBusy: Bool { running > 0 }
 
-    /// A batch that takes files out of the browsed folders or puts them back runs in the background (every reject
-    /// trashed or moved, the undo or redo of a batch): the folder's rescans wait for its end (`.batchEnded`), so that
-    /// none lists it halfway.
-    var isChangingFolders: Bool {
-        if let job, job.changesFolders { return true }
-        if groupsInFlight > 0 { return true }
-        return slowInFlight?.changesFolder == true
-    }
+    /// What takes files out of the browsed folders or puts them back runs in the background (every reject trashed or moved, a
+    /// photo with its companions, the undo or redo of these): the folder's rescans wait for its end (`.batchEnded`), so that
+    /// none lists it halfway. Not for ever: what was passed over holds none, and they are listed again as it ends
+    /// (`listedHalfway`).
+    var isChangingFolders: Bool { inFlight.contains { $0.holdsListings && !$0.isPassedOver } }
 
     /// The folders of what runs in the background and takes each photo before its RAW and its sidecars, a batch one photo after
     /// another (#217): a listing of one of them now may show photos halfway. An `exec:` batch names none (its commands are the
-    /// user's), nor does the copy of a single file, or its move to another volume: it is there or not.
-    private(set) var changing: [ChangedFolders] = []
+    /// user's), nor does the copy of a single file, or its move to another volume: it is there or not. Nor what was passed over:
+    /// what it has halfway is held by name (`stillCopies`, `stillParts`).
+    var changing: [ChangedFolders] { inFlight.compactMap { $0.isPassedOver ? nil : $0.halfway } }
 
-    /// Trashes, moves and copies of a photo with its companions running in the background (#107, `inBackground`): the
-    /// folder's rescans wait for them, so that none lists a pair's RAW alone halfway, and undo and redo wait too.
-    private var groupsInFlight = 0
+    /// An operation in the background, which has its place on the undo stack from its start (#229). All that asks what runs goes
+    /// by the list of these.
+    private final class InFlight {
+        let place: FileOperations.Place
+        /// As a toast says it: `copying IMG_0042.JPG to Selects`, `undoing the last change`.
+        let doing: String
+        /// Of one photo: an undo that comes to it waits for it (`undoAwaits`). Else (a batch, an undo, a redo) every undo and
+        /// redo is refused meanwhile.
+        let isAwaited: Bool
+        /// Where it brings photos, if that may take a while (of a batch, the first of several folders).
+        let folder: URL?
+        /// The files it copies, or changes one after another, those it has done left out: until then nothing else takes one of
+        /// them away, which would part a photo from its RAW, or gives it another name (#244). nil: none. `parted`: only those
+        /// that may be without their RAW or a sidecar where they are (`PhotosOnTheWay.photo(at:parted:)`). Any thread, and no
+        /// disk is asked.
+        let holds: ((_ file: ImageFile, _ parted: Bool) -> Bool)?
+        /// The folders it takes files from, puts them back in or gives them other names in: nothing is copied there meanwhile
+        /// (#244). A copy leaves out what is there already, and that may go a moment later.
+        let changes: ChangedFolders?
+        /// The folders that it has photos halfway in (`changing`), and which photos those are.
+        let halfway: ChangedFolders?
+        let photos: () -> PhotosOnTheWay?
+        /// It changes several files, so the rescans wait for it (`isChangingFolders`), and so do the renames (`busy`).
+        let holdsListings: Bool
+        /// How far it is, when it is of many photos (a batch, its undo or its redo).
+        let progress: ProgressJob?
+        private let began = Date()
+        /// It does not get on, and an undo has given it up: the undos go past it.
+        var isPassedOver = false
 
-    /// Work begins in the background, on photos in `folders` (`changing`). Returns the command's work it is a part of
-    /// (`follow`), which `report` and `ended` are given.
-    private func began(_ folders: ChangedFolders? = nil) -> Work? {
+        /// When it was last seen to get on.
+        var movedOn: Date { progress?.movedOn ?? began }
+
+        init(_ doing: String, at place: FileOperations.Place, isAwaited: Bool = false, to folder: URL? = nil,
+             holds: ((ImageFile, Bool) -> Bool)? = nil, changes: ChangedFolders? = nil, halfway: ChangedFolders? = nil,
+             photos: @escaping @autoclosure () -> PhotosOnTheWay? = nil, holdsListings: Bool, progress: ProgressJob? = nil) {
+            self.place = place
+            self.doing = doing
+            self.isAwaited = isAwaited
+            self.folder = folder
+            self.holds = holds
+            self.changes = changes
+            self.halfway = halfway
+            self.photos = photos
+            self.holdsListings = holdsListings
+            self.progress = progress
+        }
+
+        /// Whether it holds one of `files`, by any path to the folders that it has photos halfway in.
+        func holds(oneOf files: [ImageFile], parted: Bool = false) -> Bool {
+            guard let holds else { return false }
+            if files.contains(where: { holds($0, parted) }) { return true }
+            guard let halfway, let photos = photos() else { return false }
+            return photos.respelled(files, in: halfway).contains { holds($0, parted) }
+        }
+    }
+    /// In the order they began.
+    private var inFlight: [InFlight] = []
+
+    /// Photos are on their way to `folder`, which may stand still (a share that went away): nothing asks for it again on the
+    /// main thread.
+    private func isBusy(_ folder: URL) -> Bool { inFlight.contains { $0.folder?.path == folder.path } }
+
+    /// Whether `folder` is there; a busy one is, or is being made.
+    func isThere(_ folder: URL) -> Bool { isBusy(folder) || FileManager.default.fileExists(atPath: folder.path) }
+
+    /// How long an undo waits for what does not get on, in seconds (the viewer's `commandPatience`).
+    var patience: () -> TimeInterval = { 60 }
+
+    private func begins(_ operation: InFlight) -> InFlight {
+        inFlight.append(operation)
+        return operation
+    }
+
+    /// `operation` is over: before its change is recorded and its result told.
+    private func ends(_ operation: InFlight) { inFlight.removeAll { $0 === operation } }
+
+    /// Why none of `files` can be taken away or get another name now (#244): one of them is being copied, or is on its way with
+    /// its RAW or its sidecar. One flag when nothing runs.
+    func stillCopies(_ files: [ImageFile]) -> String? {
+        guard !inFlight.isEmpty else { return nil }
+        return inFlight.first { $0.holds(oneOf: files) }.map { Self.still($0.doing) }
+    }
+
+    /// Why none of `files` can be copied or marked now: one is of a photo that is being taken away or put back, or that comes
+    /// there with its RAW or a sidecar. It may be there without these, listed so once an undo has gone past the operation
+    /// (`changing`); an undo of its mark would look for it where it was, and a move to another volume fails when its file
+    /// changes. (One that is only copied from there is complete, and stays; so does one that gets another name.)
+    func stillParts(_ files: @autoclosure () -> [ImageFile]) -> String? {
+        guard !inFlight.isEmpty else { return nil }
+        let files = files()
+        return inFlight.first { $0.holds(oneOf: files, parted: true) }.map { Self.still($0.doing) }
+    }
+
+    private static func still(_ doing: String) -> String { "Still \(doing): wait for it to finish" }
+
+    /// Why nothing can be copied into `folder` now (#244): an undo or a redo changes files there, or what takes photos away. A
+    /// busy folder goes by its name here, and by its path on the copy's own thread (`mayCopy`).
+    private func stillChanges(_ folder: URL) -> String? {
+        guard !inFlight.isEmpty else { return nil }
+        let byName = isBusy(folder)
+        return inFlight.first { $0.changes?.has(folder, byName: byName) == true }.map { Self.still($0.doing) }
+    }
+
+    /// What the thread of a copy into `folder` asks before it begins, with the photos it has found to copy that the viewer may not
+    /// know of: `stillParts` of these, and `stillChanges` by the paths, as the folder may be one that an undo changes by another
+    /// name (a link). nil: there is nothing to ask.
+    private func mayCopy(into folder: URL) -> (([ImageFile]) throws -> Void)? {
+        let others = inFlight
+        guard !others.isEmpty else { return nil }
+        return { files in
+            guard let other = others.first(where: { $0.changes?.has(folder) == true || $0.holds(oneOf: files, parted: true) }) else {
+                return
+            }
+            throw FileOperations.Failure(Self.still(other.doing))
+        }
+    }
+
+    /// Work begins in the background. Returns the command's work it is a part of (`follow`), which `report` and `ended` are
+    /// given.
+    private func began() -> Work? {
         running += 1
-        if let folders { changing.append(folders) }
         followed?.begins()
         return followed
     }
@@ -466,6 +820,17 @@ final class FileActions {
         running -= 1
         work?.ends()  // first: `onIdle` may quit the app
         if running == 0 { onIdle?() }
+    }
+
+    /// The result of `operation`, which has ended. No undo in line is for one that was passed over: they had gone past it, and
+    /// still do (`undosWait`).
+    private func report(_ result: FileActionResult, _ work: Work?, of operation: InFlight) {
+        var result = result
+        if operation.isPassedOver {
+            result.endsUndos = .beyond
+            if operation.halfway != nil { result.listedHalfway = operation.photos() }
+        }
+        report(result, work)
     }
 
     /// The result of work that finishes later: shown, and noted for the command that waits for `work`.
@@ -533,12 +898,21 @@ final class FileActions {
         return result
     }
 
+    /// Undos wait in line: they go past what was passed over, also once that has ended (`FileOperations.undosWait`).
+    var undosWait: Bool {
+        get { operations.undosWait }
+        set { operations.undosWait = newValue }
+    }
+
     func undo() -> FileActionResult {
-        // One that renames photos waits for a print (#133) too, which goes by their names.
-        if let busy = busy ?? (operations.renamesNext(undo: true) ? busyBatch : nil) { return .failed(busy, .incomplete) }
+        if let refused = refused(undo: true) { return refused }
         if let slow = operations.takeSlowUndo() { return runInBackground(slow) }
         do {
-            guard let change = try operations.undo() else { return .failed("Nothing to undo", .incomplete) }
+            guard let change = try operations.undo() else {
+                let still = inFlight.last { $0.isPassedOver }
+                return .failed(still.map { "Nothing else to undo: still \($0.doing)" }
+                               ?? (operations.keepsEnded ? "Nothing else to undo" : "Nothing to undo"), .incomplete)
+            }
             var result = describe(change, undo: true)
             result.changed = Self.folders(of: change)
             return result
@@ -548,10 +922,14 @@ final class FileActions {
     }
 
     func redo() -> FileActionResult {
-        if let busy = busy ?? (operations.renamesNext(undo: false) ? busyBatch : nil) { return .failed(busy, .incomplete) }
+        if let refused = refused(undo: false) { return refused }
         if let slow = operations.takeSlowRedo() { return runInBackground(slow) }
         do {
-            guard let change = try operations.redo() else { return .failed("Nothing to redo", .incomplete) }
+            guard let change = try operations.redo() else {
+                guard let place = operations.redoAwaits else { return .failed("Nothing to redo", .incomplete) }
+                // An undo in line behind it was to take back what it did.
+                return .failed(inFlight.first { $0.place == place }.map { Self.still($0.doing) } ?? "Nothing else to redo")
+            }
             var result = describe(change, undo: false)
             result.changed = Self.folders(of: change)
             return result
@@ -560,28 +938,82 @@ final class FileActions {
         }
     }
 
-    /// An undo or redo that copies a file across volumes, or that of a batch, running in the background; further undos
-    /// and redos wait for it, so that the stacks stay in order.
-    private var slowInFlight: FileOperations.SlowChange?
+    /// What every undo and redo is refused for: a batch, an undo or a redo that runs.
+    private var refusing: InFlight? { inFlight.last { !$0.isAwaited && !$0.isPassedOver } }
 
-    /// Why an undo or redo cannot start now: one runs (`slowInFlight`), or a batch whose change joins the stack once it
-    /// is done (an undo now would reach the change before it).
-    var busy: String? {
-        if let slow = slowInFlight { return "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish" }
-        if let job, job.joinsUndo { return Self.still(job) }
-        return groupsInFlight > 0 ? "Still busy with the last photo: wait for it to finish" : nil
+    /// Why an undo or a redo does nothing now, nil when it can go ahead. Not for good (#229): what has not got on for
+    /// `patience` may never end (a share that went away), so this press says so and the next one goes past it. Not past a
+    /// rename: the names its files have are not known until it ends. One that renames photos waits for a print (#133) too, which
+    /// goes by their names.
+    private func refused(undo: Bool) -> FileActionResult? {
+        guard let operation = refusing else {
+            guard let printing, operations.renamesNext(undo: undo) else { return nil }
+            return .failed(printing, .incomplete)
+        }
+        guard !isRenaming, Date().timeIntervalSince(operation.movedOn) > patience() else {
+            return .failed(Self.still(operation.doing), .incomplete)
+        }
+        return .failed(pass(over: operation), .incomplete, seconds: 6)
     }
 
-    private static func still(_ job: ProgressJob) -> String { "Still \(job.busy): wait for it to finish" }
+    private func pass(over operation: InFlight) -> String {
+        operations.passOver(operation.place)
+        operation.isPassedOver = true
+        // What ended while undos waited to go past it is on the stack once they are dropped, and may be newer.
+        return "Still \(operation.doing) · ⌘Z again undoes the \(operations.keepsEnded ? "last change" : "change before it")"
+    }
+
+    /// The photo whose copy, move or trash the next undo would take back, and which is still on its way. One flag when nothing
+    /// is.
+    private var awaited: InFlight? {
+        guard let place = operations.undoAwaits else { return nil }
+        return inFlight.first { $0.isAwaited && $0.place == place }
+    }
+
+    /// Why the next undo (`undo`) or redo waits, or is refused, as `Still …` says it; nil when it can go ahead.
+    func undoWaits(_ undo: Bool) -> String? { (refusing ?? (undo ? awaited : nil))?.doing }
+
+    /// `undoWaits` for a photo that is on its way, not for what refuses an undo.
+    var undoAwaits: String? { refusing == nil ? awaited?.doing : nil }
+
+    /// The undo that waits has waited long enough: from now on the undos go past the photo it waits for (#229), and the folder's
+    /// rescans wait for that no more. `lists`: it waits for one of these, after a rename (#125), which a photo with its RAW holds
+    /// too. Returns what there is to say; nil when it waits for something else, or for a rename that still runs: the names its
+    /// files have are not known until it ends.
+    func passOverAwaited(lists: Bool) -> String? {
+        guard !isRenaming else { return nil }
+        let awaited = awaited, holding = !lists ? [] : inFlight.filter { $0.isAwaited && $0.holdsListings && !$0.isPassedOver }
+        for operation in holding where operation !== awaited { _ = pass(over: operation) }
+        return awaited.map(pass) ?? holding.last.map { "Still \($0.doing) · ⌘Z again undoes the last change" }
+    }
+
+    /// Why a rename cannot start now, nor some batches: an undo or a redo runs, or a batch, or a photo with its companions,
+    /// passed over or not: it goes on once its disk answers, and may bring files by the names that a rename gives. Or a print,
+    /// which goes by the names.
+    var busy: String? { Self.busy(inFlight) ?? printing }
+
+    /// A print (#133) runs. No listing waits for it, nor an undo that renames nothing.
+    private var printing: String? { job.flatMap { $0.joinsUndo ? nil : Self.still($0.busy) } }
+
+    /// What a listing waits for, or the undos in line; not what was passed over, which holds neither.
+    var holding: String? { Self.busy(inFlight.filter { !$0.isPassedOver }) }
+
+    private static func busy(_ operations: [InFlight]) -> String? {
+        if let operation = operations.last(where: { !$0.isAwaited }) { return still(operation.doing) }
+        return operations.contains(where: \.holdsListings) ? "Still busy with the last photo: wait for it to finish" : nil
+    }
 
     /// Like the forward move and copy: the bytes move off the main thread, the viewer updates at once where it
     /// can (a redone move takes the file out of the list), the result comes as a late result, and a failure
     /// puts the file back in the list.
     private func runInBackground(_ slow: FileOperations.SlowChange) -> FileActionResult {
         if case .batch(let changes) = slow.change { return runInBackground(slow, batch: changes) }
-        slowInFlight = slow
-        let changed = Self.folders(of: slow.change)
-        let followed = began(changed)
+        let changed = Self.folders(of: slow.change, elsewhere: true, isRedo: !slow.isUndo)
+        let followed = began()
+        let photos = Self.photos(of: slow)
+        let operation = begins(InFlight(slow.isUndo ? "undoing the last change" : "redoing the last change", at: slow.place,
+                                        to: slow.folder, holds: { photos.photo(of: $0, parted: $1) != nil }, changes: changed,
+                                        halfway: changed, photos: photos, holdsListings: slow.changesFolder))
         let verb = slow.isUndo ? "Undo" : "Redo"
         // The file a redone move takes out of the browsing set.
         let leaving: ImageFile?
@@ -602,20 +1034,21 @@ final class FileActions {
             leaving = nil
             started = FileActionResult()
         }
-        if case .renamed = slow.change { isRenaming = true }
+        var renames = false
+        if case .renamed = slow.change { renames = true }
+        if renames { isRenaming = true }
         let owner = WeakFileActions(self)
         let since = operations.recordedChanges
         let work = work
         work.begin()
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = changed?.paths
+        DispatchQueue.global(qos: .userInitiated).async { [renames] in
+            changed?.lookUp()
             let result = FileOperations.perform(slow, guarding: Self.guarding)
             work.end()
             DispatchQueue.main.async {
                 guard let actions = owner.value else { return }
-                actions.slowInFlight = nil
-                actions.changing.removeAll { $0 == changed }
-                actions.isRenaming = false
+                actions.ends(operation)
+                if renames { actions.isRenaming = false }
                 defer { actions.ended(followed) }
                 actions.renamesLanded(result.renames, since: since)
                 do {
@@ -637,14 +1070,14 @@ final class FileActions {
                         finished.toastSeconds = 6
                     }
                     if !result.failures.isEmpty { finished.ending = .incomplete }
-                    actions.report(finished, followed)
+                    actions.report(finished, followed, of: operation)
                 } catch {
                     var outcome = FileActionOutcome.unchanged
                     if let leaving, FileManager.default.fileExists(atPath: leaving.url.path) { outcome = .restored(leaving) }
                     // A rename that could not be taken back whole (#125): some of its files have other names now.
                     if !result.photos.isEmpty { outcome = .renamed(Renames(result.photos)) }
                     actions.report(FileActionResult(outcome: outcome, toast: "\(verb) failed: \(error)", ending: .failed,
-                                                    changed: changed), followed)
+                                                    changed: changed), followed, of: operation)
                 }
             }
         }
@@ -656,9 +1089,8 @@ final class FileActions {
     /// is listed again, which shows what came back and what stayed). A redo takes its files out of the browsing set as
     /// it begins, as the batch did.
     private func runInBackground(_ slow: FileOperations.SlowChange, batch changes: [FileOperations.Change]) -> FileActionResult {
-        slowInFlight = slow
-        let changed = Self.folders(of: slow.change)
-        let followed = began(changed)
+        let changed = Self.folders(of: slow.change, elsewhere: true, isRedo: !slow.isUndo)
+        let followed = began()
         let verb = slow.isUndo ? "Undo" : "Redo"
         let total = changes.count
         let progress = ProgressJob(busy: "\(slow.isUndo ? "undoing" : "redoing") the last change") { done, total in
@@ -666,7 +1098,12 @@ final class FileActions {
         }
         progress.setTotal(total)
         startToasts(progress)
-        if Self.isRenames(changes) { isRenaming = true }
+        let photos = Self.photos(of: slow)
+        let operation = begins(InFlight(progress.busy, at: slow.place, to: slow.folder,
+                                        holds: { progress.isYetToDo(photos.photo(of: $0, parted: $1)) }, changes: changed,
+                                        halfway: changed, photos: photos, holdsListings: true, progress: progress))
+        let isRenames = Self.isRenames(changes)
+        if isRenames { isRenaming = true }
         let since = operations.recordedChanges
         let work = work
         work.begin()
@@ -674,7 +1111,8 @@ final class FileActions {
         let started = Trace.now()
         let isUndo = slow.isUndo
         DispatchQueue.global(qos: .utility).async {
-            _ = changed?.paths
+            photos.find()
+            changed?.lookUp()
             if !isUndo {
                 // The files a redone trash or move takes out of the browsing set, as the batch did: named here, before the
                 // files go (4,000 names made in the turn of the key cost it 2.4 ms, and their lookups 3 ms more).
@@ -696,9 +1134,8 @@ final class FileActions {
             DispatchQueue.main.async {
                 progress.timer?.invalidate()
                 guard let actions = owner.value else { return }
-                actions.slowInFlight = nil
-                actions.changing.removeAll { $0 == changed }
-                actions.isRenaming = false
+                actions.ends(operation)
+                if isRenames { actions.isRenaming = false }
                 defer { actions.ended(followed) }
                 actions.renamesLanded(result.renames, since: since)
                 // A batch never throws: what it did is the change returned, and why each other file failed is listed.
@@ -716,10 +1153,16 @@ final class FileActions {
                                                 toast: text,
                                                 toastSeconds: result.failures.isEmpty && result.notes.isEmpty ? 2.5 : 6,
                                                 ending: Self.ending(done.count, whole: result.failures.isEmpty),
-                                                changed: changed), followed)
+                                                changed: changed), followed, of: operation)
             }
         }
         return FileActionResult(toast: "\(verb): " + Self.batchText(running: changes, undo: isUndo), progress: .start)
+    }
+
+    private static func photos(of slow: FileOperations.SlowChange) -> PhotosOnTheWay {
+        PhotosOnTheWay {
+            slow.photos.map { PhotosOnTheWay.Photo(files: $0.files, leaves: $0.leaves, to: $0.to, fileID: $0.fileID) }
+        }
     }
 
     /// How a batch ended that did `count` photos; `whole`: none failed, and it was not stopped.
@@ -877,11 +1320,13 @@ final class FileActions {
 
     // MARK: Trash, delete, move, copy
 
-    /// Why `action` does nothing with `file` now, after a rename (#125); nil when it goes ahead.
+    /// Why `action` does nothing with `file` now, after a rename (#125) or while it is being copied (#244); nil when it goes
+    /// ahead.
     private func refusal(of action: Action, _ file: ImageFile) -> FileActionResult? {
         switch action {
         case .undo, .redo, .configFile, .reloadConfig, .makeDefault: return nil  // not about the photo
-        case .trash, .delete, .move, .copy: return renamedSinceListed(file)
+        case .copy: return renamedSinceListed(file)
+        case .trash, .delete, .move: return renamedSinceListed(file) ?? stillCopies([file]).map { .failed($0) }
         default: return Self.gone(file).map { .failed($0) }
         }
     }
@@ -892,8 +1337,10 @@ final class FileActions {
     /// not the photo's either.
     private func renamedSinceListed(_ file: ImageFile, asked: UInt64? = nil) -> FileActionResult? {
         if Self.isListed(file), asked == nil || asked == FileOperations.imageFile(at: file.url).fileID { return nil }
-        return .failed(Self.gone(file) ?? busyBatch ?? "Still reading the folder: try again in a moment")
+        return .failed(Self.gone(file) ?? busyBatch ?? Self.stillReading)
     }
+
+    private static let stillReading = "Still reading the folder: try again in a moment"
 
     /// Asks before `file.delete`: its message and informative text, true to delete. An alert; tests answer it.
     lazy var confirmDelete: (_ message: String, _ informative: String) -> Bool = { [unowned self] message, informative in
@@ -925,14 +1372,18 @@ final class FileActions {
         let url = context.file.url, folder = url.deletingLastPathComponent()
         let asked = FileOperations.imageFile(at: url).fileID
         guard confirmDelete("Delete “\(context.file.name)” permanently?", informative) else { return .dismissed }
-        if let refusal = renamedSinceListed(context.file, asked: asked) { return refusal }
+        if let refusal = renamedSinceListed(context.file, asked: asked) ?? stillCopies([context.file]).map({ .failed($0) }) {
+            return refusal
+        }
         do {
             try FileManager.default.removeItem(at: url)
             let changed = ChangedFolders { [folder] }
             guard !companions.isEmpty else {
                 return FileActionResult(outcome: .removed(context.file), toast: "Deleted \(context.file.name)", changed: changed)
             }
-            inBackground(removes: nil, in: [folder], work: {
+            let operation = begins("moving \(Self.names(context.file.companions)) to the Trash", context.file, leaves: true,
+                                   halfway: ChangedFolders(elsewhere: true) { [folder] })
+            inBackground(operation, removes: nil, work: {
                 try FileOperations.trash(companions[0], companions: Array(companions.dropFirst()))
             })
             return FileActionResult(outcome: .removed(context.file), toast: "Deleted \(context.file.name), "
@@ -980,11 +1431,17 @@ final class FileActions {
             chosenNew = made
         case .none(let result): return result
         }
-        if let asked, let refusal = renamedSinceListed(context.file, asked: asked) { return refusal }
-        let existed = FileManager.default.fileExists(atPath: folder.path)
+        if let asked {
+            let still = copy ? nil : stillCopies([context.file])
+            if let refusal = renamedSinceListed(context.file, asked: asked) ?? still.map({ .failed($0) }) { return refusal }
+        }
+        if copy, let still = stillChanges(folder) { return .failed(still) }
+        let mayCopy = copy ? mayCopy(into: folder) : nil
+        let existed = isThere(folder)
         let placed = FileActionResult.Destination(folder: folder, made: chosenNew || !existed)
         let file = context.file
-        func toast(for change: FileOperations.Change) -> String {
+        /// `left`: what the copy is without (#244).
+        func toast(for change: FileOperations.Change, without left: [String] = []) -> String {
             var renamed = ""
             var endedAsCopy = false
             switch change {
@@ -997,6 +1454,7 @@ final class FileActions {
             let text = endedAsCopy
                 ? "\(file.name) changed during the move: copied to \(folder.lastPathComponent)\(renamed), original left as it is"
                 : "\(copy ? "Copied" : "Moved") to \(folder.lastPathComponent)\(renamed)"
+                    + (left.isEmpty ? "" : " without \(Self.names(left))")
             return text + (existed ? "" : " (new folder)") + " · ⌘Z"
         }
         /// The result of a finished move. One that ended as a copy leaves the original in its folder, so the
@@ -1012,32 +1470,41 @@ final class FileActions {
         // A photo with companions (#107): all of them in the background, as one change.
         if !file.companions.isEmpty {
             lastDestination = folder
-            return transferWithCompanions(file, to: folder, copy: copy, placed: placed, toast: toast(for:))
+            return transferWithCompanions(file, to: folder, copy: copy, mayCopy: mayCopy, placed: placed,
+                                          toast: toast(for:without:))
         }
         // A copy, or a move to another volume, moves bytes: do it off the main thread. The viewer advances
-        // at once; the change joins the undo stack when it completes, and a failure puts the file back.
-        let changed = ChangedFolders { copy ? [folder] : [file.url.deletingLastPathComponent(), folder] }
-        if copy || FileOperations.crossesVolumes(file.url, folder) {
+        // at once; the change has its place on the undo stack from now on (#229), and a failure puts the file back.
+        let folders = { copy ? [folder] : [file.url.deletingLastPathComponent(), folder] as Set<URL> }
+        if copy || isBusy(folder) || FileOperations.crossesVolumes(file.url, folder) {
             lastDestination = folder
+            let changed = ChangedFolders(elsewhere: true, folders)
             let work = began()
+            let doing = "\(copy ? "copying" : "moving") \(file.name) to \(folder.lastPathComponent)"
+            let operation = begins(doing, file, to: folder, leaves: !copy)
             let owner = WeakFileActions(self)
             DispatchQueue.global(qos: .userInitiated).async {
-                let result = Result { try FileOperations.transfer(file.url, companions: [], toFolder: folder, copy: copy) }
-                _ = changed.paths
+                operation.changes?.lookUp()
+                let result = Result {
+                    try mayCopy?([])
+                    return try FileOperations.transfer(file.url, companions: [], toFolder: folder, copy: copy)
+                }
+                changed.lookUp()
                 DispatchQueue.main.async {
                     guard let actions = owner.value else { return }
+                    actions.ends(operation)
                     defer { actions.ended(work) }
                     var late = FileActionResult()
                     switch result {
                     case .success(let done):
-                        actions.operations.record(done)
+                        actions.operations.record(done, at: operation.place)
                         if !copy { late = moved(done.change, viewerDroppedIt: true) }
                     case .failure(let error):
                         late = FileActionResult(outcome: copy ? .unchanged : .restored(file), toast: "\(error)",
-                                                ending: .incomplete)
+                                                ending: .incomplete, endsUndos: actions.dropped(operation))
                     }
                     late.changed = changed
-                    actions.report(late, work)
+                    actions.report(late, work, of: operation)
                 }
             }
             return FileActionResult(outcome: copy ? .unchanged : .removed(file),
@@ -1049,7 +1516,7 @@ final class FileActions {
             lastDestination = folder
             var result = moved(change, viewerDroppedIt: false)
             result.destinations = [placed]
-            result.changed = changed
+            result.changed = ChangedFolders(folders)
             return result
         } catch {
             return .failed("\(error)")
@@ -1058,12 +1525,32 @@ final class FileActions {
 
     // MARK: A photo and its companions
 
+    /// `file` is copied, moved or trashed (`doing`) in the background from now on, with its companions: the change has its place
+    /// on the undo stack, and nothing else takes one of the files. `destination`: where it goes; `mayStand`: that may be a disk
+    /// that does not answer. `leaves`: its files leave their folder.
+    private func begins(_ doing: String, _ file: ImageFile, to destination: URL? = nil, mayStand: Bool = true, leaves: Bool,
+                        halfway: ChangedFolders? = nil) -> InFlight {
+        let photos = PhotosOnTheWay { [PhotosOnTheWay.Photo(file, leaves: leaves, to: destination)] }
+        return begins(InFlight(doing, at: operations.begin { $0 == file.url || file.companionURLs.contains($0) }, isAwaited: true,
+                               to: mayStand ? destination : nil, holds: { photos.photo(of: $0, parted: $1) != nil },
+                               changes: leaves ? ChangedFolders(elsewhere: true) { [file.url.deletingLastPathComponent()] } : nil,
+                               halfway: halfway, photos: photos, holdsListings: halfway != nil))
+    }
+
+    /// Nothing came of `operation`: the next undo is of the change before it. Returns `FileActionResult.endsUndos`.
+    private func dropped(_ operation: InFlight) -> FileOperations.Since? {
+        defer { operations.drop(operation.place) }
+        return operations.since(operation.place)
+    }
+
     /// `file.trash` of a photo with companions (#107): the photo and then each companion to the Trash (never deleted), in
     /// the background, as one change: one undo puts them all back. The viewer takes the photo out at once; a failure of
     /// the photo itself puts it back.
     private func trashWithCompanions(_ file: ImageFile) -> FileActionResult {
-        let companions = file.companionURLs
-        inBackground(removes: file, in: [file.url.deletingLastPathComponent()], work: {
+        let companions = file.companionURLs, folder = file.url.deletingLastPathComponent()
+        let operation = begins("moving \(file.name) to the Trash", file, leaves: true,
+                               halfway: ChangedFolders(elsewhere: true) { [folder] })
+        inBackground(operation, removes: file, work: {
             try FileOperations.trash(file.url, companions: companions)
         })
         return FileActionResult(outcome: .removed(file), toast: "Moved to Trash with \(Self.names(file.companions)) · ⌘Z")
@@ -1072,23 +1559,32 @@ final class FileActions {
     /// `file.move` / `file.copy` of a photo with companions (#107): each file in the background, the companions under the
     /// name the photo got, as one change. A move takes the photo out at once; a failure of the photo itself puts it
     /// back, and a move that ended as a copy (the photo changed meanwhile) leaves it where it was.
-    private func transferWithCompanions(_ file: ImageFile, to folder: URL, copy: Bool, placed: FileActionResult.Destination,
-                                        toast: @escaping (FileOperations.Change) -> String) -> FileActionResult {
-        let companions = file.companionURLs
+    private func transferWithCompanions(
+        _ file: ImageFile, to folder: URL, copy: Bool, mayCopy: (([ImageFile]) throws -> Void)?,
+        placed: FileActionResult.Destination, toast: @escaping (FileOperations.Change, _ without: [String]) -> String
+    ) -> FileActionResult {
+        let companions = file.companionURLs, from = file.url.deletingLastPathComponent()
         // Across volumes the bytes take a while: say so now, and that it is done when it is.
-        let slow = !copy && FileOperations.crossesVolumes(file.url, folder)
-        inBackground(removes: copy ? nil : file, in: copy ? [folder] : [file.url.deletingLastPathComponent(), folder], work: {
-            try FileOperations.transfer(file.url, companions: companions, toFolder: folder, copy: copy)
+        let slow = !copy && (isBusy(folder) || FileOperations.crossesVolumes(file.url, folder))
+        let doing = "\(copy ? "copying" : "moving") \(file.name) to \(folder.lastPathComponent)"
+        let operation = begins(doing, file, to: folder, mayStand: copy || slow, leaves: !copy,
+                               halfway: ChangedFolders(elsewhere: true, copiedFrom: { [from] }) {
+                                   copy ? [folder] : [from, folder]
+                               })
+        inBackground(operation, removes: copy ? nil : file, work: {
+            try mayCopy?([])
+            return try FileOperations.transfer(file.url, companions: companions, toFolder: folder, copy: copy)
         }, finished: { done in
             let change = done.change
             switch change {
             case .copied where !copy && FileManager.default.fileExists(atPath: file.url.path):
                 // A move that ended as a copy: the photo stayed.
-                return FileActionResult(outcome: .restored(FileOperations.imageFile(at: file.url)), toast: toast(change),
+                return FileActionResult(outcome: .restored(FileOperations.imageFile(at: file.url)), toast: toast(change, []),
                                         ending: .incomplete)
             case .moved(_, let to), .copied(_, let to):
-                // Renamed, or a move across volumes, which said only that it began.
-                return to.lastPathComponent == file.name && !slow ? nil : FileActionResult(toast: toast(change))
+                // Renamed, or a move across volumes, which said only that it began; or a copy without a file it was to have.
+                return to.lastPathComponent == file.name && !slow && done.left.isEmpty ? nil
+                    : FileActionResult(toast: toast(change, done.left))
             default:
                 return nil
             }
@@ -1100,38 +1596,35 @@ final class FileActions {
                                 destinations: [placed])
     }
 
-    /// Run `work` (a photo's files in `folders`: renames, copies) on a utility queue, as a file operation of the folders
-    /// (`isChangingFolders`, `changing`), then on the main thread record its change and report what
-    /// `finished` makes of it, with the companions that failed. When `work` throws (the photo itself could not go),
-    /// `removes`, the photo the viewer took out as it began, comes back, with the reason. `renames`: a rename (#125), whose
-    /// change goes below the marks set while it ran.
-    private func inBackground(removes: ImageFile?, renames: Bool = false, in folders: Set<URL>,
+    /// Run `work` (a photo's files: renames, copies) on a utility queue, then on the main thread record its change, at the place
+    /// `operation` has, and report what `finished` makes of it, with the companions that failed. When `work` throws (the photo
+    /// itself could not go), `removes`, the photo the viewer took out as it began, comes back, with the reason. `renames`: a
+    /// rename (#125).
+    private func inBackground(_ operation: InFlight, removes: ImageFile?, renames: Bool = false,
                               work: @escaping @Sendable () throws -> FileOperations.Grouped,
                               finished: @escaping (FileOperations.Grouped) -> FileActionResult? = { _ in nil }) {
-        groupsInFlight += 1
-        let changed = ChangedFolders { folders }
-        let followed = began(changed)
+        let changed = operation.halfway
+        let followed = began()
         if renames { isRenaming = true }
         let owner = WeakFileActions(self)
         let started = Trace.now()
-        let since = operations.recordedChanges
         let running = self.work
         running.begin()
         DispatchQueue.global(qos: .utility).async {
-            _ = changed.paths
+            changed?.lookUp()
+            operation.changes?.lookUp()
             let result = Result { try work() }
             running.end()
             DispatchQueue.main.async {
                 guard let actions = owner.value else { return }
-                actions.groupsInFlight -= 1
-                actions.changing.removeAll { $0 == changed }
+                actions.ends(operation)
                 if renames { actions.isRenaming = false }
                 defer { actions.ended(followed) }
                 Trace.log(String(format: "photo with companions: done in %.1f ms", Trace.ms(since: started)))
                 switch result {
                 case .success(let grouped):
-                    if renames { actions.renamesLanded(grouped.renames, since: since) }
-                    actions.operations.record(grouped, since: renames ? since : nil)
+                    if renames { actions.renamesLanded(grouped.renames, since: operation.place.serial) }
+                    actions.operations.record(grouped, at: operation.place)
                     var late = finished(grouped) ?? FileActionResult()
                     late.changed = changed
                     if let failed = Self.first(of: grouped.failures) {
@@ -1139,11 +1632,11 @@ final class FileActions {
                         late.toastSeconds = 6
                         if !renames || grouped.isSplit { late.ending = .incomplete }  // else what there is to say of a rename
                     }
-                    actions.report(late, followed)
+                    actions.report(late, followed, of: operation)
                 case .failure(let error):
                     let outcome: FileActionOutcome = removes.map { .restored($0) } ?? .unchanged
-                    actions.report(FileActionResult(outcome: outcome, toast: "\(error)", ending: .failed, changed: changed),
-                                   followed)
+                    actions.report(FileActionResult(outcome: outcome, toast: "\(error)", ending: .failed, changed: changed,
+                                                    endsUndos: actions.dropped(operation)), followed, of: operation)
                 }
             }
         }
@@ -1188,10 +1681,7 @@ final class FileActions {
     private final class ProgressJob: @unchecked Sendable {
         /// What a refused action says it is still doing: `copying the picks`, `moving the rejects to the Trash`.
         let busy: String
-        /// It takes files out of the browsed folders: their rescans wait for its end.
-        let changesFolders: Bool
-        /// Its change joins the undo stack once it is done: undo and redo wait for it. Not a print's (#133), which changes
-        /// nothing and may take minutes.
+        /// Its change joins the undo stack once it is done. Not a print's (#133), which changes nothing and may take minutes.
         let joinsUndo: Bool
         /// The progress toast's text for `done` of `total` files.
         let text: (_ done: Int, _ total: Int) -> String
@@ -1200,6 +1690,9 @@ final class FileActions {
         private var doneCount = 0
         private var totalCount: Int?
         private var cancelled = false
+        /// When it last did a file, or learned how many there are.
+        private var moved = Date()
+        private var chosen: PhotosOnTheWay?
         /// The command an `exec:` batch runs now, which a stop terminates.
         private var running: Process?
 
@@ -1241,10 +1734,8 @@ final class FileActions {
             }
         }
 
-        init(busy: String, changesFolders: Bool = false, joinsUndo: Bool = true,
-             text: @escaping (_ done: Int, _ total: Int) -> String) {
+        init(busy: String, joinsUndo: Bool = true, text: @escaping (_ done: Int, _ total: Int) -> String) {
             self.busy = busy
-            self.changesFolders = changesFolders
             self.joinsUndo = joinsUndo
             self.text = text
         }
@@ -1259,29 +1750,53 @@ final class FileActions {
         func setTotal(_ n: Int) {
             lock.lock()
             totalCount = n
+            moved = Date()
             lock.unlock()
         }
 
         func setDone(_ n: Int) {
             lock.lock()
             doneCount = n
+            moved = Date()
             lock.unlock()
         }
+
+        var movedOn: Date { lock.withLock { moved } }
+
+        func setChosen(_ chosen: PhotosOnTheWay) {
+            chosen.find()
+            lock.withLock { self.chosen = chosen }
+        }
+
+        /// Whether the photo at `place` of its order (nil: of none) is still to be done; once it is stopped, only the one it is
+        /// at.
+        func isYetToDo(_ place: Int?) -> Bool {
+            guard let place else { return false }
+            return lock.withLock { cancelled ? place == doneCount : place >= doneCount }
+        }
+
+        /// The photos it copies; nil until it has read which.
+        var copied: PhotosOnTheWay? { lock.withLock { chosen } }
+
+        /// Whether it has yet to copy the photo that `find` finds; nil until it has read which it copies.
+        func isCopying(_ find: (PhotosOnTheWay) -> Int?) -> Bool? { copied.map { isYetToDo(find($0)) } }
     }
 
-    /// The job running in the background (copying the picks, trashing or moving the rejects, a print): one at a time.
-    /// Undo and redo wait for it when its change joins the undo stack once it is done (`joinsUndo`).
+    /// The job running in the background (copying the picks, trashing or moving the rejects, a print), which Esc stops: one at a
+    /// time.
     private var job: ProgressJob?
     /// Seconds between progress toasts while a batch runs (they also keep the toast on screen).
     private static let progressInterval = 0.5
 
-    /// The folders the undo or the redo of `change` changes; nil for a mark, which changes none.
-    private static func folders(of change: FileOperations.Change) -> ChangedFolders? {
+    /// The folders the undo or the redo of `change` changes, off the main thread or not; nil for a mark, which changes none.
+    /// `isRedo`: with those that it copies from again. An undo leaves these alone: their disk may not answer any more.
+    private static func folders(of change: FileOperations.Change, elsewhere: Bool = false,
+                                isRedo: Bool = false) -> ChangedFolders? {
         if case .tagged = change { return nil }
-        return ChangedFolders {
-            let changes = if case .batch(let changes) = change { changes } else { [change] }
+        let changes = { if case .batch(let changes) = change { changes } else { [change] } }
+        let folders = {
             var folders: Set<URL> = []
-            for change in changes {
+            for change in changes() {
                 switch change {
                 case .trashed(let url, _), .renamed(let url, _), .copied(_, let url): folders.insert(url.deletingLastPathComponent())
                 case .moved(let from, let to): folders.formUnion([from.deletingLastPathComponent(), to.deletingLastPathComponent()])
@@ -1290,6 +1805,10 @@ final class FileActions {
             }
             return folders
         }
+        let sources = {
+            Set(changes().compactMap { if case .copied(let from, _) = $0 { from.deletingLastPathComponent() } else { nil } })
+        }
+        return ChangedFolders(elsewhere: elsewhere, copiedFrom: isRedo ? sources : nil, folders)
     }
 
     /// The job whose progress the toasts show: the one that began last, since the undo of a batch runs beside a print (#133).
@@ -1321,12 +1840,9 @@ final class FileActions {
         return true
     }
 
-    /// A batch runs (copying the picks, trashing or moving the rejects, a print), or a batch's undo or redo, or a rename
-    /// (#125), whose files a batch would look for where they are not: why another batch cannot start now.
-    var busyBatch: String? {
-        if case .batch? = slowInFlight?.change { return busy }
-        return job != nil || isRenaming ? busy ?? job.map(Self.still) : nil
-    }
+    /// A batch runs (copying the picks, trashing or moving the rejects), or a batch's undo or redo, or a rename (#125) or a print
+    /// (#133), whose files a batch would look for where they are not or take away: why another batch cannot start now.
+    var busyBatch: String? { Self.busy(inFlight.filter { isRenaming || $0.progress != nil }) ?? printing }
 
     /// While a rename runs (`busyBatch`): why the picks are not handed out, some under names they lose a moment later.
     var busyRename: String? { isRenaming ? busyBatch : nil }
@@ -1337,7 +1853,9 @@ final class FileActions {
         if let busyBatch { return .none(.failed(busyBatch)) }
         guard count > 0 else { return .none(.failed(photos.noneYet)) }
         let noun = (count == 1 ? photos.one : photos.many).capitalized
-        return destination(target, title: "Copy \(count) \(noun) to…", prompt: "Copy \(noun) Here", context: context)
+        let chosen = destination(target, title: "Copy \(count) \(noun) to…", prompt: "Copy \(noun) Here", context: context)
+        if case .folder(let folder, _) = chosen, let still = stillChanges(folder) { return .none(.failed(still)) }
+        return chosen
     }
 
     /// Copy every one of `photos` in `listing` (the browsing set, of which the viewer knows `count`) into `folder`, in its
@@ -1348,16 +1866,20 @@ final class FileActions {
     /// the progress, then a summary. The copies join the undo stack as one change: ⌘Z puts them all in the Trash.
     /// With `[rating] xmp` (#108) the read takes the RAW sidecars' ratings too, and the ratings the files carry from
     /// `known` (the viewer's marks: the metadata sweep found them), so that a rating filter copies what it shows.
+    /// `incomplete`: the photos that `listing` may have without their RAW or a sidecar. Nothing is copied when that read finds
+    /// one of these, or one that is still on its way.
     func copy(_ photos: CopiedPhotos, of listing: [ImageFile], count: Int, to folder: URL, known: PickSet,
-              onRead: @escaping (PicksRead) -> Void) -> FileActionResult {
+              incomplete: [ListedHalfway] = [], onRead: @escaping (PicksRead) -> Void) -> FileActionResult {
         lastDestination = folder
         let folderName = folder.lastPathComponent
         let job = ProgressJob(busy: "copying the \(photos.many)") { done, total in
             "Copying \(photos.many) to \(folderName): \(done) of \(total)…"
         }
         self.job = job
-        let changed = ChangedFolders { [folder] }
-        let work = began(changed)
+        let changed = ChangedFolders(elsewhere: true, copiedFrom: { Set(listing.map { $0.url.deletingLastPathComponent() }) }) {
+            [folder]
+        }
+        let work = began()
         startToasts(job)
         let owner = WeakFileActions(self)
         let onRead = MainThreadCallback(call: onRead)
@@ -1365,31 +1887,46 @@ final class FileActions {
         let star = config().starCharacter
         let sidecars = config().ratingXMP
         let filter = photos.filter
+        // Until its own read says which photos it copies, those the viewer knows of.
+        let isToCopy = { (url: URL) in filter.matches(known.marks(of: url)) }
+        let place = operations.begin { url in job.isCopying { $0.photo(at: url) } ?? isToCopy(url) }
         // The changes recorded while it copies (a photo flagged meanwhile) stay above its own: they came after it.
-        let since = operations.recordedChanges
+        let mayCopy = mayCopy(into: folder)
+        let operation = begins(InFlight(job.busy, at: place, to: folder, holds: { file, parted in
+            job.isCopying { $0.photo(of: file, parted: parted) } ?? (!parted && isToCopy(file.url))
+        }, halfway: changed, photos: job.copied, holdsListings: false, progress: job))
         DispatchQueue.global(qos: .utility).async {
-            _ = changed.paths
+            changed.lookUp()
             var read = FileOperations.readPicks(of: listing, star: star, sidecars: sidecars)
             if sidecars { read.marks.takeFileRatings(from: known) }
             let chosen = read.marks.filter(listing, by: filter)
             job.setTotal(chosen.count)
+            job.setChosen(PhotosOnTheWay { chosen.map { PhotosOnTheWay.Photo($0, to: folder) } })
             DispatchQueue.main.async { onRead.call(read) }
-            let result = FileOperations.copyAll(chosen.map(\.url), companions: chosen.map(\.companionURLs),
+            var result = FileOperations.BatchCopy(), refusal: Error?
+            do {
+                try mayCopy?(chosen)
+                if incomplete.contains(where: { $0.has(oneOf: chosen) }) {
+                    throw FileOperations.Failure(Self.stillReading)
+                }
+                result = FileOperations.copyAll(chosen.map(\.url), companions: chosen.map(\.companionURLs),
                                                 toFolder: folder, stop: { job.isCancelled }) { job.setDone($0) }
+            } catch { refusal = error }
             DispatchQueue.main.async {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.job = nil
-                actions.changing.removeAll { $0 == changed }
+                actions.ends(operation)
                 defer { actions.ended(work) }
-                actions.operations.record(result.batch, since: since)
+                actions.operations.record(result.batch, at: operation.place)
                 Trace.log(String(format: "copy %@: %d to %@ in %.1f ms: %d copied, %d renamed, %d already there, %d failed",
                                  photos.many, chosen.count, folderName, Trace.ms(since: started), result.copied,
                                  result.renamed, result.alreadyThere, result.failures.count))
                 for failure in result.failures { Trace.log("copy \(photos.many): \(failure)") }
-                var summary = Self.summary(of: result, total: chosen.count, folder: folderName, photos: photos)
+                var summary = refusal.map { .failed("\($0)") }
+                    ?? Self.summary(of: result, total: chosen.count, folder: folderName, photos: photos)
                 summary.changed = changed
-                actions.report(summary, work)
+                actions.report(summary, work, of: operation)
             }
         }
         return FileActionResult(toast: "Copying \(count) \(count == 1 ? photos.one : photos.many) to \(folderName)…",
@@ -1485,48 +2022,69 @@ final class FileActions {
     /// `photos` other than the rejects (a `batch.*` action, #124) are taken as they are, none skipped. Esc stops it
     /// before its next file (`stopBatch`): the rest stay, and come back with the listing at its end.
     func removeAll(_ rejects: [ImageFile], to destination: BatchDestination, photos: Noun = .rejects) -> FileActionResult {
+        if let still = stillCopies(rejects) { return .failed(still) }
         let total = rejects.count
         let urls = rejects.map(\.url)
         // Each reject's companions go with it (#107): a pair's RAW, the sidecars.
         let companions = rejects.contains { !$0.companions.isEmpty } ? rejects.map(\.companionURLs) : []
         let slots = config().slots
         let place: String
+        /// Of a target that is next to each photo, the one for the first.
+        var folder: URL?
         switch destination {
         case .trash: place = "the Trash"
-        case .folder(let url, _): place = url.lastPathComponent
+        case .folder(let url, _):
+            place = url.lastPathComponent
+            folder = url
+            lastDestination = url
         case .target(let target):
-            place = urls.first.flatMap { FileOperations.destination(for: target, slots: slots, imageURL: $0) }?
-                .lastPathComponent ?? target
+            folder = urls.first.flatMap { FileOperations.destination(for: target, slots: slots, imageURL: $0) }
+            place = folder?.lastPathComponent ?? target
         }
-        if case .folder(let url, _) = destination { lastDestination = url }
-        let job = ProgressJob(busy: "moving the \(photos.many) to \(place)", changesFolders: true) { done, total in
+        let job = ProgressJob(busy: "moving the \(photos.many) to \(place)") { done, total in
             "Moving \(photos.many) to \(place): \(done) of \(total)…"
         }
         job.setTotal(total)
         self.job = job
-        let changed = ChangedFolders {
+        let changed = ChangedFolders(elsewhere: true) {
             let from = Set(urls.map { $0.deletingLastPathComponent() })
             let to: [URL] = switch destination {
             case .trash: []
             case .folder(let folder, _): [folder]
             case .target(let target): from.compactMap {
-                FileOperations.destination(for: target, slots: slots, imageURL: $0.appendingPathComponent("photo"))
+                FileOperations.destination(for: target, slots: slots,
+                                           imageURL: $0.appendingPathComponent("photo", isDirectory: false))
             }
             }
             return from.union(to)
         }
-        let followed = began(changed)
+        let followed = began()
         startToasts(job)
         let owner = WeakFileActions(self)
         let started = Trace.now()
         // The changes recorded while it runs (a photo trashed or flagged meanwhile) stay above its own: they came after
         // it, and the next undo reaches them first.
-        let since = operations.recordedChanges
+        let onTheWay = PhotosOnTheWay {
+            rejects.map { photo in
+                let to: URL? = switch destination {
+                case .trash: nil
+                case .folder(let folder, _): folder
+                case .target(let target): FileOperations.destination(for: target, slots: slots, imageURL: photo.url)
+                }
+                return PhotosOnTheWay.Photo(photo, leaves: true, to: to)
+            }
+        }
+        let from = ChangedFolders(elsewhere: true) { Set(urls.map { $0.deletingLastPathComponent() }) }
+        let operation = begins(InFlight(job.busy, at: operations.begin { onTheWay.photo(at: $0) != nil }, to: folder,
+                                        holds: { job.isYetToDo(onTheWay.photo(of: $0, parted: $1)) }, changes: from,
+                                        halfway: changed, photos: onTheWay, holdsListings: true, progress: job))
         let checksRejects = photos == .rejects
         let work = work
         work.begin()
         DispatchQueue.global(qos: .utility).async {
-            _ = changed.paths
+            onTheWay.find()
+            changed.lookUp()
+            from.lookUp()
             let skipping: (URL) -> Bool = { checksRejects && !FileOperations.isRejected($0) }
             let stop = { job.isCancelled || work.isStopping }
             var folders: [FileActionResult.Destination] = []
@@ -1562,9 +2120,9 @@ final class FileActions {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.job = nil
-                actions.changing.removeAll { $0 == changed }
+                actions.ends(operation)
                 defer { actions.ended(followed) }
-                actions.operations.record(batch, since: since)
+                actions.operations.record(batch, at: operation.place)
                 if case .target = destination, let first = destinations.first { actions.lastDestination = first.folder }
                 Trace.log(String(format: "%@ to %@: %d of %d in %.1f ms, %d skipped, %d stopped, %d failed", photos.many,
                                  place, batch.count, total, Trace.ms(since: started), batch.skipped, batch.stopped,
@@ -1574,7 +2132,7 @@ final class FileActions {
                                            newFolder: destinations.count == 1 && destinations[0].made)
                 summary.destinations = destinations
                 summary.changed = changed
-                actions.report(summary, followed)
+                actions.report(summary, followed, of: operation)
             }
         }
         return FileActionResult(outcome: .removedAll(rejects), toast: "Moving \(photos.counted(total)) to \(place)…",
@@ -1940,12 +2498,15 @@ final class FileActions {
         let total = files.count
         let urls = files.map(\.url)
         let shown = Self.shown(template)
-        let job = ProgressJob(busy: "running \(shown)", changesFolders: true) { done, total in
+        let job = ProgressJob(busy: "running \(shown)") { done, total in
             "Running \(shown): \(done) of \(total)…"
         }
         job.setTotal(total)
         self.job = job
         let work = began()
+        lazy var these = Set(urls)  // only an undo that goes past the batch asks
+        let operation = begins(InFlight(job.busy, at: operations.begin { these.contains($0) }, holdsListings: true,
+                                        progress: job))
         startToasts(job)
         let owner = WeakFileActions(self)
         let started = Trace.now()
@@ -1957,6 +2518,8 @@ final class FileActions {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.job = nil
+                actions.ends(operation)
+                actions.operations.drop(operation.place)
                 defer { actions.ended(work) }
                 Trace.log(String(format: "exec batch: %d of %d in %.1f ms, %d stopped, %d failed", result.succeeded, total,
                                  Trace.ms(since: started), result.stopped, result.failures.count))
@@ -2097,18 +2660,21 @@ final class FileActions {
     /// says so, and so does one that cannot be renamed (a locked RAW). `capture`: what the viewer knows of the photo's
     /// capture metadata (#168), else read from the file when the template asks for it. The folder's rescans wait for it; its
     /// end lists the folder once (`.renamed`). One at a time, after whatever else changes files: the names it checks are
-    /// those the last change left, and the undos go in that order. (It does not wait for the copy of one photo without
-    /// companions, or its move to another volume: that change joins the undo stack as it ends, above this one.)
+    /// those the last change left. (Of the copy of one photo without companions, or its move to another volume, only that
+    /// photo waits: `stillCopies`.)
     func rename(_ file: ImageFile, as text: String, capture: CaptureMetadata?) -> FileActionResult {
-        if let busy = busy ?? busyBatch { return .failed(busy) }
+        if let busy = stillCopies([file]) ?? busy { return .failed(busy) }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
         } catch {
             return .failed("Cannot rename \(file.name): \(error)")
         }
-        let companions = file.companionURLs
-        inBackground(removes: nil, renames: true, in: [file.url.deletingLastPathComponent()], work: {
+        let companions = file.companionURLs, folder = file.url.deletingLastPathComponent()
+        let changed = ChangedFolders(elsewhere: true) { [folder] }
+        let operation = begins(InFlight("renaming \(file.name)", at: operations.begin(), isAwaited: true, changes: changed,
+                                        halfway: changed, holdsListings: true))
+        inBackground(operation, removes: nil, renames: true, work: {
             let capture = template.readsCapture ? capture ?? CaptureMetadata.read(file.url) : nil
             let name: String
             do {
@@ -2142,8 +2708,9 @@ final class FileActions {
     /// renamed and the toast says why. Then progress toasts, and a summary; Esc stops it before its next photo. One change
     /// on the undo stack: ⌘Z puts back every name. The folder's rescans wait for its end, which lists it once.
     func renameAll(_ files: [ImageFile], as text: String, captures: CaptureIndex, photos: Noun) -> FileActionResult {
-        // A photo that still gets its name, say: the names are checked once.
-        if let busy = busy ?? busyBatch { return .failed(busy) }
+        // A photo that still gets its name, say: the names are checked once. (One that is being copied: the viewer asks,
+        // `stillCopies`, in this turn.)
+        if let busy { return .failed(busy) }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
@@ -2152,24 +2719,25 @@ final class FileActions {
         }
         lastRenameTemplate = text
         let total = files.count
-        let job = ProgressJob(busy: "renaming the \(photos.many)", changesFolders: true) { done, total in
+        let job = ProgressJob(busy: "renaming the \(photos.many)") { done, total in
             "Renaming \(photos.many): \(done) of \(total)…"
         }
         job.setTotal(total)
         self.job = job
-        let changed = ChangedFolders { Set(files.map { $0.url.deletingLastPathComponent() }) }
-        let followed = began(changed)
+        let changed = ChangedFolders(elsewhere: true) { Set(files.map { $0.url.deletingLastPathComponent() }) }
+        let followed = began()
         startToasts(job)
         let owner = WeakFileActions(self)
         let started = Trace.now()
         // The changes recorded while it runs (a photo flagged meanwhile) stay above its own: they came after it.
-        let since = operations.recordedChanges
+        let operation = begins(InFlight(job.busy, at: operations.begin(), changes: changed, halfway: changed, holdsListings: true,
+                                        progress: job))
         isRenaming = true
         let work = work
         work.begin()
         DispatchQueue.global(qos: .utility).async {
             let stop = { job.isCancelled || work.isStopping }
-            _ = changed.paths
+            changed.lookUp()
             var refusal: String?
             var batch = FileOperations.Batch(stopped: total)  // unless the names are made before a stop
             do {
@@ -2194,22 +2762,27 @@ final class FileActions {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
                 actions.job = nil
-                actions.changing.removeAll { $0 == changed }
+                actions.ends(operation)
                 actions.isRenaming = false
                 defer { actions.ended(followed) }
                 if let refusal {
                     Trace.log("rename \(photos.many): refused, \(refusal)")
-                    actions.report(.failed("Nothing renamed: \(refusal)", seconds: 6), followed)
-                    return
+                    var refused = FileActionResult.failed("Nothing renamed: \(refusal)", seconds: 6)
+                    refused.endsUndos = actions.dropped(operation)
+                    return actions.report(refused, followed, of: operation)
                 }
-                actions.renamesLanded(result.renames, since: since)
-                actions.operations.record(result, since: since)
+                actions.renamesLanded(result.renames, since: operation.place.serial)
                 Trace.log(String(format: "rename %@: %d of %d in %.1f ms, %d unchanged, %d stopped, %d failed", photos.many,
                                  result.count, total, Trace.ms(since: started), result.skipped, result.stopped,
                                  result.failures.count))
                 var summary = Self.summary(ofRenames: result, total: total, photos: photos, renames: renames)
                 summary.changed = changed
-                actions.report(summary, followed)
+                if renames.isEmpty {
+                    summary.endsUndos = actions.dropped(operation)
+                } else {
+                    actions.operations.record(result, at: operation.place)
+                }
+                actions.report(summary, followed, of: operation)
             }
         }
         return FileActionResult(toast: "Renaming \(photos.counted(total))…", progress: .start)

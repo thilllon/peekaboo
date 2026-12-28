@@ -507,6 +507,27 @@ final class VoiceOverTests: ViewerTestCase {
         viewer.perform(.redo)
         waitForWords()
         XCTAssertEqual(said.last, "Redo: Tags. img10.jpg, 11 of 12, Reject")
+
+        // Past a copy that stands still an undo runs in the background (#229), and says the same.
+        let isCopying = DispatchSemaphore(value: 0), goesOn = DispatchSemaphore(value: 0)
+        FileOperations.whileCopying = { _ in
+            isCopying.signal()
+            _ = goesOn.wait(timeout: .now() + 60)
+        }
+        defer {
+            goesOn.signal()
+            FileOperations.whileCopying = nil
+        }
+        viewer.perform(.first)
+        viewer.perform(.copy(root.appendingPathComponent("out", isDirectory: true).path))
+        XCTAssertTrue(spin(20) { isCopying.wait(timeout: .now()) == .success })
+        viewer.perform(.jump(10))
+        viewer.commandPatience = 0.2
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(20) { self.said.last?.contains("undoes the change before it") == true }, said.last ?? "-")
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(20) { self.said.last?.hasPrefix("Undo: Tags") == true }, said.last ?? "-")
+        XCTAssertEqual(said.last, "Undo: Tags. img10.jpg, 11 of 12")
     }
 
     /// A photo that turns out not to open is said again, with the reason.
