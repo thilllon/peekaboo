@@ -103,6 +103,9 @@ public enum Action: Hashable, Sendable {
     /// without asking (`file.rename:<template>`: `RenameTemplate`'s placeholders); its extension stays, and its companions
     /// (#107) take the new name along. Run as a batch (`batch.picks:file.rename`), every photo with one template.
     case rename(String?)
+    /// Write the rotation and flips on screen into the photo's JPEG (#126): its orientation changes, by what its header says, and
+    /// no pixel is compressed again. Nothing else writes to a photo.
+    case saveRotation
     /// Print the photo on screen (#133), or as a batch (`batch.picks:file.print`) every photo, one a page, on paper or as a
     /// PDF: in the print panel, a sheet on the window, whose PDF menu saves one.
     case print
@@ -156,7 +159,7 @@ public enum Action: Hashable, Sendable {
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
         "file.trash_rejects": .trashRejects, "file.share": .share, "file.share_picks": .sharePicks,
-        "file.rename": .rename(nil), "file.print": .print,
+        "file.rename": .rename(nil), "file.save_rotation": .saveRotation, "file.print": .print,
         "app.undo": .undo, "app.redo": .redo, "app.config": .config, "app.config_file": .configFile,
         "app.reload_config": .reloadConfig,
         "app.escape": .escape, "app.close": .close, "app.quit": .quit, "app.open": .open,
@@ -304,13 +307,13 @@ public enum Action: Hashable, Sendable {
         }
     }
 
-    /// About how the viewer shows the photo: run from the thumbnail grid (#115), it is done in the viewer, which comes to the
-    /// front.
+    /// About how the viewer shows the photo, or what is saved of that: run from the thumbnail grid (#115), it is done in the
+    /// viewer, which comes to the front.
     public var concernsPicture: Bool {
         switch self {
         case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomHold, .zoomSet, .zoomFace,
              .zoomAFPoint, .pan, .panEdge, .panCenter, .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
-             .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical, .playPause, .frameNext,
+             .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical, .saveRotation, .playPause, .frameNext,
              .framePrevious, .imageList, .raw, .hdr, .pixelGrid, .histogram, .clipping, .focusPeaking, .exposureBoost,
              .compare, .slideshow:
             return true

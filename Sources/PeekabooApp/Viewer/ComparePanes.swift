@@ -494,6 +494,20 @@ final class ComparePanes {
         left = left.map { ($0.file, following($0.around)) }
     }
 
+    /// The file of a photo took a rotation, or gave it back (#126), and is `file` now: its pane shows it as before. True when the
+    /// picture of a pane turns with that (`Renderer.imageTook`): it wants a frame.
+    func take(_ turned: FileOperations.Turned, as file: ImageFile) -> Bool {
+        var turns = false
+        for pane in panes {
+            guard let shown = pane.file, shown.url == file.url, FileStamp(shown) == turned.was else { continue }
+            pane.listed(as: file)
+            guard pane.renderer.imageTook(turned.by) else { continue }
+            pane.needsFrame = true
+            turns = true
+        }
+        return turns
+    }
+
     /// The photos a slide by one brings in, next and previous: each prepared (its GPU image and fit canvas, off the main
     /// thread) in the renderer that will show it, the first pane's for the next photo and the last pane's for the
     /// previous one (`update` gives a photo coming in the pane whose photo left), so that the step that slides makes

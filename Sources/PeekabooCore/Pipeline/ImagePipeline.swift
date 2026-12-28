@@ -154,6 +154,9 @@ public final class ImagePipeline {
     /// until then the name stays the one's that is gone, with the pixels it has, or none, so that who acts on `file` is not
     /// handed the other. Asked on the main thread when `stat` saw another file under the name than the listed one, nothing else.
     public var isGone: ((ImageFile) -> Bool)?
+    /// The app is writing to `file` (#126), and tells what became of it when that is done (`take`): until then the photo is the
+    /// listed version, whatever `stat` sees. Asked on the main thread when it saw another one.
+    public var isBeingWritten: ((ImageFile) -> Bool)?
 
     /// The capture metadata of the set given to `sweepMetadata(of:)` as far as the sweep and the decodes' probes have
     /// read it (#168). Replaced, never changed in place, as batches land: a value other threads may take.
@@ -265,6 +268,14 @@ public final class ImagePipeline {
 
         mutating func forgetFailure() {
             (failed, failedWithoutFile, quickLookMissed) = (0, false, false)
+        }
+
+        /// The app turned the file (#126): what was decoded of the version before is of the one now, turned by as much.
+        mutating func take(_ turned: FileOperations.Turned) {
+            guard stamp == turned.was else { return }
+            stamp = turned.now
+            info = info?.turned(by: turned.by)
+            for tier in Tier.allCases { self[tier] = self[tier]?.turned(by: turned.by) }
         }
     }
 
@@ -396,8 +407,8 @@ public final class ImagePipeline {
     /// Counts the sets given to the sweep (a batch of a set given before the last one is not taken), and the set of the
     /// last batch taken.
     private var metadataGeneration = 0
-    /// The files renamed since the set of that generation was given (`followRenames`), new URL to old.
-    private var metadataRenames: [(generation: Int, old: [URL: URL])] = []
+    /// What the app did to files since the set of that generation was given (`followRenames`, `take`).
+    private var metadataChanges: [(generation: Int, change: MetadataSweep.Change)] = []
     private var metadataTaken = 0
 
     public convenience init(decoder: ImageDecoder, pool: PixelBufferPool, config: PipelineConfig = PipelineConfig()) {
@@ -1243,6 +1254,33 @@ public final class ImagePipeline {
         return true
     }
 
+    /// The app turned the file of a photo (#126: a rotation saved in it, or taken back), and no pixel of it changed: what is
+    /// decoded of it stays, turned by as much (but for the RAW of a pair, `DecodedImage.turned`), and so does what is known of its
+    /// metadata; the photo is as selected as it was. False when the set does not have the photo, or has another version of it
+    /// by now, which is decoded as any.
+    public func take(_ turned: FileOperations.Turned) -> Bool {
+        followChange(.turned(turned))
+        guard let i = index(of: turned.url) else {
+            // A filter leaves it out: what is kept of it for when it is back is of the version it is now too.
+            if let k = setAside.firstIndex(where: { $0.file.url == turned.url }), FileStamp(setAside[k].file) == turned.was {
+                setAside[k].file = setAside[k].file.restamped(turned.now)
+                setAside[k].slot.take(turned)
+            }
+            return false
+        }
+        guard FileStamp(files[i]) == turned.was else { return false }
+        files[i] = files[i].restamped(turned.now)
+        filesRevision &+= 1
+        slots[i].stampedAt = Trace.now()  // what was decoded or looked at before says nothing
+        slots[i].take(turned)
+        if let switched, switched.url == files[i].url, switched.version == turned.was {
+            switched.version = turned.now
+            switched.screen = switched.screen?.turned(by: turned.by)
+            switched.full = switched.full?.turned(by: turned.by)
+        }
+        return true
+    }
+
     /// The user is skimming (fast navigation or key repeat): only previews are decoded for the visible image.
     public var isSkimming: Bool { navigation.isSkimming(now: Trace.now(), tuning: config.tuning) }
 
@@ -1322,10 +1360,15 @@ public final class ImagePipeline {
     /// once (`captureIndex`), and for the sweep of the set given next, which reads none of them again. O(1): the sweep's
     /// thread moves its entries.
     public func followRenames(_ old: [URL: URL]) {
-        guard metadataStarted, !old.isEmpty else { return }
-        captureIndex.follow(old)
-        metadataRenames.append((metadataGeneration, old))
-        metadata.follow(old)
+        guard !old.isEmpty else { return }
+        followChange(.renamed(old))
+    }
+
+    private func followChange(_ change: MetadataSweep.Change) {
+        guard metadataStarted else { return }
+        captureIndex.follow(change)
+        metadataChanges.append((metadataGeneration, change))
+        metadata.follow(change)
     }
 
     /// Whether the metadata sweep may read now: once started, after every plan (the end of a skim and of the decodes
@@ -1356,15 +1399,19 @@ public final class ImagePipeline {
         }
         releaser.retire(captureIndex)
         captureIndex = batch.index
-        if !metadataRenames.isEmpty {
-            // A batch made before the sweep's thread took the renames has their old names; that of a set given since not.
-            metadataRenames.removeAll { $0.generation < batch.generation }
-            for (_, old) in metadataRenames { captureIndex.follow(old) }
+        var names = true
+        if !metadataChanges.isEmpty {
+            // A batch made before the sweep's thread took the changes has the files as they were; that of a set given since not.
+            metadataChanges.removeAll { $0.generation < batch.generation }
+            for (_, change) in metadataChanges {
+                captureIndex.follow(change)
+                if case .renamed = change { names = false }
+            }
         }
         metadataTaken = batch.generation
         metadataPass = (batch.files, batch.known, batch.read)
         // Of names that photos have left (#125): the first batch of the set given next has every rating.
-        capturedRatings = metadataRenames.isEmpty ? batch.ratings : []
+        capturedRatings = names ? batch.ratings : []
         flushReleases()
         onCaptureMetadata?()
         guard Trace.enabled, batch.isComplete else { return }
@@ -1649,7 +1696,7 @@ public final class ImagePipeline {
                 // The listing is stale (the file was written in place since, which raises no directory event), or it
                 // is newer than this decode.
                 guard outcome.stampedAt >= max(listedAt, slots[i].stampedAt) else { stats.wasted += 1; return }
-                guard !isAnothers(stamp, i) else {
+                guard !isNotItsOwn(stamp, i) else {
                     stats.wasted += 1
                     slots[i].deferred |= bit
                     scheduleRecheck(key.url, afterMs: tuning.recheckMs)
@@ -1747,9 +1794,11 @@ public final class ImagePipeline {
     /// after: that takes several renames (#125), each with a listing of its own.
     private func mayBeOfAnotherPhoto(_ outcome: DecodeOutcome) -> Bool { outcome.started < renamedAt.before }
 
-    /// What `stat` saw under the name of file `i` is another photo, whose name it is from the next listing on (`isGone`).
-    private func isAnothers(_ stamp: FileStamp, _ i: Int) -> Bool {
+    /// What `stat` saw under the name of file `i` is not to be taken for it now: another photo, whose name it is from the next
+    /// listing on (`isGone`), or what the app is making of it (`isBeingWritten`).
+    private func isNotItsOwn(_ stamp: FileStamp, _ i: Int) -> Bool {
         files[i].fileID != 0 && stamp.fileID != files[i].fileID && isGone?(files[i]) == true
+            || stamp != FileStamp(files[i]) && isBeingWritten?(files[i]) == true
     }
 
     /// The decode began before `redecode(where:)` made its tier stale: it shows the old rendition.
@@ -1857,7 +1906,7 @@ public final class ImagePipeline {
         }
         slots[i].lacksLook = false
         let tuning = config.tuning
-        if isAnothers(observed, i) {
+        if isNotItsOwn(observed, i) {
             if slots[i].asksForFile { scheduleRecheck(url, afterMs: tuning.recheckMs) }
             return false
         }

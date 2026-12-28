@@ -97,6 +97,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 - A metadata window (⌘I): every EXIF, IPTC and XMP field of the photo on screen (a RAW's XMP sidecar too) and a map for
   its GPS position, in sections that stay collapsed as you left them; it follows the photo once you stop browsing, read
   in the background.
+- Rotations and flips saved into the JPEG (⌘S) without recompressing it: only the orientation in its header changes, in
+  place where the photo has one, so its Finder tags stay. ⌘Z takes it back, byte for byte.
 - Trash with undo, move/copy to configurable slots, reveal, copy path or image, open with your editor, shell templates.
 - Instant (non-animated) full screen that respects the notch; HDR/EDR photos on XDR displays, all of them or the one on
   screen (⌥D).
@@ -175,7 +177,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⌥D | the photo on screen in HDR (gain map, PQ / HLG), until you leave it; again: SDR |
 | `f` / Return · Esc | instant full screen · leave |
 | `i` · Tab · `b` · `?` | HUD (minimal → EXIF) · hide overlays · background · all shortcuts |
-| `r` `shift+r` · `\|` `_` | rotate · flip |
+| `r` `shift+r` · `\|` `_` · ⌘S | rotate · flip · save that into the JPEG, without recompressing it |
 | `k` · `,` `.` | play / pause an animation · previous / next frame |
 | `0`–`5` · `6`–`9` · `p` `x` `u` (+Shift = and advance) | stars · colour labels · pick / reject / clear |
 | `v` · ⇧C | picks only (and back) · copy every pick to a folder |

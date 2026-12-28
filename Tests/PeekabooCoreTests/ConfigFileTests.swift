@@ -949,8 +949,9 @@ final class ConfigFileTests: XCTestCase {
     /// the thumbnail grid's `shift+t` (#115), compare's `shift+s` and `shift+d` (#104),
     /// the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (#116), the metadata window's `cmd+i` (#121), the
     /// HDR key's `opt+d` (#130), the share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119), renaming's
-    /// `f2` and `shift+f2` (#125), printing's `cmd+p` and `cmd+shift+p` (#133) and the bursts' keys (#106) at the end of
-    /// `[keys]`, and the current generation; nothing changes in effect, and a second launch changes nothing more.
+    /// `f2` and `shift+f2` (#125), the saved rotation's `cmd+s` (#126), printing's `cmd+p` and `cmd+shift+p` (#133) and the
+    /// bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing changes in effect, and a second launch
+    /// changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
@@ -966,7 +967,7 @@ final class ConfigFileTests: XCTestCase {
                        [["opt+right"], ["opt+left"], ["j"], ["`"], ["shift+a"], ["'"], ["shift+t"], ["shift+s"], ["shift+d"],
                         ["cmd+shift+f"],
                         ["shift+o"], ["opt+h"], ["opt+c"], ["opt+f"], ["opt+e"], ["cmd+i"], ["opt+d"],
-                        ["cmd+shift+s"], ["f2"], ["cmd+p"],
+                        ["cmd+shift+s"], ["f2"], ["cmd+s"], ["cmd+p"],
                         ["shift+b"], ["shift+f2"], ["cmd+shift+p"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
@@ -980,7 +981,8 @@ final class ConfigFileTests: XCTestCase {
                         "\"view.histogram\" = \"opt+h\"", "\"view.clipping\" = \"opt+c\"", "\"view.focus_peaking\" = \"opt+f\"",
                         "\"view.exposure_boost\" = \"opt+e\"", "\"view.metadata\" = \"cmd+i\"", "\"view.hdr\" = \"opt+d\"",
                         "\"file.share\" = \"cmd+shift+s\"",
-                        "\"file.rename\" = \"f2\"", "\"file.print\" = \"cmd+p\"", "\"view.bursts\" = \"shift+b\"",
+                        "\"file.rename\" = \"f2\"", "\"file.save_rotation\" = \"cmd+s\"", "\"file.print\" = \"cmd+p\"",
+                        "\"view.bursts\" = \"shift+b\"",
                         "\"batch.picks:file.rename\" = \"shift+f2\"", "\"batch.picks:file.print\" = \"cmd+shift+p\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
@@ -1354,7 +1356,7 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(bindings.map(\.generation), [29, 29])
         XCTAssertLessThanOrEqual(29, ConfigFile.generation)
         let keys = ["\"file.print\" = \"cmd+p\"", "\"batch.picks:file.print\" = \"cmd+shift+p\""]
-        XCTAssertTrue(ConfigFile.defaultText.contains("\"file.rename\" = \"f2\"\n" + keys[0] + "\n"), "in the Files group")
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"file.save_rotation\" = \"cmd+s\"\n" + keys[0] + "\n"), "in the Files group")
         XCTAssertTrue(ConfigFile.defaultText.contains("\"batch.picks:file.rename\" = \"shift+f2\"\n" + keys[1] + "\n"),
                       "in the Picks group")
         let before = ConfigFile.text(.current, generation: 28)
@@ -1373,6 +1375,46 @@ final class ConfigFileTests: XCTestCase {
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(own))
         XCTAssertFalse(kept.contains(keys[0]), kept)
         XCTAssertTrue(kept.contains(keys[1]), kept)
+    }
+
+    /// The saved rotation's key (#126: `cmd+s`, `file.save_rotation`), free in every layer: a full file of the generation
+    /// before has it at once and gets it once, at the end of `[keys]`, with the vim layer on or off; a line of its own on
+    /// `cmd+s` is kept.
+    func testAFileOfTheGenerationBeforeGetsTheSaveRotationKey() throws {
+        let bindings = Keymap.defaultBindings.filter { $0.actions == [.saveRotation] }
+        XCTAssertEqual(bindings.map(\.keys), [["cmd+s"]])
+        XCTAssertEqual(Action(id: "file.save_rotation"), .saveRotation)
+        XCTAssertEqual(Action.saveRotation.id, "file.save_rotation")
+        XCTAssertNil(Action(id: "batch.picks:file.save_rotation"), "one photo at a time")
+        let generation = bindings[0].generation
+        XCTAssertEqual(generation, 31)
+        XCTAssertLessThanOrEqual(generation, ConfigFile.generation)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(seq("cmd+s")))
+            XCTAssertTrue(Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance).conflicts().isEmpty)
+        }
+        let key = "\"file.save_rotation\" = \"cmd+s\""
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"file.rename\" = \"f2\"\n" + key + "\n"), "in the Files group")
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("save_rotation"))
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+s"), context: .normal), .actions([.saveRotation]), "vim \(vim)")
+            XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+s"), context: .zoomed), .actions([.saveRotation]), "vim \(vim)")
+            XCTAssertEqual(reading.added.filter { $0.generation == generation }.map(\.keys), [["cmd+s"]], "vim \(vim)")
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertEqual(appendedKeys(upgraded).filter { $0.contains("save_rotation") }, [key], upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        let own = before.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"cmd+s\" = \"file.reveal\"\n\n[keys.zoomed]")
+        let reading = try AppConfig.read(toml: own)
+        XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+s"), context: .normal), .actions([.reveal]))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(own))
+        XCTAssertFalse(kept.contains("save_rotation"), kept)
     }
 
     /// The generation of `[general] merge_folders` (#205), read from the setting: a full file of the generation before

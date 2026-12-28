@@ -203,7 +203,8 @@ public enum ConfigFile {
     /// 28: the HUD's text size, `hud.font_size` (#128).
     /// 29: printing's `cmd+p` (`file.print`) and `cmd+shift+p` (`batch.picks:file.print`, #133).
     /// 30: the thumbnail grid's `shift+t` (`view.grid`, #115).
-    public static let generation = 30
+    /// 31: saving the rotation on screen into the JPEG, `cmd+s` (#126).
+    public static let generation = 31
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

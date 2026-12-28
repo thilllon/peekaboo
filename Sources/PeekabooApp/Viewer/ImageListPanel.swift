@@ -213,8 +213,8 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     /// The browsing set turned from revision `from` into `to` by one file alone (`ViewerWindowController.setFiles`): it
-    /// left the set at `row` (`removed`, the set's position before), came into it at `row` (`inserted`), or none did
-    /// (`same`).
+    /// left the set at `row` (`removed`, the set's position before), came into it at `row` (`inserted`), is another version of
+    /// itself there (`changed`), or none did (`same`).
     /// If the rows show `from`, they follow by that one row (`NSTableView.removeRows` / `insertRows`): the others keep
     /// their row views and their contents, and those in view stay where they are when the row was above them; a row in
     /// view lets the rows below it move up or down. Instead of a reload, which makes every row in view again (13 ms of
@@ -247,6 +247,9 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             shownRevision = to
             shownCount += count
             table.noteNumberOfRowsChanged()
+        case .changed(let row):
+            shownRevision = to
+            table.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         case .same:
             shownRevision = to
         }
@@ -262,6 +265,7 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         case inserted(Int)
         /// This many files came at the end of the set.
         case appended(Int)
+        case changed(Int)
         /// The same files.
         case same
     }

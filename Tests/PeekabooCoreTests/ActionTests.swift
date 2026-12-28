@@ -56,16 +56,17 @@ final class ActionTests: XCTestCase {
         }
     }
 
-    /// What brings the viewer forward from the thumbnail grid (#115): how the photo is shown. The steps, the marks, the
-    /// filters and what is done to files stay in the grid, and so does an action that is new, until it is added here.
+    /// What brings the viewer forward from the thumbnail grid (#115): how the photo is shown, and saving that (#126). The steps,
+    /// the marks, the filters and what is done to files stay in the grid, and so does an action that is new, until it is added
+    /// here.
     func testWhatIsAboutThePictureOnScreen() throws {
         let inViewer = Set(["zoom.set:2", "pan.edge:top", "view.compare:2"] + Action.simpleIDs.filter {
             ["zoom", "pan"].contains(String($0.prefix { $0 != "." }))
         } + ["view.fullscreen", "view.fullscreen_native", "view.hud", "view.hud_hide", "view.background", "view.help",
              "view.play_pause", "view.frame_next", "view.frame_prev",
-             "view.rotate_cw", "view.rotate_ccw", "view.flip_h", "view.flip_v", "view.image_list", "view.raw", "view.hdr",
-             "view.pixel_grid", "view.histogram", "view.clipping", "view.focus_peaking", "view.exposure_boost",
-             "view.slideshow"])
+             "view.rotate_cw", "view.rotate_ccw", "view.flip_h", "view.flip_v", "file.save_rotation", "view.image_list",
+             "view.raw", "view.hdr", "view.pixel_grid", "view.histogram", "view.clipping", "view.focus_peaking",
+             "view.exposure_boost", "view.slideshow"])
         let arguments = ["nav.jump:10", "zoom.set:2", "pan.edge:top", "view.compare:2", "view.filter:rejects", "meta.rate:3",
                          "meta.label:red", "meta.flag:pick", "file.move:1", "file.copy:ask", "file.copy_picks:ask",
                          "file.move_rejects:ask", "file.open_with:editor", "exec:true"]

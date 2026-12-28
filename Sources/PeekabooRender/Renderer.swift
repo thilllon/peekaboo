@@ -520,6 +520,8 @@ public final class Renderer {
     public private(set) var quarterTurns = 0
     public private(set) var flippedHorizontally = false
     public private(set) var flippedVertically = false
+    /// The user has turned or flipped the photo since it came on screen, be it back to as it was (`imageTook`).
+    public private(set) var isTurnedByUser = false
     /// GPU time of the last completed frame (ms), for tracing and the bench (written by the frame's completed handler,
     /// on Metal's thread: no main-queue turn per frame).
     public var lastFrameGPUms: Double { frameGPUTime.load() }
@@ -766,6 +768,7 @@ public final class Renderer {
             quarterTurns = 0
             flippedHorizontally = false
             flippedVertically = false
+            isTurnedByUser = false
             if keepZoom {
                 center = relativeCenter * displaySize
             } else {
@@ -846,11 +849,17 @@ public final class Renderer {
     /// The GPU image of `image` if it is shown or prepared; a prepared one becomes the most recently used entry.
     private func touch(_ image: DecodedImage) -> GPUImage? {
         let id = ObjectIdentifier(image.pixels)
-        if let current = gpu, ObjectIdentifier(current.image.pixels) == id { return current }
-        guard let index = prepared.firstIndex(where: { $0.id == id }) else { return nil }
-        let hit = prepared.remove(at: index)
-        prepared.append(hit)
-        return hit.gpu
+        let known: GPUImage
+        if let current = gpu, ObjectIdentifier(current.image.pixels) == id {
+            known = current
+        } else {
+            guard let index = prepared.firstIndex(where: { $0.id == id }) else { return nil }
+            let hit = prepared.remove(at: index)
+            prepared.append(hit)
+            known = hit.gpu
+        }
+        if known.image.orientation != image.orientation { known.turn(as: image) }
+        return known
     }
 
     /// Callbacks, pyramid, and for a neighbour its fit canvas.
@@ -1136,18 +1145,21 @@ public final class Renderer {
     }
 
     public func rotate(clockwise: Bool) {
+        isTurnedByUser = true
         quarterTurns = (quarterTurns + (clockwise ? 1 : 3)) % 4
         center = displaySize / 2
         clampCenter()
     }
 
     public func flip(horizontal: Bool) {
+        isTurnedByUser = true
         if horizontal { flippedHorizontally.toggle() } else { flippedVertically.toggle() }
     }
 
     /// The user's rotation and flips, as another renderer showing the same photo has them (compare mode's switch
-    /// between the single view and a pane, #104). The view centres, as after `rotate`; nothing when they are the same.
-    public func setOrientation(quarterTurns: Int, flippedHorizontally: Bool, flippedVertically: Bool) {
+    /// between the single view and a pane, #104). The view centres, as after `rotate`, but for when they are the same.
+    public func setOrientation(quarterTurns: Int, flippedHorizontally: Bool, flippedVertically: Bool, byUser: Bool = true) {
+        isTurnedByUser = byUser
         let turns = (quarterTurns % 4 + 4) % 4
         guard turns != self.quarterTurns || flippedHorizontally != self.flippedHorizontally
                 || flippedVertically != self.flippedVertically else { return }
@@ -1157,6 +1169,28 @@ public final class Renderer {
         center = displaySize / 2
         relativeCenter = SIMD2(0.5, 0.5)
         clampCenter()
+    }
+
+    /// The file of the image shown took `turn`, which the user had turned it by (#126: a saved rotation), or gave it back: the
+    /// image is turned by it from now on, and the user's rotation is what is left. No pixel on screen moves, and the canvas
+    /// stays. Not so with a pair's RAW on screen, which is as it was; nor with a photo the user has not turned since it came on
+    /// screen, having left it before its file was written: that one is shown as its file has it. The picture turns then, about
+    /// its middle as by `rotate`, and wants a frame: true.
+    @discardableResult
+    public func imageTook(_ turn: CGImagePropertyOrientation) -> Bool {
+        guard let image else { return false }
+        let shown = image.orientation.turned(by: userOrientation)
+        let left = (isTurnedByUser ? turn.inverse.turned(by: userOrientation) : .up).steps, turned = image.turned(by: turn)
+        self.image = turned
+        for tier in [gpu, previousTier] { if let tier { tier.turn(as: tier.image.turned(by: turn)) } }
+        // Mirrored first, then turned, is turned the other way first.
+        quarterTurns = left.isMirrored ? (4 - left.turns) % 4 : left.turns
+        flippedHorizontally = left.isMirrored
+        flippedVertically = false
+        guard turned.orientation.turned(by: userOrientation) != shown else { return false }
+        center = displaySize / 2
+        clampCenter()
+        return true
     }
 
     /// Gestures (pinch, scroll, drag) in progress: the renderer uses its cheap path while the zoom changes and
@@ -1930,7 +1964,8 @@ public final class Renderer {
         return m
     }
 
-    /// The user's rotation and flips as an EXIF orientation: what a print of the photo on screen (#133) is turned by.
+    /// The user's rotation and flips as an EXIF orientation: what a print of the photo on screen (#133) is turned by, and what is
+    /// saved in its file (#126).
     public var userOrientation: CGImagePropertyOrientation {
         (1...8).lazy.compactMap(CGImagePropertyOrientation.init(rawValue:)).first { Perm.exif($0) == userTurn } ?? .up
     }

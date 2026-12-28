@@ -251,12 +251,15 @@ public struct Keymap: Sendable, Equatable {
                 n(.copyPath, "opt+cmd+c"),
                 n(.openWith("editor"), "e"),
                 n(.openWithChooser, "shift+e"),
-                // The share sheet for the photo on screen (#122; no app has a standard key for it, and Peekaboo saves
-                // nothing): generation 20, so a full file of 1 to 19 gets it once.
+                // The share sheet for the photo on screen (#122; no app has a standard key for it): generation 20, so a full
+                // file of 1 to 19 gets it once.
                 n(.share, "cmd+shift+s").since(20),
                 // Rename the photo on screen (#125), on Lightroom's and XnView's rename key: generation 25, so a full file
                 // of 1 to 24 gets it once.
                 n(.rename(nil), "f2").since(25),
+                // The rotation on screen into the JPEG (#126), on every app's key to save: generation 31, so a full file of 1 to
+                // 30 gets it once.
+                n(.saveRotation, "cmd+s").since(31),
                 // The print panel for the photo on screen (#133), on every app's print key: generation 29, so a full file of 1
                 // to 30 gets it once.
                 n(.print, "cmd+p").since(29),

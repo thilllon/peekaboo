@@ -627,6 +627,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
         pipeline.isGone = { FileActions.gone($0) != nil }
+        pipeline.isBeingWritten = { [weak self] in self?.fileActionsMade?.writing == $0.url }
         // A batch of capture times and ratings (at most every 0.5 s while the sweep reads, #168): the ratings it found
         // (#108), the bursts, if asked for (#106), and the capture-time order once every time is read (#119).
         pipeline.onCaptureMetadata = { [weak self] in
@@ -3333,6 +3334,65 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         handle(fileActions.rename(file, as: text, capture: capture))
     }
 
+    /// `file.save_rotation` (#126): the rotation and flips of the photo on screen (in compare mode, of the selected pane's) go
+    /// into its JPEG in the background, without decoding it.
+    private func saveRotation() {
+        guard let file = pipeline.currentFile else { return }
+        guard !awaitsCompanions else { return refuse(stillReading) }  // whether it has a RAW, which keeps its own
+        guard isShowing(file), let image = renderer.image, let shownVersion else { return refuse(whyNotShown(file)) }
+        guard file.pairedRAW == nil || (image.rawSource == nil && !pipeline.decodesRAW(file)) else {
+            // Its own orientation may be another than the JPEG's, which would get one that nobody has seen.
+            return refuse("The RAW keeps its orientation: J shows the JPEG")
+        }
+        let turn = renderer.userOrientation
+        guard turn != .up else { return refuse("No rotation to save") }
+        handle(fileActions.saveRotation(file, by: turn, shown: shownVersion))
+    }
+
+    /// The file of a photo took the rotation it was shown with (#126), or an undo gave it back: it is the same picture, so what
+    /// is decoded of it stays, and the view turns it by that much less, or more. Nothing on screen moves, however the user turned
+    /// it meanwhile (but for the RAW of a pair and a photo that was left, `Renderer.imageTook`). Its marks and its capture time are the ones it had, so that
+    /// neither is read again and a filter and a capture-time order stay as they are. Not when its new version is known already
+    /// (a listing, a decode): that one shows as any does.
+    private func take(_ turned: FileOperations.Turned) {
+        let before = pipeline.filesRevision
+        // The set and the listing its marks were read for are one array, as a rule: let go of here, else writing one entry
+        // copies it all.
+        let isOne = Self.isOne(picksListing, browsingSet)
+        if isOne { picksListing = [] }
+        let isTaken = pipeline.take(turned)
+        if filter != nil { Self.take(turned, in: &allFiles) }
+        if isOne { picksListing = browsingSet } else { Self.take(turned, in: &picksListing) }
+        guard isTaken, let i = pipeline.index(of: turned.url) else { return }
+        let file = pipeline.files[i]
+        if imageListOpen { imageList?.setChanged(.changed(i), from: before, to: pipeline.filesRevision) }
+        var turns = compare?.take(turned, as: file) ?? false
+        if shownFile == file, shownVersion == turned.was {
+            if compare == nil { turns = mainRenderer.imageTook(turned.by) }
+            shownFile = file
+            shownVersion = turned.now
+            faceCursor = nil  // the faces are looked for anew
+        }
+        if turns { afterGeometryChange() }  // the picture turned on screen
+        updateHUD()
+        prepareNeighbours()
+        makeBursts()  // of the set as it is now: the same
+        // A read of the marks under way has the version before, and a sweep may have met the file while it was written.
+        if picks.isReading || !pipeline.isMetadataComplete || pipeline.captureIndex.metadata(of: file) == nil { readPicks() }
+    }
+
+    private static func isOne(_ a: [ImageFile], _ b: [ImageFile]) -> Bool {
+        a.count == b.count && a.withUnsafeBufferPointer { a in b.withUnsafeBufferPointer { a.baseAddress == $0.baseAddress } }
+    }
+
+    /// The photo in `files`, a set or a listing of it, is the version it is now. One walk, comparing names before URLs.
+    private static func take(_ turned: FileOperations.Turned, in files: inout [ImageFile]) {
+        let name = turned.url.lastPathComponent
+        if let i = files.firstIndex(where: { $0.name == name && $0.url == turned.url }), FileStamp(files[i]) == turned.was {
+            files[i] = files[i].restamped(turned.now)
+        }
+    }
+
     /// Files the app renamed (#125): the set lists them by their old names until the listing asked for now, and so does all
     /// that is known of them, which follows them then (`takeRenames`). Only what that listing sorts by, and what the metadata
     /// sweep reads next, goes by the new names from now on: their capture times (a capture-time order keeps their places).
@@ -3496,8 +3556,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Trash, a delete, a move and a copy would leave them behind; the first three wait for a copy of the photo too
     /// (`FileActions.stillCopies`). A mark goes to the photo's own file, which is right for a JPEG, but not for the RAW of a pair
     /// (the pair has its JPEG's marks) nor with `[rating] xmp` (they go to its RAW's sidecar too, which may be on its way); on a
-    /// photo that is taken away or put back it waits in any case. All else is about the file on screen alone, listed or not:
-    /// share, drag out, reveal, open with, `exec:`, the copied path, name and image.
+    /// photo that is taken away, put back or written to (#126) it waits in any case. All else is about the file on screen alone,
+    /// listed or not: share, drag out, reveal, open with, `exec:`, the copied path, name and image.
     private func waitsForCompanions(_ action: Action) -> String? {
         let isMark: Bool, takes: Bool
         switch action {
@@ -4037,7 +4097,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Run what a key, a menu item or a script asks for, as the window in front means it: in the thumbnail grid a step goes
     /// the way its key points (`chord`), and what is about the picture is done in the viewer, which comes forward. The list
     /// ends at a mark, a copy, a move, a delete or a Trash that is refused as the photo's companions are not known yet (#217), or
-    /// as the photo is on its way (#244).
+    /// as the photo is on its way (#244) or its rotation is being saved (#126).
     func run(_ actions: [Action], chord: KeyChord? = nil, isRepeat: Bool = false) {
         for action in actions {
             let waits = waitsForCompanions(action) != nil
@@ -4285,6 +4345,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .moveRejects(let target): removeRejects(to: target)
         case .batch(let scope, let action): runBatch(scope, action)
         case .rename(let template): rename(as: template)
+        case .saveRotation: saveRotation()
         case .print:
             if let busy = fileActions.busyBatch { return refuse(busy) }
             if let file = pipeline.currentFile, handOut() != nil { printPhotos([file]) }
@@ -4694,8 +4755,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `action` is about the file of the photo on screen, or an undo: nothing of the photos around it.
     private func isAboutFile(_ action: Action) -> Bool {
-        if case .rename = action { return true }  // the viewer's own
-        return fileActions.handles(action)
+        switch action {
+        case .rename, .saveRotation: return true  // the viewer's own
+        default: return fileActions.handles(action)
+        }
     }
 
     /// `action` takes files by their names, hands them out, or changes them.
@@ -4821,6 +4884,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 rescanQueued = false
                 rescanFolder()
             }
+        case .turned(let turned):
+            take(turned)
         case .restored(let file):
             restore(file)
             takenWhileListing.removeAll { $0 == file }
@@ -5625,6 +5690,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func switchRAW() {
         guard let file = pipeline.currentFile else { return }
         if file.pairedRAW != nil {
+            // Its rotation is on its way from the view into the JPEG alone (#126): the RAW would turn as it lands.
+            if fileActionsMade?.writing == file.url { return refuse(fileActions.busy) }
             resetRange(of: file)
             let raw = !pipeline.decodesRAW(file)
             pipeline.setDecodesRAW(raw, for: file)
@@ -5912,7 +5979,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The rotation and flips of the photo on screen, from the renderer that showed it to the one that shows it next.
     private static func copyOrientation(from source: Renderer, to target: Renderer) {
         target.setOrientation(quarterTurns: source.quarterTurns, flippedHorizontally: source.flippedHorizontally,
-                              flippedVertically: source.flippedVertically)
+                              flippedVertically: source.flippedVertically, byUser: source.isTurnedByUser)
     }
 
     /// Some panes held their canvas back for a later frame (`ComparePanes.render`): a frame one display refresh from

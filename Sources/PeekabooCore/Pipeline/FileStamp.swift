@@ -29,6 +29,12 @@ public struct FileStamp: Equatable, Sendable {
         self.init(size: file.byteSize, modified: file.modified, fileID: file.fileID)
     }
 
+    /// The version of the file that `stamp` is of.
+    init(_ stamp: FileOperations.Stamp) {
+        self.init(size: stamp.size, modified: FolderScanner.seconds(timespec(tv_sec: stamp.seconds, tv_nsec: stamp.nanoseconds)),
+                  fileID: stamp.inode)
+    }
+
     /// `stat` the file (~2 µs; follows symbolic links, like the listing). Nil when it cannot be stat'ed.
     static func read(_ url: URL) -> FileStamp? {
         var st = stat()
@@ -49,7 +55,7 @@ public struct FileStamp: Equatable, Sendable {
 extension ImageFile {
     /// The same file as seen on disk: its size, its modification time and which file it is (one opened before its folder is
     /// listed does not know, and an app may save a new file in its place).
-    func restamped(_ stamp: FileStamp) -> ImageFile {
+    public func restamped(_ stamp: FileStamp) -> ImageFile {
         ImageFile(url: url, name: name, byteSize: stamp.size, modified: stamp.modified, fileID: stamp.fileID,
                   companions: companions)
     }

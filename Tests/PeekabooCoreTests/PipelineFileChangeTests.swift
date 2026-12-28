@@ -243,6 +243,98 @@ final class PipelineFileChangeTests: PipelineTestCase {
                       "still the old content: \(String(describing: decodedBytes(pipeline, files[0]))) bytes")
     }
 
+    // MARK: A photo the app turned (#126)
+
+    /// While the app writes to a photo, and until it has said what became of it, the photo is the one that was decoded. Then it
+    /// has the same pixels, turned, and nothing decodes them again.
+    func testAPhotoTheAppTurnsKeepsItsPixels() throws {
+        for name in ["a.jpg", "b.jpg", "c.jpg"] { try write(name, bytes: 1000, age: 3600) }
+        let files = try FolderScanner.scan(directory)
+        let pipeline = makePipeline(FileContentDecoder()) { $0.tuning.fullMaxCostMs = 0 }
+        pipeline.setFiles(files, index: 0)
+        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } })
+        let image = try XCTUnwrap(pipeline.best(for: files[0])), decodes = pipeline.stats.decodes
+        var isWriting = true
+        pipeline.isBeingWritten = { isWriting && $0 == files[0] }
+        try write("a.jpg", bytes: 1036, age: 3500)
+        try write("b.jpg", bytes: 2000, age: 3500)
+        for i in [1, 0, 1, 0] {  // it looks at a photo that is come to
+            pipeline.navigate(to: i, isRepeat: false)
+            spin(for: 0.1)
+        }
+        XCTAssertTrue(spin(timeout: 3) { self.decodedBytes(pipeline, files[1]) == 2000 }, "another app's photo is decoded")
+        XCTAssertTrue(pipeline.best(for: files[0])?.pixels === image.pixels)
+        XCTAssertEqual(FileStamp(pipeline.files[0]), FileStamp(files[0]))
+
+        isWriting = false
+        let turned = FileOperations.Turned(url: files[0].url, by: .right, was: try XCTUnwrap(FileStamp(files[0])),
+                                           now: try XCTUnwrap(FileStamp.read(url("a.jpg"))))
+        let revision = pipeline.filesRevision, others = pipeline.stats.decodes
+        XCTAssertGreaterThan(others, decodes)
+        XCTAssertTrue(pipeline.take(turned))
+        XCTAssertGreaterThan(pipeline.filesRevision, revision)
+        XCTAssertEqual(FileStamp(pipeline.files[0]), turned.now)
+        for i in [1, 0] {
+            pipeline.navigate(to: i, isRepeat: false)
+            spin(for: 0.2)
+        }
+        let after = try XCTUnwrap(pipeline.best(for: pipeline.files[0])), info = try XCTUnwrap(pipeline.info(for: pipeline.files[0]))
+        XCTAssertTrue(after.pixels === image.pixels)
+        XCTAssertEqual(after.orientation, .right)
+        XCTAssertEqual([after.fullWidth, after.fullHeight], [3000, 4000])
+        XCTAssertEqual([info.orientedWidth, info.orientedHeight, info.pixelWidth, info.pixelHeight], [3000, 4000, 4000, 3000])
+        XCTAssertEqual(pipeline.stats.decodes, others)
+
+        // Told late: another version is there by now.
+        XCTAssertFalse(pipeline.take(turned))
+        XCTAssertEqual(pipeline.best(for: pipeline.files[0])?.orientation, .right)
+    }
+
+    /// A photo that a filter leaves out when its file is turned (an undo reaches it) has its pixels when it is back.
+    func testAPhotoTurnedWhileAFilterLeavesItOutKeepsItsPixels() throws {
+        for name in ["a.jpg", "b.jpg"] { try write(name, bytes: 1000, age: 3600) }
+        let files = try FolderScanner.scan(directory)
+        let pipeline = makePipeline(FileContentDecoder()) { $0.tuning.fullMaxCostMs = 0 }
+        pipeline.setFiles(files, index: 1)
+        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } })
+        let image = try XCTUnwrap(pipeline.best(for: files[0]))
+        pipeline.setFiles([files[1]], index: 0)
+        try write("a.jpg", bytes: 1036, age: 3500)
+        let turned = FileOperations.Turned(url: files[0].url, by: .right, was: try XCTUnwrap(FileStamp(files[0])),
+                                           now: try XCTUnwrap(FileStamp.read(url("a.jpg"))))
+        XCTAssertFalse(pipeline.take(turned), "the set does not have it")
+        let decodes = pipeline.stats.decodes, changed = pipeline.stats.changedOnDisk
+        let now = files[0].restamped(turned.now)
+        pipeline.setFiles([now, files[1]], index: 0)
+        spin(for: 0.3)
+        let after = try XCTUnwrap(pipeline.best(for: now))
+        XCTAssertTrue(after.pixels === image.pixels)
+        XCTAssertEqual(after.orientation, .right)
+        XCTAssertEqual(pipeline.stats.decodes, decodes)
+        XCTAssertEqual(pipeline.stats.changedOnDisk, changed)
+    }
+
+    /// What was read of the photo before it was turned, and lands afterwards, is not taken for it.
+    func testADecodeOfThePhotoBeforeItWasTurnedIsNotTaken() throws {
+        try write("a.jpg", bytes: 1000, age: 3600)
+        let files = try FolderScanner.scan(directory)
+        let pipeline = makePipeline(FileContentDecoder(delayMs: 200)) { $0.tuning.fullMaxCostMs = 0 }
+        var landed: [Int64?] = []
+        pipeline.onDecoded = { file, _ in landed.append(self.decodedBytes(pipeline, file)) }
+        pipeline.setFiles(files, index: 0)
+        spin(for: 0.05)
+        usleep(600_000)  // it ends, and waits for the main thread
+        XCTAssertNil(pipeline.best(for: files[0]))
+        try write("a.jpg", bytes: 1036, age: 3500)
+        let now = try XCTUnwrap(FileStamp.read(url("a.jpg")))
+        XCTAssertTrue(pipeline.take(FileOperations.Turned(url: files[0].url, by: .right, was: try XCTUnwrap(FileStamp(files[0])),
+                                                          now: now)))
+        XCTAssertTrue(spin(timeout: 5) { self.has(pipeline, pipeline.files[0], .screen) })
+        XCTAssertEqual(Set(landed), [1036])
+        XCTAssertEqual(FileStamp(pipeline.files[0]), now)
+        XCTAssertEqual(pipeline.best(for: pipeline.files[0])?.orientation, .up, "as the decoder read it")
+    }
+
     // MARK: Files that get each other's names (#125)
 
     private func firstByte(_ pipeline: ImagePipeline, _ name: String) -> UInt8? {

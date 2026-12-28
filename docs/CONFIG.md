@@ -84,6 +84,7 @@ value it lists is the one in effect.
 | 28 | `[hud] font_size = 12.0`, the size of the overlay's text (files of earlier versions still name it as planned in their opening comment; it is read now) |
 | 29 | `"file.print" = "cmd+p"` and `"batch.picks:file.print" = "cmd+shift+p"`, the keys of [printing](#print) |
 | 30 | `"view.grid" = "shift+t"`, the key of the [thumbnail grid](#navigation-and-view) |
+| 31 | `"file.save_rotation" = "cmd+s"`, the key that [saves the rotation](#save-the-rotation) on screen into the JPEG |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -214,7 +215,7 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`30` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`31` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `opt+d` (`view.hdr`) switches the photo on screen alone ([HDR for one photo](#hdr-for-one-photo)). `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -698,7 +699,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.background` | cycle black → gray → checker |
 | `view.pixel_grid` | turn the pixel grid (`[view] pixel_grid`: from a zoom of 800 %, not at fit or fill) on or off for the session; nothing is written |
 | `view.histogram`, `view.clipping`, `view.focus_peaking`, `view.exposure_boost` | turn an [inspection overlay](#inspection-overlays) on or off for the session: the histogram of the image on screen, its clipped highlights and shadows, focus peaking, the view brighter by `[view] exposure_boost` stops; nothing is written, and the file never changes |
-| `view.rotate_cw`, `view.rotate_ccw`, `view.flip_h`, `view.flip_v` | rotate / flip the view (the file is not changed) |
+| `view.rotate_cw`, `view.rotate_ccw`, `view.flip_h`, `view.flip_v` | rotate / flip the view (the file is not changed until you [save the rotation](#save-the-rotation)) |
 | `view.play_pause` | play or pause an animation (GIF, APNG, WebP, HEIC / AVIF sequence); after its last loop, play again |
 | `view.frame_next`, `view.frame_prev` | pause the animation and step one frame (wraps around; hold to keep stepping) |
 | `view.picks_only` | browse only the photos flagged Pick, or every photo again (see [picks](#picks)); the [filter](#filters)'s criterion `Picks` |
@@ -738,7 +739,8 @@ is when the photos around it change: the photo with the border, or the first one
 - The arrows and, with the vim layer, `h` `j` `k` `l` go the way they point, page up and page down by the rows in view.
   Every other key of `nav.next` and `nav.prev` (space, say) goes to the next or the previous photo.
 - A click shows the photo in the viewer behind; a double click brings the viewer forward. So do `shift+t` and every
-  action about the picture itself: zoom, pan, full screen, the overlays, rotation, compare, the slideshow.
+  action about the picture itself: zoom, pan, full screen, the overlays, rotation and saving it, compare, the
+  slideshow.
 - Marks, moves, renames, the Trash and everything else act on the photo with the border, as in the viewer. Toasts show in
   the window in front.
 - `esc` closes the grid. In the viewer it goes back to an open grid where it would close the window. `cmd+w` closes the
@@ -825,6 +827,7 @@ pin.
 | `file.trash_rejects` | move every photo of the folder flagged Reject to the Trash, after a confirmation that says how many (see [picks](#picks)); one undo puts them all back |
 | `file.move_rejects:<target>` | move every photo of the folder flagged Reject to a slot, a path, `ask` or `last`; a relative one (`./_rejects`) is a folder next to each photo |
 | `file.rename`, `file.rename:<template>` | rename the photo on screen in a sheet, or to what a template makes of it without asking (see [rename](#rename)); undoable |
+| `file.save_rotation` | write the rotation and flips on screen into the photo's JPEG without recompressing it (see [save the rotation](#save-the-rotation)); undoable |
 | `file.print` | the print panel for the photo on screen, on paper or as a PDF (see [print](#print)) |
 | `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.print` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
@@ -848,7 +851,7 @@ pin.
 
 | Id | Does |
 |---|---|
-| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rename, rating, label, flag; every reject trashed or moved, or the picks copied or renamed, is one step) |
+| `app.undo`, `app.redo` | undo / redo the last file action (trash, move, copy, rename, rating, label, flag, saved rotation; every reject trashed or moved, or the picks copied or renamed, is one step) |
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
@@ -909,6 +912,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `file.open_with:editor` / `file.open_with_chooser` | `e` / `shift+e` |
 | `file.share` | `cmd+shift+s` |
 | `file.rename` | `f2` (`fn` + F2, unless the F keys are set to be standard function keys) |
+| `file.save_rotation` | `cmd+s` |
 | `file.print` | `cmd+p` |
 | `meta.rate:0`…`5` | `0`…`5` |
 | `meta.label:red` `yellow` `green` `blue` | `6` `7` `8` `9` |
@@ -1420,6 +1424,37 @@ known yet.
   [one timeline from several folders](#one-timeline-from-several-folders) too), and the folder is listed once at the end. A
   photo opened on its own together with other files or folders stays in the set, at its place.
 
+### Save the rotation
+
+`r`, `shift+r`, `|` and `_` turn the view alone, until you leave the photo. `file.save_rotation` (`cmd+s`, File › Save
+Rotation) writes what they did into the photo's JPEG, in the background: the orientation in its header changes and nothing
+else, so no pixel is compressed again, and Finder and every other app show the photo turned too. On screen nothing moves.
+In [compare](#compare) mode it is the selected pane's photo. ⌘Z gives the file its bytes and its date back, and the view the
+rotation. A photo you left meanwhile and came back to is shown as its file is.
+
+- **A photo that has an orientation** (what cameras and phones write) is changed where it is: one byte of its EXIF, and one
+  of its XMP when that names an orientation too, so that the two agree. It stays the same file, with its Finder tags, its
+  permissions and access rules, the date it was made and its other names (hard links). Its modification date is new, so that
+  backups and other apps notice; with `sort = "modified"` the photo has another place from the next listing on. In the
+  order of names and of capture times it stays where it is, and a [filter](#filters) keeps it.
+- **One without** gets it, and is a few bytes longer: a new file with all of the above but the hard links is written beside
+  it, hidden, and takes its place in one step once it is whole and on the disk.
+- **Whatever fails, the photo is as it was**: a full disk, a lock, an app that saved it meanwhile. Only a crash or a
+  power cut while the new file is written can leave that hidden file (`.peekaboo-….tmp`) behind, never half a photo.
+  Until it is done (about a hundredth of a second, more on a slow card), and while ⌘Z or ⇧⌘Z writes to it, the photo is
+  not trashed, deleted, moved, copied, rated, labelled or flagged (`Still saving the rotation of IMG_0042.JPG: wait for
+  it to finish`): a mark could go to the file that the new one replaces, and be lost with it. In a key's list of actions
+  the mark goes before `file.save_rotation`, since the list ends at one that has to wait. A ⌘Z that comes to the save
+  waits for it, as for a photo [on its way](#move-and-copy). Nor is a photo written to while it is being copied.
+- **What is not saved, and why, is what the toast says**: another format than JPEG (`only a JPEG can keep one without
+  being recompressed`), a locked or a read-only file, a photo that changed since it came on screen, a damaged header,
+  an XMP whose orientation cannot be changed in place; and for a photo without an orientation also a folder that takes
+  no file, one with hard links, and one whose header has no room or whose further pictures (a gain map, a large
+  preview) would be lost.
+- **Of a [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars)** the JPEG is written; the RAW is the original, and keeps its
+  orientation. The toast says so, and `j` shows the RAW as it is. With the RAW on screen nothing is saved: the two may be
+  turned differently by then, and the JPEG would get an orientation you have not seen.
+
 ### Shortcuts, AppleScript and the command line
 
 Another app can run Peekaboo's actions, as their keys do, and get the photos browsed as files. It names a folder
@@ -1464,9 +1499,9 @@ peekaboo --list rating:4,label:red | while IFS= read -r photo; do sips -Z 2048 "
 | a key of Peekaboo that runs a shortcut | `exec:shortcuts run "<name>" -i {path}` ([exec](#exec-commands)) |
 
 `run action` answers once the action has ended, with the toast the window shows: a batch once its last photo is done,
-a rename once the files have their names, `app.open` once the panel is closed, `zoom.face` and `zoom.af_point` once they
-have zoomed. `file.share` and `file.share_picks` answer when macOS's share sheet shows; what you choose in it is between
-you and it.
+a rename once the files have their names, `file.save_rotation` once the file has it, `app.open` once the panel is closed,
+`zoom.face` and `zoom.af_point` once they have zoomed. `file.share` and `file.share_picks` answer when macOS's share
+sheet shows; what you choose in it is between you and it.
 
 | Case | Answer |
 |---|---|
@@ -1571,7 +1606,8 @@ on contact sheets or one a page. macOS's print panel opens on the window with it
   the file's EXIF or GPS, nothing of what was cut off.
 - **In the background**: once the panel is closed you can go on browsing (the viewer's own decodes come first), open another
   folder or close the window. A toast tells the page it is at, then what it made (`Saved Wedding.pdf · 12 pages`). Batches,
-  renames and the undo of a rename wait for its end; every other undo works.
+  renames, a [rotation to save](#save-the-rotation) and the undo of either of these two wait for its end; every other undo
+  works.
 - **Esc stops it** (`Stopping…`, `Printing stopped`), as quitting does: nothing is printed, and no PDF is left. Until it has
   ended, Esc only stops it, as for a [batch](#batches).
 - A photo that cannot be read, or is no longer there, is a grey box over its name, and the toast names it. If its folder is

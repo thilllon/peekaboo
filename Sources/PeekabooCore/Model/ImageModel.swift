@@ -97,6 +97,32 @@ public enum Tier: Int, Comparable, Sendable, CaseIterable {
     public static func < (a: Tier, b: Tier) -> Bool { a.rawValue < b.rawValue }
 }
 
+extension CGImagePropertyOrientation {
+    /// What leads to it: the picture mirrored left to right or not, then its quarter turns clockwise.
+    public var steps: (turns: Int, isMirrored: Bool) { Self.allSteps[Int(rawValue) - 1] }
+
+    public init(turns: Int, isMirrored: Bool) {
+        let turns = (turns % 4 + 4) % 4
+        self.init(rawValue: UInt32(Self.allSteps.firstIndex { $0.turns == turns && $0.isMirrored == isMirrored }! + 1))!
+    }
+
+    /// The orientation of a picture of this one once it is turned by `turn` as it is shown (#126).
+    public func turned(by turn: CGImagePropertyOrientation) -> CGImagePropertyOrientation {
+        let first = steps, then = turn.steps
+        // Mirrored, a turn clockwise goes the other way round.
+        return Self(turns: then.turns + (then.isMirrored ? -first.turns : first.turns),
+                    isMirrored: first.isMirrored != then.isMirrored)
+    }
+
+    /// The turn that takes this one back.
+    public var inverse: CGImagePropertyOrientation { steps.isMirrored ? self : Self(turns: -steps.turns, isMirrored: false) }
+
+    /// By EXIF value, from 1.
+    private static let allSteps: [(turns: Int, isMirrored: Bool)] = [
+        (0, false), (0, true), (2, false), (2, true), (3, true), (1, false), (1, true), (3, false),
+    ]
+}
+
 /// Cheap metadata read without decoding pixels.
 public struct ImageInfo: Sendable {
     /// Stored pixel size (before EXIF orientation).
@@ -145,6 +171,13 @@ public struct ImageInfo: Sendable {
     /// Displayed (oriented) size.
     public var orientedWidth: Int { swapsAxes ? pixelHeight : pixelWidth }
     public var orientedHeight: Int { swapsAxes ? pixelWidth : pixelHeight }
+
+    /// That of the same image turned by `turn` as it is shown (#126).
+    func turned(by turn: CGImagePropertyOrientation) -> ImageInfo {
+        ImageInfo(pixelWidth: pixelWidth, pixelHeight: pixelHeight, orientation: orientation.turned(by: turn),
+                  typeIdentifier: typeIdentifier, hasAlpha: hasAlpha, hasGainMap: hasGainMap, hdrTransfer: hdrTransfer,
+                  frameCount: frameCount, colorProfileName: colorProfileName, exif: exif, capture: capture)
+    }
 }
 
 /// Pixels of one tier of one image, ready for the GPU.
@@ -179,6 +212,16 @@ public struct DecodedImage: @unchecked Sendable {
         self.decodeNanos = decodeNanos
         self.isApproximate = isApproximate
         self.rawSource = rawSource
+    }
+
+    /// The same pixels once the JPEG they are of was turned by `turn` (#126): shown turned as much. Those of a pair's RAW are of
+    /// another file, which keeps its orientation: as they are.
+    public func turned(by turn: CGImagePropertyOrientation) -> DecodedImage {
+        guard rawSource == nil else { return self }
+        let swapsAxes = turn.steps.turns % 2 == 1
+        return DecodedImage(pixels: pixels, tier: tier, fullWidth: swapsAxes ? fullHeight : fullWidth,
+                            fullHeight: swapsAxes ? fullWidth : fullHeight, orientation: orientation.turned(by: turn),
+                            isHDR: isHDR, decodeNanos: decodeNanos, isApproximate: isApproximate, rawSource: rawSource)
     }
 }
 

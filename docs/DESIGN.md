@@ -667,7 +667,7 @@ viewers score 21–26 dB and alias 10–25× more.
 - What runs is listed once (`FileActions.InFlight`): its place, what it is doing in the words of the toasts, the files it
   holds and the folders it changes. Why an undo, a batch or a rename cannot start now, and whether the rescans wait, is
   read from that list (`busy`, `busyBatch`, `isChangingFolders`). A print (#133) is not in it, as it changes nothing: a batch
-  and a rename wait for it, and an undo or a redo that renames photos (`printing`). While a photo is being copied, or is on
+  and a rename wait for it, and an undo or a redo that renames photos or turns one (`printing`). While a photo is being copied, or is on
   its way with its RAW, what would take one of its files away or rename it is refused (`stillCopies`, #244), before a question
   is asked and again after the answer; a batch, and an undo or a redo of one, holds the photos it has yet to do. Where a photo
   is being taken away or put back, or comes with its RAW, it is not copied nor marked either (`stillParts`): it may be listed
@@ -800,11 +800,12 @@ viewers score 21–26 dB and alias 10–25× more.
   each file, and terminates the command that runs (`killpg`: a `Process` leads its own group); the key's turn pays one check
   of it, and nothing else of the batch is on the navigation path.
   Printing (#133, `file.print`, `batch.*:file.print`) is a job that changes nothing: undo and redo do not wait for it,
-  but for those that rename photos (`renamesNext`), as it goes by their names. macOS's print panel is a sheet on the
-  window in front (`NSPrintOperation.runModal`), and with it closed AppKit asks for the pages on a thread of its own
-  (`canSpawnSeparateThread`; `PrintPages`, one view of the paper's size that draws page after page). `SheetLayout` says which
-  photos a page has and where, a grid of equal cells, and draws a photo and its caption in one; it is all that the panel's
-  section changes and that is remembered (`ViewerUIState`, once a print was made). Each photo is
+  but for those that rename photos or turn one (`changesPhotosNext`), as it reads them by their names, turned as they
+  were. macOS's print panel is a sheet on the window in front (`NSPrintOperation.runModal`), and with it closed AppKit asks
+  for the pages on a thread of its own (`canSpawnSeparateThread`; `PrintPages`, one view of the paper's size that draws page
+  after page). `SheetLayout` says which photos a page has and where, a grid of equal cells, and draws a photo and its caption
+  in one; it is all that the panel's section changes and that is remembered (`ViewerUIState`, once a print was made). Each
+  photo is
   decoded as idle work, deferred (`runWhenIdle`), at the size it has on paper, once the viewer has nothing to decode; the
   scaling and the JPEG that goes into the PDF as it is are made on AppKit's thread. One photo is held at a time, in a
   buffer pool that keeps none; Core Graphics keeps a copy of every JPEG of a PDF until the last page is drawn.
@@ -891,6 +892,40 @@ viewers score 21–26 dB and alias 10–25× more.
   (`ImagePipeline.leftQuickLook`, filled before another rename can give a name away): until the app quits they have their
   own decodes only. When another photo did get the name within that request, QuickLook's own cache can keep the wrong picture, and a
   later launch show it as a preview until the screen tier lands.
+  Saving the rotation (#126, `file.save_rotation`) is the one operation that writes into a photo. What to write is made from
+  the JPEG's header alone (`JPEGOrientation`: its segments up to the first scan, every read checked, the file is not to be
+  trusted) as a list of bytes and what replaces them (`ByteEdit`), which taken back is the undo. ImageIO, which reads the
+  orientation for every decode, reads the turned header before anything is written: when it does not see the orientation
+  meant, nothing is. The XMP is read that way too, inside a JPEG of one pixel: ImageIO takes a packet from a file without
+  the `x:xmpmeta` around it that it wants of a packet alone, and one it cannot read at all is a refusal when it seems to
+  name an orientation. The two bytes of an EXIF orientation, and its digit in the XMP, are written where they are: the
+  inode, and with it the Finder tags, the hard links and the file ID all of Peekaboo goes by, stays, and once they are on
+  the disk the name must still lead to that inode, else the bytes go back (most apps save by putting a new file under the
+  name). A photo without one gets an EXIF segment, or a new first IFD at the end of the one it has (no offset in it changes,
+  the maker notes' included), and the index of a multi-picture file is told that its first picture is longer; then what
+  follows moves, so the file is written anew beside it and renamed over it (`FileOperations.rewrite`: copied with its
+  metadata, on the disk with `F_FULLFSYNC`, and only while the photo is the file that was read, down to its status-change
+  time). `fcopyfile` leaves out the access rules a file has from a folder and keeps those the new one got from its own, so
+  they are set one for one, compared before the rename, and none are on the file while it is made. Each version has a date
+  of its own, also on a card that keeps dates to 2 s, since every cache goes by it.
+  On screen the pixels stay: the file turned by what the view had turned them by, and `ImagePipeline.take` gives the photo
+  its new version and its decoded tiers the new orientation, decoding nothing, while the renderer takes the same turn off
+  the view's own (`Renderer.imageTook`): the product of the two is the matrix it was, so the next frame presents the canvas
+  it has. An undo is the same the other way, and what the user turned meanwhile stays the view's. A photo that was left and
+  shown again before its file was written has no turn of the user's (`Renderer.isTurnedByUser`): nothing is taken off then,
+  and the picture turns to how the file has it, by a frame of its own. The RAW of a pair keeps
+  its orientation, so its tier does (`DecodedImage.turned`), and nothing is saved while it is on screen: composed on the
+  JPEG's own orientation the view's turn would be one nobody saw. Marks and capture time go by the version of a file, and
+  nothing of them changed: the photo's entries follow it in O(1) (`CaptureIndex.follow`, as after a rename), the listing the
+  marks were read for has the new version too, and neither is read again, so a rating filter and a capture-time order stay
+  as they are. That listing is as a rule the pipeline's own array, let go of for the change: one entry is written and no
+  array copied. Until that turn of the main thread the photo stays the listed version, whatever a `stat` sees
+  (`isBeingWritten`), or a look at it in between would decode it again and lose the zoom. The save is in the list of what
+  runs, with the photo it writes to (`FileActions.InFlight`), and has its place on the undo stack from its start. The photo
+  is not marked until it ends (`stillParts`): Finder tags set between the check and the rename would be gone with the old
+  file, and those set beside a write in place can hold the main thread until the disk has it (2.4 ms, 1 ms into a sync of
+  4 ms; 0.05 ms otherwise). A write in place raises no event on the folder; a new file is one listing. A tree's stream reports
+  both, now and then in two parts (two listings, 50 ms apart). Each finds the photo as the viewer knows it.
   The cull counter
   (`★3+ 112 · ✗ 4210 · Picks 37/40`) comes from the same read: the attribute that says Pick also says Reject and the
   rating, so the read builds every marked file's marks and the counts (rejects, one per star level) off the main
