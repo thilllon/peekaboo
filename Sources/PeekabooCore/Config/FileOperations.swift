@@ -3234,7 +3234,10 @@ public final class FileOperations {
         }
         guard !isGone else { return nil }
         let (tags, info) = has ?? (true, true)
-        return (tags ? tagEntries(atPath: path) : nil, info ? finderLabel(atPath: path) : 0)
+        let entries = tags ? tagEntries(atPath: path) : nil, label = info ? finderLabel(atPath: path) : 0
+        // Listed and then not found: it may have gone in between (a rename, #264).
+        if (tags && entries == nil) || (info && label == 0), access(path, F_OK) != 0, errno == ENOENT { return nil }
+        return (entries, label)
     }
 
     /// The attribute name `listxattr` listed is `wanted`.
@@ -3321,9 +3324,16 @@ public final class FileOperations {
     /// meanwhile, asked only for one that is gone (or a RAW without a sidecar).
     public static func marks(of files: [ImageFile], star: Character, sidecars: Bool = false,
                              place: @Sendable (URL) -> URL = { $0 }) -> [CullMarks] {
+        marksFound(of: files, star: star, sidecars: sidecars, place: place).map { $0 ?? CullMarks() }
+    }
+
+    /// `marks(of:star:sidecars:place:)`, nil for a file that was not where it was looked for, which says nothing of it: a
+    /// rename may have taken it that `place` did not know of yet (#264).
+    private static func marksFound(of files: [ImageFile], star: Character, sidecars: Bool,
+                                   place: @Sendable (URL) -> URL) -> [CullMarks?] {
         guard !files.isEmpty else { return [] }
-        let marks = UnsafeMutableBufferPointer<CullMarks>.allocate(capacity: files.count)
-        marks.initialize(repeating: CullMarks())
+        let marks = UnsafeMutableBufferPointer<CullMarks?>.allocate(capacity: files.count)
+        marks.initialize(repeating: nil)
         defer { marks.deallocate() }
         /// What `read` finds of the file listed at `url`, wherever a rename takes it.
         func reading<T>(_ url: URL, _ read: (URL) -> T?) -> T? {
@@ -3338,14 +3348,14 @@ public final class FileOperations {
         let lanes = min(4, files.count)
         DispatchQueue.concurrentPerform(iterations: lanes) { lane in
             for i in files.count * lane / lanes ..< files.count * (lane + 1) / lanes {
-                if let (tags, label) = reading(files[i].url, { tagAttributes(atPath: $0.path) }) {
-                    if let tags { marks[i] = self.marks(ofTags: tags, star: star) }
-                    if label != 0 { marks[i].labels.formUnion(ColorLabels(number: label)) }
-                }
+                guard let (tags, label) = reading(files[i].url, { tagAttributes(atPath: $0.path) }) else { continue }
+                var found = tags.map { self.marks(ofTags: $0, star: star) } ?? CullMarks()
+                if label != 0 { found.labels.formUnion(ColorLabels(number: label)) }
                 if sidecars, let raw = XMPSidecar.subject(of: files[i]), let stars = reading(raw, XMPSidecar.rating(for:)) {
-                    marks[i].fileRating = Int8(stars)
-                    marks[i].fromSidecar = true
+                    found.fileRating = Int8(stars)
+                    found.fromSidecar = true
                 }
+                marks[i] = found
             }
         }
         return Array(marks)
@@ -3356,7 +3366,7 @@ public final class FileOperations {
     /// now) keeps what is known of it while its size, modification time and inode are the same (writing a tag changes
     /// none of them). The others are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can
     /// drop the tags) and the `unknown` ones (a file moved out of the folder may come back), so a new listing of the
-    /// folder reads only what changed. One that cannot be found then keeps what is known too, and an `unknown` one that is
+    /// folder reads only what changed. One that is not found keeps what is known too, and an `unknown` one that is
     /// the same the rating found in the file itself, of which the tags say nothing. `sidecars`: the camera RAWs' XMP sidecar
     /// ratings too (`[rating] xmp`, #108); `place` as in `marks(of:star:sidecars:place:)`. Thread-safe; call it
     /// off the main thread.
@@ -3383,9 +3393,14 @@ public final class FileOperations {
                 }
             }
         }
-        let read = Self.marks(of: unread, star: star.first ?? "★", sidecars: sidecars, place: place)
+        let read = marksFound(of: unread, star: star.first ?? "★", sidecars: sidecars, place: place)
         for (file, tags) in zip(unread, read) {
-            var marks = tags
+            // Asked by the name it was looked for: by now it may be back at the one listed.
+            guard var marks = tags else {
+                let before = known.marks(of: file)
+                if !before.isEmpty { found.append((file, before)) }
+                continue
+            }
             if isTheSame(file) {
                 let before = known.marks(of: file)
                 if !before.fromSidecar { marks = marks.keepingFileRating(of: before) }

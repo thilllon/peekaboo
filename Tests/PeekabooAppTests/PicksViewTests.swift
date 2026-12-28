@@ -357,6 +357,21 @@ final class PicksViewTests: ViewerTestCase {
         hudStarts(viewer, ["img01.jpg", "Picks 1/2"])
     }
 
+    /// A pick that another app took away a moment ago, before the folder's listing says so, is not left out in silence (#264).
+    func testCopyingThePicksNamesOneThatIsGone() throws {
+        let selects = root.appendingPathComponent("selects")
+        let viewer = try makeViewer(toml: "[slots]\nselects = \"\(selects.path)\"\n")
+        let urls = writeSequence(4)
+        try pick([urls[1], urls[3]])
+        openAndWait(viewer, [urls[1]])
+        waitForPicks(viewer, 2)
+        try FileManager.default.moveItem(at: urls[3], to: root.appendingPathComponent("away.jpg"))
+        viewer.perform(.copyPicks("selects"))
+        XCTAssertTrue(spin(10) { self.toastText(viewer)?.hasPrefix("Copied") == true }, toastText(viewer) ?? "no toast")
+        XCTAssertEqual(toastText(viewer), "Copied 1 of 2 picks to selects · 1 failed: img03.jpg is no longer there · ⌘Z")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: selects.path), ["img01.jpg"])
+    }
+
     /// The undo stack outlives a folder: undoing a flag change of the folder browsed before leaves this one's picks.
     func testAnUndoInAnotherFolderLeavesThisFoldersPicksAlone() throws {
         let viewer = try makeViewer()

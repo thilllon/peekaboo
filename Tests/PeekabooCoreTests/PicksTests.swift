@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import PeekabooCore
 
@@ -170,6 +171,23 @@ final class PicksTests: XCTestCase {
         try fm.moveItem(at: away, to: e)
         try tag(e, [])
         XCTAssertEqual(FileOperations.readPicks(of: [renamed], previous: fourth.listing, known: known).picks, [])
+    }
+
+    /// A file is looked for by its listed name right after a rename took that away, and the rename is told only then: not found
+    /// is no file without tags (#264), though it is known by now where it is.
+    func testAFileLookedForAsARenameTakesItKeepsWhatIsKnown() throws {
+        let a = try make("shoot/a.jpg"), b = try make("shoot/b.jpg")
+        let listing = [a, b].map(file), old = root.appendingPathComponent("shoot/old.jpg")
+        try fm.moveItem(at: b, to: old)
+        var known = PickSet()
+        for file in listing { known.set(file, marks: CullMarks(pick: true, rating: 3)) }
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        let read = FileOperations.readPicks(of: listing, known: known) { url in
+            asked.withLock { $0 += 1; return $0 } == 1 ? url : old
+        }
+        XCTAssertEqual(read.marks.marks(of: b), CullMarks(pick: true, rating: 3))
+        XCTAssertEqual(read.marks.marks(of: a), CullMarks(), "it is there, and has no tags")
+        XCTAssertEqual(read.picks, [b])
     }
 
     /// The tags of a file read again say nothing of the rating in the file itself (#108): it stays while the file is the same,

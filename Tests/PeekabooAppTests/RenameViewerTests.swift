@@ -1768,6 +1768,43 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertEqual(picked(), names(viewer), "after the folder's read")
     }
 
+    /// A mark set on the photo on screen while a batch comes to it, whose tags are then looked for by the name it has just lost
+    /// (#264): those known from before the mark are not taken along, and its line says the mark once it is listed.
+    func testAMarkSetAsAPhotoGetsItsNameIsInItsLine() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3)
+        try pick(urls)
+        openAndWait(viewer, [urls[2]])
+        waitForTags(viewer)
+        func line(_ name: String) -> String? {
+            (self.property(viewer, "tagSummaries") as [URL: String]?)?.first { $0.key.lastPathComponent == name }?.value
+        }
+        XCTAssertTrue(spin(20) { line("img02.jpg") == "⚑ Pick" }, line("img02.jpg") ?? "no tags")
+        let read = DispatchSemaphore(value: 0)
+        viewer.readTags = { url in
+            if url.lastPathComponent == "img02.jpg" { _ = read.wait(timeout: .now() + 30) }
+            return FileOperations.tags(of: url)
+        }
+        let before = RenameHold(before: "img02.jpg"), after = RenameHold(after: "img02.jpg")
+        defer {
+            before.release()
+            after.release()
+            read.signal()
+        }
+        let compared = viewer.rescanStats.compared
+        viewer.perform(.batch(.picks, .rename("W{index}")))
+        XCTAssertTrue(spin(20) { before.isReached }, "the batch did not come to it")
+        viewer.perform(.rate(3))
+        before.release()
+        XCTAssertTrue(spin(20) { after.isReached }, "it was not renamed")
+        read.signal()
+        XCTAssertTrue(spin(20) { (self.property(viewer, "tagReadSerials") as [URL: Int]?)?.isEmpty == true }, "no tags read")
+        after.release()
+        settle(viewer, since: compared)
+        XCTAssertEqual(names(viewer), ["W1.jpg", "W2.jpg", "W3.jpg"])
+        XCTAssertTrue(spin(20) { line("W3.jpg") == "★★★ ⚑ Pick" }, line("W3.jpg") ?? "no tags")
+    }
+
     /// What is read by the name of a photo that a batch has renamed is read from the file: the image list's thumbnails, the
     /// AF point, also when the read ends after the batch's listing, and the metadata window's rows. A photo that is away then
     /// (img04) is not remembered as one that has none. So all is there again once the batch is undone, and the photos have the

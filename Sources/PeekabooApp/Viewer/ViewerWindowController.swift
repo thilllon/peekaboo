@@ -433,6 +433,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var afPoints: [URL: (version: String, area: CGRect?)] = [:]
     /// How `zoom.af_point` reads a file's AF point from its maker notes (tests give their own).
     nonisolated(unsafe) var readAFPoint: @Sendable (URL) -> CGRect? = { AFPoint.read($0) }
+    /// Reads the tags of one photo (`loadTags`), off the main thread. Internal for tests.
+    nonisolated(unsafe) var readTags: @Sendable (URL) -> FileOperations.Tags = { FileOperations.tags(of: $0) }
     /// Re-lists the browsed folder when Finder (or anything else) adds, removes or renames files.
     private var folderWatcher: FolderWatcher?
 
@@ -2568,14 +2570,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         tagReadSerials[url] = serial
         // A folder-wide read that begins meanwhile (a copy's, say) is newer, and what lands during it keeps its state.
         let picksGeneration = picksReadGeneration
-        let star = configStore.config.starCharacter.first ?? "★"
+        let star = configStore.config.starCharacter.first ?? "★", readTags = readTags
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // The tag attribute itself, as the folder-wide read does: the tags' colours too, which the filter reads. Its
             // label number from a fresh URL: NSURL caches resource values, which would hide a tag just written.
             // A file that a rename has been past (#125) is read under its new name, never as one without tags.
             let none = FileOperations.Tags()
             let read = FileActions.reading(url, of: listing) {
-                let tags = FileOperations.tags(of: URL(fileURLWithPath: $0.path, isDirectory: false))
+                let tags = readTags(URL(fileURLWithPath: $0.path, isDirectory: false))
                 return tags == none ? nil : tags
             }
             // No file at that name (#264): a rename has just taken it away and is not noted yet, say.
@@ -2590,9 +2592,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 // read ahead for a neighbour can still be in flight when a copy reads the folder's tags).
                 // Nor is anything known of it when the photos were listed by new names meanwhile.
                 guard picksGeneration == self.picksReadGeneration, read != nil else { return self.loadTags(for: file, force: true) }
-                // That says nothing of the photo: what is known of it stays, and its tags are read when they are needed next,
-                // by the name it is listed by then.
-                guard !isMissing else { return }
+                // That says nothing of the photo: its marks stay, and its tags are read when they are needed next, by the name
+                // it is listed by then. Those read before may be from before a mark. Its line stays as it is until then.
+                guard !isMissing else {
+                    self.tags[url] = nil
+                    return
+                }
                 if self.tags.count > self.tagCacheLimit { self.trimTagCache() }
                 let changed = self.tags[url] != result
                 let summary = result.summary
