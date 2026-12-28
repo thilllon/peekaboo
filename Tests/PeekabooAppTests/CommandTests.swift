@@ -2496,7 +2496,7 @@ private final class OpenPanelStandIn: NSPanel {
 }
 
 /// A window nobody sees that never takes the keyboard.
-private final class HiddenPanel: NSPanel {
+final class HiddenPanel: NSPanel {
     init() {
         super.init(contentRect: NSRect(x: -30_000, y: -30_000, width: 10, height: 10), styleMask: .borderless,
                    backing: .buffered, defer: true)

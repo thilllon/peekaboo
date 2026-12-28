@@ -175,8 +175,8 @@ final class ViewerRootView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        // The photo dragged out of this window (#122) opens nothing here.
-        guard !(sender.draggingSource is ViewerView), !fileURLs(sender).isEmpty else { return [] }
+        // A photo dragged out of one of the app's own windows (#122) opens nothing here.
+        guard sender.draggingSource == nil, !fileURLs(sender).isEmpty else { return [] }
         dropHighlight = true
         return .copy
     }

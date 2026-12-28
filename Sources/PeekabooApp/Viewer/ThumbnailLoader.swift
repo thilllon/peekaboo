@@ -2,7 +2,8 @@ import CoreGraphics
 import Foundation
 import PeekabooCore
 
-/// The pictures of a view of many photos (the image list), made off the main thread and kept for the files' versions.
+/// The pictures of a view of many photos (the image list, the thumbnail grid), made off the main thread and kept for the
+/// files' versions.
 ///
 /// The loader asks: the view says what it wants (`wanted`, the most wanted first) and when that may have changed
 /// (`refresh`); no row requests or cancels anything. For each photo wanted, in up to three steps:
@@ -85,8 +86,8 @@ final class ThumbnailLoader {
     /// Main thread: `file` has a picture, or a better one, or turned out to have none (`isUnreadable`).
     var onLoaded: ((ImageFile) -> Void)?
     /// The smallest tier the viewer holds of a file with that many pixels, else its largest, asked when a job starts (main
-    /// thread).
-    var tier: (_ file: ImageFile, _ atLeast: Int) -> DecodedImage? = { _, _ in nil }
+    /// thread). `position`: where the file was in the browsing set when it was asked for, if it was.
+    var tier: (_ file: ImageFile, _ position: Int?, _ atLeast: Int) -> DecodedImage? = { _, _, _ in nil }
     /// Runs `work`, which decodes the file at `url`, once the viewer's pipeline is idle (`ImagePipeline.runWhenIdle`); returns
     /// its ticket. Without a pipeline (tests of the loader alone): at once, on a utility queue.
     var whenIdle: (_ url: URL, _ work: @escaping @Sendable () -> Void) -> Int = { _, work in
@@ -133,7 +134,8 @@ final class ThumbnailLoader {
         }
     }
 
-    private typealias Item = (file: ImageFile, key: Key)
+    /// (`position`: in the browsing set, when it was asked for.)
+    private typealias Item = (file: ImageFile, position: Int, key: Key)
 
     /// Where a job takes the pixels from (it crosses to the queue; a `CGImage` is immutable).
     private enum Pixels: @unchecked Sendable {
@@ -198,7 +200,7 @@ final class ThumbnailLoader {
     /// from the tier instead.
     func tierLanded(_ file: ImageFile) {
         guard !entries.isEmpty, let entry = entries[Key(file)], step(entry) == .decode,
-              usableTier(file, sharp: true) != nil else { return }
+              usableTier(file, at: nil, sharp: true) != nil else { return }
         if let i = tickets.firstIndex(where: { $0.key == entry.key }) {
             guard cancelIdle(tickets[i].ticket) else { return }
             tickets.remove(at: i)
@@ -270,7 +272,7 @@ final class ThumbnailLoader {
             for i in range {
                 let file = wanted.files[i], key = Key(file), entry = entries[key]
                 entry?.asked = asks
-                if step(entry) != nil { queue.append((file, key)) }
+                if step(entry) != nil { queue.append((file, i, key)) }
             }
         }
         tickets.removeAll { entries[$0.key]?.asked != asks && cancelIdle($0.ticket) }
@@ -294,12 +296,12 @@ final class ThumbnailLoader {
             if step == .decode, let entry, entry.hasTier {
                 // Its tier, unless it is gone or too small: then `decode`, which waits at this photo, goes on.
                 entry.hasTier = false
-                if let tier = usableTier(item.file, sharp: true) { start(item, .tier(tier, sharp: true)) }
+                if let tier = usableTier(item, sharp: true) { start(item, .tier(tier, sharp: true)) }
             } else if step == .first {
                 if let entry, let picture = entry.picture, entry.next == nil, isLarger(picture, than: box) {
                     start(item, .picture(picture))
                 } else {
-                    start(item, usableTier(item.file, sharp: false).map { .tier($0, sharp: false) } ?? .file(sharp: false))
+                    start(item, usableTier(item, sharp: false).map { .tier($0, sharp: false) } ?? .file(sharp: false))
                 }
             }
         }
@@ -308,7 +310,7 @@ final class ThumbnailLoader {
             guard !running.contains(item.key) else { return }  // its first picture is on the way
             at.better += 1
             guard step(entries[item.key]) == .better else { continue }
-            start(item, usableTier(item.file, sharp: true).map { .tier($0, sharp: true) } ?? .file(sharp: true))
+            start(item, usableTier(item, sharp: true).map { .tier($0, sharp: true) } ?? .file(sharp: true))
         }
     }
 
@@ -331,10 +333,14 @@ final class ThumbnailLoader {
 
     /// The tier the viewer holds of `file`, if a picture can be drawn from it (`Thumbnail.canMake`: not from half floats, as
     /// a half-float OpenEXR or TIFF and `[decode] hdr`'s screen tiers decode to); `sharp`: if it is large enough for the box.
-    private func usableTier(_ file: ImageFile, sharp: Bool) -> DecodedImage? {
-        guard let tier = tier(file, box.longSide), Thumbnail.canMake(from: tier),
+    private func usableTier(_ file: ImageFile, at position: Int?, sharp: Bool) -> DecodedImage? {
+        guard let tier = tier(file, position, box.longSide), Thumbnail.canMake(from: tier),
               !sharp || Thumbnail.isSharp(tier, in: box) else { return nil }
         return tier
+    }
+
+    private func usableTier(_ item: Item, sharp: Bool) -> DecodedImage? {
+        usableTier(item.file, at: item.position, sharp: sharp)
     }
 
     private func isLarger(_ picture: CGImage, than box: PictureBox) -> Bool {
@@ -393,7 +399,7 @@ final class ThumbnailLoader {
             entry.box = box
             entry.next = .decode
             // One that landed while the job ran without it is used, one it could make nothing of is not tried again.
-            entry.hasTier = !fromTier && box == self.box && usableTier(item.file, sharp: true) != nil
+            entry.hasTier = !fromTier && box == self.box && usableTier(item, sharp: true) != nil
             if entry.hasTier { at.first = 0 }
         case .unreadable:
             store(item, delivery, for: box, next: nil, source: "the file")

@@ -11,18 +11,22 @@ public struct TileStyle: Equatable, Sendable {
     /// The line below: the name from the left, the marks from the right.
     public let caption: CGRect
     public let showsName: Bool
+    /// The size of the letters and the marks, 1 as designed.
+    public let text: CGFloat
 
-    /// The grid's square cells.
-    public static func grid(side: CGFloat) -> TileStyle {
-        let width = max(0, side - 12), height = max(0, side - 32)
+    /// The grid's square cells. `text` follows `[hud] font_size` (#128), as far as the caption then takes a quarter of the
+    /// cell: the picture keeps the rest.
+    public static func grid(side: CGFloat, text: CGFloat = 1) -> TileStyle {
+        let text = min(text, max(1, side / 80)), caption = (20 * text).rounded()
+        let width = max(0, side - 12), height = max(0, side - 12 - caption)
         return TileStyle(cell: CGSize(width: side, height: side), box: CGRect(x: 6, y: 6, width: width, height: height),
-                         caption: CGRect(x: 6, y: 6 + height, width: width, height: 20), showsName: true)
+                         caption: CGRect(x: 6, y: 6 + height, width: width, height: caption), showsName: true, text: text)
     }
 
     /// The filmstrip's.
     public static let strip = TileStyle(
         cell: CGSize(width: 96, height: 84), box: CGRect(x: 3, y: 4, width: 90, height: 60),
-        caption: CGRect(x: 3, y: 67, width: 90, height: 14), showsName: false)
+        caption: CGRect(x: 3, y: 67, width: 90, height: 14), showsName: false, text: 1)
 
     /// Where a picture of `pixels` is in the cell at `cell`: as large as the box holds, so that a small preview is where
     /// the sharp picture will be. Without a size, while there is no picture, it is a box of 3:2, as most photos are.
@@ -88,6 +92,8 @@ public struct TileCell: Equatable, Sendable {
 public final class TilePainter: Sendable {
     private let style: TileStyle
     private let scale: CGFloat
+    /// Pixels a point of the letters and the marks.
+    private let unit: CGFloat
     /// The marks, drawn once.
     private let flag: Mark, cross: Mark
     /// One star to five.
@@ -97,20 +103,21 @@ public final class TilePainter: Sendable {
 
     /// `scale`: pixels a point, the screen's.
     public init(style: TileStyle, scale: CGFloat) {
-        let scale = max(1, scale)
+        let scale = max(1, scale), unit = scale * style.text
         self.style = style
         self.scale = scale
+        self.unit = unit
 
         /// A mark of so many points.
         func mark(_ width: CGFloat, _ height: CGFloat, _ color: CGColor, _ draw: (CGContext) -> Void) -> Mark {
-            let columns = Int((width * scale).rounded(.up)), rows = Int((height * scale).rounded(.up))
+            let columns = Int((width * unit).rounded(.up)), rows = Int((height * unit).rounded(.up))
             var pixels = [UInt32](repeating: 0, count: columns * rows)
             pixels.withUnsafeMutableBytes { bytes in
                 let context = CGContext(
                     data: bytes.baseAddress, width: columns, height: rows, bitsPerComponent: 8, bytesPerRow: columns * 4,
                     space: Self.displayP3,
                     bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
-                context.scaleBy(x: scale, y: scale)
+                context.scaleBy(x: unit, y: unit)
                 context.setFillColor(color)
                 context.setStrokeColor(color)
                 draw(context)
@@ -224,22 +231,24 @@ public final class TilePainter: Sendable {
         let badge = cell.badge == .none ? nil : cell.badge == .raw ? Tag.raw : .rawAndJPEG
         var burst = cell.burst.flatMap { $0.count > 1 ? Tag("\($0.number)/\($0.count)") : nil }
         let badgeWidth = badge?.width ?? 0
-        if badgeWidth + 2 + (burst?.width ?? 0) > style.box.width { burst = nil }
+        if (badgeWidth + 2 + (burst?.width ?? 0)) * style.text > style.box.width { burst = nil }
         let needed = badgeWidth + (badge != nil && burst != nil ? 2 : 0) + (burst?.width ?? 0)
-        let width = max(picture.width - 8 * scale, needed * scale), left = (picture.midX - width / 2).rounded(.down)
-        let height = Tag.height * scale
+        let width = max(picture.width - 8 * scale, needed * unit), left = (picture.midX - width / 2).rounded(.down)
+        let height = (Tag.height * unit).rounded()
         let bottom = picture.maxY - height - min(4 * scale, ((picture.height - height) / 2).rounded(.down))
         if let burst { paint(burst, at: CGPoint(x: left, y: bottom), in: context) }
-        if let badge { paint(badge, at: CGPoint(x: left + width - badgeWidth * scale, y: bottom), in: context) }
+        if let badge {
+            paint(badge, at: CGPoint(x: (left + width - badgeWidth * unit).rounded(.down), y: bottom), in: context)
+        }
     }
 
     /// Light letters on a dark box: a contrast of 4.7 to 1 on white, and more on any other picture.
     private func paint(_ tag: Tag, at corner: CGPoint, in context: CGContext) {
-        blend(CGRect(x: corner.x, y: corner.y, width: tag.width * scale, height: Tag.height * scale), into: 0,
-              keeping: 96, radius: 2.5 * scale, in: context)
+        blend(CGRect(x: corner.x, y: corner.y, width: tag.width * unit, height: Tag.height * unit), into: 0,
+              keeping: 96, radius: 2.5 * unit, in: context)
         context.saveGState()
         context.translateBy(x: corner.x, y: corner.y)
-        context.scaleBy(x: scale, y: scale)
+        context.scaleBy(x: unit, y: unit)
         context.textMatrix = .identity
         context.setFillColor(Self.text)
         CTFontDrawGlyphs(Tag.font, tag.glyphs, tag.positions, tag.glyphs.count, context)
@@ -256,16 +265,16 @@ public final class TilePainter: Sendable {
             let width = CGFloat(mark.width)
             guard right - width >= start else { return }
             paint(mark, at: CGPoint(x: right - width, y: (middle - CGFloat(mark.height) / 2).rounded()), in: context)
-            right -= step ?? width + 4 * scale
+            right -= step ?? width + 4 * unit
         }
         if marks.reject { add(cross) }
         if marks.pick { add(flag) }
         if marks.stars > 0 { add(stars[min(marks.stars, stars.count) - 1]) }
         if !marks.labels.isEmpty {
-            let shown = dots.filter { marks.labels.contains($0.label) }, width = 8 * scale
+            let shown = dots.filter { marks.labels.contains($0.label) }, width = 8 * unit
             let room = ((right - start - width) / CGFloat(max(1, shown.count - 1))).rounded(.down)
             for (n, dot) in shown.enumerated().reversed() {
-                add(dot.mark, step: n > 0 ? max(0, min(room, width + scale)) : nil)
+                add(dot.mark, step: n > 0 ? max(0, min(room, width + unit)) : nil)
             }
         }
         return right
@@ -273,7 +282,7 @@ public final class TilePainter: Sendable {
 
     private func paintName(_ name: String, at left: CGFloat, to right: CGFloat, in context: CGContext,
                            _ ellipsis: inout CTLine?) {
-        let start = left + style.caption.minX * scale, room = (right - start) / scale
+        let start = left + style.caption.minX * scale, room = (right - start) / unit
         guard room >= 40 else { return }
         var line = Self.line(name)
         if CTLineGetTypographicBounds(line, nil, nil, nil) > room {
@@ -282,13 +291,14 @@ public final class TilePainter: Sendable {
             guard let cut = CTLineCreateTruncatedLine(line, room, Self.cut(name), token) else { return }
             line = cut
         }
-        let top = CGFloat(context.height), baseline = style.caption.midY + CTFontGetCapHeight(Self.nameFont) / 2
+        let top = CGFloat(context.height)
+        let baseline = style.caption.midY * scale + CTFontGetCapHeight(Self.nameFont) / 2 * unit
         context.saveGState()
         // Stacked accents and wide glyphs stay in the caption and off the marks.
         context.clip(to: CGRect(x: start - scale, y: top - style.caption.maxY * scale, width: right - start + scale,
                                 height: style.caption.height * scale))
-        context.translateBy(x: start, y: top - (baseline * scale).rounded())
-        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: start, y: top - baseline.rounded())
+        context.scaleBy(x: unit, y: unit)
         context.textMatrix = .identity
         CTLineDraw(line, context)
         context.restoreGState()
@@ -345,6 +355,9 @@ public final class TilePainter: Sendable {
     }
 
     // MARK: - Colours and text
+
+    /// What is behind the cells, for the page around the tiles.
+    public static let ground = Ground.plain.color
 
     private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
     /// Of letters, stars and the cross.

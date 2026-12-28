@@ -265,6 +265,20 @@ final class BrowseSetTests: XCTestCase {
         XCTAssertEqual(leading.map(\.version), ["0-0.0-0", "0-0.0-0"], "placeholders: the listing brings sizes, dates and file IDs")
     }
 
+    /// The count of the folders and the first one are kept, whatever the set was made of.
+    func testTheFoldersAreCounted() {
+        let a = root.appendingPathComponent("A", isDirectory: true), b = root.appendingPathComponent("B", isDirectory: true)
+        let x = root.appendingPathComponent("Other/x.jpg", isDirectory: false), y = root.appendingPathComponent("Other/y.jpg")
+        let top = FolderTree.Place(url: a, relative: "", depth: 0), files = BrowseSet(unlisted: [x])
+        for (set, first, count) in [(BrowseSet(items: []), nil, 0), (files, nil, 0), (files.following([x: y]).set, nil, 0),
+                                    (BrowseSet(unlisted: [x, b, a, y]), b, 2),
+                                    (BrowseSet(tree: [top, top.child("Late")], rootPaths: [], spansFolders: true), a, 2)] {
+            XCTAssertEqual(set.firstFolder, first)
+            XCTAssertEqual(set.folderCount, count)
+            XCTAssertEqual(set.folderCount, set.folders.count)
+        }
+    }
+
     /// A folder reached through another path (a symbolic link, another letter case) is listed once, and found under
     /// each of its paths: a file opened through one keeps its place, and so does a file Finder opens by the real path.
     func testAFolderIsFoundUnderItsOtherPaths() throws {

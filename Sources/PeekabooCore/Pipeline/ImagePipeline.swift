@@ -1183,9 +1183,10 @@ public final class ImagePipeline {
     /// The smallest tier of `file` (as listed) the cache holds that has `longSide` pixels along its long side, else the
     /// largest: a preview, or a screen tier (the image on screen and its prefetched neighbours have one). The image list
     /// draws its thumbnail from it, without reading or decoding the file. Nil while the tiers are of another version of the
-    /// file (one written in place keeps its old tiers until it is quiet).
-    public func tier(for file: ImageFile, atLeast longSide: Int) -> DecodedImage? {
-        guard let i = slotIndex(of: file) else { return nil }
+    /// file (one written in place keeps its old tiers until it is quiet). `position`: where the file was in `files` when it
+    /// was listed; it is hardly ever elsewhere since, and many folders may have a file of its name to look through.
+    public func tier(for file: ImageFile, at position: Int? = nil, atLeast longSide: Int) -> DecodedImage? {
+        guard let i = slotIndex(of: file, at: position) else { return nil }
         if let decoded = slots[i].stamp, let listed = FileStamp(file), decoded != listed { return nil }
         func covers(_ tier: DecodedImage?) -> Bool { tier.map { max($0.pixels.width, $0.pixels.height) >= longSide } ?? false }
         if covers(slots[i].preview) { return slots[i].preview }
@@ -1374,9 +1375,11 @@ public final class ImagePipeline {
 
     // MARK: Planning
 
-    private func slotIndex(of file: ImageFile) -> Int? {
+    /// `position`: where it may be.
+    private func slotIndex(of file: ImageFile, at position: Int? = nil) -> Int? {
+        if let position, files.indices.contains(position), files[position].url == file.url { return position }
         if files.indices.contains(index), files[index].url == file.url { return index }
-        return position(of: file.url, name: file.name)
+        return self.position(of: file.url, name: file.name)
     }
 
     /// Index of the file at `url` in the browsing set; `name` is its last path component (`ImageFile.name`). A name

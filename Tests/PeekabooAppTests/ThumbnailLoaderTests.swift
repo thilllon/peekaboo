@@ -360,9 +360,10 @@ final class ThumbnailLoaderTests: XCTestCase {
         let recorder = ThumbnailRecorder(needsDecode: { $0.hasPrefix("d") })
         let loader = loader(recorder.maker), idle = IdleWork()
         idle.attach(to: loader)
-        var held: Set<String> = ["p0.jpg", "p3.jpg"], sizes: Set<Int> = []
-        loader.tier = { file, atLeast in
+        var held: Set<String> = ["p0.jpg", "p3.jpg"], sizes: Set<Int> = [], unplaced: [String] = []
+        loader.tier = { file, position, atLeast in
             sizes.insert(atLeast)
+            if let position { XCTAssertEqual(files[position], file, "it is asked for where it is not") } else { unplaced.append(file.name) }
             return held.contains(file.name) ? tier : nil
         }
         loader.isPaused = true
@@ -375,6 +376,7 @@ final class ThumbnailLoaderTests: XCTestCase {
         XCTAssertEqual(Set(recorder.made.filter { !$0.fromTier }.map(\.name)), ["p1.jpg", "p2.jpg", "p4.jpg"])
         XCTAssertEqual(loader.madeFromTiers, 3)
         XCTAssertEqual(sizes, [96], "the smallest tier with the box's pixels is asked for")
+        XCTAssertEqual(unplaced, [], "looked for by name")
 
         // A tier of d6 lands while its decode waits: the thumbnail is drawn from it, and the next decode takes its place.
         held.insert("d6.heic")
@@ -408,7 +410,7 @@ final class ThumbnailLoaderTests: XCTestCase {
         try png(ThumbnailRecorder.image(1200, 800)).write(to: url)
         let photo = file("photo.png", id: 7)
         var tier = small
-        loader.tier = { _, _ in tier }
+        loader.tier = { _, _, _ in tier }
         want(loader, [photo])
         XCTAssertTrue(spin(5) { idle.waiting.count == 1 })
         XCTAssertEqual(loader.picture(of: photo).map { [$0.width, $0.height] }, [296, 197], "the first picture is scaled up")
@@ -437,7 +439,7 @@ final class ThumbnailLoaderTests: XCTestCase {
         let counts = CountingMaker(recorder.maker), files = [file("float.png", id: 1), file("hdr.png", id: 2)]
         let loader = loader(counts.maker), idle = IdleWork()
         idle.attach(to: loader)
-        loader.tier = { file, _ in file.name == "float.png" ? halfFloat : hdr }
+        loader.tier = { file, _, _ in file.name == "float.png" ? halfFloat : hdr }
         want(loader, files)
         XCTAssertTrue(spin(5) { idle.handed == 2 }, "\(idle.handed) decodes handed to the pipeline, cheap jobs: \(counts.cheap.value)")
         for file in files { loader.tierLanded(file) }  // of the viewer's decode of it
@@ -455,7 +457,7 @@ final class ThumbnailLoaderTests: XCTestCase {
         }, decode: { _, _ in nil }))
         let decodes = IdleWork()
         decodes.attach(to: stubborn)
-        stubborn.tier = { _, _ in sdr }
+        stubborn.tier = { _, _, _ in sdr }
         want(stubborn, [files[0]])
         XCTAssertTrue(spin(5) { decodes.handed == 1 }, "\(tries.value) cheap jobs, no decode")
         spin(0.1)
