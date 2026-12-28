@@ -17,16 +17,24 @@ struct HUDContent: Equatable {
     struct Row: Hashable { var label: String; var value: String }
 }
 
-/// Removes implicit animations from a layer (the HUD changes in one frame, never fades in).
-private let noActions: [String: CAAction] = [
+/// Removes implicit animations from a layer (what is shown changes in one frame, never fades in).
+let noActions: [String: CAAction] = [
     "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "contents": NSNull(), "hidden": NSNull(),
     "opacity": NSNull(), "string": NSNull(), "foregroundColor": NSNull(), "backgroundColor": NSNull(),
     "sublayers": NSNull(), "onOrderIn": NSNull(), "onOrderOut": NSNull(), "contentsScale": NSNull(),
 ]
 
+/// Changes layers in one commit, without implicit animations.
+private func transaction(_ body: () -> Void) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    body()
+    CATransaction.commit()
+}
+
 /// A rounded, translucent black box holding one `CATextLayer`: the badge, the toast and the message (and, in the tests,
 /// the reference the info overlay's boxes are compared with: they were such boxes).
-final class TextBox {
+class TextBox {
     let box = CALayer()
     let text = CATextLayer()
     /// At 12 points (`HUDStyle`).
@@ -74,6 +82,71 @@ final class TextBox {
     }
 }
 
+/// A text that says what was just done, below the title bar, and fades after a while: the viewer's, or the thumbnail grid's
+/// while that is in front (#115).
+final class Toast: TextBox {
+    private var string = "", fades = Date.distantPast
+    private var size = CGSize.zero, y: CGFloat = 0, style = HUDStyle()
+    /// Counts the texts shown: a fade belongs to one of them.
+    private var generation = 0
+
+    init() { super.init(cornerRadius: 8, alpha: 0.7) }
+
+    /// Below `top`, the title bar's height, in a view of `size`, and clear of the info line's row.
+    func layout(in size: CGSize, top: CGFloat, style: HUDStyle) {
+        self.size = size
+        self.style = style
+        y = max(top, 0) + 40
+        if !box.isHidden { layout() }
+    }
+
+    private func layout() {
+        set(style: style, maxWidth: size.width - 40, maxHeight: size.height - y - HUD.lineRow(style)) { style in
+            NSAttributedString(string: string, attributes: [
+                .font: NSFont.systemFont(ofSize: style.scaled(13), weight: .semibold), .foregroundColor: NSColor.white,
+            ])
+        }
+        box.frame.origin = CGPoint(x: ((size.width - box.bounds.width) / 2).rounded(), y: y)
+    }
+
+    func show(_ text: String, seconds: TimeInterval) {
+        string = text
+        fades = Date(timeIntervalSinceNow: seconds)
+        generation += 1
+        let generation = generation
+        transaction {
+            box.removeAllAnimations()
+            box.opacity = 1
+            box.isHidden = false
+            layout()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.generation == generation else { return }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            fade.duration = 0.18
+            transaction {
+                self.box.opacity = 0
+                self.box.add(fade, forKey: "fade")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self, self.generation == generation else { return }
+                transaction { self.box.isHidden = true }
+            }
+        }
+    }
+
+    /// Shows nothing any more; returns what it said and for how much longer it would have, nil if nothing.
+    func takeAway() -> (text: String, seconds: TimeInterval)? {
+        let left = fades.timeIntervalSinceNow
+        fades = .distantPast
+        generation += 1
+        transaction { box.isHidden = true }
+        return left > 0 ? (string, left) : nil
+    }
+}
+
 /// The HUD. The info line and full mode's details are drawn in the Metal frame (`Renderer.overlay`): each box is
 /// rasterised off the main thread, the lines of the neighbours the viewer prepares ahead of time (kept until they are no
 /// neighbours), so that a navigation only swaps a prepared texture in, in the frame of the image, and commits no Core
@@ -90,7 +163,9 @@ final class HUD {
     /// swaps the two boxes, two `isHidden` changes, instead of measuring and drawing its text again at every turn
     /// (~36 µs per HUD update with its commit).
     private var spareBadge: TextBox?
-    private let toast = TextBox(cornerRadius: 8, alpha: 0.7)
+    private let toast = Toast()
+    /// The box toasts go to instead of the viewer's own (nil: none): the thumbnail grid's while it is in front (#115).
+    var toastElsewhere: (() -> Toast?)?
     private let message = TextBox(cornerRadius: 10, alpha: 0.0, padding: CGSize(width: 16, height: 10))
     private let help = CALayer()
     private var helpColumns: [CATextLayer] = []
@@ -251,17 +326,7 @@ final class HUD {
         message.box.frame.origin = CGPoint(x: ((size.width - s.width) / 2).rounded(), y: ((size.height - s.height) / 2).rounded())
     }
 
-    /// The toast below the title bar, clear of the info line's row.
-    private func layoutToast() {
-        guard !toast.box.isHidden else { return }
-        let y = max(topInset, 0) + 40
-        toast.set(style: style, maxWidth: size.width - 40, maxHeight: size.height - y - Self.lineRow(style)) { style in
-            NSAttributedString(string: toastText, attributes: [
-                .font: NSFont.systemFont(ofSize: style.scaled(13), weight: .semibold), .foregroundColor: NSColor.white,
-            ])
-        }
-        toast.box.frame.origin = CGPoint(x: ((size.width - toast.box.bounds.width) / 2).rounded(), y: y)
-    }
+    private func layoutToast() { toast.layout(in: size, top: topInset, style: style) }
 
     // MARK: Info
 
@@ -528,29 +593,13 @@ final class HUD {
         if !isProgress { onToast?(text, seconds) }
         toastGeneration += 1
         toastText = text
-        let generation = toastGeneration
-        transaction {
-            toast.box.removeAllAnimations()
-            toast.box.opacity = 1
-            toast.box.isHidden = false
-            layoutToast()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, self.toastGeneration == generation else { return }
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 1
-            fade.toValue = 0
-            fade.duration = 0.18
-            self.transaction {
-                self.toast.box.opacity = 0
-                self.toast.box.add(fade, forKey: "fade")
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                guard let self, self.toastGeneration == generation else { return }
-                self.transaction { self.toast.box.isHidden = true }
-            }
-        }
-        return generation
+        (toastElsewhere?() ?? toast).show(text, seconds: seconds)
+        return toastGeneration
+    }
+
+    /// The window of `other` closes: what it says is said here for as long as was left.
+    func takeOver(_ other: Toast) {
+        if let left = other.takeAway() { toast.show(left.text, seconds: left.seconds) }
     }
 
     // MARK: Progress line
@@ -802,14 +851,5 @@ final class HUD {
         static func lineHeight(_ fonts: [NSFont]) -> CGFloat {
             fonts.map(\.ascender).max()! - fonts.map(\.descender).min()! + fonts.map(\.leading).max()!
         }
-    }
-
-    // MARK: Helpers
-
-    private func transaction(_ body: () -> Void) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        body()
-        CATransaction.commit()
     }
 }

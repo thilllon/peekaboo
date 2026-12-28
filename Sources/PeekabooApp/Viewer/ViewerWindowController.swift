@@ -692,6 +692,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             lastAppliedHUDMode = config.hud
         }
         hud.style = HUDStyle(fontSize: config.hudFontSize)
+        grid?.textSize = hud.style
         compare?.textStyle = hud.style
         if lastAppliedAutoAdvance != config.autoAdvance {
             lastAppliedAutoAdvance = config.autoAdvance
@@ -1522,8 +1523,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func decoded(_ image: DecodedImage, for file: ImageFile) {
         defer { findFaces() }
-        // A row of the image list waiting to decode this file draws its thumbnail from the new tier instead.
-        if !image.isApproximate { imageList?.thumbnails.tierLanded(file) }
+        // A thumbnail that waits for this file to be decoded is drawn from the new tier instead.
+        if !image.isApproximate {
+            imageList?.thumbnails.tierLanded(file)
+            grid?.tiles.loader.tierLanded(file)
+        }
         // Pixels arrived (another tier, or a new version of the file): it is no longer a failure.
         let hadFailed = failures.removeValue(forKey: file.url) != nil
         guard file == pipeline.currentFile else {
@@ -1821,7 +1825,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func beginNavigation() { navigationStart = Trace.now() }
 
-    /// Counts the steps from photo to photo (what a folder's listing does to the photo on screen is none), for VoiceOver.
+    /// Counts the steps from photo to photo (what a folder's listing does to the photo on screen is none), for VoiceOver and
+    /// the thumbnail grid, which scrolls to a photo stepped to.
     private var steps: UInt64 = 0
 
     /// `heading`: the way Home, End or a jump moves, which sets the direction of travel; `acrossEnd`: a step round the end
@@ -1954,8 +1959,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                    zoom: renderer.effectiveScale, direction: pipeline.navigation.direction)
     }
 
-    /// After the info overlay: the title, the pause that remembers the photo on screen, the image list (all in the same
-    /// turn as the frame).
+    /// After the info overlay: the title, the pause that remembers the photo on screen, the image list, the thumbnail grid
+    /// (all in the same turn as the frame).
     private func afterHUD() {
         let tracing = Trace.enabled
         let started = tracing ? Trace.now() : 0
@@ -1971,6 +1976,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let listed = tracing ? Trace.now() : 0
         syncImageList()
+        if gridOpen { syncGrid() }
         if tracing {
             lastHUDSplit.title = Double(listed &- started) / 1e6
             lastHUDSplit.list = Trace.ms(since: listed)
@@ -2300,7 +2306,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             },
             photo: { [weak self] in self.map { $0.viewer($0.viewerView, photoIn: nil).sentence } ?? "" },
             sinceStep: { [pipeline] in pipeline.navigation.msSinceNav(now: Trace.now()) },
-            post: post ?? { [weak viewerView] event in viewerView.map { VoiceOver.post(event, of: $0) } })
+            post: post ?? { [weak self] event in
+                guard let self else { return }
+                VoiceOver.post(event, of: self.gridInFront ? self.grid?.page ?? self.viewerView : self.viewerView)
+            })
         hud.onToast = { [weak self] text, seconds in
             guard let self else { return }
             self.voiceOver?.toastShown(self.inWords(text), seconds: seconds)
@@ -2481,6 +2490,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Title the window with the photo on screen now: at a pause, and when the Window menu is about to show.
     func updateTitleNow() {
+        titleGrid()
         let title = hudTitle.map { "\($0.name) — \($0.position)" } ?? "Peekaboo"
         guard let window, window.title != title else { return }
         window.title = title
@@ -2823,6 +2833,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Retired.release(picks)
         picks.finishRead(read)
         picksRevision &+= 1
+        if gridOpen { grid?.tiles.marksChanged() }
         Retired.release(picksListing)
         picksListing = read.listing
         // The tags are read: the metadata sweep goes on over the same listing (the array `picksListing` keeps, so the
@@ -2865,6 +2876,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let before = picks.set(url, marks: marks)
         guard before != marks else { return nil }
         if before.pick != marks.pick { picksRevision &+= 1 }
+        if gridOpen { grid?.tiles.marksChanged() }
         guard let filter, filter.matches(before) != filter.matches(marks), url != pipeline.currentFile?.url else {
             return false
         }
@@ -3046,6 +3058,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         allFiles = []
         picks = PickSet()
         picksRevision &+= 1
+        if gridOpen { grid?.tiles.marksChanged() }
         picksListing = []
         picksForgotten = []
         picksForgottenBatches = []
@@ -3106,7 +3119,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let destination: FileActions.BatchDestination
         if let target {
-            let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
+            let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
             let (chosen, refusal) = fileActions.batchDestination(target, count: rejects.count, context: context)
             guard let chosen else {
                 return refuse(refusal)
@@ -3123,10 +3136,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         handle(fileActions.removeAll(rejects, to: destination))
     }
 
-    /// `file.print` and `batch.*:file.print` (#133): `files` in the print panel, a sheet on the window, one a page. The photo
-    /// on screen prints as it is turned there, and alone it turns the paper when it is a landscape photo.
+    /// `file.print` and `batch.*:file.print` (#133): `files` in the print panel, a sheet on the window in front, one a page. The
+    /// photo on screen prints as it is turned there, and alone it turns the paper when it is a landscape photo.
     private func printPhotos(_ files: [ImageFile]) {
-        guard let window, window.isVisible, let first = files.first else { return }
+        guard let window = frontWindow, window.isVisible, let first = files.first else { return }
         // Right after a step the photo before is still on screen, turned its own way.
         let shown = pipeline.currentFile.flatMap { isShowing($0) ? $0 : nil }
         func turn(_ file: ImageFile) -> CGImagePropertyOrientation { file == shown ? renderer.userOrientation : .up }
@@ -3180,7 +3193,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             refuse(scope == .picks ? "No picks: P picks the photo on screen" : "No photo matches \(filterName)")
             return
         }
-        let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
+        let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
         switch action {
         case .copy(let target):
             copy(kept == .picks ? .picks : .filtered(kept), count: files.count, to: target)
@@ -3267,7 +3280,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// ended: a sheet cancelled is a no.
     private func askRename(_ question: FileActions.RenameQuestion, _ rename: @escaping (String) -> Void) {
         let asked = Pending(.rename(nil), for: fileActions.followed)
-        fileActions.askRename(question, window) { [weak self] text in
+        fileActions.askRename(question, frontWindow) { [weak self] text in
             self?.land(asked) {
                 if let text { rename(text) } else { self?.refuse(nil) }
             }
@@ -3537,10 +3550,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     private func presentSharePicker(_ urls: [URL], at point: CGPoint?) {
-        let bounds = viewerView.bounds
-        let window = window.map { viewerView.convert($0.mouseLocationOutsideOfEventStream, from: nil) }
-        let at = point ?? window.flatMap { bounds.contains($0) ? $0 : nil } ?? CGPoint(x: bounds.midX, y: bounds.minY + 40)
-        showSharePicker(urls, NSRect(x: at.x, y: at.y, width: 1, height: 1), viewerView)
+        let view: NSView = gridInFront ? grid?.host ?? viewerView : viewerView, bounds = view.bounds
+        let pointer = view.window.map { view.convert($0.mouseLocationOutsideOfEventStream, from: nil) }
+        let at = point ?? pointer.flatMap { bounds.contains($0) ? $0 : nil } ?? CGPoint(x: bounds.midX, y: bounds.minY + 40)
+        showSharePicker(urls, NSRect(x: at.x, y: at.y, width: 1, height: 1), view)
     }
 
     func viewer(_: ViewerView, dragOutFileAt point: CGPoint) -> URL? {
@@ -3601,6 +3614,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard let action = (sender.representedObject as? ActionBox)?.action else { return }
         let point = contextMenuPoint
         contextMenuPoint = nil
+        if gridInFront { bringViewerForward() }  // it is the viewer's menu, opened behind the grid
         if action == .share { share(at: point) } else { perform(action) }
     }
 
@@ -3620,7 +3634,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard listsPresentNames() else { return }
-        let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: window)
+        let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
         // What it asks about: a folder opened while the question is up (from Finder, by a script) is another matter.
         let asked = (open: openGeneration, listing: browsingSet, picks: picks)
         let folder: URL
@@ -3794,7 +3808,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func installKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
-            guard let self, event.window === self.window else { return event }
+            guard let self, event.window === self.window || event.window != nil && event.window === self.grid?.window else {
+                return event
+            }
             if event.type == .keyUp { return self.handleKeyUp(event) ? nil : event }
             return self.handleKey(event) ? nil : event
         }
@@ -3821,14 +3837,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if event.isARepeat, motion.isHolding(keyCode: event.keyCode) { return true }
         if event.isARepeat, let hold = zoomHold, hold.source == .key(event.keyCode) { return true }
         guard let chord = KeyChord(event: event) else { return false }
-        let context: KeyContext = renderer.isZoomedBeyondFit ? .zoomed : .normal
+        let context = keyContext
         if event.isARepeat {
             // Auto-repeat repeats what is meant to be held (navigation, zoom steps) and never completes or starts a
             // sequence: holding ⌘⌫ must not trash a run of images, nor Esc leave full screen and then close the window.
             guard pendingChords.isEmpty else { return true }
             switch config.keymap.resolve([chord], context: context) {
             case .actions(let actions):
-                if actions.allSatisfy(Self.repeats) { for action in actions { perform(action, isRepeat: true) } }
+                if actions.allSatisfy(Self.repeats) { run(actions, chord: chord, isRepeat: true) }
                 return true
             case .pending:
                 return true
@@ -3854,10 +3870,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let sequence = pendingChords
             pendingChords.removeAll()
             if let keyCode, actions.count == 1, case .pan(let direction) = actions[0] {
+                if gridInFront { bringViewerForward() }
                 motion.pressPanKey(keyCode, direction: direction)
                 return true
             }
             if let keyCode, actions == [.zoomHold] {
+                if gridInFront { bringViewerForward() }
                 beginZoomHold(.key(keyCode), anchor: mouseInView())
                 return true
             }
@@ -3867,19 +3885,33 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if autoAdvance != config.autoAdvance {
                 actions = config.keymap.autoAdvance(actions, of: sequence, context: context, on: autoAdvance)
             }
-            // Marking, then going on, goes on in the direction of travel (#102), but not from a photo whose mark, or whose
-            // move, has to wait for its companions (#217).
-            for action in Action.inDirectionOfTravel(actions, direction: pipeline.navigation.direction) {
-                let waits = waitsForCompanions(action)
-                perform(action)
-                if waits { break }
-            }
+            // Marking, then going on, goes on in the direction of travel (#102).
+            run(Action.inDirectionOfTravel(actions, direction: pipeline.navigation.direction),
+                chord: sequence.count == 1 ? chord : nil)
             return true
         case .pending:
             return true
         case .unbound:
             pendingChords.removeAll()
             return false
+        }
+    }
+
+    /// The layer of the keymap the keys are looked up in: a zoom is the picture's, not the thumbnail grid's.
+    private var keyContext: KeyContext { renderer.isZoomedBeyondFit && !gridInFront ? .zoomed : .normal }
+
+    /// Run what a key, a menu item or a script asks for, as the window in front means it: in the thumbnail grid a step goes
+    /// the way its key points (`chord`), and what is about the picture is done in the viewer, which comes forward. The list
+    /// ends at a mark or a move that has to wait for the photo's companions (#217).
+    func run(_ actions: [Action], chord: KeyChord? = nil, isRepeat: Bool = false) {
+        for action in actions {
+            let waits = waitsForCompanions(action)
+            if gridInFront {
+                performInGrid(action, chord: actions.count == 1 ? chord : nil, isRepeat: isRepeat)
+            } else {
+                perform(action, isRepeat: isRepeat)
+            }
+            if waits { break }
         }
     }
 
@@ -3890,12 +3922,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// AppKit keeps clicks from the window there, but no swipe and no other button.
     func viewer(_: NSView, pointer chord: KeyChord) -> Bool {
         guard pointerChords.contains(chord) else { return false }
-        if window?.attachedSheet != nil { return true }
+        if frontWindow?.attachedSheet != nil { return true }
         if slideshow != nil {
             stopSlideshow()
             return true
         }
-        return press(chord, context: renderer.isZoomedBeyondFit ? .zoomed : .normal, keyCode: nil)
+        return press(chord, context: keyContext, keyCode: nil)
     }
 
     /// A press in the title-bar strip stays the window's, one in compare mode the panes', and one that brought the window
@@ -3971,21 +4003,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Whether a menu item for `action` should be enabled (`keyWindow`: the app's key window).
     func canPerform(_ action: Action, plainKeyEquivalent: Bool, keyWindow: NSWindow? = NSApp.keyWindow) -> Bool {
-        if plainKeyEquivalent, window?.isKeyWindow != true { return false }
+        if plainKeyEquivalent, frontWindow?.isKeyWindow != true { return false }
         // Typing in another window (a Settings text field): the text gets the keys the menu shares with text editing,
         // such as ⌘⌫ (delete to the start of the line, not Move to Trash) and ⌘↑ / ⌘↓ (not First / Last Image).
         if let keyWindow, keyWindow !== window, keyWindow.firstResponder is NSText, !Self.appMenuActions.contains(action) {
             return false
         }
         // Behind the print panel (or a sheet it opens, to save a PDF) nothing happens to the photo either.
-        if window?.attachedSheet != nil, !Self.appMenuActions.contains(action) { return false }
+        if frontWindow?.attachedSheet != nil, !Self.appMenuActions.contains(action) { return false }
         switch action {
-        case .print where window?.isVisible != true, .batch(_, .print) where window?.isVisible != true: return false
+        case .print where frontWindow?.isVisible != true, .batch(_, .print) where frontWindow?.isVisible != true: return false
         case .open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo, .background,
              .autoAdvance, .pixelGrid, .bursts, .histogram, .clipping, .focusPeaking, .exposureBoost:
             return true
-        case .fullscreen, .fullscreenNative, .close, .escape, .imageList, .metadata:
-            return window?.isVisible == true
+        case .fullscreen, .fullscreenNative, .close, .escape, .imageList, .metadata, .grid:
+            return frontWindow?.isVisible == true  // (the viewer, if it is minimized, comes back for what is its own)
         case .filter("none"), .copyFiltered, .batch(.filtered, _):
             return filter != nil && pipeline.currentFile != nil
         default:
@@ -3994,12 +4026,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// The check mark of `action`'s menu item: the filter's criteria (View › Filter, the picks-only view's included), the
-    /// image list, the pixel grid, auto-advance, the burst view; nil for an item without one.
+    /// image list, the thumbnail grid, the pixel grid, auto-advance, the burst view; nil for an item without one.
     func menuState(for action: Action) -> NSControl.StateValue? {
         switch action {
         case .picksOnly: return isPicksOnly ? .on : .off
         case .filter(let criterion): return filter?.includes(criterion) == true ? .on : .off
         case .imageList: return imageListOpen ? .on : .off
+        case .grid: return gridOpen ? .on : .off
         case .metadata: return metadataOpen ? .on : .off
         case .compare(let panes): return compare?.count == panes ? .on : .off
         case .pixelGrid: return renderer.settings.pixelGrid ? .on : .off
@@ -4042,7 +4075,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 guard !waitsForCompanions(action) else { return refuse(stillReading) }
                 runFileAction(action) {
                     fileActions.perform(action, context: FileActionContext(
-                        file: file, index: pipeline.index, count: pipeline.files.count, window: window))
+                        file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow))
                 }
                 return
             }
@@ -4109,6 +4142,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .picksOnly: changeFilter("picks")
         case .filter(let criterion): changeFilter(criterion)
         case .imageList: toggleImageList()
+        case .grid: openGrid()
         case .metadata: toggleMetadata()
         case .compare(let panes): toggleCompare(panes)
         case .copyPicks(let target): copyPicks(target)
@@ -4181,6 +4215,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 toggleInstantFullscreen()
             } else if window?.styleMask.contains(.fullScreen) == true {
                 window?.toggleFullScreen(nil)
+            } else if gridOpen {
+                openGrid()
             } else {
                 window?.performClose(nil)
             }
@@ -4431,7 +4467,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// An alert, a sheet or the open panel waits for the user.
-    private var isAsking: Bool { NSApp.modalWindow != nil || window?.attachedSheet != nil || isOpenPanelUp() }
+    private var isAsking: Bool {
+        NSApp.modalWindow != nil || window?.attachedSheet != nil || grid?.window?.attachedSheet != nil || isOpenPanelUp()
+    }
 
     /// What `command` needs and is not there yet, as its refusal says it; nil: it finds what a user who waits would. An
     /// open menu, which is about the photo on screen, holds every action. The app's own need nothing else, and in a closed
@@ -4548,7 +4586,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return done(.failed(whyNotShown(file)))
         }
         var now = FileActionResult()
-        let work = fileActions.follow { now = told { perform(action) } }
+        let work = fileActions.follow { now = told { run([action]) } }
         if pendingZoom?.serves(work) == true || waitingUndos.last?.serves(work) == true {
             // It may wait for a file or a folder that never answers (a share that went away).
             DispatchQueue.main.asyncAfter(deadline: .now() + commandPatience) { [weak self] in
@@ -5776,7 +5814,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else {
             imageList?.closed()
             rootView.sidebarWidth = 0
-            holdThumbnails(false)
+            holdThumbnails(isClosed || isDecodingCurrent)
         }
         Trace.log(String(format: "image list %@ in %.2f ms", imageListOpen ? (building ? "built and opened" : "opened") : "closed",
                          Trace.ms(since: started)))
@@ -5784,25 +5822,33 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     private func buildImageList() {
         guard imageList == nil else { return }
-        let decoder = pipeline.decoder
-        let thumbnails = ThumbnailLoader(maker: thumbnailMaker ?? ThumbnailLoader.standard(decoder: decoder, pool: pipeline.pool),
-                                         cacheBytes: ImageListPanel.thumbnailBytes)
-        // A tier the pipeline holds (a preview of its sweep, the screen tiers of the image on screen and its neighbours)
-        // makes a row's thumbnail without reading the file; a file that must be decoded waits until the pipeline is idle.
-        thumbnails.tier = { [weak self] file, longSide in self?.pipeline.tier(for: file, atLeast: longSide) }
-        thumbnails.whenIdle = { [weak self] url, work in
-            self?.pipeline.runWhenIdle(lane: decoder.lane(for: url, info: nil, tier: .screen), for: url, work) ?? 0
-        }
-        thumbnails.cancelIdle = { [weak self] ticket in self?.pipeline.cancelWhenIdle(ticket) ?? false }
-        let panel = ImageListPanel(thumbnails: thumbnails)
+        let panel = ImageListPanel(thumbnails: thumbnailLoader(cacheBytes: ImageListPanel.thumbnailBytes))
         // The rows are `pipeline.files`, read when the table needs them: a row is a position in the browsing set.
         panel.source = { [weak self] in self?.pipeline.files ?? [] }
         panel.position = { [weak self] url in self?.pipeline.index(of: url) }
-        panel.onSelect = { [weak self] row in self?.select(row: row) }
+        panel.onSelect = { [weak self] row in
+            guard let self, self.pipeline.files.indices.contains(row) else { return }
+            self.select(self.pipeline.files[row])
+        }
         panel.isPick = { [weak self] file in self?.picks.contains(file) ?? false }
         panel.displayName = { [weak self] file in self?.displayName(of: file) ?? file.name }
         imageList = panel
         rootView.sidebar = panel
+    }
+
+    /// The pictures of the image list or of the thumbnail grid.
+    private func thumbnailLoader(cacheBytes: Int) -> ThumbnailLoader {
+        let decoder = pipeline.decoder
+        let loader = ThumbnailLoader(maker: thumbnailMaker ?? ThumbnailLoader.standard(decoder: decoder, pool: pipeline.pool),
+                                     cacheBytes: cacheBytes)
+        // A tier the pipeline holds (a preview of its sweep, the screen tiers of the image on screen and its neighbours)
+        // makes a thumbnail without reading the file; a file that must be decoded waits until the pipeline is idle.
+        loader.tier = { [weak self] file, position, longSide in self?.pipeline.tier(for: file, at: position, atLeast: longSide) }
+        loader.whenIdle = { [weak self] url, work in
+            self?.pipeline.runWhenIdle(lane: decoder.lane(for: url, info: nil, tier: .screen), for: url, work) ?? 0
+        }
+        loader.cancelIdle = { [weak self] ticket in self?.pipeline.cancelWhenIdle(ticket) ?? false }
+        return loader
     }
 
     /// The list follows the browsing set, the image on screen and the picks. `updateHUD` calls it, so it changes in the
@@ -5835,14 +5881,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         holdThumbnails(busy)
     }
 
-    /// While the image list is open and the viewer `busy` (it decodes the image on screen, or its window is closed): no
-    /// thumbnail starts, and the pipeline holds the decodes handed to it, so that none starts in a gap between the viewer's
-    /// own. Everything stays queued: a pause and its end cost a lock, whatever the number of rows waiting. A closed list holds
-    /// nothing, nor does a closed window: a print (#133) goes on without it.
+    /// While the image list or the thumbnail grid is open and the viewer `busy` (it decodes the image on screen, or its window
+    /// is closed): no thumbnail starts, and the pipeline holds the decodes handed to it, so that none starts in a gap between
+    /// the viewer's own. In the grid, once it is in front, only the decodes wait: its pictures are what the user looks at.
+    /// Everything stays queued: a pause and its end cost a lock, whatever the number of photos waiting. Closed, neither holds
+    /// anything, nor does a closed window: a print (#133) goes on without it.
     private func holdThumbnails(_ busy: Bool) {
-        guard let imageList else { return }
-        imageList.thumbnails.isPaused = busy && imageListOpen
-        pipeline.holdsIdleWork = busy && imageListOpen && !isClosed
+        imageList?.thumbnails.isPaused = busy && imageListOpen
+        if gridOpen { grid?.waitsForViewer = busy && !gridInFront }
+        if imageList != nil || grid != nil { pipeline.holdsIdleWork = busy && (imageListOpen || gridOpen) && !isClosed }
     }
 
     /// The viewer is decoding the image on screen: no exact sharp tier is shown yet and one is still to come (its decode
@@ -5850,6 +5897,152 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var isDecodingCurrent: Bool {
         guard let file = pipeline.currentFile else { return false }
         return !currentIsSharp && failureReason(for: file) == nil && pipeline.awaitsSharpTier(file)
+    }
+
+    // MARK: Grid (#115)
+
+    /// The thumbnail grid's window, made by the first `view.grid`, never at launch (tests read it).
+    private(set) var grid: GridWindowController?
+    private var gridOpen = false
+    /// The keys, the menus and the toasts are for the grid, not for the viewer's window: it was brought to the front last.
+    private(set) var gridInFront = false {
+        didSet {
+            guard gridInFront != oldValue else { return }
+            pendingChords.removeAll()
+            grid?.isInFront = gridInFront
+            holdThumbnails(isClosed || isDecodingCurrent)
+        }
+    }
+
+    /// The window a question about the photo on screen, or a sheet, belongs to.
+    private var frontWindow: NSWindow? { gridInFront ? grid?.window : window }
+
+    /// Open the grid at the photo on screen, or bring it to the front.
+    private func openGrid() {
+        let started = Trace.now()
+        let grid = grid ?? makeGrid()
+        self.grid = grid
+        let opens = !gridOpen
+        gridOpen = true
+        gridInFront = true
+        if opens {
+            syncGrid()
+            titleGrid()
+        }
+        grid.bringForward()
+        if opens { Trace.log(String(format: "grid opened in %.2f ms", Trace.ms(since: started))) }
+    }
+
+    private func bringViewerForward() {
+        gridInFront = false
+        makeKeyAndOrderFront()
+    }
+
+    private func makeGrid() -> GridWindowController {
+        let tiles = PhotoTiles(loader: thumbnailLoader(cacheBytes: GridWindowController.pictureBytes))
+        tiles.files = { [weak self] in self?.pipeline.files ?? [] }
+        tiles.describe = { [weak self] file in
+            (self?.displayName(of: file) ?? file.name, file.pairedRAW != nil ? .rawAndJPEG : file.isRAW ? .raw : .none)
+        }
+        tiles.marks = { [weak self] file in self?.picks.marks(of: file) ?? CullMarks() }
+        let grid = GridWindowController(tiles: tiles, beside: window, textSize: hud.style, presentation: presentation)
+        grid.position = { [weak self] file in self?.pipeline.index(of: file.url, name: file.name) }
+        grid.page.onClick = { [weak self] point in
+            guard let self, let file = self.grid?.tiles.photo(at: point) else { return nil }
+            self.select(file)
+            return file
+        }
+        grid.page.onDoubleClick = { [weak self] file in
+            guard let self, self.pipeline.currentFile == file else { return }  // gone since the first click
+            self.bringViewerForward()
+        }
+        grid.page.photoInWords = { [weak self] in
+            self.map { $0.viewer($0.viewerView, photoIn: nil) } ?? PhotoInWords(name: "")
+        }
+        grid.host.onPointer = { [weak self] chord in self.map { $0.viewer($0.viewerView, pointer: chord) } ?? false }
+        grid.onFront = { [weak self] in
+            self?.gridInFront = true
+            self?.listRefusedAgain()
+        }
+        grid.onKeysGone = { [weak self] in self?.pendingChords.removeAll() }
+        grid.onClose = { [weak self] in
+            guard let self else { return }
+            // The last toast ("Moved to Trash", and what undoes it) is in the grid if that is in front.
+            if self.gridInFront, let toast = self.grid?.toast { self.hud.takeOver(toast) }
+            self.gridInFront = false
+            self.gridOpen = false
+            self.holdThumbnails(self.isClosed || self.isDecodingCurrent)
+        }
+        hud.toastElsewhere = { [weak self] in
+            guard let self, self.gridInFront else { return nil }
+            return self.grid?.toast
+        }
+        return grid
+    }
+
+    /// The grid follows the browsing set and the photo on screen: in the step's turn a border moves.
+    private func syncGrid() {
+        holdThumbnails(isClosed || isDecodingCurrent)
+        grid?.follow(revision: pipeline.filesRevision, cursor: pipeline.index, step: steps)
+    }
+
+    /// The grid's title names the folder and says where in it the photo on screen is. Set as rarely as the viewer's own title
+    /// (`titleMayHaveChanged`).
+    private func titleGrid() {
+        guard gridOpen, let window = grid?.window else { return }
+        var title = currentFolder?.lastPathComponent ?? "Peekaboo"
+        if case .set(let set) = browseSource, let first = set.firstFolder {
+            let others = set.tree == nil ? set.folderCount - 1 : 0
+            title = first.lastPathComponent + (others > 0 ? " and \(others) more" : "")
+        }
+        let subtitle = pipeline.currentFile.map { positionInWords(of: $0, at: pipeline.index) } ?? "No photos"
+        if window.title != title { window.title = title }
+        if window.subtitle != subtitle { window.subtitle = subtitle }
+    }
+
+    /// `run`, with the grid in front.
+    private func performInGrid(_ action: Action, chord: KeyChord?, isRepeat: Bool) {
+        switch action {
+        case .next, .previous: stepInGrid(action, chord: chord, isRepeat: isRepeat)
+        case .grid: bringViewerForward()
+        case .escape:
+            if fileActions.stopBatch() { hud.showToast("Stopping…") } else { grid?.close() }
+        case .close: grid?.window?.performClose(nil)
+        default:
+            if action.concernsPicture {
+                bringViewerForward()
+                // From here full screen is a way to look at the photo, never the way back.
+                if isFullscreen, action == .fullscreen || action == .fullscreenNative { return }
+            }
+            perform(action, isRepeat: isRepeat)
+        }
+    }
+
+    /// `nav.next` or `nav.previous` goes the way its key points, where the photos are in rows: the way the key pans a photo
+    /// zoomed in, if it does (the arrows, vim's h j k l), else its arrow; page up and page down go by the rows in view. Any
+    /// other key goes to the next or the previous photo.
+    private func stepInGrid(_ action: Action, chord: KeyChord?, isRepeat: Bool) {
+        guard let chord, let grid else { return perform(action, isRepeat: isRepeat) }
+        var way = Action.Direction(rawValue: chord.key), rows = 1
+        if case .actions(let pans) = config.keymap.resolve([chord], context: .zoomed), case .pan(let direction)? = pans.first {
+            way = direction
+        } else if chord.key == "pageup" || chord.key == "pagedown" {
+            (way, rows) = (chord.key == "pageup" ? .up : .down, grid.rowsInView)
+        }
+        switch way {
+        case nil: perform(action, isRepeat: isRepeat)
+        case .left: perform(.previous, isRepeat: isRepeat)
+        case .right: perform(.next, isRepeat: isRepeat)
+        case .up, .down:
+            // A filter that keeps nothing any more is over with any step (`perform`).
+            if filter != nil, pipeline.files.count == 1 { return perform(action, isRepeat: isRepeat) }
+            let index = pipeline.index, layout = grid.tiles.layout
+            let left = way == .up ? index / layout.perTile : layout.tiles - 1 - index / layout.perTile
+            guard left > 0, let target = layout.moved(from: index, rows: (way == .up ? -1 : 1) * min(rows, left)) else {
+                return
+            }
+            perform(.jump(target - index), isRepeat: isRepeat)
+        }
     }
 
     // MARK: Resume (#100)
@@ -6012,8 +6205,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     func windowWillClose(_ notification: Notification) {
         stopSlideshow(toast: nil)
-        // The metadata window goes with the viewer; it opens again with ⌘I.
+        // The metadata window goes with the viewer, and the thumbnail grid; they open again with their keys.
         if metadataOpen { metadataWindow?.close() }
+        if gridOpen { grid?.close() }
         rememberPosition()
         leaveCompare(present: false, closing: true)
         stopAnimation()
@@ -6052,8 +6246,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     func windowDidBecomeKey(_ notification: Notification) {
         lastPointerMove = Trace.now()
         keySince = ProcessInfo.processInfo.systemUptime
+        gridInFront = false
         scheduleIdleCheck()
-        // Back from System Settings, where the folder may have been allowed: list it again (off the main thread).
+        listRefusedAgain()
+    }
+
+    /// Back in the viewer or the grid from System Settings, where a folder that was refused may have been allowed: list it
+    /// again (off the main thread).
+    private func listRefusedAgain() {
         if refusedListing != nil { rescanFolder() }
         if case .set(let set) = browseSource, !set.refused.isEmpty { rescanSet(set.refused) }
     }
@@ -6244,7 +6444,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         browseSource = .set(set)
         treeEvent = since ?? Self.sinceNow
         watchFolder()
-        if set.spansFolders, imageListOpen { imageList?.refreshNames() }
+        if set.spansFolders { refreshNames() }
         Trace.log("tree: \(folder.lastPathComponent) has subfolders now, \(set.items.count) folders")
         let replaced = applyRescan(rescan, of: nil, shown: shown)
         if !replaced { updateHUD() }
@@ -6865,8 +7065,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The photos are named after their folders now, or no more: the list's rows, the HUD and the title, and the
     /// neighbours' lines drawn ahead (`HUDState.folders`).
     private func namesChanged() {
-        if imageListOpen { imageList?.refreshNames() }
+        refreshNames()
         updateHUD()
+    }
+
+    /// The names the image list and the thumbnail grid show.
+    private func refreshNames() {
+        if imageListOpen { imageList?.refreshNames() }
+        grid?.namesChanged()
     }
 
     // MARK: A folder and its subfolders (#120)
@@ -6942,11 +7148,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let before = pipeline.filesRevision
         let wasEmpty = pipeline.files.isEmpty
         pipeline.appendFiles(files)
-        if imageListOpen {
-            imageList?.setChanged(.appended(files.count), from: before, to: pipeline.filesRevision)
-            // The folder's own images name their folder now that a subfolder's join them.
-            if spansFolders != named { imageList?.refreshNames() }
-        }
+        if imageListOpen { imageList?.setChanged(.appended(files.count), from: before, to: pipeline.filesRevision) }
+        // The folder's own images name their folder now that a subfolder's join them.
+        if spansFolders != named { refreshNames() }
         if wasEmpty, !files.isEmpty {
             // Every image listed before left the set meanwhile (moved away): these show.
             beginNavigation()
@@ -7246,12 +7450,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return pipeline.files.isEmpty ? nil : 0
     }
 
-    /// A row of the image list was clicked: that photo. During the slideshow, which it stops, the photo of that row in
-    /// the set as it was shown, wherever it is once the set is in its own order again.
-    private func select(row: Int) {
-        guard slideshow != nil, pipeline.files.indices.contains(row) else { return navigate(to: row, isRepeat: false) }
-        let file = pipeline.files[row]
-        stopSlideshow(toast: nil)
+    /// A photo was clicked in the image list or in the thumbnail grid. The slideshow stops first: the photo is where it is once
+    /// the set is in its own order again.
+    private func select(_ file: ImageFile) {
+        if slideshow != nil { stopSlideshow(toast: nil) }
         if let i = pipeline.index(of: file.url, name: file.name) { navigate(to: i, isRepeat: false) }
     }
 
@@ -7603,6 +7805,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             self.player?.trimToCurrent()
             self.pipeline.handleMemoryPressure(critical: critical)
             self.imageList?.thumbnails.trim()
+            self.grid?.tiles.releaseMemory()
         }
         source.activate()
         memoryPressure = source

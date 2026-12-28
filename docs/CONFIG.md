@@ -83,6 +83,7 @@ value it lists is the one in effect.
 | 27 | `"view.hdr" = "opt+d"`, the key of [HDR for one photo](#hdr-for-one-photo) |
 | 28 | `[hud] font_size = 12.0`, the size of the overlay's text (files of earlier versions still name it as planned in their opening comment; it is read now) |
 | 29 | `"file.print" = "cmd+p"` and `"batch.picks:file.print" = "cmd+shift+p"`, the keys of [printing](#print) |
+| 30 | `"view.grid" = "shift+t"`, the key of the [thumbnail grid](#navigation-and-view) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -213,7 +214,7 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`29` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`30` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `opt+d` (`view.hdr`) switches the photo on screen alone ([HDR for one photo](#hdr-for-one-photo)). `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -704,6 +705,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.filter:<criterion>` | turn a criterion of the [filter](#filters) on or off: `unflagged`, `rejects`, `no_rejects`, `rating:1`…`rating:5` (that many stars or more), `unrated`, `label:<colour>`; `same` filters by the label of the photo on screen (its flag when it has none), and again shows every photo; `none` clears the filter |
 | `view.bursts` | turn the [burst view](#bursts) on or off for the session: next, previous, first, last and the jumps stay within the burst on screen |
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
+| `view.grid` | open the thumbnail grid, a window of its own, or go from it to the viewer and back (below) |
 | `view.compare:2`, `view.compare:4` | [compare](#compare) 2 or 4 photos side by side, zoom and pan locked; again (or Esc): one photo; the other count: that many |
 | `view.slideshow` | start the [slideshow](#slideshow) of the photos browsed, from the photo on screen; any key or click stops it |
 | `view.sync_clock` | take the photo on screen's capture time as the reference, or, on a photo of another camera, line that camera's clock up with it for the [capture-time order](#capture-time-order); twice on one photo, its camera's clock as it was |
@@ -725,6 +727,25 @@ rows on screen and, once the image on screen is next to their edge, the row on e
 brings it into view), from what the viewer already decoded (the image on screen, its neighbours, previews) or the files'
 embedded previews; a file with neither is decoded for its thumbnail only once the viewer has nothing else to decode, and
 never while a key is held down. They are let go when the list closes.
+
+The **thumbnail grid** (`view.grid`, `shift+t`, View › Show Thumbnail Grid) shows every photo being browsed in rows of
+thumbnails, 160 points each, in a window of its own: with its name (and its folder's, as in the image list), its marks
+(Pick, Reject, stars, colour labels; a rejected photo is dimmed) and a badge for a RAW or a RAW+JPEG pair. It is another
+view of what the viewer browses, not a second place: the photo on screen has the border, and a step, a mark, a
+[filter](#filters), another order or a photo that comes or goes shows in both windows. What you look at stays where it
+is when the photos around it change: the photo with the border, or the first one in view when you scrolled away from it.
+
+- The arrows and, with the vim layer, `h` `j` `k` `l` go the way they point, page up and page down by the rows in view.
+  Every other key of `nav.next` and `nav.prev` (space, say) goes to the next or the previous photo.
+- A click shows the photo in the viewer behind; a double click brings the viewer forward. So do `shift+t` and every
+  action about the picture itself: zoom, pan, full screen, the overlays, rotation, compare, the slideshow.
+- Marks, moves, renames, the Trash and everything else act on the photo with the border, as in the viewer. Toasts show in
+  the window in front.
+- `esc` closes the grid. In the viewer it goes back to an open grid where it would close the window. `cmd+w` closes the
+  window in front, and closing the viewer closes the grid.
+
+The names, marks and toasts follow `[hud] font_size` (the names up to twice their size). The grid is built the first time
+you open it, never at launch, and lets go of its thumbnails when it closes.
 
 #### Compare
 
@@ -831,8 +852,8 @@ pin.
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
-| `app.escape` | stop the [batch](#batches) or the [print](#print) that runs, else close an overlay, else leave full screen, else close the window |
-| `app.close` | close the window (Peekaboo stays running, so the next open is instant) |
+| `app.escape` | stop the [batch](#batches) or the [print](#print) that runs, else close an overlay, else leave full screen, else go back to an open [thumbnail grid](#navigation-and-view), else close the window; with the grid in front, stop the batch, else close the grid |
+| `app.close` | close the window (Peekaboo stays running, so the next open is instant) and the [thumbnail grid](#navigation-and-view) with it; with the grid in front, close the grid alone |
 | `app.quit`, `app.open` | quit / open files |
 | `app.make_default` | make Peekaboo the default app for its image types (only when you run it) |
 | `exec:<command>` | run a shell command, see [exec](#exec-commands) |
@@ -867,6 +888,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.hud` / `view.hud_hide` | `i` / `tab` |
 | `view.background` | `b` |
 | `view.image_list` | `t` |
+| `view.grid` | `shift+t` |
 | `view.pixel_grid` | `'` |
 | `view.compare:2` / `view.compare:4` | `shift+s` / `shift+d` |
 | `view.slideshow` | `cmd+shift+f` |

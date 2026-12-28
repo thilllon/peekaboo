@@ -141,6 +141,7 @@ enum KeyLabels {
         case .filter("none"): return "Clear Filter"
         case .filter(let criterion): return "Filter: " + filterTitle(criterion)
         case .imageList: return "Show Image List"
+        case .grid: return "Show Thumbnail Grid"
         case .metadata: return "Show Metadata"
         case .raw: return "Show RAW Decode at 100 %"
         case .hdr: return "Show This Photo in HDR"
@@ -230,7 +231,7 @@ enum KeyLabels {
         case .pan, .panEdge, .panCenter: return 2
         case .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
              .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical,
-             .playPause, .frameNext, .framePrevious, .imageList, .pixelGrid, .compare, .slideshow,
+             .playPause, .frameNext, .framePrevious, .imageList, .grid, .pixelGrid, .compare, .slideshow,
              .syncClock, .histogram, .clipping, .focusPeaking, .exposureBoost, .hdr, .metadata: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share,
              .rename, .print:

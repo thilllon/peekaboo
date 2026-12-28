@@ -579,6 +579,21 @@ final class SettingsWindowTests: ViewerTestCase {
         pane.cancelRecording()
     }
 
+    /// So is the thumbnail grid's (#115).
+    func testTheGridActionIsListedWithItsKey() throws {
+        let controller = try makeController(toml: "")
+        let pane = shortcuts(controller)
+        let row = try XCTUnwrap(pane.rows().first { $0.actions == [.grid] })
+        XCTAssertEqual(row.group, "view")
+        XCTAssertEqual(row.title, "Show Thumbnail Grid")
+        XCTAssertEqual(row.sequences, [try KeyChord.parseSequence("shift+t")])
+        XCTAssertFalse(row.modified)
+        pane.record([.copyName])
+        pane.recorded(key(controller.window, kVK_ANSI_T, "T", modifiers: .shift))
+        XCTAssertTrue(pane.status.stringValue.contains("⇧T is used by “Show Thumbnail Grid”"), pane.status.stringValue)
+        pane.cancelRecording()
+    }
+
     /// The pixel grid's action (#112) is listed under View with its built-in key, and that key is named when it is recorded
     /// for another action.
     func testThePixelGridActionIsListedWithItsKey() throws {

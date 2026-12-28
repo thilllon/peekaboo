@@ -567,8 +567,10 @@ final class PrintTests: ViewerTestCase {
         let viewer = try makeViewer(toml: "[keys]\n\"file.trash\" = \"mouse4\"\n\"nav.next\" = \"swipe_left\"\n")
         _ = try openPicks(viewer)
         let window = try XCTUnwrap(viewer.window), view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
-        let button = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero,
-                                           mouseButton: XCTUnwrap(CGMouseButton(rawValue: 3))).flatMap(NSEvent.init(cgEvent:)))
+        let pressed = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero,
+                                            mouseButton: XCTUnwrap(CGMouseButton(rawValue: 3))))
+        pressed.flags = []  // not the keys held on the Mac now
+        let button = try XCTUnwrap(NSEvent(cgEvent: pressed))
         let swipe = { viewer.viewer(view, pointer: KeyChord(key: "swipe_left")) }
         XCTAssertTrue(swipe())
         XCTAssertEqual(viewer.pipeline.index, 1)

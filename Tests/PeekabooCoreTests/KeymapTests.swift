@@ -39,6 +39,7 @@ final class KeymapTests: XCTestCase {
             ("p", [.flag("pick")]), ("x", [.flag("reject")]), ("u", [.flag("none")]),
             ("shift+p", [.flag("pick"), .next]), ("shift+x", [.flag("reject"), .next]), ("shift+u", [.flag("none"), .next]),
             ("v", [.picksOnly]), ("shift+c", [.copyPicks("ask")]), ("shift+v", [.filter("same")]), ("t", [.imageList]),
+            ("shift+t", [.grid]),
             ("'", [.pixelGrid]), ("shift+b", [.bursts]),
             ("opt+h", [.histogram]), ("opt+c", [.clipping]), ("opt+f", [.focusPeaking]), ("opt+e", [.exposureBoost]),
             ("cmd+,", [.config]), ("?", [.help]), ("cmd+/", [.help]), ("cmd+w", [.close]), ("q", [.close]),
@@ -166,7 +167,8 @@ final class KeymapTests: XCTestCase {
     }
 
     /// `t` (the image list) is bound once, in the default layer: no other layer or context uses it, alone or to start a
-    /// sequence (vim, auto-advance, the zoomed table, which falls back to it). It is generation 2, and the keymap of
+    /// sequence (vim, auto-advance, the zoomed table, which falls back to it; `shift+t`, the thumbnail grid's, #115, is
+    /// another key). It is generation 2, and the keymap of
     /// generation 1 leaves it free with every layer, so a full file of generation 1 gets it (docs/CONFIG.md › Later
     /// versions). The full file lists it once, and none of its examples uses it.
     func testTheImageListKeyIsFreeInEveryLayer() throws {
@@ -179,7 +181,7 @@ final class KeymapTests: XCTestCase {
             XCTAssertEqual(map.resolve(t, context: .zoomed), .actions([.imageList]), layer)
             XCTAssertNil(map.bindings[.zoomed]?[t], layer)
             let others = map.bindings.values.flatMap { $0 }
-                .filter { $0.value != [.imageList] && $0.key.contains { $0.key == "t" } }
+                .filter { $0.value != [.imageList] && $0.key.contains(t[0]) }
             XCTAssertTrue(others.isEmpty, "\(layer): \(others.map { KeyChord.spec(of: $0.key) })")
             XCTAssertEqual(map.sequences(for: .imageList), [t], layer)
             XCTAssertTrue(map.conflicts().isEmpty, layer)
@@ -193,6 +195,31 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(full.components(separatedBy: "\"t\"").count, 2, "the full file names t once")
         XCTAssertTrue(full.contains("\n\"view.image_list\" = \"t\"\n"))
         XCTAssertEqual(try config(full).keymap.resolve(t, context: .normal), .actions([.imageList]))
+    }
+
+    /// `shift+t` (the thumbnail grid, #115), beside the list's `t`: bound once, in the default layer, for the zoomed context
+    /// too, and free in every layer of the generations before it, so a full file of those gets it. The full file lists it
+    /// once, in the View group.
+    func testTheGridKeyIsFreeInEveryLayer() throws {
+        let key = seq("shift+t")
+        let binding = try XCTUnwrap(Keymap.defaultBindings.first { $0.actions == [.grid] })
+        XCTAssertEqual(binding.keys, ["shift+t"])
+        XCTAssertEqual(binding.context, .normal)
+        XCTAssertEqual(binding.generation, 30)
+        XCTAssertLessThanOrEqual(binding.generation, ConfigFile.generation)
+        let earlier = Keymap.defaultBindings.filter { $0.generation < binding.generation }
+        for (vim, autoAdvance) in [(false, false), (true, false), (false, true), (true, true)] {
+            let map = Keymap.build(defaults: true, vim: vim, autoAdvance: autoAdvance)
+            let layer = "vim \(vim), auto-advance \(autoAdvance)"
+            XCTAssertEqual(map.resolve(key, context: .normal), .actions([.grid]), layer)
+            XCTAssertEqual(map.resolve(key, context: .zoomed), .actions([.grid]), layer)
+            XCTAssertEqual(map.sequences(for: .grid), [key], layer)
+            XCTAssertTrue(map.conflicts().isEmpty, layer)
+            XCTAssertTrue(Keymap.build(earlier, vim: vim, autoAdvance: autoAdvance).leavesFree(key), layer)
+        }
+        let full = ConfigFile.defaultText
+        XCTAssertEqual(full.components(separatedBy: "\"view.grid\"").count, 2, "the full file names it once")
+        XCTAssertEqual(try config(full).keymap.resolve(key, context: .normal), .actions([.grid]))
     }
 
     /// `a` (auto-advance on and off, #101) is bound once, in the default layer: no other layer or context uses it, alone

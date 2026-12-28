@@ -89,6 +89,11 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   image is sharp); thumbnails come from what the viewer already decoded or the files' embedded previews, in the
   background, for the rows on screen and, once the image on screen is next to their edge, the row on each side, and a
   file is decoded for one only when the viewer has nothing else to decode.
+- A thumbnail grid in a window of its own (`⇧T`): every photo browsed in rows, with its name, marks and a RAW badge, the
+  photo on screen with a border. It is the same place in the same set as the viewer: arrows, marks, filters, moves and the
+  Trash work on the photo with the border, a double click or anything about the picture (zoom, full screen, compare)
+  brings the viewer forward. The rows are painted on other threads before they scroll into view, 100,000 photos scroll
+  like 100, and closed it costs nothing.
 - A metadata window (⌘I): every EXIF, IPTC and XMP field of the photo on screen (a RAW's XMP sidecar too) and a map for
   its GPS position, in sections that stay collapsed as you left them; it follows the photo once you stop browsing, read
   in the background.
@@ -176,6 +181,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | `v` · ⇧C | picks only (and back) · copy every pick to a folder |
 | ⇧⌘⌫ | every reject to the Trash (asks first; ⌘Z puts them all back) |
 | `t` | image list at the right edge (a click shows that image) |
+| ⇧T | thumbnail grid, and back to the viewer (arrows go by rows, a double click shows the photo, Esc closes it) |
 | ⇧S · ⇧D | compare 2 · 4 photos side by side, zoom and pan locked; marks apply to the selected pane (Esc: one photo) |
 | ⇧⌘F | slideshow of the photos browsed (picks, a filter, a burst), looping, shuffled if set; any key stops it |
 | ⌘I | metadata window: every EXIF, IPTC and XMP field of the photo on screen, a map for GPS; collapsed sections remembered |
