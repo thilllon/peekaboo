@@ -314,24 +314,28 @@ final class ResumeFolderTests: ViewerTestCase {
     /// run of steps.
     func testThePhotoIsRememberedAtAPauseAndNeverWhileNavigating() throws {
         let viewer = try resumingViewer()
-        viewer.quietTime = 1  // far longer than any gap between the steps below (50 ms), also on a loaded machine
+        viewer.quietTime = 1  // far longer than the steps below take (50 ms)
         writeSequence(30, width: 400, height: 300)
         openAndWait(viewer, [folder], file: "img00.jpg")
         spin(0.6)
         XCTAssertTrue(writes.isEmpty, "the first photo needs no position")
-        for _ in 0..<20 {
+        var steps = QuickSteps()
+        for i in 1...20 {
+            steps.willStep(to: viewer.pipeline.files[i].name)
             viewer.perform(.next)
             spin(0.05)
         }
-        XCTAssertTrue(writes.isEmpty, "written while navigating: \(writes.count)")
-        XCTAssertTrue(spin(3) { !self.writes.isEmpty })
-        XCTAssertEqual(writes.count, 1)
-        XCTAssertEqual(memory.position(of: folder)?.name, viewer.pipeline.currentFile?.name)
+        let paused = steps.paused(for: viewer.quietTime), last = "img20.jpg"
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, last)
+        XCTAssertTrue(spin(10) { self.memory.names(of: self.folder).last == last })
+        let names = memory.names(of: folder).map { $0 ?? "nothing" }
+        XCTAssertEqual(names.filter { $0 != last && !paused.contains($0) }, [], "written while navigating")
+        XCTAssertEqual(Set(names).count, names.count, "\(names)")
         // Nothing more while the photo stays (a zoom changes no position), nor at the close.
         viewer.perform(.zoomIn)
         spin(0.6)
         viewer.window?.close()
-        XCTAssertEqual(writes.count, 1)
+        XCTAssertEqual(writes.count, names.count)
     }
 
     func testLeavingAFolderForAnotherRemembersIt() throws {

@@ -324,6 +324,11 @@ final class ResumeMemory: @unchecked Sendable {
     /// Every value written, in order.
     var writes: [Data] { lock.withLock { written } }
 
+    /// The photo `folder` was at in each value written, in order.
+    func names(of folder: URL) -> [String?] {
+        writes.map { ResumePositions(data: $0).position(for: ResumePositions.key(folder, volume: nil))?.name }
+    }
+
     /// The position of `folder` (on the volume of identity `volume`) in the value written last.
     func position(of folder: URL, volume: String? = nil) -> ResumePosition? {
         ResumePositions(data: lock.withLock { value }).position(for: ResumePositions.key(folder, volume: volume))
@@ -336,6 +341,21 @@ final class ResumeMemory: @unchecked Sendable {
                 written.append(data)
             }
         })
+    }
+}
+
+/// The photos a test steps to and when: a Mac that stands still between two quick steps makes a pause of them, and what comes
+/// at a pause may come then, for the photo it stood on and for no other.
+struct QuickSteps {
+    private var steps: [(name: String, at: UInt64)] = []
+
+    /// Before the step to `name`.
+    mutating func willStep(to name: String) { steps.append((name, Trace.now())) }
+
+    /// The photos that were on screen for `seconds` or more by now.
+    func paused(for seconds: TimeInterval) -> Set<String> {
+        let ends = steps.dropFirst().map(\.at) + [Trace.now()]
+        return Set(zip(steps, ends).filter { Double($1 - $0.at) / 1e9 >= seconds }.map(\.0.name))
     }
 }
 

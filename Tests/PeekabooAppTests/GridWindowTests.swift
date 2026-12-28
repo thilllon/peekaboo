@@ -228,8 +228,11 @@ final class GridWindowTests: ViewerTestCase {
         viewer.run([.picksOnly])
         XCTAssertEqual(grid.tiles.layout.count, 200, "it follows in this turn")
         grid.close()
-        drainMainQueue()
-        XCTAssertFalse(spin(0.1) { grid.tiles.surfaceBytes > 0 || grid.tiles.loader.pendingCount > 0 })
+        let painted = grid.tiles.stats.painted
+        func isAtWork() -> Bool { grid.tiles.surfaceBytes > 0 || grid.tiles.loader.pendingCount > 0 }
+        XCTAssertTrue(spin(10) { !isAtWork() }, "what was being painted or made as it closed ends")
+        XCTAssertFalse(spin(0.1) { isAtWork() })
+        XCTAssertEqual(grid.tiles.stats.painted, painted)
         XCTAssertEqual(grid.tiles.loader.bytes, 0)
         viewer.run([.jump(80)])
         press(viewer, .grid)
