@@ -95,6 +95,8 @@ public final class FileOperations {
     /// Tests: trashing moves the item into this folder instead of the Trash (under a free name, as the Trash keeps it),
     /// so that no test fills the user's Trash.
     nonisolated(unsafe) static var trashFolder: URL?
+    /// Tests: what macOS's own Trash fails with instead of being asked (stands in for a card it refuses, #259).
+    nonisolated(unsafe) static var trashRefusal: Error?
     /// Tests: runs right after a file went into `trashFolder` (only then), on the trashing thread (stands in for a slow
     /// Trash, so that a test can stop a batch between two files).
     nonisolated(unsafe) static var afterTrashing: ((_ original: URL) -> Void)?
@@ -1391,13 +1393,14 @@ public final class FileOperations {
     private static func trashItem(_ item: Item) throws -> URL {
         var trashed: NSURL?
         do {
+            if let trashRefusal { throw trashRefusal }
             try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashed)
         } catch {
             // A FAT card moves an item only by the form it was made or first looked up by, and the Trash is asked by URL: what
             // another app made composed there (`é` in one piece) takes the form of a URL first (#236).
             let spelled = Item(item.url.lastPathComponent, in: item.url.deletingLastPathComponent())
             guard (error as NSError).code == NSFileNoSuchFileError, !spelled.name.utf8.elementsEqual(item.name.utf8),
-                  Darwin.rename(item.path, spelled.path) == 0 else { throw error }
+                  Darwin.rename(item.path, spelled.path) == 0 else { return try renameIntoTrash(item, after: error) }
             do {
                 try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashed)
             } catch {
@@ -1407,6 +1410,24 @@ public final class FileOperations {
         }
         guard let trashed else { throw Failure("The Trash did not return a location") }
         return trashed as URL
+    }
+
+    /// On some mounts of an exFAT or FAT32 card macOS refuses to trash any file (this one error) for as long as the card stays
+    /// in, though it has made the card's Trash and a rename into it works (#259): do that, under a free name. `error` stands when
+    /// it is another one, when the file cannot be renamed (a locked one gets the same error there), and when the Trash or the
+    /// folder it is in is a link: a card is not to say where its photos go. (A rename never leaves the volume.)
+    private static func renameIntoTrash(_ item: Item, after error: Error) throws -> URL {
+        func isFolder(_ url: URL) -> Bool {
+            var st = stat()
+            return lstat(url.path, &st) == 0 && st.st_mode & S_IFMT == S_IFDIR
+        }
+        let refusal = error as NSError, cause = refusal.userInfo[NSUnderlyingErrorKey] as? NSError
+        guard refusal.domain == NSCocoaErrorDomain, refusal.code == NSFileWriteUnknownError,
+              cause?.domain == NSOSStatusErrorDomain, cause?.code == ioErr,
+              let trash = try? FileManager.default.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: item.url, create: false),
+              isFolder(trash), isFolder(trash.deletingLastPathComponent()),
+              let there = try? give(item.name, in: trash, StemIndex(), to: item.path, reachable: !isOutOfReach(item)) else { throw error }
+        return there.url
     }
 
     /// Move or copy into `folder` without recording it (thread-safe; `record(_:)` it on the owning thread).
@@ -2189,7 +2210,7 @@ public final class FileOperations {
     /// (a dangling symbolic link included) is never replaced, not even one that appears while this runs. A name that
     /// differs only in letter case from the file's own, on a volume that ignores case, is the file's: it is renamed. On a
     /// volume without exclusive renames (an exFAT card, some network shares) the name is looked up first, and only one that is
-    /// certainly free is taken; that is not atomic, so an item made there in between could be replaced.
+    /// certainly free is taken; that is not atomic, so an item that another app makes there in between could be replaced.
     static func renameItem(_ url: URL, as name: String, _ folders: StemIndex = StemIndex()) throws -> URL {
         let file = try requireItem(url), target = folders.item(name, in: url.deletingLastPathComponent())
         beforeRenaming?(url, name)
@@ -2199,12 +2220,11 @@ public final class FileOperations {
             code = errno
         }
         if code == EEXIST ? isOwnName(file, target) : (code == ENOTSUP || code == EINVAL) {
-            if isOwnName(file, target) || isFree(target) {
-                if Darwin.rename(file.path, target.path) == 0 { return target.url }
-                code = errno
-            } else {
-                code = EEXIST
+            code = takingAName(onVolumeOf: file.path) {
+                guard isOwnName(file, target) || isFree(target) else { return EEXIST }
+                return Darwin.rename(file.path, target.path) == 0 ? 0 : errno
             }
+            if code == 0 { return target.url }
         }
         if code == EEXIST { throw Failure("Cannot rename \(url.lastPathComponent): \(name) is taken") }
         throw Failure("Cannot rename \(url.lastPathComponent): \(renameFailure(code, file.path).reason)")
@@ -2668,15 +2688,37 @@ public final class FileOperations {
             if itemExists(target.path) { continue }
             if renamex_np(path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
             var code = errno
-            if code == EEXIST { continue }
             if code == ENOTSUP || code == EINVAL {
                 // A file system without exclusive renames (exFAT, some network volumes): check, then rename.
-                if itemExists(target.path) { continue }
-                if Darwin.rename(path, target.path) == 0 { return target }
-                code = errno
+                code = takingAName(onVolumeOf: path) {
+                    itemExists(target.path) ? EEXIST : Darwin.rename(path, target.path) == 0 ? 0 : errno
+                }
+                if code == 0 { return target }
             }
+            if code == EEXIST { continue }
             throw PlaceFailure(code)
         }
+    }
+
+    /// The locks of `takingAName`, by volume (`st_dev`).
+    private static let nameLocks = OSAllocatedUnfairLock(initialState: [dev_t: OSAllocatedUnfairLock<Void>]())
+
+    /// `body` looks a name up and renames the item at `path` to it, on a volume without exclusive renames (or, on any, to its
+    /// own name in another letter case): one thread at a time.
+    /// Two photos of one name from two folders, trashed or moved at once, would both find it free otherwise, and the second
+    /// replace the first for good. (A file that another app makes in between could still be replaced.) One lock a volume: a
+    /// network share that hangs keeps nobody waiting on a card. The main thread may wait for one rename on its own card: a lock
+    /// that lends its priority.
+    static func takingAName(onVolumeOf path: String, _ body: () -> Int32) -> Int32 {
+        var st = stat()
+        let volume = lstat(path, &st) == 0 ? st.st_dev : 0
+        let lock = nameLocks.withLock { locks in
+            if let lock = locks[volume] { return lock }
+            let lock = OSAllocatedUnfairLock()
+            locks[volume] = lock
+            return lock
+        }
+        return lock.withLockUnchecked(body)
     }
 
     /// Move or copy `source` to `folder/name`, or to the first free "stem N.ext", which is never an existing item (`give`).

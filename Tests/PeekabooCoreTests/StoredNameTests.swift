@@ -501,6 +501,13 @@ final class StoredNameTests: XCTestCase {
                     ("move to the Mac", { try FileOperations.transfer($0[0], companions: Array($0[1...]), toFolder: self.keep,
                                                                       copy: false) }),
                     ("trash", { try FileOperations.trash($0[0], companions: Array($0[1...])) }),
+                    ("trash that macOS refuses", {  // #259
+                        FileOperations.trashRefusal = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError, userInfo: [
+                            NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: ioErr),
+                        ])
+                        defer { FileOperations.trashRefusal = nil }
+                        return try FileOperations.trash($0[0], companions: Array($0[1...]))
+                    }),
                 ]
                 for (what, change) in changes {
                     FileOperations.trashFolder = nil  // the volume's own

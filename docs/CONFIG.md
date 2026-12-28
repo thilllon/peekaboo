@@ -982,6 +982,8 @@ one while you browse backwards: the [direction of travel](#picks); so do `file.m
 pair's RAW and a photo's `.xmp` sidecars go with it, in the background ([pairs](#rawjpeg-pairs-and-sidecars)).
 ⌘Z puts it back where it was, for the whole session. Finder's "Put Back" may not know about files
 trashed by apps, so use ⌘Z. A volume without a Trash reports an error; nothing is deleted silently.
+macOS sometimes refuses the Trash of an exFAT or FAT32 card for as long as the card stays in: Peekaboo then moves the
+file into it itself, without the note that Finder's "Put Back" goes by; ⌘Z works as ever.
 If the Trash was emptied meanwhile, undo says so (`IMG_0042.jpg is no longer in the Trash`), and
 the next ⌘Z goes on to the change before it; so it does after undoing a copy on a volume without a Trash, which
 leaves the copy as it is (`Cannot move the copy IMG_0042.jpg to the Trash (its volume has none): left as it is`). An
