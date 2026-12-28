@@ -325,6 +325,7 @@ final class MetadataSweep: @unchecked Sendable {
         for probe in fed where members.contains(probe.url) && index.entries[probe.url]?.stamp != probe.stamp {
             noteRating(probe.url, probe.metadata, replacing: index.entries[probe.url])
             index.entries[probe.url] = CaptureIndex.Entry(stamp: probe.stamp, metadata: interned(probe.metadata))
+            index.outdated[probe.url] = nil
             unpublished = true
         }
     }
@@ -387,6 +388,7 @@ final class MetadataSweep: @unchecked Sendable {
                let stamp = Self.stamp(before: before, after: after, listed: FileStamp(file)) {
                 noteRating(file.url, metadata ?? CaptureMetadata(), replacing: index.entries[file.url])
                 index.entries[file.url] = CaptureIndex.Entry(stamp: stamp, metadata: interned(metadata ?? CaptureMetadata()))
+                index.outdated[file.url] = nil
                 unpublished = true
             }
         }

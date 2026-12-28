@@ -855,8 +855,9 @@ viewers score 21–26 dB and alias 10–25× more.
   (`.unknown`, milliseconds) no window is planned, no decode is dropped as late and no full budget evicts; memory pressure
   alone lets go by position. Any other set pays one optional closure per plan, late decode and eviction pass. A photo that
   leaves the set in that view gives way to its burst's neighbour
-  (`Bursts.next`), one of those prepared, whether the app moved it or a listing comes without it. A merge that
-  moves no photo sets no files, so its landing asks for the bursts itself; until they are made, those of the other kind
+  (`Bursts.next`), one of those prepared, whether the app moved it or a listing comes without it; only the last photo a
+  filter keeps gives way by position, to the whole set's. A merge that moves no photo sets no files, so its landing asks
+  for the bursts itself; until they are made, those of the other kind
   count as none (`burstsAsMade`). A step from a photo in no burst counts places too, so the step back undoes the one that
   went to it.
 - Slideshow (#123, `view.slideshow`): a main-queue work item every `[slideshow] interval` seconds runs an ordinary

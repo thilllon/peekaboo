@@ -199,6 +199,44 @@ final class MetadataSweepTests: PipelineTestCase {
         XCTAssertEqual(pipeline.captureIndex.lastMetadata(of: renamed), MetadataReads.metadata(renamed.url))
     }
 
+    /// What was known of a changed file goes once its new version is read, by the pass or by a decode: offsets from UTC that
+    /// another app added to every photo turn the timeline to UTC at once.
+    func testWhatWasKnownOfAChangedFileGoesOnceItIsRead() {
+        func file(_ name: String, written: Double) -> ImageFile {
+            ImageFile(url: URL(fileURLWithPath: "/peekaboo-test/\(name).jpg"), name: name + ".jpg", byteSize: 1000,
+                      modified: written, fileID: 1)
+        }
+        let zoned = CaptureMetadata(time: CaptureTime(local: 10, offsetMinutes: 0))
+        let batches = LockedValue<[MetadataSweep.Batch]>([])
+        let changed = LockedValue(false)
+        let gate = DispatchSemaphore(value: 0), reading = DispatchSemaphore(value: 0)
+        let sweep = MetadataSweep(reader: { url in
+            guard changed.value else { return CaptureMetadata(time: CaptureTime(local: 10)) }
+            if url.lastPathComponent == "new.jpg" {
+                reading.signal()
+                _ = gate.wait(timeout: .now() + 20)
+            }
+            return zoned
+        }, publish: { batch in batches.mutate { $0.append(batch) } })
+        defer { sweep.stop() }
+        func times(_ generation: Int) -> CaptureTimes? {
+            XCTAssertTrue(spin(timeout: 10) { batches.value.contains { $0.generation == generation && $0.isComplete } })
+            return batches.value.last { $0.generation == generation }.map { CaptureTimes(index: $0.index) }
+        }
+        _ = sweep.sweep([file("decoded", written: 1), file("read", written: 1)], from: nil, generation: 1)
+        sweep.setAllowed(true)
+        XCTAssertEqual(times(1)?.usesUTC, false)
+        // Both are written again, and one of them is decoded while the thread reads a new file.
+        changed.value = true
+        let decoded = file("decoded", written: 2)
+        _ = sweep.sweep([file("new", written: 1), decoded, file("read", written: 2)], from: nil, generation: 2)
+        XCTAssertEqual(reading.wait(timeout: .now() + 10), .success)
+        sweep.note(decoded.url, stamp: FileStamp(decoded)!, metadata: zoned, began: Trace.now())
+        gate.signal()
+        XCTAssertEqual(times(2)?.usesUTC, true)
+        XCTAssertEqual(times(2)?.index.outdated, [:])
+    }
+
     /// A file that is not there when its turn comes (a rename is past it, #125) gets no entry: "no metadata" would follow it to
     /// its new name, and its capture time would never be read.
     func testAFileThatIsNotThereGetsNoEntry() {
