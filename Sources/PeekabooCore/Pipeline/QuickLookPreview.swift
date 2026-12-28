@@ -34,7 +34,17 @@ enum QuickLookPreview {
         return image
     }
 
-    /// Blocking: QuickLook's thumbnail (EXIF orientation applied) drawn into a pooled buffer, or nil on a miss or timeout.
+    /// macOS's thumbnail of a CR3 with HDR PQ previews is black, every pixel, and no error (#253). Ends at the first pixel
+    /// that is not black, which in other photos comes soon.
+    static func isBlack(_ pixels: PixelBuffer) -> Bool {
+        (0..<pixels.height).allSatisfy { y in
+            let row = UnsafeRawBufferPointer(start: pixels.baseAddress + y * pixels.bytesPerRow, count: pixels.width * 4)
+            return row.bindMemory(to: UInt32.self).allSatisfy { $0 & 0x00FF_FFFF == 0 }  // BGRA, the alpha last
+        }
+    }
+
+    /// Blocking: QuickLook's thumbnail (EXIF orientation applied) drawn into a pooled buffer, or nil on a miss, a black one
+    /// or a timeout.
     static func preview(_ url: URL, longSide: Int, info: ImageInfo?, pool: PixelBufferPool,
                         timeout: TimeInterval) -> DecodedImage? {
         let start = Trace.now()
@@ -45,6 +55,7 @@ enum QuickLookPreview {
               let context = pixels.makeContext() else { return nil }
         context.setBlendMode(.copy)
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard !isBlack(pixels) else { return nil }
         let fullWidth = info?.orientedWidth ?? image.width
         let fullHeight = info?.orientedHeight ?? image.height
         return DecodedImage(pixels: pixels, tier: .preview, fullWidth: fullWidth, fullHeight: fullHeight,

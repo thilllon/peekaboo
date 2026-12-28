@@ -242,7 +242,8 @@ time-to-sharp equal to no-prefetch.
   every entry after it (the sweep's landings, whose previews take the place of those set aside, empty one each).
 - **Persistent cache**: none of our own (disk is scarce). The QuickLook thumbnail cache (`QLThumbnailGenerator`)
   answers in ~1.2 ms for previously seen files across launches: use it for the preview sweep and race it against the
-  own preview decode. Re-evaluated for the slow formats: with PNG at ~150 ms and the progressive early rendition at
+  own preview decode. A thumbnail that is black all over counts as none: macOS makes such of a CR3 with HDR PQ previews
+  (#253). Re-evaluated for the slow formats: with PNG at ~150 ms and the progressive early rendition at
   40–150 ms, a disk cache of screen renditions (~25 MB each) would only shorten revisits, never a first view.
 - **Early renditions**: a screen or full decode may hand over an approximate version of its tier (progressive JPEG
   first passes) through a `PartialSink`; the scheduler asks whether it is still wanted (the current image's screen

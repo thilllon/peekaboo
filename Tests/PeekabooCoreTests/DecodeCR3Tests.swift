@@ -439,4 +439,34 @@ final class DecodeCR3Tests: XCTestCase {
         print(String(format: "HEVC grid .screen %.1f ms; mean |screen - preview| %.2f", ms, Double(diff) / Double(samples)))
         XCTAssertLessThan(Double(diff) / Double(samples), 12, "screen tier shows the preview's picture")
     }
+
+    // MARK: macOS's thumbnail (#253)
+
+    func testAThumbnailIsBlackOnlyWhenEveryPixelIs() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let pixels = try XCTUnwrap(PixelBufferPool(device: device).make(width: 5, height: 4, layout: .bgra8, alpha: .opaque,
+                                                                        colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!))
+        XCTAssertGreaterThan(pixels.bytesPerRow, 5 * 4)
+        memset(pixels.baseAddress, 0xFF, pixels.byteCount)  // what is beyond a row is none of its pixels
+        func set(_ x: Int, _ y: Int, _ bgra: UInt32) {
+            pixels.baseAddress.storeBytes(of: bgra, toByteOffset: y * pixels.bytesPerRow + x * 4, as: UInt32.self)
+        }
+        for y in 0..<4 { for x in 0..<5 { set(x, y, 0xFF00_0000) } }
+        XCTAssertTrue(QuickLookPreview.isBlack(pixels))
+        for (x, y) in [(0, 0), (4, 3)] {
+            for channel in [0, 8, 16] {
+                set(x, y, 0xFF00_0000 | 1 << channel)
+                XCTAssertFalse(QuickLookPreview.isBlack(pixels), "\(x), \(y)")
+            }
+            set(x, y, 0xFF00_0000)
+        }
+    }
+
+    /// The preview of a photo far from the one on screen is never the black thumbnail macOS makes of this one.
+    func testTheThumbnailOfAnHDRPhotoIsNotBlack() throws {
+        let url = try corpusCR3()
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let preview = QuickLookPreview.preview(url, longSide: 512, info: nil, pool: PixelBufferPool(device: device), timeout: 20)
+        XCTAssertFalse(preview.map { QuickLookPreview.isBlack($0.pixels) } ?? false)
+    }
 }
