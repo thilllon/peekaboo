@@ -28,6 +28,14 @@ struct FrameRecord {
 struct FileTags: Equatable {
     var names: [String] = []
     var labelNumber = 0
+    /// The version of the file they were read from: another app that saves it anew can drop them (#266). Nil: there was no file.
+    var version: FileStamp?
+
+    /// Whether they are those of `file` as it is listed now. Two numbers and an ID compared.
+    func areOf(_ file: ImageFile) -> Bool {
+        guard let version, let listed = FileStamp(file) else { return true }
+        return version == listed
+    }
 
     /// HUD text, e.g. `★★★ ⚑ Pick ● Red` (computed once when the tags are read).
     var summary: String { parts.joined(separator: " ") }
@@ -2196,7 +2204,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let best = pipeline.best(for: file)
         let pixels = best.map { ObjectIdentifier($0.pixels) }
         if let prepared = neighbourInfo[file.url], prepared.pixels == pixels { return prepared.content }
-        if tags[file.url] == nil, tagReadSerials[file.url] == nil { loadTags(for: file) }
+        if !knowsTags(of: file), tagReadSerials[file.url] == nil { loadTags(for: file) }
         // A step there shows its best tier at the scale it opens with, heading that way.
         let zoom = best.map(renderer.openingScale(of:)) ?? 1
         let index = pipeline.index
@@ -2561,8 +2569,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return uti.split(separator: ".").last.map { $0.uppercased() } ?? uti
     }
 
+    /// The tags of `file` have been read, of the version listed now. One lookup.
+    private func knowsTags(of file: ImageFile) -> Bool { tags[file.url]?.areOf(file) ?? false }
+
     private func loadTags(for file: ImageFile, force: Bool = false) {
-        if !force, tags[file.url] != nil { return }
+        if !force, knowsTags(of: file) { return }
         let url = file.url
         // Two reads of one file can land out of order (a tag written between them): only the last one asked for counts.
         tagReadSerial &+= 1
@@ -2576,14 +2587,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // label number from a fresh URL: NSURL caches resource values, which would hide a tag just written.
             // A file that a rename has been past (#125) is read under its new name, never as one without tags.
             let none = FileOperations.Tags()
+            var version = FileStamp(file)
+            let isListed = version != nil
             let read = FileActions.reading(url, of: listing) {
+                // Opened before its folder was listed: the version there is now, before its tags are read.
+                if !isListed { version = FileStamp(FileOperations.imageFile(at: $0)) }
                 let tags = readTags(URL(fileURLWithPath: $0.path, isDirectory: false))
                 return tags == none ? nil : tags
             }
             // No file at that name (#264): a rename has just taken it away and is not noted yet, say.
             let isMissing = read.map { $0.result == nil && access($0.place.path, F_OK) != 0 } ?? false
             let tags = read?.result ?? none
-            let result = FileTags(names: tags.names, labelNumber: tags.label)
+            let result = FileTags(names: tags.names, labelNumber: tags.label, version: version)
             let marks = FileOperations.marks(of: tags, star: star)
             DispatchQueue.main.async {
                 guard let self, self.tagReadSerials[url] == serial else { return }
@@ -2599,7 +2614,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     return
                 }
                 if self.tags.count > self.tagCacheLimit { self.trimTagCache() }
-                let changed = self.tags[url] != result
+                let changed = self.tags[url].map { $0.names != result.names || $0.labelNumber != result.labelNumber } ?? true
                 let summary = result.summary
                 let summaryChanged = (self.tagSummaries[url] ?? "") != summary
                 self.tags[url] = result
@@ -4978,7 +4993,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Back), its tags are read again.
         tagReadSerials[file.url] = nil
         // No row shows it any more: the image list's flags need no new look-up (`picksRevision`).
-        picks.set(file, marks: CullMarks())
+        picks.remove(file)
         picksForgotten.insert(file.url)
         guard let i = index else {
             updateHUD()  // a photo the filter leaves out: only the counters change
@@ -5109,7 +5124,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // Their marks leave the counts; one that comes back (Put Back, an undo) is read again (`picksForgottenBatches`:
         // the folder's read hashes their URLs, off the main thread). A tag read in flight must not bring its tags, or its
         // marks, back.
-        for file in left { picks.set(file, marks: CullMarks()) }
+        for file in left { picks.remove(file) }
         picksForgottenBatches.append(left)
         for url in Array(tagReadSerials.keys) where leaving.contains(url) { tagReadSerials[url] = nil }
         var emptied = false

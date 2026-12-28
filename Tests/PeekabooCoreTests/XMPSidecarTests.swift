@@ -284,6 +284,27 @@ final class XMPSidecarTests: XCTestCase {
                        "a flag alone says nothing of the rating")
     }
 
+    /// A photo that leaves the set while the folder's read runs, which had met it, leaves no rating behind (#266): it is no
+    /// photo whose tags were cleared, which keeps the file's own.
+    func testAPhotoThatLeavesDuringAReadLeavesNoRating() {
+        let files = ["a", "b"].map {
+            ImageFile(url: URL(fileURLWithPath: "/p/\($0).nef"), name: "\($0).nef", byteSize: 1, modified: 1, fileID: 1)
+        }
+        let rated = CullMarks(fileRating: 4, fromSidecar: true)
+        var set = PickSet(), found = PickSet()
+        for file in files {
+            set.set(file, marks: rated)
+            found.set(file, marks: rated)
+        }
+        set.beginRead()
+        set.set(files[0], marks: CullMarks())
+        set.remove(files[1])
+        XCTAssertEqual(set.ratedCount(atLeast: 1), 0)
+        set.finishRead(PicksRead(marks: found, listing: files, read: 2))
+        XCTAssertEqual(files.map { set.marks(of: $0) }, [rated, CullMarks()])
+        XCTAssertEqual(set.ratedCount(atLeast: 1), 1)
+    }
+
     /// A tag read for one file that lands while the folder's read runs keeps its tags, and takes the file's own rating
     /// from the folder's read.
     func testAChangeDuringAReadKeepsTheRatingTheReadFoundInTheFile() {

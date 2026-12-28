@@ -109,7 +109,8 @@ public struct PickSet: Equatable, Sendable {
 
     private struct Change: Equatable, Sendable {
         let name: String
-        let marks: CullMarks
+        /// Nil: the file left the set.
+        let marks: CullMarks?
     }
 
     public init() {}
@@ -173,7 +174,7 @@ public struct PickSet: Equatable, Sendable {
         let changed = changedDuringRead ?? [:]
         self = read.marks
         for (url, change) in changed {
-            apply(url, change.name, change.marks.keepingFileRating(of: marks(url, change.name)))
+            apply(url, change.name, change.marks?.keepingFileRating(of: marks(url, change.name)) ?? CullMarks())
         }
         changedDuringRead = nil
     }
@@ -201,7 +202,14 @@ public struct PickSet: Equatable, Sendable {
         _ = set(to, toName, marks)
     }
 
-    /// One file's marks, as just written, read, or cleared (the file left the set). Returns the marks it had before.
+    /// A file left the set: its marks go with it, all of them. A read in flight that has met it brings none back, the rating
+    /// in the file included (#266).
+    public mutating func remove(_ file: ImageFile) {
+        changedDuringRead?[file.url] = Change(name: file.name, marks: nil)
+        apply(file.url, file.name, CullMarks())
+    }
+
+    /// One file's marks, as just written, read, or cleared. Returns the marks it had before.
     @discardableResult
     public mutating func set(_ file: ImageFile, marks: CullMarks) -> CullMarks { set(file.url, file.name, marks) }
 
