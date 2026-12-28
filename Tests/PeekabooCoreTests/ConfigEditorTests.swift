@@ -226,9 +226,9 @@ final class ConfigEditorTests: XCTestCase {
                        full("[\"f\", \"return\", \"ctrl+cmd+f\"]", "[\"b\", \"return\", \"ctrl+cmd+f\"]")
                         .replacingOccurrences(of: "\"view.background\" = \"b\"\n", with: ""))
         // A key of an action list: its line goes, the new key gets one.
-        let list = try edit(full) { try $0.rebind(seq("shift+3"), to: seq("shift+t"), actions: [.rate(3), .next], context: .normal) }
+        let list = try edit(full) { try $0.rebind(seq("shift+3"), to: seq("shift+y"), actions: [.rate(3), .next], context: .normal) }
         XCTAssertEqual(list, full("\"shift+3\" = [\"meta.rate:3\", \"nav.next\"]\n", "")
-            .replacingOccurrences(of: "\"app.open\" = \"cmd+o\"\n", with: "\"app.open\" = \"cmd+o\"\n\"shift+t\" = [\"meta.rate:3\", \"nav.next\"]\n"))
+            .replacingOccurrences(of: "\"app.open\" = \"cmd+o\"\n", with: "\"app.open\" = \"cmd+o\"\n\"shift+y\" = [\"meta.rate:3\", \"nav.next\"]\n"))
         // An older file: "none" for the built-in key and a line for the new one, as before; a line of the user's that
         // lists the key is changed in place.
         XCTAssertEqual(try edit("") { try $0.rebind(seq("f"), to: seq("g"), actions: [.fullscreen], context: .normal) },

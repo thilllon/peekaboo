@@ -756,7 +756,7 @@ viewers score 21–26 dB and alias 10–25× more.
   nothing else of the batch is on the navigation path.
   Printing (#133, `file.print`, `batch.*:file.print`) is a job that changes nothing: undo and redo do not wait for it,
   but for those that rename photos (`renamesNext`), as it goes by their names. macOS's print panel is a sheet on the
-  window (`NSPrintOperation.runModal`), and with it closed AppKit asks for the pages on a thread of its own
+  window in front (`NSPrintOperation.runModal`), and with it closed AppKit asks for the pages on a thread of its own
   (`canSpawnSeparateThread`; `PrintPages`, one view of the paper's size that draws page after page). Each page's photo is
   decoded as idle work, deferred (`runWhenIdle`), at the size it has on paper, once the viewer has nothing to decode; the
   scaling and the JPEG that goes into the PDF as it is are made on AppKit's thread. One photo is held at a time, in a
@@ -989,9 +989,9 @@ viewers score 21–26 dB and alias 10–25× more.
   handles a click itself (it navigates at mouse-down; no selection tracking, no type-select). Opening or closing it
   resizes the viewer view, and the image refits from the tier on screen (a toggle 2 ms; nothing is decoded again).
   Its thumbnails are described below.
-- Thumbnails (`Thumbnail` makes one, `ThumbnailLoader` decides which and when; the image list's, and the grid's to come,
-  #115): pictures of the photo's shape, as large as their box holds (`PictureBox`; the list's is 96×96 px, twice the row
-  height; a small photo's is scaled up), 8-bit BGRA in Display P3, which Core Animation composites and `TilePainter`
+- Thumbnails (`Thumbnail` makes one, `ThumbnailLoader` decides which and when; the image list's and the grid's, #115):
+  pictures of the photo's shape, as large as their box holds (`PictureBox`; the list's is 96×96 px, twice the row height,
+  the grid's 296×256 at 2×; a small photo's is scaled up), 8-bit BGRA in Display P3, which Core Animation composites and `TilePainter`
   copies as it is. The loader asks: the view says which photos it wants, the most wanted first (`wanted`: the rows the
   table holds, those on screen and, once the image on screen is next to their edge, the row on each side), and when that
   may have changed (`refresh`: one look per run-loop turn, however many rows moved). Each photo has up to three steps,
@@ -1033,12 +1033,50 @@ viewers score 21–26 dB and alias 10–25× more.
   after a jump there. On the main thread a refresh costs 0.15 M instructions with 375 photos wanted, all held (0.20–0.23 M
   with none), and a picture that lands some 5,000 whatever their number: each step's place in the list of what is wanted only
   moves on. That is why `Wanted` is the browsing set and ranges of positions (375 `ImageFile`s copied into a list cost
-  0.14 M alone), the cache a dictionary by file identity, date and size (as many look-ups in an `NSCache` took 0.97 M), and
-  why a rename keeps a picture while a file written in place gets a new one. A file that cannot be read is tried once per
-  version; one that is not there is not remembered, and where the photo is wanted under another name by then (another
-  app renamed it while the job waited or ran) it starts anew with that. The cache is bounded in bytes (the list's: 32
-  MB, some 1,300 rows), the photos wanted longest ago let go first, those not wanted now under memory pressure and all
-  when the list closes, freed off the main thread.
+  0.14 M alone), why the viewer is asked for a photo's tier with its position (by name alone, a photo in one of 200
+  folders with the same names in each cost 103,000 instead of 3,400), the cache a dictionary by file identity, date and
+  size (as many look-ups in an `NSCache` took 0.97 M), and why a rename keeps a picture while a file written in place
+  gets a new one. A file that cannot be read is tried once per version; one that is not there is not remembered, and
+  where the photo is wanted under another name by then (another app renamed it while the job waited or ran) it starts
+  anew with that. The cache is bounded in bytes (the list's: 32 MB, some 1,300 rows), the photos wanted longest ago let
+  go first, those not wanted now under memory pressure and all when the list closes, freed off the main thread.
+- Thumbnail grid (`view.grid`, `shift+t`, #115): a window of its own (`GridWindowController`), made the first time it is
+  opened. It has no set, position or marks: it reads the viewer's (`pipeline.files` when it needs them, `filesRevision`,
+  `pipeline.index`), and a key or a click there moves the viewer. So nothing done in it can be about another photo than the
+  one with the border. A click names the photo that the tile shows, and is looked up by its path in the set of now.
+  - *Rows.* A layer for each row of photos (`PhotoTiles`), its contents one opaque BGRA `IOSurface` with a Display P3 tag,
+    painted by `TilePainter`. There are layers for the rows in view, two the way it goes and one behind, whatever the
+    number of photos, and a scrolled frame that brings no row into view does nothing but move the clip view. Rows ahead
+    are painted on other threads, and not at all while the page jumps by more than is in view (the scroller dragged):
+    the next jump would throw them away, so they come once it has stood for 35 ms. A row that comes into view with
+    nothing to show is painted in that turn, all such rows at once on every core, so no row in view is ever blank or
+    another set's. A painting overtaken by a newer one is thrown away. Surfaces are used again once the window server
+    has let go of them (`isInUse`), at most three pages of them and the page in view; a row beyond the view that there
+    is none for goes blank and is tried again 8 ms later.
+  - *The viewer first.* With the viewer in front a step only moves the border's layer. Another set or a scroll to the
+    border waits until the photo is sharp, then has a turn of its own, and the loader rests meanwhile. In front, the grid
+    does all of it in the turn of the key. Covered by other windows, minimized or hidden with the app it paints and loads
+    nothing, and catches up when it shows again or gets the keys.
+  - *Places.* When the set changes (a filter, another order, a rescan, the Trash and its undo) the border keeps its place on
+    screen, or the first photo in view that is still there when the border is not in view. Then, and when it opens,
+    the page lands on a whole point: at one pixel a point, the middle of the window can be between two, which would blur
+    every name.
+  - *Scroll view.* It starts one point below the title bar: touching it, every scrolled frame costs 0.74 instead of 0.37 M
+    instructions, for the bar follows what scrolls under it. `prepareContent(in:)` hands AppKit the visible part alone,
+    or it draws ahead by itself.
+
+  Main thread, release build, headless, 1728×1080 pt at 2×, 5,000 photos, median, with the commit of what changed: a step
+  0.41 M instructions with the grid closed (as without any of this: 386 k against 386 k in another harness, 3 runs a side),
+  0.50 M with it open behind the viewer, 0.49 M in front, and 0.77 M to the next row where that scrolls, being a step
+  and a scrolled frame. A frame scrolled by 10 pt 0.36 M, 80 pt 0.45 M, 250 pt 0.54 M, by 1.4 screens (dragging the
+  scroller) 4.9 M and 1.0–1.1 ms, 1.2–1.4 at the 95th percentile, with every row painted in the turn. With the turns that
+  finish paintings and take in pictures, a frame has 0.5, 1.4, 2.2 and 6.2 M in all, and 0.5, 1.5, 2.5 and 7.1 M in a tree
+  of 200 folders. The first opening takes 22 ms (19–35; 17–20 of CPU time, the window and Core Text's first line), a later
+  one 3. It has no picture in its first frame; the 70 the viewer holds come 3 to 40 ms after it. Surfaces take 37–45 MB at
+  rest and 111 in a scrub (2560×1440 pt: 72–92 and 216), let go a second after it; pictures up to 128 MB, all of them gone
+  when it closes. A page nobody has looked at has a picture of each of its 70 photos after 1 s for camera RAW files, 2 for
+  HEIC, 4 for 24 MP JPEGs with no thumbnail in them.
+  Copying the pictures into the rows by hand instead of with Core Graphics made a page 0.05 ms faster of 0.57: not done.
 - Face zoom (#105, `zoom.face`, `[view] face_zoom`): Vision's face rectangles (`VNDetectFaceRectanglesRequest`) on the
   screen tiers the pipeline already holds of the photo on screen and ±2 (`FaceIndex`), each as the pipeline's deferred
   idle work (`runWhenIdle(deferred:)`: it never starts beside a decode, one that runs when the user moves on finishes

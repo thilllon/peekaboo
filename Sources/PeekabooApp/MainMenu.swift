@@ -92,8 +92,8 @@ enum MainMenu {
 
         main.addItem(submenu("View", [
             item(.hud, "Cycle Info Overlay"), item(.hudHide), item(.help), .separator(),
-            submenu("Filter", filters), item(.bursts), item(.syncClock), item(.imageList), item(.metadata), item(.compare(2)),
-            item(.compare(4)), item(.slideshow),
+            submenu("Filter", filters), item(.bursts), item(.syncClock), item(.imageList), item(.grid), item(.metadata),
+            item(.compare(2)), item(.compare(4)), item(.slideshow),
             .separator(),
             item(.zoomFit), item(.zoomFill), item(.zoomActual), item(.zoomSet(2)), item(.zoomIn), item(.zoomOut),
             item(.zoomToggle), item(.zoomKeep), item(.zoomFace), item(.zoomAFPoint), item(.raw), item(.hdr), item(.pixelGrid),

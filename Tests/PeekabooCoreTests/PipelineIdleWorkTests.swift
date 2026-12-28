@@ -574,5 +574,30 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         // img0001's preview fails: its screen tier is the smallest.
         XCTAssertTrue(spin(timeout: 10) { self.has(pipeline, files[2], .screen) })
         XCTAssertEqual(pipeline.tier(for: files[2], atLeast: 1)?.tier, .screen)
+        // Where it was listed is only where it is looked for first.
+        for position in [2, 1, 9, -1] {
+            XCTAssertEqual(pipeline.tier(for: files[2], at: position, atLeast: 1)?.tier, .screen, "at \(position)")
+        }
+    }
+
+    /// Folders with the same names in each (001.jpg, 002.jpg …): the tier of a photo whose position is known costs what it does
+    /// among names of their own. By name it is looked for among all the photos that share it.
+    func testATierIsFoundWhereThePhotoWasListed() {
+        let costs = [false, true].map { shares -> Double in
+            let files = (0..<2000).map { i -> ImageFile in
+                let name = shares ? "001.jpg" : "\(i).jpg"
+                return ImageFile(url: URL(fileURLWithPath: "/nowhere/f\(i)/\(name)"), name: name, byteSize: 1, modified: 1,
+                                 fileID: UInt64(i + 1))
+            }
+            let pipeline = makePipeline(FakeDecoder())
+            pipeline.setFiles(files, index: 1990)
+            return (0..<40).map { _ in
+                let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                for i in 100..<120 { XCTAssertNil(pipeline.tier(for: files[i], at: i, atLeast: 1)) }
+                return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 2e4
+            }.min()!
+        }
+        print(String(format: "a tier by its position: %.2f µs, %.2f among 2,000 of one name", costs[0], costs[1]))
+        XCTAssertLessThan(costs[1], 5 * costs[0])
     }
 }

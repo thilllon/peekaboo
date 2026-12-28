@@ -156,6 +156,7 @@ final class ShareTests: ViewerTestCase {
         XCTAssertTrue(pasteboard.writeObjects([urls[0] as NSURL]))
 
         XCTAssertEqual(root.draggingEntered(DragInfo(pasteboard, source: viewerView(viewer))), [])
+        XCTAssertEqual(root.draggingEntered(DragInfo(pasteboard, source: NSView())), [], "from another window of the app")
         XCTAssertEqual(root.draggingEntered(DragInfo(pasteboard, source: nil)), .copy)
         root.draggingExited(nil)
     }
@@ -214,6 +215,32 @@ final class ShareTests: ViewerTestCase {
         let rating = try XCTUnwrap(menu.items.first { $0.title == "Rating" }?.submenu)
         rating.performActionForItem(at: 3)
         XCTAssertTrue(spin(5) { FileOperations.rating(of: FileOperations.tags(of: urls[1]), star: AppConfig.default.starCharacter) == 3 }, "the menu's rating was not written")
+    }
+
+    /// The viewer's menu, opened behind the thumbnail grid (#115), is the viewer's: it comes forward, the picker shows at the
+    /// click in it, and so do the toasts.
+    func testContextMenuBehindTheGridIsTheViewers() throws {
+        let viewer = try makeViewer(), urls = writeSequence(3), shared = sharing(viewer), view = viewerView(viewer)
+        openAndWait(viewer, [urls[1]])
+        waitForTags(viewer)
+        let point = CGPoint(x: view.bounds.midX + 10, y: view.bounds.midY + 20)
+        for title in ["Share…", "Flag"] {
+            viewer.run([.grid])
+            XCTAssertTrue(viewer.gridInFront)
+            let menu = try XCTUnwrap(view.menu(for: mouse(.rightMouseDown, viewer, at: point)))
+            XCTAssertTrue(viewer.gridInFront, "the menu may be closed again")
+            let item = try XCTUnwrap(menu.items.first { $0.title == title })
+            if let flags = item.submenu { flags.performActionForItem(at: 0) } else { menu.performActionForItem(at: menu.index(of: item)) }
+            XCTAssertFalse(viewer.gridInFront)
+        }
+        XCTAssertEqual(shared().map(\.urls), [[urls[1]]])
+        XCTAssertTrue(shared().first?.view === view)
+        XCTAssertEqual(shared().first?.rect.origin, point)
+        XCTAssertTrue(spin(5) { self.toastText(viewer)?.contains("Pick") == true })
+        // From the grid's own key it is on the grid.
+        viewer.run([.grid])
+        viewer.run([.share])
+        XCTAssertTrue(shared().last?.view === viewer.grid?.host)
     }
 
     /// In compare mode, a right-click selects the pane under the pointer first: the menu is about its photo (unflagged:

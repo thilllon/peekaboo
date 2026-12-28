@@ -106,7 +106,7 @@ final class ImageListPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         wantsLayer = true
         layer?.backgroundColor = Self.background.cgColor
         separator.backgroundColor = CGColor(gray: 1, alpha: 0.1)
-        separator.actions = ImageListCell.noActions
+        separator.actions = noActions
         layer?.addSublayer(separator)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("image"))
@@ -731,7 +731,7 @@ final class ImageListRowView: NSTableRowView {
         super.init(frame: NSRect(x: 0, y: 0, width: ImageListPanel.width, height: ImageListPanel.rowHeight))
         identifier = Self.identifier
         wantsLayer = true
-        highlight.actions = ImageListCell.noActions
+        highlight.actions = noActions
         highlight.cornerRadius = 5
         highlight.isHidden = true
         layer?.addSublayer(highlight)
@@ -761,12 +761,6 @@ final class ImageListRowView: NSTableRowView {
 /// and the Pick flag.
 final class ImageListCell: NSView {
     static let identifier = NSUserInterfaceItemIdentifier("imageCell")
-    /// Layers change in the frame they are set, never animated.
-    static let noActions: [String: CAAction] = [
-        "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "contents": NSNull(), "hidden": NSNull(),
-        "string": NSNull(), "backgroundColor": NSNull(), "contentsScale": NSNull(), "onOrderIn": NSNull(),
-        "onOrderOut": NSNull(), "sublayers": NSNull(),
-    ]
     private static let thumbnailSide: CGFloat = 40
     private static let font = NSFont.systemFont(ofSize: 12)
     private static let placeholder = CGColor(gray: 1, alpha: 0.08)
@@ -786,7 +780,7 @@ final class ImageListCell: NSView {
         identifier = Self.identifier
         wantsLayer = true
         for sublayer in [thumbnail, name, flag] {
-            sublayer.actions = Self.noActions
+            sublayer.actions = noActions
             layer?.addSublayer(sublayer)
         }
         // The name and the flag are drawn on the main thread in the commit (the layer's default), as the HUD's text

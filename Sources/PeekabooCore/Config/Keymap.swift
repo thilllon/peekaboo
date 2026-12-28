@@ -203,6 +203,9 @@ public struct Keymap: Sendable, Equatable {
                 // The pixel grid from 800 %, on graphics apps' grid key (#112): generation 9, so a full file of 1 to 8
                 // gets it once.
                 n(.pixelGrid, "'").since(9),
+                // The thumbnail grid (#115), beside the image list's key: generation 30, so a full file of 1 to 29 gets it
+                // once.
+                n(.grid, "shift+t").since(30),
                 // Compare 2 photos side by side and 4 (#104; neighbours on the keyboard, `s` and `o` left to the examples):
                 // generation 15, so a full file of 1 to 14 gets them once.
                 n(.compare(2), "shift+s").since(15),

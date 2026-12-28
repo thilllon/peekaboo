@@ -43,6 +43,8 @@ public struct BrowseSet: Sendable {
     /// The item of each folder and of each file item, by path (`URL.path`, as the URLs of the set spell it). A folder is
     /// also found under the other paths the listing met it by (`aliases`).
     private let folderItems: [String: Int]
+    /// How many folder items there are, and the first one's folder: kept, as a set may have 100,000 items.
+    public let folderCount: Int, firstFolder: URL?
     private var fileItems: [String: Int]
     /// Names a folder item leaves to file items of their own: files that came with a folder that could not be listed
     /// then (they keep their place when it lists).
@@ -65,6 +67,9 @@ public struct BrowseSet: Sendable {
                 filePaths.append((k, path))
             }
         }
+        let folderURLs = items.lazy.compactMap { if case .folder(let url) = $0 { url } else { nil } }
+        folderCount = folderURLs.count
+        firstFolder = folderURLs.first
         var places = Set(folders.keys)
         for (alias, k) in aliases where folders[alias] == nil { folders[alias] = k }
         var own: [Int: Set<String>] = [:]
@@ -90,6 +95,8 @@ public struct BrowseSet: Sendable {
     /// `beyond`: the folders a bound left out (`Lister.beyond`). Linear in the folders, no file-system access.
     public init(tree places: [FolderTree.Place], rootPaths: [String], spansFolders: Bool, beyond: [String] = []) {
         items = places.map { .folder($0.url) }
+        folderCount = places.count
+        firstFolder = places.first?.url
         refused = []
         let rootPath = places.first?.url.path ?? ""
         let others = rootPaths.filter { $0 != rootPath }

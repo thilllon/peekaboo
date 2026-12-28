@@ -372,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let actions = script.split(separator: ",").compactMap { Action(id: String($0)) }
         for (i, action) in actions.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1 + 0.4 * Double(i)) { [weak self] in
-                self?.viewer?.perform(action)
+                self?.viewer?.run([action])
             }
         }
     }
@@ -453,7 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case .config: showSettings()
         case .close where NSApp.keyWindow.map { $0 !== viewer?.window } == true:
             NSApp.keyWindow?.performClose(nil)  // File › Close Window closes the window in front (Settings)
-        default: viewer?.perform(action)
+        default: viewer?.run([action])
         }
     }
 

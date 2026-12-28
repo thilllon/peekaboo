@@ -49,6 +49,9 @@ public enum Action: Hashable, Sendable {
     case bursts
     /// Open or close the image list at the right edge of the window (every image of the browsing set).
     case imageList
+    /// The thumbnail grid (#115), a window of its own with every photo of the browsing set: open it, bring it to the front,
+    /// or, when it is in front, the viewer.
+    case grid
     /// Show a camera RAW on screen at full resolution from its RAW data, or from the full-size JPEG the camera embedded
     /// in it again (`[decode] embedded_jpeg`, #97): camera sharpening can make focus look better than it is.
     case raw
@@ -142,7 +145,8 @@ public enum Action: Hashable, Sendable {
         "view.rotate_cw": .rotateClockwise, "view.rotate_ccw": .rotateCounterClockwise,
         "view.flip_h": .flipHorizontal, "view.flip_v": .flipVertical,
         "view.play_pause": .playPause, "view.frame_next": .frameNext, "view.frame_prev": .framePrevious,
-        "view.picks_only": .picksOnly, "view.bursts": .bursts, "view.image_list": .imageList, "view.raw": .raw,
+        "view.picks_only": .picksOnly, "view.bursts": .bursts, "view.image_list": .imageList, "view.grid": .grid,
+        "view.raw": .raw,
         "view.hdr": .hdr,
         "view.pixel_grid": .pixelGrid, "view.slideshow": .slideshow, "view.sync_clock": .syncClock,
         "view.histogram": .histogram, "view.clipping": .clipping, "view.focus_peaking": .focusPeaking,
@@ -296,6 +300,20 @@ public enum Action: Hashable, Sendable {
     public var marks: Bool {
         switch self {
         case .rate, .label, .flag: return true
+        default: return false
+        }
+    }
+
+    /// About how the viewer shows the photo: run from the thumbnail grid (#115), it is done in the viewer, which comes to the
+    /// front.
+    public var concernsPicture: Bool {
+        switch self {
+        case .zoomFit, .zoomFill, .zoomActual, .zoomIn, .zoomOut, .zoomToggle, .zoomKeep, .zoomHold, .zoomSet, .zoomFace,
+             .zoomAFPoint, .pan, .panEdge, .panCenter, .fullscreen, .fullscreenNative, .hud, .hudHide, .background, .help,
+             .rotateClockwise, .rotateCounterClockwise, .flipHorizontal, .flipVertical, .playPause, .frameNext,
+             .framePrevious, .imageList, .raw, .hdr, .pixelGrid, .histogram, .clipping, .focusPeaking, .exposureBoost,
+             .compare, .slideshow:
+            return true
         default: return false
         }
     }

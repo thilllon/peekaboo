@@ -96,7 +96,8 @@ mise run deps      # static libjpeg-turbo and libwebp for the deployment target 
   resampling kernels, progressive refinement).
 - `Sources/PeekabooApp` — programmatic AppKit shell (no storyboards, nibs or SwiftUI); `Settings/` is the Settings
   window, which writes config.toml through `ConfigEditor` (minimal text edits) and is built on first use only; `Print/`
-  is the pages of a print, which AppKit asks for on a thread of its own, and Peekaboo's section of the print panel.
+  is the pages of a print, which AppKit asks for on a thread of its own, and Peekaboo's section of the print panel;
+  `Grid/` is the thumbnail grid's window (`PhotoTiles`: a layer per row of photos, painted off the main thread).
 - `Sources/PeekabooBench` — `peekaboo-bench` performance regression CLI.
 - `Resources/Info.plist` — bundle metadata and document types; `Resources/peekaboo` — CLI launcher shipped in the bundle; `Resources/Peekaboo.sdef` — the commands of AppleScript and Shortcuts (`Sources/PeekabooApp/Commands.swift`); `.mise/tasks/` — dependency, app bundle, DMG, install and release tasks (`.mise/lib/signing.sh`: signing and notarization helpers; `.mise/lib/version.sh`: version and build number of `HEAD`); `.deps/` (gitignored) — what `mise run deps` builds.
 

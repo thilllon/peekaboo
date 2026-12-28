@@ -27,7 +27,7 @@ func spinMainRunLoop(to end: Date, until condition: () -> Bool = { false }) -> B
 /// Nothing of a test run reaches the screen or the keyboard focus: the process can never become the active app, and
 /// viewers are `.headless` (ordered in, rendering, but transparent and off every screen). Every test fails if the
 /// process activated or a window became key or came on screen meanwhile (`assertNothingOnScreen`), or if it leaves a
-/// viewer, Settings or metadata window open.
+/// viewer, Settings, metadata or grid window open.
 class ViewerTestCase: XCTestCase {
     /// Scratch directory of the test; `folder` (the browsed images) lives inside it.
     private(set) var root: URL!
@@ -59,7 +59,9 @@ class ViewerTestCase: XCTestCase {
         }
         viewer = nil
         // Subclasses close their own windows before this runs: one still ordered in would stay for the rest of the run.
-        let open = NSApp.windows.filter { $0.isVisible && ($0 is ViewerWindow || $0 is SettingsWindow || $0 is MetadataPanel) }
+        let open = NSApp.windows.filter {
+            $0.isVisible && ($0 is ViewerWindow || $0 is SettingsWindow || $0 is MetadataPanel || $0 is GridWindow)
+        }
         XCTAssertEqual(open.map(Self.describe), [], "the test left windows open")
         // Closed now: the test that left them fails, the ones after it start without them (#82).
         for window in open { window.close() }
@@ -264,7 +266,7 @@ class ViewerTestCase: XCTestCase {
     /// A window, for failure messages: class, number, title, frame, alpha, and whether a controller still owns it.
     static func describe(_ window: NSWindow) -> String {
         let offScreen = (window as? ViewerWindow)?.staysOffScreen ?? (window as? SettingsWindow)?.staysOffScreen
-            ?? (window as? MetadataPanel)?.staysOffScreen
+            ?? (window as? MetadataPanel)?.staysOffScreen ?? (window as? GridWindow)?.staysOffScreen
         return "\(type(of: window)) #\(window.windowNumber) “\(window.title)” at \(window.frame) alpha \(window.alphaValue)"
             + " staysOffScreen \(offScreen.map { "\($0)" } ?? "-") controller \(window.windowController.map { "\(type(of: $0))" } ?? "none")"
     }

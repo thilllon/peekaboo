@@ -762,6 +762,35 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(try AppConfig.read(toml: kept).config, reading.config)
     }
 
+    /// Generation 30: the thumbnail grid's `shift+t` (`view.grid`, #115). A full file of a version before it has the key at
+    /// once, and in the file after the upgrade, once; nothing else changes in effect. A file whose own line uses the key
+    /// keeps that.
+    func testAFileOfAnEarlierVersionGetsTheGridKey() throws {
+        let key = "\"view.grid\" = \"shift+t\""
+        XCTAssertTrue(ConfigFile.defaultText.contains(key + "\n"))
+        for generation in [28, 29] {
+            let before = ConfigFile.text(.current, generation: generation)
+            XCTAssertFalse(before.contains("view.grid"))
+            for vim in [false, true] {
+                let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+                let reading = try AppConfig.read(toml: text)
+                XCTAssertEqual(reading.config.keymap.resolve(seq("shift+t"), context: .normal), .actions([.grid]), "vim \(vim)")
+                XCTAssertEqual(reading.added.filter { $0.generation == 30 }.map(\.keys), [["shift+t"]])
+                let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+                XCTAssertEqual(upgrade, .appended(from: generation, to: ConfigFile.generation))
+                XCTAssertTrue(appendedKeys(upgraded).contains(key), upgraded)
+                XCTAssertEqual(upgraded.components(separatedBy: "view.grid").count, 2)
+                XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+                XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+            }
+            let mine = before.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"shift+t\" = \"file.trash\"\n\n[keys.zoomed]")
+            let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(mine))
+            XCTAssertFalse(kept.contains("view.grid"))
+            XCTAssertEqual(try AppConfig.read(toml: kept).config.keymap.resolve(seq("shift+t"), context: .normal),
+                           .actions([.trash]))
+        }
+    }
+
     /// The generation of the pixel grid's `[view] pixel_grid` and its `'` (`view.pixel_grid`, #112), read from the
     /// setting: a full file of the generation before, as the version before wrote it, draws the grid and has `'` at once,
     /// and gets both once: the setting at the end of `[view]`, after `resume`, where the full file of this version has it,
@@ -917,7 +946,7 @@ final class ConfigFileTests: XCTestCase {
     /// A full file written before both the RAW decode (#97) and the pixel grid (#112), as the version before #97 wrote
     /// it, gets the additions of both in one upgrade, each once: `[decode] embedded_jpeg` after `fast_path`, `[view]
     /// pixel_grid` after `resume`, `j`, 100 % while held's `` ` `` (#110), the AF point zoom's `shift+a` (#117), `'`,
-    /// compare's `shift+s` and `shift+d` (#104),
+    /// the thumbnail grid's `shift+t` (#115), compare's `shift+s` and `shift+d` (#104),
     /// the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (#116), the metadata window's `cmd+i` (#121), the
     /// HDR key's `opt+d` (#130), the share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119), renaming's
     /// `f2` and `shift+f2` (#125), printing's `cmd+p` and `cmd+shift+p` (#133) and the bursts' keys (#106) at the end of
@@ -934,7 +963,8 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertTrue(reading.config.pixelGrid)
         // The face zoom's key comes too (#105: `testAFileOfTheGenerationBeforeGetsTheFaceZoom`), and the slideshow's (#123).
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
-                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["shift+a"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
+                       [["opt+right"], ["opt+left"], ["j"], ["`"], ["shift+a"], ["'"], ["shift+t"], ["shift+s"], ["shift+d"],
+                        ["cmd+shift+f"],
                         ["shift+o"], ["opt+h"], ["opt+c"], ["opt+f"], ["opt+e"], ["cmd+i"], ["opt+d"],
                         ["cmd+shift+s"], ["f2"], ["cmd+p"],
                         ["shift+b"], ["shift+f2"], ["cmd+shift+p"]],
@@ -944,7 +974,7 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(appendedKeys(upgraded).filter { !$0.hasPrefix("\"zoom.face\"") },
                        ["\"nav.next_burst\" = \"opt+right\"", "\"nav.prev_burst\" = \"opt+left\"",
                         "\"view.raw\" = \"j\"", "\"zoom.hold\" = \"`\"", "\"zoom.af_point\" = \"shift+a\"",
-                        "\"view.pixel_grid\" = \"'\"",
+                        "\"view.pixel_grid\" = \"'\"", "\"view.grid\" = \"shift+t\"",
                         "\"view.compare:2\" = \"shift+s\"", "\"view.compare:4\" = \"shift+d\"",
                         "\"view.slideshow\" = \"cmd+shift+f\"", "\"view.sync_clock\" = \"shift+o\"",
                         "\"view.histogram\" = \"opt+h\"", "\"view.clipping\" = \"opt+c\"", "\"view.focus_peaking\" = \"opt+f\"",

@@ -294,6 +294,28 @@ final class TilePainterTests: XCTestCase {
                        try paint([TileCell(name: "")], style: .strip), "the strip shows none")
     }
 
+    /// Letters, marks and badge grow alike, and the caption with them, up to a quarter of the cell.
+    func testTextFollowsItsSize() throws {
+        let marks = CullMarks(pick: true, rating: 3)
+        func parts(_ text: CGFloat) throws -> (name: CGRect, marks: CGRect, badge: CGRect) {
+            let style = TileStyle.grid(side: 160, text: text)
+            func tile(_ cell: TileCell) throws -> Pixels { try paint([cell], style: style) }
+            let empty = try tile(TileCell(name: ""))
+            return (try tile(TileCell(name: "IMG.JPG")).changes(from: empty),
+                    try tile(TileCell(name: "", marks: marks)).changes(from: empty),
+                    try tile(TileCell(name: "", badge: .raw)).changes(from: empty))
+        }
+        let designed = try parts(1), large = try parts(1.5), most = try parts(2)
+        for (small, big) in [(designed.name, large.name), (designed.marks, large.marks), (designed.badge, large.badge)] {
+            XCTAssertEqual(big.width / small.width, 1.5, accuracy: 0.08)
+            XCTAssertEqual(big.height / small.height, 1.5, accuracy: 0.12)
+        }
+        // The caption takes a quarter of the cell at most, whatever the setting.
+        XCTAssertEqual(TileStyle.grid(side: 160, text: 9), .grid(side: 160, text: 2))
+        XCTAssertGreaterThan(most.name.height, large.name.height)
+        XCTAssertEqual(TileStyle.grid(side: 160, text: 9).box.height, 108)
+    }
+
     /// Both ends of a name that is too long show: here they are dark with letters, and what was between them is not. The
     /// capitals are level with the marks.
     func testALongNameIsCutInTheMiddle() throws {
@@ -506,7 +528,10 @@ final class TilePainterTests: XCTestCase {
 
     /// The parts of a cell are in it and apart from each other at every size.
     func testThePartsOfACellAreInIt() {
-        for style in (96...512).map({ TileStyle.grid(side: CGFloat($0)) }) + [.strip] {
+        let grids = (96...512).flatMap { side in
+            [0.7, 1, 1.4, 2, 5].map { TileStyle.grid(side: CGFloat(side), text: $0) }
+        }
+        for style in grids + [.strip] {
             let cell = CGRect(origin: .zero, size: style.cell)
             XCTAssertTrue(cell.contains(style.box) && cell.contains(style.caption) && !style.box.intersects(style.caption))
         }
