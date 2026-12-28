@@ -862,6 +862,10 @@ final class RenameViewerTests: ViewerTestCase {
         let viewer = try makeViewer()
         viewer.confirm = { _, _, _ in true }
         viewer.showSharePicker = { _, _, _ in XCTFail("shared another photo") }
+        viewer.answerPrint = { operation, pages in
+            XCTFail("printed another photo")
+            pages.printOperationDidRun(operation, success: false, contextInfo: nil)
+        }
         let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
         for new in ["A", "a"] {
             for name in listing() { try FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
@@ -877,7 +881,7 @@ final class RenameViewerTests: ViewerTestCase {
                 // The pipeline, which looks at files again on its own time, leaves the name to the one that is gone.
                 XCTAssertEqual(viewer.pipeline.files.map { viewer.pipeline.isGone?($0) }, [true, false, false], new)
                 self.assertNothingTakes(viewer, "A.JPG is no longer there", "the one that is gone, for \(new)")
-                for action in [Action.rate(5), .label("red"), .flag("pick"), .share, .openWith("/System/Applications/Preview.app"),
+                for action in [Action.rate(5), .label("red"), .flag("pick"), .share, .print, .openWith("/System/Applications/Preview.app"),
                                .exec("touch '\(self.root.path)/ran'"), .copyPath] {
                     viewer.perform(action)
                     XCTAssertEqual(self.toastText(viewer), "A.JPG is no longer there", "\(action.id) for \(new)")

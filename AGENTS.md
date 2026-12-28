@@ -86,7 +86,8 @@ mise run deps      # static libjpeg-turbo and libwebp for the deployment target 
 
 - `Sources/PeekabooCore` — decoding, tiered cache, prefetch scheduler, folder model,
   config/keymap, update verification and install (`Update/`), the thumbnail grid's layout and painter (`Grid/`: rows of
-  cells drawn into IOSurfaces on any thread). No AppKit. Shared contract types live in `Sources/PeekabooCore/Model`.
+  cells drawn into IOSurfaces on any thread), the layout and the pictures of a print's pages (`Print/`). No AppKit. Shared
+  contract types live in `Sources/PeekabooCore/Model`.
 - `Sources/CPeekabooDecode` — own C decoders where ImageIO is slow: PNG (system zlib) and the
   first-pass rendition of progressive JPEGs (libjpeg-turbo's libjpeg API, headers from `.deps/`). They parse
   untrusted files: keep every bound checked and the mutation tests (`PNGDecodeTests`, `EarlyRenditionTests`) passing.
@@ -94,7 +95,8 @@ mise run deps      # static libjpeg-turbo and libwebp for the deployment target 
 - `Sources/PeekabooRender` — Metal renderer (zero-copy textures, quality pyramid,
   resampling kernels, progressive refinement).
 - `Sources/PeekabooApp` — programmatic AppKit shell (no storyboards, nibs or SwiftUI); `Settings/` is the Settings
-  window, which writes config.toml through `ConfigEditor` (minimal text edits) and is built on first use only.
+  window, which writes config.toml through `ConfigEditor` (minimal text edits) and is built on first use only; `Print/`
+  is the pages of a print, which AppKit asks for on a thread of its own, and Peekaboo's section of the print panel.
 - `Sources/PeekabooBench` — `peekaboo-bench` performance regression CLI.
 - `Resources/Info.plist` — bundle metadata and document types; `Resources/peekaboo` — CLI launcher shipped in the bundle; `Resources/Peekaboo.sdef` — the commands of AppleScript and Shortcuts (`Sources/PeekabooApp/Commands.swift`); `.mise/tasks/` — dependency, app bundle, DMG, install and release tasks (`.mise/lib/signing.sh`: signing and notarization helpers; `.mise/lib/version.sh`: version and build number of `HEAD`); `.deps/` (gitignored) — what `mise run deps` builds.
 
@@ -238,7 +240,8 @@ never show one (`InstallAlertTests` builds each alert without running it). To tr
   key; frames still render). They never install, open, eject or quit anything either, nor show an alert: only
   main.swift (which tests never run) starts an installation, a headless app delegate never ejects, and tests of that
   flow fake the `Installation`, `DiskImageUpdate` and `DiskImageEjector` hooks, answering the install questions
-  themselves.
+  themselves. They never print, nor show the print panel: `FileActions.runPrint` stops a test's process, and
+  `PrintTests.savePDF` alone runs a print, to a file in the test's folder.
 - Prefer Apple frameworks (ImageIO, Metal, Accelerate) and static C libraries over new
   dependencies.
 - config.toml lists every setting and the whole default keymap, generated from the code (`ConfigFile.settings`,

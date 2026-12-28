@@ -96,7 +96,7 @@ final class ThumbnailLoader {
     /// Drops the work of a ticket `whenIdle` returned unless it started: true when it will not run.
     var cancelIdle: (Int) -> Bool = { _ in false }
     /// Nothing starts (a job already running finishes), and nothing is dropped. The decodes already handed to the pipeline
-    /// wait there: who pauses the loader holds them too (`ImagePipeline.holdsIdleWork`).
+    /// wait there: who pauses the loader holds them too (`ImagePipeline.holdsIdleWork`), but for a closed window's.
     var isPaused = false {
         didSet { if oldValue, !isPaused { schedule() } }
     }

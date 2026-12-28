@@ -198,8 +198,8 @@ final class ShareTests: ViewerTestCase {
         let point = CGPoint(x: view.bounds.midX + 10, y: view.bounds.midY + 20)
         let menu = try XCTUnwrap(view.menu(for: mouse(.rightMouseDown, viewer, at: point)))
         let titles = menu.items.filter { !$0.isSeparatorItem }.map(\.title)
-        XCTAssertEqual(titles, ["Open With…", "Reveal in Finder", "Share…", "Copy Image", "Copy Path", "Copy Name",
-                                "Move to…", "Copy to…", "Rating", "Label", "Flag", "Move to Trash"])
+        XCTAssertEqual(titles, ["Open With…", "Reveal in Finder", "Share…", "Print…", "Copy Image", "Copy Path",
+                                "Copy Name", "Move to…", "Copy to…", "Rating", "Label", "Flag", "Move to Trash"])
         let flags = try XCTUnwrap(menu.items.first { $0.title == "Flag" }?.submenu)
         XCTAssertEqual(flags.items.map(\.state), [.on, .off, .off])
         let share = try XCTUnwrap(menu.items.first { $0.title == "Share…" })

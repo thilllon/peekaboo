@@ -468,6 +468,21 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(listing(root), ["images"])
     }
 
+    /// Nor does it print (#133): its panel is macOS's, where the Return the user types for the viewer prints.
+    func testPrintIsRefused() throws {
+        let viewer = try makeViewer()
+        viewer.answerPrint = { _, _ in XCTFail("a print began") }
+        let refused = { (id: String) in
+            CommandAnswer.failed("\(id) does not run for another app: press its key, as Return prints in the panel it opens")
+        }
+        XCTAssertEqual(run(viewer, "file.print"), refused("file.print"), "with nothing open")
+        _ = try openPicks(viewer)
+        for id in ["file.print", "batch.picks:file.print", "batch.filtered:file.print"] {
+            XCTAssertEqual(run(viewer, id), refused(id))
+        }
+        XCTAssertFalse(viewer.isRunningFileOperation)
+    }
+
     private static let folderActions = ["file.move", "file.copy", "file.copy_picks", "file.copy_filtered", "file.move_rejects",
                                         "batch.picks:file.move", "batch.picks:file.copy", "batch.filtered:file.move",
                                         "batch.filtered:file.copy"]

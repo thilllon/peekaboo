@@ -430,8 +430,8 @@ extension Action {
         if name == "batch.picks" || name == "batch.filtered" {
             let action = String(id.dropFirst(name.count + 1))
             if action.hasPrefix("file.rename:") { return suggestion(for: action) }
-            return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename or "
-                + "exec:<command>)"
+            return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename, "
+                + "file.print or exec:<command>)"
         }
         if name == "file.rename", let colon = id.firstIndex(of: ":") {
             do {

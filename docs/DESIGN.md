@@ -753,6 +753,19 @@ viewers score 21–26 dB and alias 10–25× more.
   they listed it 6 times without the hold. Esc sets the job's flag, which the loops read before each file, and
   terminates the command that runs (`killpg`: a `Process` leads its own group); the key's turn pays one check of it, and
   nothing else of the batch is on the navigation path.
+  Printing (#133, `file.print`, `batch.*:file.print`) is a job that changes nothing: undo and redo do not wait for it,
+  but for those that rename photos (`renamesNext`), as it goes by their names. macOS's print panel is a sheet on the
+  window (`NSPrintOperation.runModal`), and with it closed AppKit asks for the pages on a thread of its own
+  (`canSpawnSeparateThread`; `PrintPages`, one view of the paper's size that draws page after page). Each page's photo is
+  decoded as idle work, deferred (`runWhenIdle`), at the size it has on paper, once the viewer has nothing to decode; the
+  scaling and the JPEG that goes into the PDF as it is are made on AppKit's thread. One photo is held at a time, in a
+  buffer pool that keeps none. A stop (Esc, a quit) is seen within 0.1 s or after the decode under way: the page sets the
+  job's disposition to `.cancel`, and AppKit drops the job and the PDF begun. The panel's preview draws on the main thread
+  and never waits: grey boxes, until the pictures of the pages it asked for are made. The end of a PDF and the start of the
+  table it points to are checked, as AppKit calls one that a full disk cut short a success (`isWhole`). An undo or redo of
+  a batch may run beside a print: the toasts show the progress of the one that began last (`toasting`). Debug build: 40
+  different photos of 11–60 MP take 4 s, for a PDF of 21 MB (Core Graphics stores an identical picture once), with no turn
+  of the main thread above 1.1 ms; ⌘P with 5,000 picks takes it 8 ms before the panel opens.
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the
@@ -1011,7 +1024,7 @@ viewers score 21–26 dB and alias 10–25× more.
   disk for the whole file ahead (`F_RDADVISE`), which is not held back, filled those rows in 1.5 s instead of 2.5, but the
   next photo came 10 ms later for it; as it is, a decode that runs when the user moves on still gives way to the viewer's
   reads. While the image on screen decodes, they are held where they are queued (`holdsIdleWork`: a lock to hold, one to
-  let go), and a submission wakes the
+  let go; a closed window holds none, as a print goes on without it), and a submission wakes the
   threads only when the idle thread waits and may start it: taking 17 waiting decodes back and handing them again, each
   with a wake-up of the ten decode and sweep threads, had cost every click on an undecoded row 0.24 ms of main thread (up
   to 0.6 ms); now 0.01 ms. Decoded beside the prefetch, they had made the next HEIC's screen tier 26 % later on the corpus
@@ -1317,8 +1330,9 @@ viewers score 21–26 dB and alias 10–25× more.
   hand them to it. The names under `[slots]` and `[apps]` and `ask` are the user's choice. A slot with a relative path is
   not, nor is `last`: both can be a folder of the other app's own, next to a photo it opened there or through a link.
   `refusal(of:)` is the one check: whether the name is one of these, never whether it looks like a path or such an app
-  is installed, in the turn the command runs in, so that the action looks it up in the same config. No wall: the clipboard
-  (`file.copy_image`) and the files of a list, each with a read-write sandbox extension from macOS, still bring an app
+  is installed, in the turn the command runs in, so that the action looks it up in the same config. Nor a print: every
+  question a command raises has no key (`FileActions.question`), and macOS's print panel prints with Return. No wall: the
+  clipboard (`file.copy_image`) and the files of a list, each with a read-write sandbox extension from macOS, still bring an app
   the user allowed the photos themselves, as docs/CONFIG.md says. One rule says when a command runs (`missing(for:)`):
   once nothing it needs is missing, looked at every 20 ms by a timer that runs only then. It needs the folder listed,
   no rescan, zoom or burst step to come, the photo on screen shown, and the tags and subfolders unless the action is

@@ -82,6 +82,7 @@ value it lists is the one in effect.
 | 26 | `[general] merge_folders = false` ([one timeline](#one-timeline-from-several-folders)) |
 | 27 | `"view.hdr" = "opt+d"`, the key of [HDR for one photo](#hdr-for-one-photo) |
 | 28 | `[hud] font_size = 12.0`, the size of the overlay's text (files of earlier versions still name it as planned in their opening comment; it is read now) |
+| 29 | `"file.print" = "cmd+p"` and `"batch.picks:file.print" = "cmd+shift+p"`, the keys of [printing](#print) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -212,7 +213,7 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`28` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`29` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `opt+d` (`view.hdr`) switches the photo on screen alone ([HDR for one photo](#hdr-for-one-photo)). `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -662,8 +663,9 @@ None is bound by default. Name them wherever a key goes, with modifiers, in `[ke
 - **`middle_click`, `mouse4`, `mouse5`** (the side buttons, back and forward) run as the button goes down, wherever the
   pointer is in the window.
 
-As with a key, a swipe or a button stops the [slideshow](#slideshow) and does nothing else. Nothing is held with them: a
-`pan.*` moves one step, and `zoom.hold` stays until it is run again.
+As with a key, a swipe or a button stops the [slideshow](#slideshow) and does nothing else, and runs nothing while a sheet
+(the [print](#print) panel, say) is on the window. Nothing is held with them: a `pan.*` moves one step, and `zoom.hold`
+stays until it is run again.
 
 ## Actions
 
@@ -802,7 +804,8 @@ pin.
 | `file.trash_rejects` | move every photo of the folder flagged Reject to the Trash, after a confirmation that says how many (see [picks](#picks)); one undo puts them all back |
 | `file.move_rejects:<target>` | move every photo of the folder flagged Reject to a slot, a path, `ask` or `last`; a relative one (`./_rejects`) is a folder next to each photo |
 | `file.rename`, `file.rename:<template>` | rename the photo on screen in a sheet, or to what a template makes of it without asking (see [rename](#rename)); undoable |
-| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
+| `file.print` | the print panel for the photo on screen, on paper or as a PDF (see [print](#print)) |
+| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.print` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text, the name [letter for letter](#move-and-copy) |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -828,7 +831,7 @@ pin.
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
-| `app.escape` | stop the [batch](#batches) that runs, else close an overlay, else leave full screen, else close the window |
+| `app.escape` | stop the [batch](#batches) or the [print](#print) that runs, else close an overlay, else leave full screen, else close the window |
 | `app.close` | close the window (Peekaboo stays running, so the next open is instant) |
 | `app.quit`, `app.open` | quit / open files |
 | `app.make_default` | make Peekaboo the default app for its image types (only when you run it) |
@@ -884,6 +887,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `file.open_with:editor` / `file.open_with_chooser` | `e` / `shift+e` |
 | `file.share` | `cmd+shift+s` |
 | `file.rename` | `f2` (`fn` + F2, unless the F keys are set to be standard function keys) |
+| `file.print` | `cmd+p` |
 | `meta.rate:0`…`5` | `0`…`5` |
 | `meta.label:red` `yellow` `green` `blue` | `6` `7` `8` `9` |
 | `meta.flag:pick` `reject` `none` | `p` `x` `u` |
@@ -893,6 +897,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.filter:same` | `shift+v` |
 | `view.bursts` | `shift+b` |
 | `batch.picks:file.rename` | `shift+f2` |
+| `batch.picks:file.print` | `cmd+shift+p` |
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
 | `app.close` | `cmd+w` `q` |
@@ -1258,6 +1263,7 @@ action is one of these, written as on its own:
 | `file.copy:<target>` | the same as `file.copy_picks` / `file.copy_filtered`: never replacing a file, skipping copies made before |
 | `file.open_with:<app>` | in one app, all at once |
 | `file.rename`, `file.rename:<template>` | one [rename](#rename) template for every photo, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
+| `file.print` | one print, a photo a page, on paper or as a PDF (see [print](#print)) |
 | `exec:<command>` | the command, once per photo, one after another: `{index}` and `{count}` count among the photos of the batch |
 
 ```toml
@@ -1422,6 +1428,7 @@ you and it.
 | you opened a folder, or went to another photo, before it could run | `A folder was opened first: nothing done`, `Another photo came on screen first: nothing done` |
 | an undo or redo that waited for a [rename](#rename), when you did something else first, or the change before it failed | `Another action came first: nothing done`, `The change before it failed: nothing done` |
 | `exec:` | an error: a script has a shell of its own |
+| `file.print`, in a batch too | an error: macOS's print panel prints with Return, which you may be typing for something else when it comes. Press ⌘P or ⇧⌘P in Peekaboo, or print the files of `list photos` in the script itself |
 | a folder that is not under `[slots]` by its full path (`/…`, `~/…`), an app that is not under `[apps]` (`file.copy:~/Album`, `file.open_with:Preview`, in a batch too) | `file.copy:~/Album does not run for another app: name a folder by its full path under [slots] in config.toml`. Nor does a slot with a relative path (`./_keep`, `../Selects`): its folder depends on the path the photo was opened by, which the other app may have chosen. Nor does `last`: a script cannot know which folder that is. `ask` does. Your own bindings take any folder and app |
 | a question of Peekaboo's is open | `Peekaboo is asking something: answer it first` |
 
@@ -1478,11 +1485,35 @@ can open the file. A [command of another app](#shortcuts-applescript-and-the-com
   copy; the photo stays in the folder), wherever the image is and whatever its zoom. A plain drag still pans a zoomed
   photo or moves the window. A drag back onto the window opens nothing.
 - **Context menu**: a right-click (or control-click) on the viewer, below the title bar, lists Open With…, Reveal in
-  Finder, Share…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, the rating, label and flag (the photo's own
-  checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
+  Finder, Share…, Print…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, the rating, label and flag (the photo's
+  own checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
   compare mode it is about the pane under the pointer, which it selects.
 
 The share picker and the menu are made when you ask for them: nothing of them is built at launch or as you browse.
+
+### Print
+
+`file.print` (`cmd+p`, File › Print…) prints the photo on screen, `batch.picks:file.print` (`cmd+shift+p`, File › All Picks:
+Print…) every pick and `batch.filtered:file.print` every photo the [filter](#filters) keeps, in the order they are browsed,
+one a page. macOS's print panel opens on the window with its preview, printers, paper and pages; its **PDF** menu saves
+them as a PDF, or opens them in Preview, instead.
+
+- **A page** shows its photo whole, as large as the printer can print and in the middle of the paper; a photo alone turns the
+  paper to its own shape. The panel's section **Photos** has two choices: *Crop to fill* fills the page and cuts off what does
+  not fit, *Turn to fit* (for several photos) turns those a quarter that are larger so. The photo on screen prints as it is
+  turned there, all others as their files say.
+- **The picture**: 300 pixels an inch on paper, 200 in a PDF, never more than the photo has; Display P3 with its profile, in
+  SDR. A RAW prints from the JPEG the camera embedded when that is large enough. A PDF holds the pixels alone: none of
+  the file's EXIF or GPS, nothing of what was cut off.
+- **In the background**: once the panel is closed you can go on browsing (the viewer's own decodes come first), open another
+  folder or close the window. A toast tells the page it is at, then what it made (`Saved Wedding.pdf · 12 pages`). Batches,
+  renames and the undo of a rename wait for its end; every other undo works.
+- **Esc stops it** (`Stopping…`, `Printing stopped`), as quitting does: nothing is printed, and no PDF is left. Until it has
+  ended, Esc only stops it, as for a [batch](#batches).
+- A photo that cannot be read is a grey box, and the toast names it. If its folder is gone (a card pulled out), the print
+  stops there. A file that was cut short (a copy that broke off) prints as far as it can be read, as on screen, and is
+  named only when nothing can.
+- Only you print: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 
 ### Default viewer
 

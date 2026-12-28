@@ -254,6 +254,9 @@ public struct Keymap: Sendable, Equatable {
                 // Rename the photo on screen (#125), on Lightroom's and XnView's rename key: generation 25, so a full file
                 // of 1 to 24 gets it once.
                 n(.rename(nil), "f2").since(25),
+                // The print panel for the photo on screen (#133), on every app's print key: generation 29, so a full file of 1
+                // to 30 gets it once.
+                n(.print, "cmd+p").since(29),
             ]),
             DefaultGroup(title: "Move to (opt+N) and copy to (opt+shift+N) the slots named 1 to 9",
                          bindings: (1...9).flatMap { [n(.move("\($0)"), "opt+\($0)"), n(.copy("\($0)"), "opt+shift+\($0)")] }),
@@ -272,6 +275,8 @@ public struct Keymap: Sendable, Equatable {
                 n(.bursts, "shift+b").since(16),
                 // Rename every pick with one template (#125), beside the photo's f2: generation 25.
                 n(.batch(.picks, .rename(nil)), "shift+f2").since(25),
+                // Print every pick (#133), beside the photo's cmd+p: generation 29.
+                n(.batch(.picks, .print), "cmd+shift+p").since(29),
             ]),
             DefaultGroup(title: "App", bindings: [
                 n(.config, "cmd+,"),

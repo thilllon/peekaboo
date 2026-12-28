@@ -201,7 +201,8 @@ public enum ConfigFile {
     /// 26: `general.merge_folders` (#205).
     /// 27: the photo on screen in HDR, `opt+d` (`view.hdr`, #130).
     /// 28: the HUD's text size, `hud.font_size` (#128).
-    public static let generation = 28
+    /// 29: printing's `cmd+p` (`file.print`) and `cmd+shift+p` (`batch.picks:file.print`, #133).
+    public static let generation = 29
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
