@@ -96,8 +96,9 @@ public struct PipelineStats: Sendable, Equatable {
 /// Decodes, caches and prefetches the images of one browsing session, and reads the capture metadata of its browsing set
 /// in the background (`sweepMetadata(of:)`).
 ///
-/// Threading contract: every public member is main-thread only; decoding runs on
-/// background lanes and results are delivered through `onDecoded` on the main thread.
+/// Threading contract: every public member is main-thread only, but for the constants `decoder` and `pool`, `runWhenIdle`
+/// and `cancelWhenIdle`; decoding runs on background lanes and results are delivered through `onDecoded` on the main
+/// thread.
 ///
 /// Scheduling is the "P4" predictive policy of docs/DESIGN.md §3: every (image, tier) gets a deadline from the
 /// navigation model's ETA, velocity-scaled windows feed an earliest-deadline-first queue, skimming shows previews
@@ -1269,14 +1270,15 @@ public final class ImagePipeline {
     /// only when no other may, and does not hold the metadata sweep back while it waits. Work for a small picture of `file`
     /// waits while the preview sweep is about to make that file's preview, whose landing should drop it (for 20 ms after a
     /// step, before the sweep is planned again, it may be any file's); while any other work that is not deferred runs or may
-    /// start, the sweep starts nothing. Returns a ticket for `cancelWhenIdle`.
+    /// start, the sweep starts nothing. Returns a ticket for `cancelWhenIdle`. Any thread (a print's pages, #133, ask on
+    /// AppKit's): it takes the scheduler's lock alone.
     @discardableResult
     public func runWhenIdle(lane: DecodeLane, deferred: Bool = false, for file: URL? = nil,
                             _ work: @escaping @Sendable () -> Void) -> Int {
         scheduler.submitIdle(lane: lane, deferred: deferred, for: file, work)
     }
 
-    /// Drop the work of `ticket` unless it has started: true when it will not run.
+    /// Drop the work of `ticket` unless it has started: true when it will not run. Any thread, as `runWhenIdle`.
     @discardableResult
     public func cancelWhenIdle(_ ticket: Int) -> Bool { scheduler.cancelIdle(ticket) }
 

@@ -1930,6 +1930,11 @@ public final class Renderer {
         return m
     }
 
+    /// The user's rotation and flips as an EXIF orientation: what a print of the photo on screen (#133) is turned by.
+    public var userOrientation: CGImagePropertyOrientation {
+        (1...8).lazy.compactMap(CGImagePropertyOrientation.init(rawValue:)).first { Perm.exif($0) == userTurn } ?? .up
+    }
+
     /// Full-resolution image size after the user's rotation.
     private var displaySize: SIMD2<Double> {
         guard let image else { return SIMD2(1, 1) }

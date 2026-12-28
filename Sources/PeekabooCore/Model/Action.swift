@@ -100,9 +100,13 @@ public enum Action: Hashable, Sendable {
     /// without asking (`file.rename:<template>`: `RenameTemplate`'s placeholders); its extension stays, and its companions
     /// (#107) take the new name along. Run as a batch (`batch.picks:file.rename`), every photo with one template.
     case rename(String?)
+    /// Print the photo on screen (#133), or as a batch (`batch.picks:file.print`) every photo, one a page, on paper or as a
+    /// PDF: in the print panel, a sheet on the window, whose PDF menu saves one.
+    case print
     /// Run a file action or an `exec:` template on every photo of the browsing set flagged Pick (`batch.picks:<id>`) or
     /// of the filter's result (`batch.filtered:<id>`), in its order, in the background (#124): `file.trash`,
-    /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>` or `exec:<command>` (`Action.isBatchable`).
+    /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.print` or `exec:<command>`
+    /// (`Action.isBatchable`).
     indirect case batch(BatchScope, Action)
     // meta (stored as Finder tags)
     case rate(Int)
@@ -148,7 +152,7 @@ public enum Action: Hashable, Sendable {
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
         "file.trash_rejects": .trashRejects, "file.share": .share, "file.share_picks": .sharePicks,
-        "file.rename": .rename(nil),
+        "file.rename": .rename(nil), "file.print": .print,
         "app.undo": .undo, "app.redo": .redo, "app.config": .config, "app.config_file": .configFile,
         "app.reload_config": .reloadConfig,
         "app.escape": .escape, "app.close": .close, "app.quit": .quit, "app.open": .open,
@@ -268,11 +272,11 @@ public enum Action: Hashable, Sendable {
         return String(id.prefix { $0 != "." && $0 != ":" })
     }
 
-    /// What `batch.picks:` and `batch.filtered:` can run on many photos: a trash, a move, a copy, an open with, a rename or
-    /// an `exec:`.
+    /// What `batch.picks:` and `batch.filtered:` can run on many photos: a trash, a move, a copy, an open with, a rename, a
+    /// print or an `exec:`.
     public var isBatchable: Bool {
         switch self {
-        case .trash, .move, .copy, .openWith, .rename, .exec: return true
+        case .trash, .move, .copy, .openWith, .rename, .print, .exec: return true
         default: return false
         }
     }

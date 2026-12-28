@@ -534,7 +534,8 @@ final class FileActions {
     }
 
     func undo() -> FileActionResult {
-        if let busy { return .failed(busy, .incomplete) }
+        // One that renames photos waits for a print (#133) too, which goes by their names.
+        if let busy = busy ?? (operations.renamesNext(undo: true) ? busyBatch : nil) { return .failed(busy, .incomplete) }
         if let slow = operations.takeSlowUndo() { return runInBackground(slow) }
         do {
             guard let change = try operations.undo() else { return .failed("Nothing to undo", .incomplete) }
@@ -547,7 +548,7 @@ final class FileActions {
     }
 
     func redo() -> FileActionResult {
-        if let busy { return .failed(busy, .incomplete) }
+        if let busy = busy ?? (operations.renamesNext(undo: false) ? busyBatch : nil) { return .failed(busy, .incomplete) }
         if let slow = operations.takeSlowRedo() { return runInBackground(slow) }
         do {
             guard let change = try operations.redo() else { return .failed("Nothing to redo", .incomplete) }
@@ -567,9 +568,11 @@ final class FileActions {
     /// is done (an undo now would reach the change before it).
     var busy: String? {
         if let slow = slowInFlight { return "Still \(slow.isUndo ? "undoing" : "redoing") the last change: wait for it to finish" }
-        if let job { return "Still \(job.busy): wait for it to finish" }
+        if let job, job.joinsUndo { return Self.still(job) }
         return groupsInFlight > 0 ? "Still busy with the last photo: wait for it to finish" : nil
     }
+
+    private static func still(_ job: ProgressJob) -> String { "Still \(job.busy): wait for it to finish" }
 
     /// Like the forward move and copy: the bytes move off the main thread, the viewer updates at once where it
     /// can (a redone move takes the file out of the list), the result comes as a late result, and a failure
@@ -1180,13 +1183,16 @@ final class FileActions {
     }
 
     /// A job of many files in the background (copying the picks, trashing or moving the rejects, the undo or redo of such
-    /// a batch): how many of how many files are done (set on its thread), the timer whose toasts show it, and what they
-    /// say.
+    /// a batch, a print): how many of how many files are done (set on its thread), the timer whose toasts show it, and what
+    /// they say.
     private final class ProgressJob: @unchecked Sendable {
         /// What a refused action says it is still doing: `copying the picks`, `moving the rejects to the Trash`.
         let busy: String
         /// It takes files out of the browsed folders: their rescans wait for its end.
         let changesFolders: Bool
+        /// Its change joins the undo stack once it is done: undo and redo wait for it. Not a print's (#133), which changes
+        /// nothing and may take minutes.
+        let joinsUndo: Bool
         /// The progress toast's text for `done` of `total` files.
         let text: (_ done: Int, _ total: Int) -> String
         var timer: Timer?
@@ -1235,9 +1241,11 @@ final class FileActions {
             }
         }
 
-        init(busy: String, changesFolders: Bool = false, text: @escaping (_ done: Int, _ total: Int) -> String) {
+        init(busy: String, changesFolders: Bool = false, joinsUndo: Bool = true,
+             text: @escaping (_ done: Int, _ total: Int) -> String) {
             self.busy = busy
             self.changesFolders = changesFolders
+            self.joinsUndo = joinsUndo
             self.text = text
         }
 
@@ -1261,8 +1269,8 @@ final class FileActions {
         }
     }
 
-    /// The batch running in the background (copying the picks, trashing or moving the rejects): one at a time, and undo
-    /// and redo wait for it, since its change joins the undo stack once it is done.
+    /// The job running in the background (copying the picks, trashing or moving the rejects, a print): one at a time.
+    /// Undo and redo wait for it when its change joins the undo stack once it is done (`joinsUndo`).
     private var job: ProgressJob?
     /// Seconds between progress toasts while a batch runs (they also keep the toast on screen).
     private static let progressInterval = 0.5
@@ -1284,21 +1292,26 @@ final class FileActions {
         }
     }
 
-    /// Show `progress` every `progressInterval` until its timer is invalidated, as `.update` toasts: each only while the
-    /// toast before it is still on screen.
+    /// The job whose progress the toasts show: the one that began last, since the undo of a batch runs beside a print (#133).
+    private weak var toasting: ProgressJob?
+
+    /// Show `progress` every `progressInterval` until its timer is invalidated or another job begins, as `.update` toasts:
+    /// each only while the toast before it is still on screen.
     private func startToasts(_ progress: ProgressJob) {
+        toasting = progress
         let timer = Timer(timeInterval: Self.progressInterval, repeats: true) { [weak self] _ in
             let state = progress.progress
-            guard let self, let total = state.total else { return }
+            guard let self, self.toasting === progress, let total = state.total else { return }
             self.onLateResult?(FileActionResult(toast: progress.text(state.done, total), progress: .update))
         }
         RunLoop.main.add(timer, forMode: .common)
         progress.timer = timer
     }
 
-    /// Esc (#124): ask the batch that runs (copying the picks, trashing or moving the rejects, a `batch.*` action) to stop
-    /// before its next file; an `exec:` batch's command is terminated. True while one runs, asked already or not, so that
-    /// another Esc while it is stopping does nothing else; its summary says how many it left.
+    /// Esc (#124): ask the job that runs (copying the picks, trashing or moving the rejects, a `batch.*` action, a print) to
+    /// stop before its next file; an `exec:` batch's command is terminated. True while one runs, asked already or not, so
+    /// that another Esc while it is stopping does nothing else. A batch's summary says how many it left; of a print that is
+    /// stopped nothing is left.
     func stopBatch() -> Bool {
         guard let job else { return false }
         if !job.isCancelled {
@@ -1308,11 +1321,11 @@ final class FileActions {
         return true
     }
 
-    /// A batch runs (copying the picks, trashing or moving the rejects), or a batch's undo or redo, or a rename (#125), whose
-    /// files a batch would look for where they are not: why another batch cannot start now.
+    /// A batch runs (copying the picks, trashing or moving the rejects, a print), or a batch's undo or redo, or a rename
+    /// (#125), whose files a batch would look for where they are not: why another batch cannot start now.
     var busyBatch: String? {
         if case .batch? = slowInFlight?.change { return busy }
-        return job != nil || isRenaming ? busy : nil
+        return job != nil || isRenaming ? busy ?? job.map(Self.still) : nil
     }
 
     /// While a rename runs (`busyBatch`): why the picks are not handed out, some under names they lose a moment later.
@@ -1968,6 +1981,80 @@ final class FileActions {
                                 toastSeconds: result.failures.isEmpty && result.stopped == 0 ? 2.5 : 6)
     }
 
+    // MARK: Print (#133)
+
+    /// Runs a print: the print panel, a sheet on `window`, then its pages on a thread of AppKit's. The only place that does.
+    /// A headless viewer has its own (`answerPrint`), and in a test's process this one stops it: no test shows the panel or
+    /// reaches a printer.
+    var runPrint: (_ operation: NSPrintOperation, _ pages: PrintPages, _ window: NSWindow) -> Void = { operation, pages, window in
+        precondition(NSApp.activationPolicy() != .prohibited, "a test must not print")
+        operation.runModal(for: window, delegate: pages,
+                           didRun: #selector(PrintPages.printOperationDidRun(_:success:contextInfo:)), contextInfo: nil)
+    }
+
+    /// `file.print` and `batch.*:file.print`: `photos` (as many as are to print) in the print panel, whose PDF menu saves them
+    /// as a PDF named `title`. Once it is closed, AppKit asks for the pages in the background (`PrintPages`), and toasts tell
+    /// how far they are and how it ended. From the panel on, nothing else runs that goes by the photos' names (a rename, a
+    /// batch) and no app update installs; Esc stops the job, a quit too, and nothing of it is printed or saved.
+    /// `isLandscape`: the paper starts out on its side.
+    func print(_ photos: [SheetPhoto], isLandscape: Bool, title: String, pipeline: ImagePipeline, window: NSWindow) {
+        let job = ProgressJob(busy: "printing", joinsUndo: false) { page, total in
+            total == 1 ? "Printing…" : "Printing page \(max(page, 1)) of \(total)…"
+        }
+        self.job = job
+        let followed = began()
+        let owner = WeakFileActions(self), work = work
+        let pages = PrintPages(photos, pipeline: pipeline)
+        // (Not asked of `pages`, which would hold itself.)
+        let isStopped = { job.isCancelled || work.isStopping }
+        pages.isStopped = isStopped
+        pages.onBegin = { total in
+            work.begin()
+            job.setTotal(total)
+            DispatchQueue.main.async {
+                guard let actions = owner.value else { return }
+                actions.report(FileActionResult(toast: job.text(0, total), progress: .start), nil)
+                actions.startToasts(job)
+            }
+        }
+        pages.onPage = { job.setDone($0) }
+        pages.onEnd = { end in
+            let isStopped = isStopped()  // before a quit that waits goes on
+            if end.pages != nil { work.end() }
+            DispatchQueue.main.async {
+                job.timer?.invalidate()
+                guard let actions = owner.value else { return }
+                actions.job = nil
+                defer { actions.ended(followed) }
+                actions.report(Self.summary(of: end, isStopped: isStopped), followed)
+            }
+        }
+        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+        (info.leftMargin, info.rightMargin, info.topMargin, info.bottomMargin) = (0, 0, 0, 0)
+        if isLandscape { info.orientation = .landscape }
+        let operation = NSPrintOperation(view: pages, printInfo: info)
+        operation.jobTitle = title  // also the name that Save as PDF offers
+        operation.canSpawnSeparateThread = true  // else every page is drawn on the main thread
+        operation.showsProgressPanel = false  // a sheet over the viewer: the toasts and Esc do its work
+        operation.printPanel.options.formUnion([.showsPaperSize, .showsOrientation])
+        let options = PrintOptions(pages)
+        pages.onPreview = { [weak options] in options?.redraw() }
+        operation.printPanel.addAccessoryController(options)
+        runPrint(operation, pages, window)
+    }
+
+    /// The toast at the end of a print, e.g. `Saved Wedding.pdf · 3 pages`; none when no page was begun: the panel was
+    /// cancelled, or AppKit's alert says why.
+    static func summary(of end: PrintPages.End, isStopped: Bool) -> FileActionResult {
+        guard let pages = end.pages else { return .dismissed }
+        if let problem = end.problem { return .failed(problem, .incomplete, seconds: 6) }
+        guard end.succeeded else { return .failed(isStopped ? "Printing stopped" : "Printing failed", .incomplete) }
+        let text = (end.saved.map { "Saved \($0.lastPathComponent)" } ?? "Printing finished")
+            + " · \(Noun(one: "page", many: "pages").counted(pages))"
+        guard let unread = first(of: end.unread) else { return FileActionResult(toast: text, toastSeconds: 2.5) }
+        return .failed("\(text) · \(Noun.photos.counted(end.unread.count)) could not be read: \(unread)", .incomplete, seconds: 6)
+    }
+
     // MARK: Rename (#125)
 
     /// What the rename sheet asks: its title, the text under it and the field's text.
@@ -2011,7 +2098,7 @@ final class FileActions {
     /// those the last change left, and the undos go in that order. (It does not wait for the copy of one photo without
     /// companions, or its move to another volume: that change joins the undo stack as it ends, above this one.)
     func rename(_ file: ImageFile, as text: String, capture: CaptureMetadata?) -> FileActionResult {
-        if let busy { return .failed(busy) }
+        if let busy = busy ?? busyBatch { return .failed(busy) }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)
@@ -2054,7 +2141,7 @@ final class FileActions {
     /// on the undo stack: ⌘Z puts back every name. The folder's rescans wait for its end, which lists it once.
     func renameAll(_ files: [ImageFile], as text: String, captures: CaptureIndex, photos: Noun) -> FileActionResult {
         // A photo that still gets its name, say: the names are checked once.
-        if let busy { return .failed(busy) }
+        if let busy = busy ?? busyBatch { return .failed(busy) }
         let template: RenameTemplate
         do {
             template = try RenameTemplate(text)

@@ -835,6 +835,12 @@ public final class FileOperations {
         SlowChange(entry: entry, isUndo: undo, recordedBefore: recordedCount, removal: copyRemoval, changesFolder: changesFolder)
     }
 
+    /// Whether the next undo (or redo) gives photos other names.
+    public func renamesNext(undo: Bool) -> Bool {
+        guard let entry = (undo ? undoEntries : redoEntries).last else { return false }
+        return entry.isBatch ? entry.parts.contains(where: \.isRename) : entry.isRename
+    }
+
     /// Take the next undo off the stack if it copies the file back across volumes, or if it is of several files (a batch, a
     /// photo with companions or, by now, a sidecar); nil when the next undo is quick (use `undo()`) or there is none.
     public func takeSlowUndo() -> SlowChange? {

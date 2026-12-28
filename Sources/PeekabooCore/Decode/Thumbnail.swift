@@ -111,7 +111,7 @@ public enum Thumbnail {
     }
 
     /// `decoded` drawn for `box`, in any layout (half floats are clamped to SDR).
-    private static func drawn(_ decoded: DecodedImage, in box: PictureBox) -> CGImage? {
+    static func drawn(_ decoded: DecodedImage, in box: PictureBox) -> CGImage? {
         let pixels = decoded.pixels
         // A surface ImageIO decoded into is read on the CPU while it is locked (read only: the renderer's GPU reads go on).
         var surface: IOSurfaceRef?

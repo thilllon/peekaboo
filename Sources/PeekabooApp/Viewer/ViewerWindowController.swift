@@ -110,6 +110,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             // Nor the rename sheet: a test answers it (`answerRename`), else it is cancelled.
             actions.askRename = { [weak self] question, _, answer in answer(self?.answerRename?(question)) }
+            // Nor the print panel, and nothing goes to a printer: a test runs the print (`answerPrint`), else it is cancelled.
+            actions.runPrint = { [weak self] operation, pages, _ in
+                guard let answer = self?.answerPrint else {
+                    return pages.printOperationDidRun(operation, success: false, contextInfo: nil)
+                }
+                answer(operation, pages)
+            }
         }
         return actions
     }()
@@ -117,6 +124,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var fileActionsMade: FileActions?
     /// A headless viewer's rename sheet (#125): what a test types in it, nil to cancel. Tests only.
     var answerRename: ((FileActions.RenameQuestion) -> String?)?
+    /// A headless viewer's print (#133): what a test does with it in the print panel's place, nil to cancel. Tests only.
+    var answerPrint: ((_ operation: NSPrintOperation, _ pages: PrintPages) -> Void)?
     /// A headless viewer's `file.open_with` (and its batch): the files and the app it would open them in. Tests only.
     var openedInApp: ((_ urls: [URL], _ app: URL) -> Void)?
     /// Main thread: the last file operation running in the background has ended, and its result is shown.
@@ -3114,6 +3123,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         handle(fileActions.removeAll(rejects, to: destination))
     }
 
+    /// `file.print` and `batch.*:file.print` (#133): `files` in the print panel, a sheet on the window, one a page. The photo
+    /// on screen prints as it is turned there, and alone it turns the paper when it is a landscape photo.
+    private func printPhotos(_ files: [ImageFile]) {
+        guard let window, window.isVisible, let first = files.first else { return }
+        // Right after a step the photo before is still on screen, turned its own way.
+        let shown = pipeline.currentFile.flatMap { isShowing($0) ? $0 : nil }
+        func turn(_ file: ImageFile) -> CGImagePropertyOrientation { file == shown ? renderer.userOrientation : .up }
+        var isLandscape = false
+        if files.count == 1, let info = pipeline.info(for: first) {
+            isLandscape = turn(first).rawValue < 5 ? info.orientedWidth > info.orientedHeight : info.orientedHeight > info.orientedWidth
+        }
+        let title = files.count == 1 ? (first.name as NSString).deletingPathExtension : BrowseSet.folderName(of: first.url)
+        fileActions.print(files.map { SheetPhoto(url: FileActions.current($0.url), turn: turn($0)) }, isLandscape: isLandscape,
+                          title: title, pipeline: pipeline, window: window)
+    }
+
     /// `batch.picks:<action>` / `batch.filtered:<action>` (#124): `action` (`Action.isBatchable`) on every photo of the
     /// browsing set flagged Pick, or that the filter keeps, in its order, in the background with progress toasts and a
     /// summary; Esc stops it before its next photo. A copy is the picks' copy (`file.copy_picks`); a trash (after a
@@ -3176,6 +3201,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             handle(fileActions.openWith(app, files.map(\.url), photos: photos))
         case .exec(let template):
             handle(fileActions.execAll(template, on: files, photos: photos))
+        case .print:
+            printPhotos(files)
         case .rename(let template?):
             handle(fileActions.renameAll(files, as: template, captures: pipeline.captureIndex, photos: photos))
         case .rename(nil):
@@ -3542,7 +3569,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if on { item.state = .on }
             return item
         }
-        var items = [item(.openWithChooser), item(.reveal), item(.share), NSMenuItem.separator(),
+        var items = [item(.openWithChooser), item(.reveal), item(.share), item(.print), NSMenuItem.separator(),
                      item(.copyImage), item(.copyPath), item(.copyName), .separator(),
                      item(.move("ask"), "Move to…"), item(.copy("ask"), "Copy to…"), .separator()]
         if config.ratingStorage == .finderTags {
@@ -3859,9 +3886,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     // MARK: Swipes, clicks and mouse buttons as keys (#129)
 
     /// A bound swipe, click or mouse button does what a key bound to the same does, on the same path: during the
-    /// slideshow it stops it, and does nothing else.
+    /// slideshow it stops it, and does nothing else. Behind a sheet, which takes the keys (the print panel), it does nothing:
+    /// AppKit keeps clicks from the window there, but no swipe and no other button.
     func viewer(_: NSView, pointer chord: KeyChord) -> Bool {
         guard pointerChords.contains(chord) else { return false }
+        if window?.attachedSheet != nil { return true }
         if slideshow != nil {
             stopSlideshow()
             return true
@@ -3948,7 +3977,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let keyWindow, keyWindow !== window, keyWindow.firstResponder is NSText, !Self.appMenuActions.contains(action) {
             return false
         }
+        // Behind the print panel (or a sheet it opens, to save a PDF) nothing happens to the photo either.
+        if window?.attachedSheet != nil, !Self.appMenuActions.contains(action) { return false }
         switch action {
+        case .print where window?.isVisible != true, .batch(_, .print) where window?.isVisible != true: return false
         case .open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo, .background,
              .autoAdvance, .pixelGrid, .bursts, .histogram, .clipping, .focusPeaking, .exposureBoost:
             return true
@@ -4085,6 +4117,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .moveRejects(let target): removeRejects(to: target)
         case .batch(let scope, let action): runBatch(scope, action)
         case .rename(let template): rename(as: template)
+        case .print:
+            if let busy = fileActions.busyBatch { return refuse(busy) }
+            if let file = pipeline.currentFile, handOut() != nil { printPhotos([file]) }
         case .share: share(at: nil)
         case .sharePicks: sharePicks()
         case .bursts: toggleBurstView()
@@ -4277,16 +4312,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         add(action, nil, done)
     }
 
-    /// Why `action` runs for no other app: `exec:`, and a folder or an app that the config does not name, where Peekaboo
-    /// would bring photos that only it may read. What the config names is the user's choice, and so is `ask`; but the folder
-    /// of a slot with a relative path is next to a photo, on the path the other app opened that by, and `last` may be such
-    /// a one. Never whether a name looks like a path or an app is there.
+    /// Why `action` runs for no other app: `exec:`; a print, whose panel is macOS's own, where a Return typed for the viewer
+    /// prints (every other question a command raises has no key: `FileActions.question`); and a folder or an app that the
+    /// config does not name, where Peekaboo would bring photos that only it may read. What the config names is the user's
+    /// choice, and so is `ask`; but the folder of a slot with a relative path is next to a photo, on the path the other app
+    /// opened that by, and `last` may be such a one. Never whether a name looks like a path or an app is there.
     private func refusal(of action: Action) -> String? {
         var each = action
         if case .batch(_, let batched) = action { each = batched }
         let named: String
         switch each {
         case .exec: return "exec: does not run for another app: run the command yourself"
+        case .print: return "\(action.id) does not run for another app: press its key, as Return prints in the panel it opens"
         case .openWith(let app):
             guard config.apps[app] == nil else { return nil }
             named = "an app under [apps]"
@@ -5801,11 +5838,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// While the image list is open and the viewer `busy` (it decodes the image on screen, or its window is closed): no
     /// thumbnail starts, and the pipeline holds the decodes handed to it, so that none starts in a gap between the viewer's
     /// own. Everything stays queued: a pause and its end cost a lock, whatever the number of rows waiting. A closed list holds
-    /// nothing.
+    /// nothing, nor does a closed window: a print (#133) goes on without it.
     private func holdThumbnails(_ busy: Bool) {
         guard let imageList else { return }
         imageList.thumbnails.isPaused = busy && imageListOpen
-        pipeline.holdsIdleWork = busy && imageListOpen
+        pipeline.holdsIdleWork = busy && imageListOpen && !isClosed
     }
 
     /// The viewer is decoding the image on screen: no exact sharp tier is shown yet and one is still to come (its decode

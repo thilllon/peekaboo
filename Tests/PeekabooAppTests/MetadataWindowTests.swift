@@ -287,8 +287,8 @@ final class MetadataWindowTests: ViewerTestCase {
     }
 
     /// MapKit is loaded on first use only: nothing of the app (built into this test bundle) links it, so launch never
-    /// loads it.
-    func testNothingLinksMapKit() throws {
+    /// loads it. Nor PDFKit and Quartz, which printing (#133) does without.
+    func testNothingLinksMapKitOrPDFKit() throws {
         var info = Dl_info()
         let metadata = unsafeBitCast(MetadataWindowController.self as AnyClass, to: UnsafeRawPointer.self)
         XCTAssertNotEqual(dladdr(metadata, &info), 0)
@@ -306,6 +306,8 @@ final class MetadataWindowTests: ViewerTestCase {
             command = command.advanced(by: Int(load.cmdsize))
         }
         XCTAssertTrue(libraries.contains { $0.contains("AppKit.framework") }, "\(libraries)")
-        XCTAssertFalse(libraries.contains { $0.contains("MapKit") }, "\(libraries)")
+        for name in ["/MapKit.framework", "/PDFKit.framework", "/Quartz.framework"] {
+            XCTAssertFalse(libraries.contains { $0.contains(name) }, "\(name) in \(libraries)")
+        }
     }
 }

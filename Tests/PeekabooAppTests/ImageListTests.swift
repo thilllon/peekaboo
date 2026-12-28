@@ -1281,8 +1281,13 @@ final class ImageListTests: ViewerTestCase {
         let besideTheSweep = Locked(0)
         thumbnails.onDecode = { _ in if decoder.sweepDecodesInFlight > 0 { besideTheSweep.mutate { $0 += 1 } } }
         let viewer = try makeViewer(toml: Self.sweepsAnywhere, thumbnailMaker: thumbnails.maker, decoder: decoder)
+        // The sweep has the decoder make the previews, and not QuickLook, however long that takes here.
+        var config = viewer.pipeline.config
+        config.tuning.cheapPreviewMs = .infinity
+        viewer.pipeline.updateConfig(config)
         let urls = writeSequence(80, width: 320, height: 240)
         openAndWait(viewer, [urls[0]])
+        XCTAssertTrue(spin(10) { decoder.sweepDecodesInFlight > 0 }, "the sweep did not run")
         viewer.perform(.imageList)
         let list = try XCTUnwrap(panel(viewer))
         for row in [79, 40, 60] {  // the sweep goes on from the first photo
@@ -1291,7 +1296,6 @@ final class ImageListTests: ViewerTestCase {
             XCTAssertTrue(spin(30) { list.thumbnails.pendingCount == 0 && self.cells(list).allSatisfy(self.showsThumbnail) })
             spin(0.1)
         }
-        XCTAssertFalse(decoder.sweptFiles.isEmpty, "the sweep did not run")
         XCTAssertGreaterThan(thumbnails.jobs.filter(\.decoded).count, 0, "no thumbnail here needs a decode")
         XCTAssertEqual(besideTheSweep.value, 0)
     }

@@ -113,7 +113,7 @@ final class ActionTests: XCTestCase {
                        .batch(.picks, .exec("sips -Z 2048 {path} --out ~/Desktop/{name}")))
         XCTAssertEqual(Action(id: "batch.picks:file.open_with:preview"), .batch(.picks, .openWith("preview")))
         for action in [Action.batch(.picks, .copy("ask")), .batch(.filtered, .exec("a {index}:{count}")),
-                       .batch(.filtered, .trash), .batch(.picks, .move("last"))] {
+                       .batch(.filtered, .trash), .batch(.picks, .move("last")), .batch(.picks, .print)] {
             XCTAssertEqual(Action(id: action.id), action, action.id)
             XCTAssertEqual(action.namespace, "batch")
         }

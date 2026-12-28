@@ -224,6 +224,28 @@ final class PeekabooRenderTests: XCTestCase {
         XCTAssertLessThan(maxErr, 2e-3)
     }
 
+    /// The user's turns and flips as an EXIF orientation (a print is turned by it, #133): a photo stored with it looks the same.
+    func testUserOrientationIsWhatIsOnScreen() {
+        let stored = makeImage(width: 40, height: 24, fill: pattern)
+        var seen: Set<UInt32> = []
+        for turns in 0..<4 {
+            for flips in [false, true] {
+                let a = makeRenderer(width: 64, height: 64), b = makeRenderer(width: 64, height: 64)
+                a.setImage(stored, key: "a"); a.setZoom(.scale(1))
+                for _ in 0..<turns { a.rotate(clockwise: true) }
+                if flips { a.flip(horizontal: true) }
+                let turned = makeImage(width: 40, height: 24, orientation: a.userOrientation, fill: pattern)
+                b.setImage(turned, key: "b"); b.setZoom(.scale(1))
+                let ga = render(a), gb = render(b)
+                var maxErr = 0.0
+                for i in 0..<ga.px.count { maxErr = max(maxErr, abs(ga.px[i].x - gb.px[i].x)) }
+                XCTAssertLessThan(maxErr, 2e-3, "\(turns) turns, flipped \(flips)")
+                seen.insert(a.userOrientation.rawValue)
+            }
+        }
+        XCTAssertEqual(seen, Set(1...8))
+    }
+
     // MARK: Tier swap
 
     /// A lower tier maps onto the same full-resolution coordinates: swapping tiers never shifts the picture,

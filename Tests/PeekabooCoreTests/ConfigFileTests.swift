@@ -920,8 +920,8 @@ final class ConfigFileTests: XCTestCase {
     /// compare's `shift+s` and `shift+d` (#104),
     /// the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (#116), the metadata window's `cmd+i` (#121), the
     /// HDR key's `opt+d` (#130), the share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119), renaming's
-    /// `f2` and `shift+f2` (#125) and the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing
-    /// changes in effect, and a second launch changes nothing more.
+    /// `f2` and `shift+f2` (#125), printing's `cmd+p` and `cmd+shift+p` (#133) and the bursts' keys (#106) at the end of
+    /// `[keys]`, and the current generation; nothing changes in effect, and a second launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
@@ -936,8 +936,8 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.added.filter { $0.actions != [.zoomFace] }.map(\.keys),
                        [["opt+right"], ["opt+left"], ["j"], ["`"], ["shift+a"], ["'"], ["shift+s"], ["shift+d"], ["cmd+shift+f"],
                         ["shift+o"], ["opt+h"], ["opt+c"], ["opt+f"], ["opt+e"], ["cmd+i"], ["opt+d"],
-                        ["cmd+shift+s"], ["f2"],
-                        ["shift+b"], ["shift+f2"]],
+                        ["cmd+shift+s"], ["f2"], ["cmd+p"],
+                        ["shift+b"], ["shift+f2"], ["cmd+shift+p"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
@@ -950,8 +950,8 @@ final class ConfigFileTests: XCTestCase {
                         "\"view.histogram\" = \"opt+h\"", "\"view.clipping\" = \"opt+c\"", "\"view.focus_peaking\" = \"opt+f\"",
                         "\"view.exposure_boost\" = \"opt+e\"", "\"view.metadata\" = \"cmd+i\"", "\"view.hdr\" = \"opt+d\"",
                         "\"file.share\" = \"cmd+shift+s\"",
-                        "\"file.rename\" = \"f2\"", "\"view.bursts\" = \"shift+b\"",
-                        "\"batch.picks:file.rename\" = \"shift+f2\""], upgraded)
+                        "\"file.rename\" = \"f2\"", "\"file.print\" = \"cmd+p\"", "\"view.bursts\" = \"shift+b\"",
+                        "\"batch.picks:file.rename\" = \"shift+f2\"", "\"batch.picks:file.print\" = \"cmd+shift+p\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -1313,6 +1313,35 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertEqual(reading.config.keymap.resolve(seq("f2"), context: .normal), .actions([.reveal]))
         let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(own))
         XCTAssertFalse(kept.contains("\"file.rename\" = \"f2\""), kept)
+        XCTAssertTrue(kept.contains(keys[1]), kept)
+    }
+
+    /// Printing's keys (#133: `cmd+p`, `file.print`; `cmd+shift+p`, `batch.picks:file.print`): a full file of the generation
+    /// before has them at once and gets them once, at the end of `[keys]`; a line of its own on `cmd+p` is kept.
+    func testAFileOfTheGenerationBeforeGetsThePrintKeys() throws {
+        let bindings = Keymap.defaultBindings.filter { $0.actions == [.print] || $0.actions == [.batch(.picks, .print)] }
+        XCTAssertEqual(bindings.map(\.keys), [["cmd+p"], ["cmd+shift+p"]])
+        XCTAssertEqual(bindings.map(\.generation), [29, 29])
+        XCTAssertLessThanOrEqual(29, ConfigFile.generation)
+        let keys = ["\"file.print\" = \"cmd+p\"", "\"batch.picks:file.print\" = \"cmd+shift+p\""]
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"file.rename\" = \"f2\"\n" + keys[0] + "\n"), "in the Files group")
+        XCTAssertTrue(ConfigFile.defaultText.contains("\"batch.picks:file.rename\" = \"shift+f2\"\n" + keys[1] + "\n"),
+                      "in the Picks group")
+        let before = ConfigFile.text(.current, generation: 28)
+        XCTAssertFalse(before.contains("file.print"))
+        let reading = try AppConfig.read(toml: before)
+        XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+p"), context: .normal), .actions([.print]))
+        XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+shift+p"), context: .normal), .actions([.batch(.picks, .print)]))
+        XCTAssertEqual(reading.added.filter { $0.generation == 29 }.map(\.keys), [["cmd+p"], ["cmd+shift+p"]])
+        let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
+        XCTAssertEqual(upgrade, .appended(from: 28, to: ConfigFile.generation))
+        XCTAssertEqual(appendedKeys(upgraded).filter { $0.contains("file.print") }, keys, upgraded)
+        XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        let own = before.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"cmd+p\" = \"file.reveal\"\n\n[keys.zoomed]")
+        XCTAssertEqual(try AppConfig.read(toml: own).config.keymap.resolve(seq("cmd+p"), context: .normal), .actions([.reveal]))
+        let (kept, _) = try XCTUnwrap(ConfigStore.upgraded(own))
+        XCTAssertFalse(kept.contains(keys[0]), kept)
         XCTAssertTrue(kept.contains(keys[1]), kept)
     }
 
