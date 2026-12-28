@@ -426,8 +426,8 @@ final class PrintTests: ViewerTestCase {
 
     // MARK: Meanwhile
 
-    /// While it prints, an undo of what changes no names goes through; one that renames photos waits, as every batch, a rename
-    /// and another print do.
+    /// While it prints, an undo of what changes no names goes through; one that renames photos waits, as every batch, a rename,
+    /// a rotation to save (#126) and another print do.
     func testUndoWorksWhileItPrintsAndABatchWaits() throws {
         let decoder = PaperDecoder(held: "img01.jpg"), viewer = try makeViewer(uiState: onePage, decoder: decoder)
         let urls = try openPicks(viewer), trash = root.appendingPathComponent("Trash", isDirectory: true)
@@ -444,8 +444,10 @@ final class PrintTests: ViewerTestCase {
         viewer.perform(picks)
         XCTAssertTrue(spin(30) { !decoder.read.isEmpty })
         let waits = "Still printing: wait for it to finish"
+        XCTAssertTrue(spin(30) { viewer.displayedFile == viewer.pipeline.currentFile })
+        viewer.perform(.rotateClockwise)
         for action in [picks, .print, .batch(.picks, .trash), .batch(.picks, .copy("ask")), .rename("x"), .rename(nil),
-                       .trashRejects] {
+                       .saveRotation, .trashRejects] {
             viewer.perform(action)
             XCTAssertEqual(toastText(viewer), waits, action.id)
         }
@@ -471,6 +473,39 @@ final class PrintTests: ViewerTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: urls[0].path))
         viewer.perform(.redo)
         XCTAssertTrue(spin(30) { !FileManager.default.fileExists(atPath: urls[0].path) })
+    }
+
+    /// A print waits for a rotation to be saved (#126), and while it runs the rotation is neither taken back nor saved again: the
+    /// paper has the photos as they were on screen. (None of these can end before the main thread turns.)
+    func testTheUndoAndRedoOfASavedRotationWait() throws {
+        let viewer = try makeViewer(), urls = try openPicks(viewer), upright = try Data(contentsOf: urls[0])
+        XCTAssertTrue(spin(30) { viewer.displayedFile == viewer.pipeline.currentFile })
+        var prints = 0
+        viewer.answerPrint = {
+            prints += 1
+            self.savePDF($0, $1)
+        }
+        viewer.perform(.rotateClockwise)
+        viewer.perform(.saveRotation)
+        for print in [Action.print, picks] {
+            viewer.perform(print)
+            XCTAssertEqual(toastText(viewer), "Still busy with the last photo: wait for it to finish", print.id)
+        }
+        waitForTheEnd(viewer)
+        XCTAssertEqual(prints, 0)
+        let turned = try Data(contentsOf: urls[0])
+        XCTAssertNotEqual(turned, upright)
+        for (action, before, after) in [(Action.undo, turned, upright), (.redo, upright, turned)] {
+            XCTAssertTrue(spin(30) { self.can(viewer, self.picks) })
+            viewer.perform(picks)
+            viewer.perform(action)
+            XCTAssertEqual(toastText(viewer), "Still printing: wait for it to finish", action.id)
+            waitForTheEnd(viewer)
+            XCTAssertEqual(try Data(contentsOf: urls[0]), before, action.id)
+            viewer.perform(action)
+            waitForTheEnd(viewer)
+            XCTAssertEqual(try Data(contentsOf: urls[0]), after, action.id)
+        }
     }
 
     /// No photo is read for paper beside a decode of the viewer's, and a step while it prints is shown long before it ends.

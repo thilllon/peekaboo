@@ -24,6 +24,8 @@ enum FileActionOutcome: Equatable {
     /// Files were renamed (#125; their undo and redo included): the photos keep their marks and what is decoded of them
     /// under the new names, and the folder is listed again (the photo on screen stays on screen).
     case renamed(Renames)
+    /// The file of a photo took its rotation on screen (#126), or an undo gave it back: the same picture, turned otherwise.
+    case turned(FileOperations.Turned)
 }
 
 /// Photos renamed (#125), as they now stand on disk, made where the renames ran (a batch's off the main thread): the main
@@ -579,6 +581,8 @@ final class FileActions {
 
     /// A rename runs (#125), of one photo or of a batch, its undo and its redo included.
     private var isRenaming = false { didSet { if isRenaming { onRenameBegins?() } } }
+    /// The photo whose rotation is being saved in its file (#126), taken back or saved again. One flag when nothing runs.
+    var writing: URL? { inFlight.lazy.compactMap(\.writes).first }
     /// Main thread: renames begin: a folder listing under way may see some of them.
     var onRenameBegins: (() -> Void)?
 
@@ -714,6 +718,8 @@ final class FileActions {
         let photos: () -> PhotosOnTheWay?
         /// It changes several files, so the rescans wait for it (`isChangingFolders`), and so do the renames (`busy`).
         let holdsListings: Bool
+        /// The photo whose own file it writes to (`writing`).
+        let writes: URL?
         /// How far it is, when it is of many photos (a batch, its undo or its redo).
         let progress: ProgressJob?
         private let began = Date()
@@ -725,7 +731,8 @@ final class FileActions {
 
         init(_ doing: String, at place: FileOperations.Place, isAwaited: Bool = false, to folder: URL? = nil,
              holds: ((ImageFile, Bool) -> Bool)? = nil, changes: ChangedFolders? = nil, halfway: ChangedFolders? = nil,
-             photos: @escaping @autoclosure () -> PhotosOnTheWay? = nil, holdsListings: Bool, progress: ProgressJob? = nil) {
+             photos: @escaping @autoclosure () -> PhotosOnTheWay? = nil, holdsListings: Bool, writes: URL? = nil,
+             progress: ProgressJob? = nil) {
             self.place = place
             self.doing = doing
             self.isAwaited = isAwaited
@@ -735,6 +742,7 @@ final class FileActions {
             self.halfway = halfway
             self.photos = photos
             self.holdsListings = holdsListings
+            self.writes = writes
             self.progress = progress
         }
 
@@ -745,6 +753,9 @@ final class FileActions {
             guard let halfway, let photos = photos() else { return false }
             return photos.respelled(files, in: halfway).contains { holds($0, parted) }
         }
+
+        /// Whether one of `files` may be without its RAW or a sidecar where it is, or is being written to (`stillParts`).
+        func parts(oneOf files: [ImageFile]) -> Bool { holds(oneOf: files, parted: writes == nil) }
     }
     /// In the order they began.
     private var inFlight: [InFlight] = []
@@ -777,11 +788,12 @@ final class FileActions {
     /// Why none of `files` can be copied or marked now: one is of a photo that is being taken away or put back, or that comes
     /// there with its RAW or a sidecar. It may be there without these, listed so once an undo has gone past the operation
     /// (`changing`); an undo of its mark would look for it where it was, and a move to another volume fails when its file
-    /// changes. (One that is only copied from there is complete, and stays; so does one that gets another name.)
+    /// changes. Or a rotation is on its way into it (#126): a mark would go with the file that a new one replaces. (One that is
+    /// only copied from there is complete, and stays; so does one that gets another name.)
     func stillParts(_ files: @autoclosure () -> [ImageFile]) -> String? {
         guard !inFlight.isEmpty else { return nil }
         let files = files()
-        return inFlight.first { $0.holds(oneOf: files, parted: true) }.map { Self.still($0.doing) }
+        return inFlight.first { $0.parts(oneOf: files) }.map { Self.still($0.doing) }
     }
 
     private static func still(_ doing: String) -> String { "Still \(doing): wait for it to finish" }
@@ -801,9 +813,7 @@ final class FileActions {
         let others = inFlight
         guard !others.isEmpty else { return nil }
         return { files in
-            guard let other = others.first(where: { $0.changes?.has(folder) == true || $0.holds(oneOf: files, parted: true) }) else {
-                return
-            }
+            guard let other = others.first(where: { $0.changes?.has(folder) == true || $0.parts(oneOf: files) }) else { return }
             throw FileOperations.Failure(Self.still(other.doing))
         }
     }
@@ -943,11 +953,11 @@ final class FileActions {
 
     /// Why an undo or a redo does nothing now, nil when it can go ahead. Not for good (#229): what has not got on for
     /// `patience` may never end (a share that went away), so this press says so and the next one goes past it. Not past a
-    /// rename: the names its files have are not known until it ends. One that renames photos waits for a print (#133) too, which
-    /// goes by their names.
+    /// rename: the names its files have are not known until it ends. One that renames photos, or turns one, waits for a print
+    /// (#133) too, which reads them by their names, turned as they were on screen.
     private func refused(undo: Bool) -> FileActionResult? {
         guard let operation = refusing else {
-            guard let printing, operations.renamesNext(undo: undo) else { return nil }
+            guard let printing, operations.changesPhotosNext(undo: undo) else { return nil }
             return .failed(printing, .incomplete)
         }
         guard !isRenaming, Date().timeIntervalSince(operation.movedOn) > patience() else {
@@ -992,7 +1002,7 @@ final class FileActions {
     /// which goes by the names.
     var busy: String? { Self.busy(inFlight) ?? printing }
 
-    /// A print (#133) runs. No listing waits for it, nor an undo that renames nothing.
+    /// A print (#133) runs. No listing waits for it, nor an undo that neither renames nor turns a photo.
     private var printing: String? { job.flatMap { $0.joinsUndo ? nil : Self.still($0.busy) } }
 
     /// What a listing waits for, or the undos in line; not what was passed over, which holds neither.
@@ -1011,9 +1021,11 @@ final class FileActions {
         let changed = Self.folders(of: slow.change, elsewhere: true, isRedo: !slow.isUndo)
         let followed = began()
         let photos = Self.photos(of: slow)
+        var writes: URL?
+        if case .turned(let url, _, _) = slow.change { writes = url }
         let operation = begins(InFlight(slow.isUndo ? "undoing the last change" : "redoing the last change", at: slow.place,
                                         to: slow.folder, holds: { photos.photo(of: $0, parted: $1) != nil }, changes: changed,
-                                        halfway: changed, photos: photos, holdsListings: slow.changesFolder))
+                                        halfway: changed, photos: photos, holdsListings: slow.changesFolder, writes: writes))
         let verb = slow.isUndo ? "Undo" : "Redo"
         // The file a redone move takes out of the browsing set.
         let leaving: ImageFile?
@@ -1030,7 +1042,7 @@ final class FileActions {
         case .copied(_, let to) where !slow.isUndo:
             leaving = nil
             started = FileActionResult(toast: "\(verb): copying to \(to.deletingLastPathComponent().lastPathComponent)…")
-        case .trashed, .copied, .tagged, .renamed, .batch:
+        case .trashed, .copied, .tagged, .renamed, .turned, .batch:
             leaving = nil
             started = FileActionResult()
         }
@@ -1055,6 +1067,7 @@ final class FileActions {
                     let change = try actions.operations.finish(slow, with: result)
                     var finished = actions.describe(change, undo: slow.isUndo)
                     finished.changed = changed
+                    if let turned = result.turned { finished.outcome = .turned(turned) }
                     // A redone move that ended as a copy (the file changed meanwhile) left the file where it was.
                     if let leaving, case .copied = change, FileManager.default.fileExists(atPath: leaving.url.path) {
                         finished.outcome = .restored(FileOperations.imageFile(at: leaving.url))
@@ -1312,6 +1325,8 @@ final class FileActions {
         case .renamed(let from, let to):
             return FileActionResult(outcome: .renamed(Renames([undo ? (from: to, to: from) : (from: from, to: to)])),
                                     toast: "\(verb): Rename to \(to.lastPathComponent)")
+        case .turned:
+            return FileActionResult(toast: "\(verb): Save Rotation")  // the photo's new version is its caller's (`SlowResult.turned`)
         case .batch(let changes):
             // Batches run in the background (`takeSlowUndo`, `takeSlowRedo`): not expected here.
             return FileActionResult(outcome: .batchEnded([]), toast: "\(verb): " + Self.batchText(changes))
@@ -1332,10 +1347,11 @@ final class FileActions {
     }
 
     /// Why `file` is not trashed, deleted, moved or copied now: it, its RAW or a sidecar has another name than the listing
-    /// says (#125), whose old one may be another photo's by now. The toast says what to wait for. `asked`: the file ID found
-    /// there before a question was answered, during which the listing may have come: a name that was not the photo's then is
-    /// not the photo's either.
+    /// says (#125), whose old one may be another photo's by now, or a rotation is on its way into it (#126), which must find it
+    /// where it is. The toast says what to wait for. `asked`: the file ID found there before a question was answered, during
+    /// which the listing may have come: a name that was not the photo's then is not the photo's either.
     private func renamedSinceListed(_ file: ImageFile, asked: UInt64? = nil) -> FileActionResult? {
+        if writing == file.url, let still = stillCopies([file]) { return .failed(still) }
         if Self.isListed(file), asked == nil || asked == FileOperations.imageFile(at: file.url).fileID { return nil }
         return .failed(Self.gone(file) ?? busyBatch ?? Self.stillReading)
     }
@@ -1525,16 +1541,16 @@ final class FileActions {
 
     // MARK: A photo and its companions
 
-    /// `file` is copied, moved or trashed (`doing`) in the background from now on, with its companions: the change has its place
-    /// on the undo stack, and nothing else takes one of the files. `destination`: where it goes; `mayStand`: that may be a disk
-    /// that does not answer. `leaves`: its files leave their folder.
+    /// `file` is copied, moved, trashed or written to (`doing`) in the background from now on, with its companions: the change has
+    /// its place on the undo stack, and nothing else takes one of the files. `destination`: where it goes; `mayStand`: that may be a
+    /// disk that does not answer. `leaves`: its files leave their folder.
     private func begins(_ doing: String, _ file: ImageFile, to destination: URL? = nil, mayStand: Bool = true, leaves: Bool,
-                        halfway: ChangedFolders? = nil) -> InFlight {
+                        halfway: ChangedFolders? = nil, writes: URL? = nil) -> InFlight {
         let photos = PhotosOnTheWay { [PhotosOnTheWay.Photo(file, leaves: leaves, to: destination)] }
         return begins(InFlight(doing, at: operations.begin { $0 == file.url || file.companionURLs.contains($0) }, isAwaited: true,
                                to: mayStand ? destination : nil, holds: { photos.photo(of: $0, parted: $1) != nil },
                                changes: leaves ? ChangedFolders(elsewhere: true) { [file.url.deletingLastPathComponent()] } : nil,
-                               halfway: halfway, photos: photos, holdsListings: halfway != nil))
+                               halfway: halfway, photos: photos, holdsListings: halfway != nil, writes: writes))
     }
 
     /// Nothing came of `operation`: the next undo is of the change before it. Returns `FileActionResult.endsUndos`.
@@ -1596,9 +1612,9 @@ final class FileActions {
                                 destinations: [placed])
     }
 
-    /// Run `work` (a photo's files: renames, copies) on a utility queue, then on the main thread record its change, at the place
-    /// `operation` has, and report what `finished` makes of it, with the companions that failed. When `work` throws (the photo
-    /// itself could not go), `removes`, the photo the viewer took out as it began, comes back, with the reason. `renames`: a
+    /// Run `work` (a photo's files: renames, copies, a write) on a utility queue, then on the main thread record its change, at
+    /// the place `operation` has, and report what `finished` makes of it, with the companions that failed. When `work` throws (the
+    /// photo itself could not go), `removes`, the photo the viewer took out as it began, comes back, with the reason. `renames`: a
     /// rename (#125).
     private func inBackground(_ operation: InFlight, removes: ImageFile?, renames: Bool = false,
                               work: @escaping @Sendable () throws -> FileOperations.Grouped,
@@ -1620,7 +1636,7 @@ final class FileActions {
                 actions.ends(operation)
                 if renames { actions.isRenaming = false }
                 defer { actions.ended(followed) }
-                Trace.log(String(format: "photo with companions: done in %.1f ms", Trace.ms(since: started)))
+                Trace.log(String(format: "photo's files: done in %.1f ms", Trace.ms(since: started)))
                 switch result {
                 case .success(let grouped):
                     if renames { actions.renamesLanded(grouped.renames, since: operation.place.serial) }
@@ -1640,6 +1656,25 @@ final class FileActions {
                 }
             }
         }
+    }
+
+    /// `file.save_rotation` (#126): `turn`, what the view turns the `shown` version of `file` by, goes into the file, by what its
+    /// header says. The JPEG of a pair alone: its RAW is the original, which nothing writes to.
+    func saveRotation(_ file: ImageFile, by turn: CGImagePropertyOrientation, shown: FileStamp) -> FileActionResult {
+        if let renamed = renamedSinceListed(file) { return renamed }
+        if let busy = stillCopies([file]) ?? busy { return .failed(busy) }
+        let folder = file.url.deletingLastPathComponent()
+        let raw = file.pairedRAW.map { " · \($0.lastPathComponent) keeps its orientation" } ?? ""
+        let operation = begins("saving the rotation of \(file.name)", file, leaves: false,
+                               halfway: ChangedFolders(elsewhere: true) { [folder] }, writes: file.url)
+        inBackground(operation, removes: nil, work: {
+            try FileOperations.turn(file.url, by: turn, shown: shown)
+        }, finished: { done in
+            done.turned.map {
+                FileActionResult(outcome: .turned($0), toast: "Rotation saved\(raw) · ⌘Z", toastSeconds: raw.isEmpty ? nil : 2.5)
+            }
+        })
+        return FileActionResult()
     }
 
     /// `IMG_0042.CR3`, `IMG_0042.CR3 and IMG_0042.xmp`: a photo's companions, as a toast names them.
@@ -1798,7 +1833,8 @@ final class FileActions {
             var folders: Set<URL> = []
             for change in changes() {
                 switch change {
-                case .trashed(let url, _), .renamed(let url, _), .copied(_, let url): folders.insert(url.deletingLastPathComponent())
+                case .trashed(let url, _), .renamed(let url, _), .copied(_, let url), .turned(let url, _, _):
+                    folders.insert(url.deletingLastPathComponent())
                 case .moved(let from, let to): folders.formUnion([from.deletingLastPathComponent(), to.deletingLastPathComponent()])
                 case .tagged, .batch: break
                 }
@@ -1841,8 +1877,11 @@ final class FileActions {
     }
 
     /// A batch runs (copying the picks, trashing or moving the rejects), or a batch's undo or redo, or a rename (#125) or a print
-    /// (#133), whose files a batch would look for where they are not or take away: why another batch cannot start now.
-    var busyBatch: String? { Self.busy(inFlight.filter { isRenaming || $0.progress != nil }) ?? printing }
+    /// (#133), whose files a batch would look for where they are not or take away, or a photo is being written to (#126), which
+    /// may be of the batch: why another batch cannot start now.
+    var busyBatch: String? {
+        Self.busy(inFlight.filter { isRenaming || $0.progress != nil || $0.writes != nil }) ?? printing
+    }
 
     /// While a rename runs (`busyBatch`): why the picks are not handed out, some under names they lose a moment later.
     var busyRename: String? { isRenaming ? busyBatch : nil }

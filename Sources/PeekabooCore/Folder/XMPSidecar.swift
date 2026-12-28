@@ -5,7 +5,7 @@ import ImageIO
 /// The XMP sidecar of a camera RAW (#108, `[rating] xmp`): `<stem>.xmp` next to the photo (`IMG_0001.CR3` →
 /// `IMG_0001.xmp`), the file Lightroom, Capture One and Bridge read a proprietary RAW's rating, colour label and flag
 /// from, since they never rewrite the RAW itself. DNG, JPEG, HEIC and the other formats keep their XMP inside the file,
-/// which Peekaboo never rewrites: they take no sidecar. A RAW+JPEG pair (#107), shown as its JPEG, takes its RAW's
+/// where Peekaboo writes no rating: they take no sidecar. A RAW+JPEG pair (#107), shown as its JPEG, takes its RAW's
 /// (`subject(of:)`), which the listing folds into the pair's companions, so that it moves with the photo.
 ///
 /// Reading takes the rating alone, from the bytes (`rating(in:)`: microseconds, where ImageIO's XMP parse costs

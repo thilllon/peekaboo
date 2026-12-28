@@ -96,6 +96,33 @@ final class PipelineSwitchedRangeTests: PipelineTestCase {
         return ImageFile(url: url, name: url.lastPathComponent, byteSize: 0, modified: 0, fileID: 0).restamped(stamp)
     }
 
+    /// The app turns the file of a photo that is shown in the other range (#126): its pixels stay, turned, in that range and in
+    /// the usual one it goes back to.
+    func testAPhotoTurnedWhileItIsSwitchedStaysAsItIs() throws {
+        let url = makeURL(), file = try writeFile(1000, to: url)
+        let pipeline = makePipeline(decoder) { $0.tuning.fullMaxCostMs = -1 }
+        pipeline.setFiles([file], index: 0)
+        XCTAssertTrue(spin(timeout: 5) { self.has(pipeline, file, .screen) })
+        let usual = try XCTUnwrap(pipeline.best(for: file))
+        pipeline.switchRange(toHDR: true, full: false)
+        XCTAssertTrue(spin(timeout: 5) { self.isHDR(pipeline, file) == true })
+        let hdr = try XCTUnwrap(pipeline.best(for: file)), calls = decoder.calls.value.count
+        let turned = FileOperations.Turned(url: url, by: .left, was: try XCTUnwrap(FileStamp(file)),
+                                           now: try XCTUnwrap(FileStamp(try writeFile(1036, to: url))))
+        XCTAssertTrue(pipeline.take(turned))
+        let now = pipeline.files[0]
+        XCTAssertTrue(pipeline.best(for: now)?.pixels === hdr.pixels)
+        XCTAssertEqual(pipeline.best(for: now)?.orientation, .left)
+        XCTAssertEqual(pipeline.switchedToHDR, true)
+        pipeline.navigate(to: 0, isRepeat: false)
+        spin(for: 0.3)
+        XCTAssertTrue(pipeline.best(for: now)?.pixels === hdr.pixels)
+        pipeline.resetRange()
+        XCTAssertTrue(pipeline.best(for: now)?.pixels === usual.pixels)
+        XCTAssertEqual(pipeline.best(for: now)?.orientation, .left)
+        XCTAssertEqual(decoder.calls.value.count, calls)
+    }
+
     /// The pool keeps a buffer of an HDR screen tier's size, which no SDR tier has: it hands it out.
     private func poolHasHDRBuffer(_ pipeline: ImagePipeline) -> Bool {
         let bytes = pipeline.pool.pooledBytes

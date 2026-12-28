@@ -18,6 +18,9 @@ public struct CaptureIndex: Sendable {
     var isComplete = false
     /// Files renamed since the entries were made (#125), new URL to the one their entry has.
     private var renamed: [URL: URL] = [:]
+    /// Photos whose file the app turned since (#126), which changes nothing of what is known of them: the version each is now,
+    /// by the URL its entry has.
+    private var turned: [URL: FileStamp] = [:]
 
     public init() {}
 
@@ -33,8 +36,9 @@ public struct CaptureIndex: Sendable {
     /// What `file`'s properties say: nil until the sweep or a decode has read them, and for a version of the file other
     /// than the one listed (written since). One hash of its URL (two while files renamed since are not in the entries).
     public func metadata(of file: ImageFile) -> CaptureMetadata? {
-        guard let entry = entries[key(of: file)] else { return nil }
-        if let listed = FileStamp(file), listed != entry.stamp { return nil }
+        let key = key(of: file)
+        guard let entry = entries[key] else { return nil }
+        if let listed = FileStamp(file), listed != entry.stamp, listed != turned[key] { return nil }
         return entry.metadata
     }
 
@@ -54,8 +58,31 @@ public struct CaptureIndex: Sendable {
         for (to, from) in old { renamed[to] = renamed[from] ?? from }
     }
 
+    /// The app turned the file of a photo (#126): its entry is of the version it is now too. O(1).
+    mutating func follow(_ photo: FileOperations.Turned) {
+        let url = renamed[photo.url] ?? photo.url
+        if let stamp = entries[url]?.stamp, photo.was == stamp || photo.was == turned[url] { turned[url] = photo.now }
+    }
+
+    mutating func follow(_ change: MetadataSweep.Change) {
+        switch change {
+        case .renamed(let old): follow(old)
+        case .turned(let photo): follow(photo)
+        }
+    }
+
+    /// The entries themselves are of the files as `change` left them.
+    mutating func take(_ change: MetadataSweep.Change) {
+        switch change {
+        case .renamed(let old): move(old)
+        case .turned(let photo):
+            guard let entry = entries[photo.url], entry.stamp == photo.was else { return }
+            entries[photo.url] = Entry(stamp: photo.now, metadata: entry.metadata)
+        }
+    }
+
     /// The entry of each file renamed moves to its new URL.
-    mutating func move(_ old: [URL: URL]) {
+    private mutating func move(_ old: [URL: URL]) {
         // Taken out first, then put in: a name one file left may be another's now.
         let moved = old.compactMap { to, from in entries.removeValue(forKey: from).map { (to, $0) } }
         let movedOutdated = old.compactMap { to, from in outdated.removeValue(forKey: from).map { (to, $0) } }
@@ -101,6 +128,13 @@ final class MetadataSweep: @unchecked Sendable {
     /// The file's own properties (`CaptureMetadata.read`).
     static let fileReader: Reader = { CaptureMetadata.read($0) }
 
+    /// What the app did to files that leaves what is known of them as it is: it gave them other names (#125; new URL to old),
+    /// or turned one (#126).
+    enum Change: Sendable {
+        case renamed([URL: URL])
+        case turned(FileOperations.Turned)
+    }
+
     /// What a batch hands the main thread: the index, and the pass over the set given last so far.
     struct Batch: Sendable {
         let index: CaptureIndex
@@ -134,10 +168,10 @@ final class MetadataSweep: @unchecked Sendable {
     private var incomingStart: ImageFile?
     private var incomingGeneration = 0
     private var probed: [Probed] = []
-    /// The renames since the set given last, and those before it that the thread has not taken with it yet.
-    private var renames: [[URL: URL]] = []
-    private var incomingRenames: [[URL: URL]] = []
-    /// When the last of them came: what a read or a decode that began before found may be of another photo.
+    /// The changes since the set given last, and those before it that the thread has not taken with it yet.
+    private var changes: [Change] = []
+    private var incomingChanges: [Change] = []
+    /// When the last renames came: what a read or a decode that began before found may be of another photo.
     private var renamedAt: UInt64 = 0
     private var allowed = false
     private var hasWork = false
@@ -189,8 +223,8 @@ final class MetadataSweep: @unchecked Sendable {
         incoming = files
         incomingStart = start
         incomingGeneration = generation
-        incomingRenames += renames
-        renames.removeAll()
+        incomingChanges += changes
+        changes.removeAll()
         let spawn = allowed && !started && !stopped
         if spawn { started = true }
         condition.signal()
@@ -211,12 +245,11 @@ final class MetadataSweep: @unchecked Sendable {
         condition.unlock()
     }
 
-    /// Files were renamed (#125; `old`: new URL to old): the next set given keeps what is known of them. Main thread; never
-    /// wakes the thread.
-    func follow(_ old: [URL: URL]) {
+    /// The app changed files: the next set given keeps what is known of them. Main thread; never wakes the thread.
+    func follow(_ change: Change) {
         condition.lock()
-        renames.append(old)
-        renamedAt = Trace.now()
+        changes.append(change)
+        if case .renamed = change { renamedAt = Trace.now() }
         condition.unlock()
     }
 
@@ -266,7 +299,7 @@ final class MetadataSweep: @unchecked Sendable {
             var start: ImageFile?
             var setGeneration = 0
             var fed: [Probed] = []
-            var moved: [[URL: URL]] = []
+            var changed: [Change] = []
             var reads = false
             // The probes are taken with a new set or before a read: never on their own, so they never make a batch.
             while !stopped {
@@ -277,7 +310,7 @@ final class MetadataSweep: @unchecked Sendable {
                     incoming = nil
                     incomingStart = nil
                     swap(&fed, &probed)
-                    swap(&moved, &incomingRenames)
+                    swap(&changed, &incomingChanges)
                     break
                 }
                 if allowed && hasWork {
@@ -294,7 +327,7 @@ final class MetadataSweep: @unchecked Sendable {
                 for probe in fed where index.entries[probe.url]?.stamp != probe.stamp {
                     index.entries[probe.url] = CaptureIndex.Entry(stamp: probe.stamp, metadata: interned(probe.metadata))
                 }
-                for old in moved { index.move(old) }
+                for change in changed { index.take(change) }
                 begin(set, from: start, generation: setGeneration)
             } else if !fed.isEmpty {
                 take(fed)

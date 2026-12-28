@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import os
 
 /// The file-system half of the file actions, free of AppKit so it can be tested on temp dirs:
@@ -9,12 +10,13 @@ import os
 /// Safety rules: an existing item is never replaced (a taken name becomes "name 2.ext", decided
 /// atomically by an exclusive rename); a symbolic link is moved, copied or trashed as the link, never
 /// its target; undo and redo refuse to touch a file that was replaced or edited since the action (a renamed one
-/// may be edited: a name put back loses nothing); and failure messages name files, not their full paths.
+/// may be edited: a name put back loses nothing); and failure messages name files, not their full paths. The one operation
+/// that changes what is in a file, a saved rotation (`turn`, #126), has rules of its own (`rewrite`).
 ///
 /// Not thread-safe: use it from one thread (the main thread in the app). Every operation is a
 /// rename, a copy or one `setxattr`, so it returns quickly on the same volume; what copies across
-/// volumes runs elsewhere through `transfer` + `record`, and `takeSlowUndo`/`takeSlowRedo` + `perform` +
-/// `finish`. So do the operations on many files (`trashAll`, `moveAll`, `copyAll`), which are one change on the
+/// volumes, or waits for the disk (`turn`), runs elsewhere through `transfer` + `record`, and `takeSlowUndo`/`takeSlowRedo` +
+/// `perform` + `finish`. So do the operations on many files (`trashAll`, `moveAll`, `copyAll`), which are one change on the
 /// stack: one undo puts every file back, off the owning thread too.
 public final class FileOperations {
     /// One undoable change.
@@ -26,6 +28,8 @@ public final class FileOperations {
         /// Renamed in its folder (#125): never over another item, so undo and redo refuse a name taken meanwhile. A photo
         /// and its companions go together or not at all, either way.
         case renamed(from: URL, to: URL)
+        /// A JPEG turned as it is shown by what its header says, and nothing else of it (#126).
+        case turned(URL, by: CGImagePropertyOrientation, edits: [ByteEdit])
         /// Many files trashed, moved or copied by one action (every reject, every pick), in order: one undo puts them all
         /// back and one redo does it again, each file with the checks of its own change.
         case batch([Change])
@@ -177,7 +181,7 @@ public final class FileOperations {
         var origin: URL? {
             switch change {
             case .trashed(let url, _), .moved(let url, _), .copied(let url, _), .renamed(let url, _): return url
-            case .tagged, .batch: return nil
+            case .tagged, .turned, .batch: return nil
             }
         }
 
@@ -185,14 +189,14 @@ public final class FileOperations {
         var destination: URL? {
             switch change {
             case .moved(_, let url), .copied(_, let url): return url
-            case .trashed, .tagged, .renamed, .batch: return nil
+            case .trashed, .tagged, .renamed, .turned, .batch: return nil
             }
         }
 
         /// What its undo, or its redo, looks up and where it puts it. None for a batch: its parts have them.
         func places(undo: Bool) -> [URL] {
             switch change {
-            case .trashed(let url, _), .tagged(let url, _, _): return [url]
+            case .trashed(let url, _), .tagged(let url, _, _), .turned(let url, _, _): return [url]
             case .moved(let from, let to), .renamed(let from, let to): return undo ? [to, from] : [from, to]
             case .copied(let from, let to): return undo ? [to] : [from, to]
             case .batch: return []
@@ -202,7 +206,7 @@ public final class FileOperations {
         /// One of its files is, or was before it, where `isAbout` says. Asked of thousands (a batch): it makes nothing.
         func concerns(_ isAbout: (URL) -> Bool) -> Bool {
             switch change {
-            case .trashed(let url, _), .tagged(let url, _, _):
+            case .trashed(let url, _), .tagged(let url, _, _), .turned(let url, _, _):
                 if isAbout(url) { return true }
             case .moved(let from, let to), .copied(let from, let to), .renamed(let from, let to):
                 if isAbout(from) || isAbout(to) { return true }
@@ -234,6 +238,12 @@ public final class FileOperations {
             for part in parts { part.addRenames(back: back, to: &renames) }
         }
 
+        /// What it did to a photo's orientation (#126; `back`: its undo).
+        func turned(back: Bool) -> Turned? {
+            guard case .turned(let url, let turn, _) = change, let was, let stamp else { return nil }
+            return Turned(url: url, by: back ? turn.inverse : turn, was: FileStamp(was), now: FileStamp(stamp))
+        }
+
         /// This entry for files renamed since it was made (old URL to new): a mark set, or a copy made, while a batch
         /// renamed them.
         func following(_ renames: [URL: URL]) -> Entry {
@@ -242,6 +252,7 @@ public final class FileOperations {
             switch change {
             case .tagged(let url, let before, let after):
                 entry.change = .tagged(renames[url] ?? url, before: before, after: after)
+            case .turned(let url, let turn, let edits): entry.change = .turned(renames[url] ?? url, by: turn, edits: edits)
             case .copied(let from, let to): entry.change = .copied(from: renames[from] ?? from, to: to)
             case .trashed, .moved, .renamed, .batch: break
             }
@@ -589,6 +600,8 @@ public final class FileOperations {
             _ = try requireItem(url)
             try write(before, to: url)
             done = Entry(change: entry.change, stamp: nil)
+        case .turned(let url, _, let edits):
+            return try turned(entry, url, edits.reversed, back: true, &work)
         case .renamed, .batch:
             throw Failure("Cannot undo this change here")
         }
@@ -735,6 +748,8 @@ public final class FileOperations {
             _ = try requireItem(url)
             try write(after, to: url)
             return Entry(change: entry.change, stamp: nil)
+        case .turned(let url, _, let edits):
+            return try turned(entry, url, edits, back: false, &work)
         case .renamed, .batch:
             throw Failure("Cannot redo this change here")
         }
@@ -1065,15 +1080,15 @@ public final class FileOperations {
 
         /// The photos it changes, in the order it does them: the files of each, the photo's first and its companions' too, by
         /// the names they have before and after it (of a redone copy, only the originals); whether these go from where they are
-        /// (not when they are only copied from there, marked or renamed); where it brings the photo (nil: nowhere); and the file
-        /// ID of the photo as it is now (0: not known).
+        /// (not when they are only copied from there, marked, renamed or turned); where it brings the photo (nil: nowhere); and
+        /// the file ID of the photo as it is now (0: not known).
         public var photos: [(files: [URL], leaves: Bool, to: URL?, fileID: UInt64)] {
             let photos = !entry.isBatch ? [entry] : isUndo ? entry.parts.reversed() : entry.parts
             return photos.map { photo in
                 let leaves = switch photo.change {
                 case .trashed, .moved: true
                 case .copied: isUndo
-                case .tagged, .renamed, .batch: false
+                case .tagged, .renamed, .turned, .batch: false
                 }
                 let files = ([photo] + photo.companions).flatMap { file in
                     // A redone copy may get another name than it had: that is no file of this photo (`to` says where it comes).
@@ -1091,7 +1106,7 @@ public final class FileOperations {
             case .trashed(let original, _): isUndo ? original : nil
             case .moved(let from, let to): isUndo ? from : again(from, to)
             case .copied(let from, let to): isUndo ? nil : again(from, to)
-            case .tagged, .renamed, .batch: nil
+            case .tagged, .renamed, .turned, .batch: nil
             }
         }
 
@@ -1111,22 +1126,30 @@ public final class FileOperations {
                           changesFolder: changesFolder)
     }
 
-    /// Whether the next undo (or redo) gives photos other names. Not of an undo that waits for what is still being made.
-    public func renamesNext(undo: Bool) -> Bool {
+    /// Whether the next undo (or redo) gives photos other names, or turns one in its file (#126). Not of an undo that waits for
+    /// what is still being made.
+    public func changesPhotosNext(undo: Bool) -> Bool {
         guard let entry = undo ? nextUndo.index.map({ undoEntries[$0] }) : redoEntries.last else { return false }
+        if case .turned = entry.change { return true }
         return entry.isBatch ? entry.parts.contains(where: \.isRename) : entry.isRename
     }
 
-    /// Take the next undo off the stack if it copies the file back across volumes, or if it is of several files (a batch, a
-    /// photo with companions or, by now, a sidecar); nil when the next undo is quick (use `undo()`) or there is none. While
-    /// a change that was passed over runs, any undo: its disk may not answer either, so nothing is asked of it here.
+    /// Take the next undo off the stack if it copies the file back across volumes, writes into it and waits for the disk (a
+    /// saved rotation, #126), or is of several files (a batch, a photo with companions or, by now, a sidecar); nil when the
+    /// next undo is quick (use `undo()`) or there is none. While a change that was passed over runs, any undo: its disk may not
+    /// answer either, so nothing is asked of it here.
     public func takeSlowUndo() -> SlowChange? {
         guard let i = nextUndo.index else { return nil }
         let entry = undoEntries[i]
         var several = passedOver > 0 || entry.isBatch || entry.isRename || !entry.companions.isEmpty, copies = false
-        if !several, case .moved(let from, let to) = entry.change {
-            several = Self.hasSidecar(to)
-            copies = !several && Self.crossesVolumes(to, from.deletingLastPathComponent())
+        if !several {
+            switch entry.change {
+            case .moved(let from, let to):
+                several = Self.hasSidecar(to)
+                copies = !several && Self.crossesVolumes(to, from.deletingLastPathComponent())
+            case .turned: copies = true
+            case .trashed, .copied, .tagged, .renamed, .batch: break
+            }
         }
         guard several || copies else { return nil }
         let slow = slow(entry, undo: true, elsewhere: true, changesFolder: several)
@@ -1134,8 +1157,9 @@ public final class FileOperations {
         return slow
     }
 
-    /// Take the next redo off the stack if it copies (a move across volumes, or a copy), or if it is of several files, or
-    /// as `takeSlowUndo` while a change that was passed over runs; nil otherwise, and when it has to wait (`redoAwaits`).
+    /// Take the next redo off the stack if it copies (a move across volumes, or a copy), writes into a file (a rotation), or is
+    /// of several files, or as `takeSlowUndo` while a change that was passed over runs; nil otherwise, and when it has to wait
+    /// (`redoAwaits`).
     public func takeSlowRedo() -> SlowChange? {
         guard canRedo, redoAwaits == nil, let entry = redoEntries.last else { return nil }
         var several = passedOver > 0 || entry.isBatch || entry.isRename || !entry.companions.isEmpty, copies = false
@@ -1145,7 +1169,7 @@ public final class FileOperations {
             case .moved(let from, let to):
                 several = Self.hasSidecar(from)
                 copies = !several && Self.crossesVolumes(from, to.deletingLastPathComponent())
-            case .copied: copies = true
+            case .copied, .turned: copies = true
             case .tagged, .renamed, .batch: break
             }
         }
@@ -1195,6 +1219,9 @@ public final class FileOperations {
             return (entry.isBatch ? entry.parts : [entry]).compactMap { $0.renamed(back: isUndo) }
                 + stuck.compactMap { $0.renamed(back: false) }
         }
+
+        /// Of a saved rotation (#126): what became of its photo.
+        public var turned: Turned? { (try? result.get())?.turned(back: isUndo) }
 
         /// An undo's of one change (not a batch's): the companions (#107) it put back next to the photo, by name, for the
         /// photo's entry until the folder is listed again.
@@ -1298,7 +1325,7 @@ public final class FileOperations {
         switch change {
         case .trashed(let original, _): return original
         case .moved(let from, _), .renamed(let from, _): return from
-        case .copied, .tagged, .batch: return nil
+        case .copied, .tagged, .turned, .batch: return nil
         }
     }
 
@@ -1437,6 +1464,44 @@ public final class FileOperations {
         }
     }
 
+    // MARK: A photo's rotation (#126)
+
+    /// What became of a photo whose file was turned.
+    public struct Turned: Equatable, Sendable {
+        public let url: URL
+        /// How it is turned now, seen from how it was.
+        public let by: CGImagePropertyOrientation
+        /// Its version before, and the one that has its new orientation.
+        public let was, now: FileStamp
+    }
+
+    /// Turn the JPEG at `url` by `turn` as it is shown, by what its header says: no pixel is decoded, and nothing else of it
+    /// changes (`rewrite`). Its RAW and sidecars stay as they are. Thread-safe, not recorded. Throws when it is not the `shown`
+    /// version any more, is no JPEG or cannot be written, and leaves it as it is.
+    public static func turn(_ url: URL, by turn: CGImagePropertyOrientation, shown: FileStamp?) throws -> Grouped {
+        var made: [ByteEdit] = []
+        let (was, now) = try rewrite(url) { file, now in
+            guard shown == nil || shown == FileStamp(now) else { throw changed }
+            made = try JPEGOrientation.edits(turning: JPEGOrientation.header { read(file, count: $0, at: 0) }, by: turn)
+            return made
+        }
+        return Grouped(entry: Entry(change: .turned(url, by: turn, edits: made), stamp: now, was: was), failures: [])
+    }
+
+    /// `edits` take back the change of `entry` (`back`), or make it again: byte for byte, with the date that the file had then.
+    private static func turned(_ entry: Entry, _ url: URL, _ edits: [ByteEdit], back: Bool, _ work: inout Work) throws -> Entry {
+        let (was, now) = try rewrite(url, date: entry.was, takesBack: back) { _, now in
+            guard now == entry.stamp else {
+                throw Failure("\(url.lastPathComponent) was replaced or edited since its rotation was "
+                              + "\(back ? "saved" : "taken back"): left as it is", permanent: true)
+            }
+            return edits
+        }
+        // Written anew, it is another file to the changes before this one.
+        work.files.add(entry.was, now)
+        return Entry(change: entry.change, stamp: now, was: was)
+    }
+
     // MARK: A photo and its companions
 
     /// What a trash, a move or a copy did to a photo and to its companions (#107: the RAW of a RAW+JPEG pair, the `.xmp`
@@ -1450,6 +1515,8 @@ public final class FileOperations {
         public let failures: [String]
         /// A copy's: the companions it was asked to take along and is without, by name (`failures` says why).
         public fileprivate(set) var left: [String] = []
+        /// A saved rotation's (#126).
+        public var turned: Turned? { entry.turned(back: false) }
         /// A rename (#125) that failed halfway and could not be taken back whole (`failures` says so): its change is of the
         /// files that kept the new name, and its undo puts them back with the rest of the photo.
         public var isSplit: Bool { entry.rejoins }
@@ -2688,7 +2755,7 @@ public final class FileOperations {
         return lstat(path, &st) == 0 ? st.st_flags : nil
     }
 
-    private static func isLocked(_ path: String) -> Bool { (flags(path) ?? 0) & (lockFlags | systemLockFlags) != 0 }
+    static func isLocked(_ path: String) -> Bool { (flags(path) ?? 0) & (lockFlags | systemLockFlags) != 0 }
 
     /// Remove an item this code made (a temporary file, a copy), unlocking it first: the copy of a locked
     /// file is locked too, and `unlink` alone would leave it behind.
@@ -2896,7 +2963,7 @@ public final class FileOperations {
     /// The item at a path exactly as it is: its `Stamp` plus the status-change time, which also moves on a
     /// write that keeps the size and modification time, and on tag, permission and lock changes.
     // Every field is read by the synthesized == (periphery reports them as assign-only).
-    private struct Snapshot: Equatable {
+    struct Snapshot: Equatable {
         let stamp: Stamp
         let changeSeconds: Int
         let changeNanoseconds: Int
@@ -2906,6 +2973,10 @@ public final class FileOperations {
         init?(_ path: String) {
             var st = stat()
             guard lstat(path, &st) == 0 else { return nil }
+            self.init(st)
+        }
+
+        init(_ st: stat) {
             stamp = Stamp(st)
             changeSeconds = st.st_ctimespec.tv_sec
             changeNanoseconds = st.st_ctimespec.tv_nsec
@@ -2923,7 +2994,7 @@ public final class FileOperations {
         switch change {
         case .trashed(_, let trashed): return Stamp(trashed.path)
         case .moved(_, let to), .copied(_, let to), .renamed(_, let to): return Stamp(to.path)
-        case .tagged, .batch: return nil
+        case .tagged, .turned, .batch: return nil
         }
     }
 
@@ -2939,7 +3010,7 @@ public final class FileOperations {
     }
 
     /// The item at `url`; throws (permanently) when nothing has that name any more, e.g. before tagging it.
-    private static func requireItem(_ url: URL) throws -> Item {
+    static func requireItem(_ url: URL) throws -> Item {
         guard let item = Item(url) else { throw Failure("\(url.lastPathComponent) is no longer there", permanent: true) }
         return item
     }

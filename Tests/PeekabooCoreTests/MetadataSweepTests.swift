@@ -318,8 +318,8 @@ final class MetadataSweepTests: PipelineTestCase {
         let probed = Trace.now()
         sweep.note(a.url, stamp: FileStamp(a)!, metadata: five, began: probed)
         sweep.note(b.url, stamp: FileStamp(b)!, metadata: two, began: probed)
-        sweep.follow([x.url: a.url])
-        sweep.follow([a.url: b.url])
+        sweep.follow(.renamed([x.url: a.url]))
+        sweep.follow(.renamed([a.url: b.url]))
         _ = sweep.sweep([taken, x], from: nil, generation: 1)
         sweep.setAllowed(true)
         var batch = last(1)
@@ -340,8 +340,8 @@ final class MetadataSweepTests: PipelineTestCase {
         let d = file("d", 4), e = file("e", 4)
         _ = sweep.sweep([d], from: nil, generation: 3)
         XCTAssertEqual(reading.wait(timeout: .now() + 10), .success)
-        sweep.follow([e.url: d.url])
-        sweep.follow([d.url: e.url])
+        sweep.follow(.renamed([e.url: d.url]))
+        sweep.follow(.renamed([d.url: e.url]))
         held.value = false
         gate.signal()
         XCTAssertNotNil(last(3))
@@ -372,6 +372,65 @@ final class MetadataSweepTests: PipelineTestCase {
         pipeline.sweepMetadata(of: set)
         XCTAssertTrue(spin(timeout: 10) { pipeline.isMetadataComplete })
         XCTAssertEqual(Set(handed), Set(set.map(\.name)))
+    }
+
+    /// A photo whose file the app turned (#126) keeps what is known of it, for the version it is now: at once, in the batches
+    /// that were on their way, and for the set given next, which reads nothing again. Its name may be new too.
+    func testAPhotoTheAppTurnedIsNotReadAgain() throws {
+        let reads = MetadataReads(delayMs: 0)
+        let pipeline = makePipeline(FakeDecoder(), reads: reads)
+        func turn(_ file: ImageFile, _ size: Int64) throws -> (change: FileOperations.Turned, file: ImageFile) {
+            let was = try XCTUnwrap(FileStamp(file)), now = FileStamp(size: size, modified: was.modified + 5, fileID: was.fileID &+ 1)
+            return (FileOperations.Turned(url: file.url, by: .right, was: was, now: now), file.restamped(now))
+        }
+        // Photos that a filter leaves out of the set shown: nothing but the sweep reads them.
+        let shown = makeFiles(1)
+        var set = makeOthers(6)
+        pipeline.setFiles(shown, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, shown[0], .screen) })
+        pipeline.sweepMetadata(of: set)
+        XCTAssertTrue(spin(timeout: 10) { pipeline.isMetadataComplete })
+        XCTAssertEqual(reads.count, 6)
+        let stale = set[1]
+
+        // Turned twice, and another once: each is known as it is now, and by no version in between.
+        for i in [1, 1, 3] {
+            let (change, file) = try turn(set[i], 7000)
+            XCTAssertNil(pipeline.captureIndex.metadata(of: file))
+            _ = pipeline.take(change)
+            set[i] = file
+            XCTAssertEqual(pipeline.captureIndex.metadata(of: file), MetadataReads.metadata(file.url))
+        }
+        XCTAssertTrue(pipeline.isMetadataComplete)
+        XCTAssertNotNil(pipeline.captureIndex.metadata(of: stale), "the entry itself")
+
+        // One of another version than the one known is another photo's.
+        let (foreign, stranger) = try turn(set[4].restamped(FileStamp(size: 1, modified: 1, fileID: 99)), 9000)
+        _ = pipeline.take(foreign)
+        XCTAssertNil(pipeline.captureIndex.metadata(of: stranger))
+
+        // A photo turned, renamed and turned again before the next set.
+        let renamed = set[1].following([set[1].url: URL(fileURLWithPath: "/peekaboo-test/renamed-901.jpg")])
+        pipeline.followRenames([renamed.url: set[1].url])
+        let (again, last) = try turn(renamed, 8500)
+        _ = pipeline.take(again)
+        XCTAssertEqual(pipeline.captureIndex.metadata(of: last), MetadataReads.metadata(stale.url))
+        set[1] = last
+        pipeline.sweepMetadata(of: set)
+        XCTAssertTrue(spin(timeout: 10) { pipeline.isMetadataComplete })
+        for file in set { XCTAssertNotNil(pipeline.captureIndex.metadata(of: file), file.name) }
+        XCTAssertEqual(reads.count, 6, "read again")
+
+        // Turned while the sweep's batches are on their way: they have the version before.
+        set += makeOthers(4, from: 2000)
+        pipeline.sweepMetadata(of: set)
+        let deadline = giveUp(after: 10)
+        while reads.count < 10, Date() < deadline { usleep(1000) }  // its batches wait for this thread
+        let (meanwhile, now) = try turn(set[7], 7000)
+        _ = pipeline.take(meanwhile)
+        XCTAssertTrue(spin(timeout: 10) { pipeline.isMetadataComplete })
+        XCTAssertNotNil(pipeline.captureIndex.metadata(of: now))
+        XCTAssertEqual(reads.count, 10)
     }
 
     /// A decode of the folder left lands after the next folder's set was given: its probe is no entry of the new index.

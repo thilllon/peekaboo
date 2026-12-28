@@ -69,7 +69,7 @@ final class GPUImage {
     static let maxTextureSide = 16384
     static let tileShift = 14   // 16384-px tiles (Apple9 limit); reads pick the tile, so no apron is needed
 
-    let image: DecodedImage
+    private(set) var image: DecodedImage
     let width: Int, height: Int
     private(set) var tiles: [MTLTexture] { didSet { tileArray = Self.slots(tiles, dummy: dummy) } }
     /// `tiles` in the 16 texture slots the shaders read, the unused ones bound to the 1×1 dummy (made once, not per
@@ -283,6 +283,13 @@ final class GPUImage {
             startPyramid(context: context)
         }
         onColorReady?()
+    }
+
+    /// The same pixels in another orientation (#126: their file was turned). Textures and pyramid are of the stored image and
+    /// stay; the canvas drawn ahead is of the view it opened with.
+    func turn(as image: DecodedImage) {
+        self.image = image
+        fitCanvas = nil
     }
 
     func levelSize(_ L: Int) -> (Int, Int) { (max(1, width >> L), max(1, height >> L)) }
