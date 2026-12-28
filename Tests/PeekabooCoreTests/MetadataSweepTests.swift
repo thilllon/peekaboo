@@ -159,6 +159,84 @@ final class MetadataSweepTests: PipelineTestCase {
         XCTAssertTrue(spin(timeout: 30) { pipeline.captureIndex.count == 0 })
     }
 
+    /// A file written since it was read (saved again in another app) keeps what was known of it, for its place in the timeline and
+    /// its burst (`lastMetadata`), until it is read again, however many sets come meanwhile and by its new name after a
+    /// rename; what its version says is not known until then.
+    func testAChangedFileKeepsWhatWasKnownUntilItIsRead() {
+        let reads = MetadataReads(delayMs: 0)
+        let pipeline = makePipeline(FakeDecoder(), reads: reads)
+        let shown = makeFiles(1), set = makeOthers(20)
+        pipeline.setFiles(shown, index: 0)
+        XCTAssertTrue(spin { self.has(pipeline, shown[0], .screen) })
+        pipeline.sweepMetadata(of: set)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+        let known = MetadataReads.metadata(set[7].url)
+        func check(_ file: ImageFile, _ index: CaptureIndex, line: UInt = #line) {
+            XCTAssertNil(index.metadata(of: file), line: line)
+            XCTAssertEqual(index.lastMetadata(of: file), known, line: line)
+            for descending in [false, true] {
+                let order: FileOrder = descending ? .capturedDescending : .captured
+                XCTAssertFalse(order.precedes(set[descending ? 6 : 8], file, captures: CaptureTimes(index: index)), line: line)
+            }
+        }
+        // The thread is busy with a new file that takes its time, two sets long.
+        reads.delayMs = 500
+        var next = set
+        next[7] = ImageFile(url: set[7].url, name: set[7].name, byteSize: 2000, modified: 2, fileID: set[7].fileID)
+        check(next[7], pipeline.captureIndex)
+        pipeline.sweepMetadata(of: makeOthers(1, from: 100) + next)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.metadataPass == (21, 19, 0) })
+        check(next[7], pipeline.captureIndex)
+        let renamed = next[7].following([next[7].url: URL(fileURLWithPath: "/peekaboo-test/renamed07.jpg")])
+        pipeline.followRenames([renamed.url: next[7].url])
+        check(renamed, pipeline.captureIndex)
+        next[7] = renamed
+        pipeline.sweepMetadata(of: makeOthers(1, from: 101) + next)
+        XCTAssertTrue(spin(timeout: 30) { pipeline.metadataPass.files == 21 && pipeline.metadataPass.known >= 19 })
+        if pipeline.metadataPass.read < 2 { check(renamed, pipeline.captureIndex) }
+        XCTAssertTrue(spin(timeout: 30) { pipeline.isMetadataComplete })
+        XCTAssertEqual(pipeline.captureIndex.metadata(of: renamed), MetadataReads.metadata(renamed.url))
+        XCTAssertEqual(pipeline.captureIndex.lastMetadata(of: renamed), MetadataReads.metadata(renamed.url))
+    }
+
+    /// What was known of a changed file goes once its new version is read, by the pass or by a decode: offsets from UTC that
+    /// another app added to every photo turn the timeline to UTC at once.
+    func testWhatWasKnownOfAChangedFileGoesOnceItIsRead() {
+        func file(_ name: String, written: Double) -> ImageFile {
+            ImageFile(url: URL(fileURLWithPath: "/peekaboo-test/\(name).jpg"), name: name + ".jpg", byteSize: 1000,
+                      modified: written, fileID: 1)
+        }
+        let zoned = CaptureMetadata(time: CaptureTime(local: 10, offsetMinutes: 0))
+        let batches = LockedValue<[MetadataSweep.Batch]>([])
+        let changed = LockedValue(false)
+        let gate = DispatchSemaphore(value: 0), reading = DispatchSemaphore(value: 0)
+        let sweep = MetadataSweep(reader: { url in
+            guard changed.value else { return CaptureMetadata(time: CaptureTime(local: 10)) }
+            if url.lastPathComponent == "new.jpg" {
+                reading.signal()
+                _ = gate.wait(timeout: .now() + 20)
+            }
+            return zoned
+        }, publish: { batch in batches.mutate { $0.append(batch) } })
+        defer { sweep.stop() }
+        func times(_ generation: Int) -> CaptureTimes? {
+            XCTAssertTrue(spin(timeout: 10) { batches.value.contains { $0.generation == generation && $0.isComplete } })
+            return batches.value.last { $0.generation == generation }.map { CaptureTimes(index: $0.index) }
+        }
+        _ = sweep.sweep([file("decoded", written: 1), file("read", written: 1)], from: nil, generation: 1)
+        sweep.setAllowed(true)
+        XCTAssertEqual(times(1)?.usesUTC, false)
+        // Both are written again, and one of them is decoded while the thread reads a new file.
+        changed.value = true
+        let decoded = file("decoded", written: 2)
+        _ = sweep.sweep([file("new", written: 1), decoded, file("read", written: 2)], from: nil, generation: 2)
+        XCTAssertEqual(reading.wait(timeout: .now() + 10), .success)
+        sweep.note(decoded.url, stamp: FileStamp(decoded)!, metadata: zoned, began: Trace.now())
+        gate.signal()
+        XCTAssertEqual(times(2)?.usesUTC, true)
+        XCTAssertEqual(times(2)?.index.outdated, [:])
+    }
+
     /// A file that is not there when its turn comes (a rename is past it, #125) gets no entry: "no metadata" would follow it to
     /// its new name, and its capture time would never be read.
     func testAFileThatIsNotThereGetsNoEntry() {

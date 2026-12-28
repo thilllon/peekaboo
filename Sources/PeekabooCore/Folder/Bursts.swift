@@ -5,7 +5,8 @@ import Foundation
 /// sweep and the decodes' probes have read (`CaptureIndex`, #168), off the main thread: a walk of the set, one lookup per
 /// photo. A photo whose capture time is not known (not read yet, or it has none: a screenshot, an export without EXIF) is
 /// a burst of its own; `state(of:)` tells the two apart, since the burst view lets a step pass through both (one not read
-/// yet may still join its neighbours, one without a time belongs to no burst). The viewer moves between bursts
+/// yet may still join its neighbours, one without a time belongs to no burst); one saved again since it was read stays in
+/// its burst until it is read anew (`CaptureIndex.lastMetadata`). The viewer moves between bursts
 /// (`nav.next_burst`, `nav.prev_burst`) and, in the burst view, within the one on screen; on the main thread every
 /// question is a binary search.
 ///
@@ -45,7 +46,7 @@ public struct Bursts: Sendable {
             // The last photo each camera took, and its burst.
             var last: [String?: (metadata: CaptureMetadata, burst: Int)] = [:]
             for (i, file) in files.enumerated() {
-                guard let metadata = index.metadata(of: file) else { bursts.append([i]); continue }
+                guard let metadata = index.lastMetadata(of: file) else { bursts.append([i]); continue }
                 states[i] = metadata.time == nil ? .timeless : .timed
                 var burst = bursts.count
                 if metadata.time != nil, let before = last[metadata.camera], Self.joins(before.metadata, metadata, gap: gap) {
@@ -69,7 +70,7 @@ public struct Bursts: Sendable {
         } else {
             var previous: CaptureMetadata?
             for (i, file) in files.enumerated() {
-                let metadata = index.metadata(of: file)
+                let metadata = index.lastMetadata(of: file)
                 if let metadata { states[i] = metadata.time == nil ? .timeless : .timed }
                 if i == 0 || !Self.joins(previous, metadata, gap: gap) { starts.append(i) }
                 previous = metadata
@@ -101,13 +102,13 @@ public struct Bursts: Sendable {
     public var isInterleaved: Bool { members != nil }
 
     /// Photo `i`'s place burst after burst: its position, for runs of neighbours.
-    private func place(of i: Int) -> Int {
+    public func place(of i: Int) -> Int {
         guard let places, places.indices.contains(i) else { return i }
         return places[i]
     }
 
     /// The photo at `place` burst after burst (outside the set, `place` itself: a step past an end).
-    private func photo(at place: Int) -> Int {
+    public func photo(at place: Int) -> Int {
         guard let members, members.indices.contains(place) else { return place }
         return members[place]
     }
@@ -171,12 +172,12 @@ public struct Bursts: Sendable {
     /// A step of the burst view from photo `i` towards photo `target`: within `i`'s burst it goes; past its end it stays,
     /// or with `toEnd` (Home, End, a jump) goes as far as that end. A photo in no burst (not read yet, or without a capture
     /// time) keeps nothing: a step from it goes. A step to a neighbour not read yet goes too, since it may join the burst
-    /// (with `toEnd` it stops at the end known so far): the arrows never stop at a guess. In an interleaved burst the step
-    /// counts the burst's own photos. A binary search.
+    /// (with `toEnd` it stops at the end known so far): the arrows never stop at a guess. Interleaved bursts' steps count
+    /// places, from a photo in no burst too: one step back undoes the one that went to it. A binary search.
     public func step(from i: Int, to target: Int, toEnd: Bool) -> Step {
-        guard state(of: i) == .timed else { return .go(target) }
-        let burst = range(containing: i)
         let from = place(of: i)
+        guard state(of: i) == .timed else { return .go(toEnd ? target : photo(at: from + target - i)) }
+        let burst = range(containing: i)
         let target = from + target - i
         guard !burst.contains(target) else { return .go(photo(at: target)) }
         let backward = target < burst.lowerBound

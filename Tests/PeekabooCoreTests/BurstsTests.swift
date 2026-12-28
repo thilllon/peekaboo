@@ -98,7 +98,8 @@ final class BurstsTests: XCTestCase {
         XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 2) }, [4, 0, nil, nil])
         XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 5) }, [6, 3, nil, 1], "past the end, the next burst")
         XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 7) }, [9, 6, nil, nil], "a burst of one")
-        XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 10) }, [nil, 9, nil, 8], "in no burst: next to it")
+        XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 10) }, [nil, 9, nil, 7],
+                       "in no burst: what is next to it burst after burst")
         XCTAssertEqual(bursts.step(from: 0, to: 1, toEnd: false), .go(2))
         XCTAssertEqual(bursts.step(from: 4, to: 3, toEnd: false), .go(2))
         XCTAssertEqual(bursts.step(from: 4, to: 5, toEnd: false), .stay(backward: false, soFar: false))
@@ -108,7 +109,15 @@ final class BurstsTests: XCTestCase {
         XCTAssertEqual(bursts.step(from: 3, to: 0, toEnd: true), .go(1), "Home")
         XCTAssertEqual(bursts.step(from: 0, to: 10, toEnd: true), .go(4), "a jump")
         XCTAssertEqual(bursts.step(from: 5, to: 10, toEnd: true), .stay(backward: false, soFar: false))
-        XCTAssertEqual(bursts.step(from: 9, to: 8, toEnd: false), .go(8), "in no burst: anywhere")
+        XCTAssertEqual(bursts.step(from: 10, to: 9, toEnd: false), .go(9), "in no burst: it goes")
+        XCTAssertEqual(bursts.step(from: 9, to: 8, toEnd: false), .go(7), "to the photo before it burst after burst")
+        XCTAssertEqual(bursts.step(from: 10, to: 11, toEnd: false), .go(11), "past the end")
+        XCTAssertEqual(bursts.step(from: 9, to: 0, toEnd: true), .go(0), "Home from no burst")
+        // A | B | not read yet: 0 4 | 1 3 | 2
+        let partly = Bursts(Array(files.prefix(5)), index: self.index(files, [0, 0.4, 1, 1.4, 2] + Array(repeating: nil, count: 6),
+                                                                      cameras: cameras, unknown: [2]), gap: 2, interleaved: true)
+        XCTAssertEqual(partly.step(from: 3, to: 4, toEnd: false), .go(2), "it may join the burst")
+        XCTAssertEqual(partly.step(from: 2, to: 1, toEnd: false), .go(3), "back to the photo it was gone to from")
         XCTAssertFalse(bursts.isSame(as: Bursts(files, index: index, gap: 2)))
         XCTAssertTrue(bursts.isSame(as: Bursts(files, index: index, gap: 2, interleaved: true)))
         // A photo that leaves gives way to its burst's next (previous) one that stays, past its end to the next burst.
@@ -181,16 +190,21 @@ final class BurstsTests: XCTestCase {
                                    gap: 2), "a set out of capture order still joins")
     }
 
-    /// A file written since its time was read is not known as listed: alone until read again.
-    func testAChangedFileIsNotKnown() {
+    /// A file written since its time was read stays in its burst by that time until it is read again; what its version says
+    /// is not known.
+    func testAChangedFileKeepsItsBurst() {
         var files = (0..<3).map(file)
         let known = index(files, [0, 0.5, 1])
         files[1] = ImageFile(url: files[1].url, name: files[1].name, byteSize: 999, modified: 1_700_000_100, fileID: 1)
-        let bursts = Bursts(files, index: known, gap: 2)
-        XCTAssertEqual(bursts.starts, [0, 1, 2])
-        XCTAssertFalse(bursts.isKnown(1))
-        XCTAssertFalse(bursts.isSame(as: Bursts(files, index: index(files, [0, 0.5, 1]), gap: 2)))
-        XCTAssertTrue(bursts.isSame(as: Bursts(files, index: known, gap: 2)))
+        XCTAssertNil(known.metadata(of: files[1]))
+        XCTAssertEqual(known.lastMetadata(of: files[1])?.time?.local, 0.5)
+        for interleaved in [false, true] {
+            let bursts = Bursts(files, index: known, gap: 2, interleaved: interleaved)
+            XCTAssertEqual(bursts.starts, [0])
+            XCTAssertTrue(bursts.isKnown(1))
+            XCTAssertTrue(bursts.isSame(as: Bursts(files, index: index(files, [0, 0.5, 1]), gap: 2, interleaved: interleaved)))
+        }
+        XCTAssertFalse(Bursts(files, index: known, gap: 2).isSame(as: Bursts(files, index: index(files, [0, 9, 1]), gap: 2)))
     }
 
     /// 5,000 photos in bursts of ten take a few milliseconds off the main thread (the bound is loose: a loaded Mac).

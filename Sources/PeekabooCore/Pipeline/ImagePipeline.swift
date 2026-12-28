@@ -173,8 +173,22 @@ public final class ImagePipeline {
         didSet { scheduleReplan() }
     }
 
-    /// The answers of `prefetchHints` changed (the bursts were made again): plan with them.
+    /// The answers of `prefetchHints` or `browsingOrder` changed (the bursts were made again): plan with them.
     public func prefetchHintsChanged() { scheduleReplan() }
+
+    /// Which photos the next steps go to, asked on the main thread at every plan, landing and budget pass that evicts (keep
+    /// it to a few comparisons); nil, as by default: those next to each other in `files`. Call `prefetchHintsChanged()` when
+    /// the answer does.
+    public var browsingOrder: (() -> BrowsingOrder)?
+
+    /// How many steps file `j` is from the current one (+ forwards).
+    private func steps(to j: Int, in order: BrowsingOrder?) -> Int { order?.steps(from: index, to: j) ?? navigation.offset(j) }
+
+    /// When the user gets to file `j` (`NavModel.eta`), in the order the steps go in.
+    private func eta(_ j: Int, in order: BrowsingOrder?, now: UInt64) -> Double {
+        guard let steps = order?.steps(from: index, to: j) else { return navigation.eta(j, now: now, tuning: config.tuning) }
+        return navigation.eta(steps: steps, now: now, tuning: config.tuning)
+    }
 
     /// The ratings the batch `onCaptureMetadata` announces found or changed (`MetadataSweep.Batch.ratings`): in the first
     /// batch of a set every rated file of it the sweep knew, then those it read since (#108).
@@ -1127,8 +1141,9 @@ public final class ImagePipeline {
     }
 
     /// Trim the cache. `.warning`: drop full resolution of other images, keep screen tiers within ±4 and previews
-    /// within ±128 (round the ends of a set that wraps, #118), pause the sweeps and halve the budgets for 60 s (`pressureHold`; its end plans again). `.critical`:
-    /// keep only the current image's sharp tiers and previews within ±32. Either drops everything set aside.
+    /// within ±128 (round the ends of a set that wraps, #118; in the order the steps go in, `browsingOrder`), pause the
+    /// sweeps and halve the budgets for 60 s (`pressureHold`; its end plans again). `.critical`: keep only
+    /// the current image's sharp tiers and previews within ±32. Either drops everything set aside.
     public func handleMemoryPressure(critical: Bool) {
         for entry in setAside { release(entry.slot) }
         for tier in Tier.allCases { tierBytes[tier.rawValue] -= setAsideBytes[tier.rawValue] }
@@ -1138,8 +1153,9 @@ public final class ImagePipeline {
         setAsideHead = 0
         let partner = navigation.abPartner
         resolveCompared()
+        let order = browsingOrder?()
         for i in Array(cachedIndices) {
-            let distance = self.distance(i, index, count: files.count)
+            let distance = order?.steps(from: index, to: i).map(abs) ?? self.distance(i, index, count: files.count)
             // A compared file's tiers stay with the current file's: its pane holds them anyway.
             let current = i == index || comparedIndices.contains(i)
             for tier in Tier.allCases where slots[i][tier] != nil {
@@ -1479,7 +1495,7 @@ public final class ImagePipeline {
             sweepSlots: sweepSlots, sweepPaused: underPressure,
             decodeLanes: config.laneLimits.decodeLanes, reservedLanes: config.laneLimits.reservedLanes,
             compared: comparedIndices, comparedFull: comparedIndices.isEmpty ? [] : comparedFullIndices(now: now),
-            hints: hinted)
+            hints: hinted, order: browsingOrder?() ?? .positions)
         let plan = planPrefetch(navigation, now: now, tuning: tuning, context: context)
 
         var jobs: [DecodeJob] = []
@@ -1746,8 +1762,10 @@ public final class ImagePipeline {
         case .preview:
             return !isCached(j, .screen) || pinned
         case .screen:
-            if pinned || abs(navigation.offset(j)) <= 3 || hinted.contains(j) { return true }
-            return navigation.eta(j, now: Trace.now(), tuning: config.tuning) <= 2 * config.tuning.screenHorizonMs
+            if pinned || hinted.contains(j) { return true }
+            let order = browsingOrder?()
+            if order?.isUnknown == true || abs(steps(to: j, in: order)) <= 3 { return true }
+            return eta(j, in: order, now: Trace.now()) <= 2 * config.tuning.screenHorizonMs
         case .full:
             return pinned
         }
@@ -2063,17 +2081,19 @@ public final class ImagePipeline {
     /// Wait until the pixels dropped so far are released (tests).
     func waitForReleases() { releaser.wait() }
 
-    /// Evict by ETA (largest first) until every tier and the total fit; the pinned images are never evicted.
+    /// Evict by ETA (largest first, in the order the steps go in) until every tier and the total fit; the pinned images are
+    /// never evicted.
     private func enforceBudgets() {
         let now = Trace.now()
-        let tuning = config.tuning
         let partner = navigation.abPartner
         if !comparedFiles.isEmpty { resolveCompared() }
         let compared = comparedIndices
+        lazy var order = browsingOrder?()
         func victim(_ tier: Tier?) -> (Int, Tier)? {
             var best: (j: Int, tier: Tier, eta: Double)?
+            if order?.isUnknown == true { return nil }  // for milliseconds: the next decode that lands evicts
             for j in cachedIndices where j != index && j != partner && !compared.contains(j) && !hinted.contains(j) {
-                let eta = navigation.eta(j, now: now, tuning: tuning)
+                let eta = eta(j, in: order, now: now)
                 for t in Tier.allCases where (tier == nil || tier == t) && slots[j][t] != nil {
                     // Among equal ETAs drop the most expensive tier first.
                     if best == nil || eta > best!.eta || (eta == best!.eta && t > best!.tier) { best = (j, t, eta) }

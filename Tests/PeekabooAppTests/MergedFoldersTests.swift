@@ -405,8 +405,8 @@ final class MergedFoldersTests: ViewerTestCase {
     }
 
     /// Each camera's burst is whole though the other shot between its photos: ⌥→ goes from burst to burst, the burst view
-    /// steps through the photos of the burst on screen, and the slideshow plays them. Compare shows the photos next to
-    /// each other in the timeline.
+    /// steps through the photos of the burst on screen, and the slideshow plays them. Compare without the burst view shows
+    /// the photos next to each other in the timeline.
     func testBurstsAndCompareInTheTimeline() throws {
         let viewer = try makeViewer(toml: merging + "[slideshow]\ninterval = 60\n")
         try openMerged(viewer)
@@ -577,6 +577,629 @@ final class MergedFoldersTests: ViewerTestCase {
         XCTAssertEqual(shown(viewer), "CamB/B_4.jpg")
     }
 
+    // MARK: Compare in the burst view (#239)
+
+    /// Three cameras' bursts of six, a photo of each in turn every second, then one of A alone and one without a time:
+    /// A_0…A_5, B_0…B_5, C_0…C_5, A_6 and shot burst after burst.
+    private func openBursts(_ viewer: ViewerWindowController, picks: [String] = [], line: UInt = #line) throws {
+        for camera in ["A", "B", "C"] {
+            for k in 0..<6 { try write("Cam\(camera)/\(camera)_\(k).jpg", camera: camera, seconds: k) }
+        }
+        try write("CamA/A_6.jpg", camera: "A", seconds: 30)
+        try write("CamC/shot.jpg", camera: nil, seconds: nil)
+        try pick(picks)
+        openTree(viewer, line: line)
+        waitFor(viewer, inTurn, line: line)
+        viewer.perform(.first)
+    }
+    private let inTurn = (0..<6).flatMap { k in ["A", "B", "C"].map { "Cam\($0)/\($0)_\(k).jpg" } } + ["CamA/A_6.jpg", "CamC/shot.jpg"]
+
+    /// So that a burst some photos are missing from (a filter, a move) is one still.
+    private let wideGap = "[cull]\nburst_gap = 10\n"
+
+    /// The names in the panes, `*` after the selected one, which is the photo on screen; `-`: an empty pane.
+    private func panes(_ viewer: ViewerWindowController, line: UInt = #line) -> String {
+        guard let compare = viewer.comparePanesForTests else { return "off" }
+        XCTAssertEqual(compare.panes[compare.selected].file?.url, viewer.pipeline.currentFile?.url, "the selected pane", line: line)
+        return compare.panes.enumerated().map { k, pane in
+            (pane.file.map { $0.url.deletingPathExtension().lastPathComponent } ?? "-") + (k == compare.selected ? "*" : "")
+        }.joined(separator: " ")
+    }
+
+    private func burstView(_ viewer: ViewerWindowController, _ burst: String = "Burst 1/6", line: UInt = #line) {
+        viewer.perform(.bursts)
+        XCTAssertTrue(spin(20) { self.hudParts(viewer).contains(burst) }, "\(hudParts(viewer))", line: line)
+    }
+
+    /// The panes after each of `actions`, at once.
+    private func panes(_ viewer: ViewerWindowController, after actions: [Action], line: UInt = #line) -> [String] {
+        actions.map { viewer.perform($0); return panes(viewer, line: line) }
+    }
+
+    /// Runs `act`, which changes the set or its order, while no bursts can be made, then `steps` once `landed` says that the
+    /// change has, and lets the bursts come. What the panes show from before it on, without repeats: until then, and after.
+    private func paneChanges(_ viewer: ViewerWindowController, line: UInt = #line, landed: () -> Bool, steps: [Action] = [],
+                             _ act: () throws -> Void) throws -> (held: [String], landed: [String]) {
+        var shown = [panes(viewer)]
+        func look() { if shown.last != panes(viewer) { shown.append(panes(viewer)) } }
+        ViewerWindowController.burstQueue.suspend()
+        do {
+            defer { ViewerWindowController.burstQueue.resume() }
+            try act()
+            look()
+            XCTAssertTrue(spin(20) { look(); return landed() }, "\(places(viewer))", line: line)
+            spin(0.3) { look(); return false }
+            for step in steps { viewer.perform(step); look() }
+        }
+        let held = shown
+        shown = [panes(viewer)]
+        for _ in 0..<2 { spin(0.4) { look(); return false } }
+        return (held, shown)
+    }
+
+    /// Compare entered in the burst view shows the photo on screen and the next of its burst, as in a folder of its camera
+    /// alone, then the next burst's: a step goes to the pane beside, past the last pane the next of the burst comes in, at
+    /// the burst's end it stays. Turned off and on the view changes the photos around the one on screen, which keeps its
+    /// pane where the timeline lets it.
+    func testComparePanesShowTheBurst() throws {
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.compare(2), .next, .next, .previous, .previous, .last]),
+                       ["A_0* A_1", "A_0 A_1*", "A_1 A_2*", "A_1* A_2", "A_0* A_1", "A_4 A_5*"])
+        XCTAssertEqual(panes(viewer, after: [.next]), ["A_4 A_5*"])
+        XCTAssertEqual(toastText(viewer), "Last in burst · ⌥→: next burst")
+        XCTAssertEqual(panes(viewer, after: [.nextBurst, .previous, .next, .last, .first, .previousBurst]),
+                       ["A_5 B_0*", "A_5 B_0*", "B_0 B_1*", "B_4 B_5*", "B_0* B_1", "A_0* A_1"])
+        let compare = try XCTUnwrap(viewer.comparePanesForTests)
+        let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
+        viewer.viewer(view, mouseDownAt: CGPoint(x: compare.paneSize.width * 1.5, y: compare.paneSize.height / 2))
+        XCTAssertEqual(panes(viewer), "A_0 A_1*", "a click")
+        XCTAssertEqual(panes(viewer, after: [.bursts, .previous, .bursts, .next, .bursts]),
+                       ["C_0 A_1*", "C_0* A_1", "C_0* C_1", "C_0 C_1*", "B_1 C_1*"], "the burst view off and on")
+
+        // Four panes, more than A_6's burst has; and the photos the order ends with, one in no burst.
+        XCTAssertEqual(panes(viewer, after: [.last, .compare(4), .bursts, .previous, .previous, .next]),
+                       ["A_6 shot*", "B_5 C_5 A_6 shot*", "C_4 C_5 A_6 shot*", "C_4 C_5 A_6* shot", "C_4 C_5 A_6* shot",
+                        "C_4 C_5 A_6* shot"])
+        XCTAssertEqual(panes(viewer, after: [.previousBurst, .next, .next, .next, .next, .first, .nextBurst]),
+                       ["C_0* C_1 C_2 C_3", "C_0 C_1* C_2 C_3", "C_0 C_1 C_2* C_3", "C_0 C_1 C_2 C_3*", "C_1 C_2 C_3 C_4*",
+                        "C_0* C_1 C_2 C_3", "C_3 C_4 C_5 A_6*"])
+    }
+
+    /// While the bursts of a changed set are being made, the panes keep their photos and a step goes to the pane beside:
+    /// photos renamed, one of another camera that comes in, a filter that takes some out. Once they are there the panes
+    /// change for a photo of the burst alone.
+    func testThePanesHoldWhileTheBurstsAreMade() throws {
+        let picks = ["CamA/A_1.jpg", "CamA/A_2.jpg", "CamA/A_4.jpg", "CamA/A_5.jpg", "CamB/B_1.jpg", "CamC/C_1.jpg"]
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer, picks: picks)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.next, .compare(4), .next]).last, "A_1 A_2* A_3 A_4")
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        waitForPicks(viewer, picks.count)
+        spin(1)
+
+        var now = renaming(inTurn, ["CamA/A_1.jpg": "CamA/W1.jpg", "CamB/B_1.jpg": "CamB/W2.jpg", "CamC/C_1.jpg": "CamC/W3.jpg",
+                                    "CamA/A_2.jpg": "CamA/W4.jpg", "CamA/A_4.jpg": "CamA/W5.jpg", "CamA/A_5.jpg": "CamA/W6.jpg"])
+        var changes = try paneChanges(viewer, landed: { self.places(viewer) == now }, steps: [.next, .previous]) {
+            viewer.perform(.batch(.picks, .rename("W{index}")))
+        }
+        XCTAssertEqual(changes.held, ["A_1 A_2* A_3 A_4", "W1 W4* A_3 W5", "W1 W4 A_3* W5", "W1 W4* A_3 W5"], "renamed")
+        XCTAssertEqual(changes.landed, ["W1 W4* A_3 W5"])
+
+        now.insert("CamB/B_9.jpg", at: 2)
+        changes = try paneChanges(viewer, landed: { self.places(viewer) == now }) {
+            try write("CamB/B_9.jpg", camera: "B", seconds: 0)
+            viewer.rescanFolder()
+        }
+        XCTAssertEqual(changes.held, ["W1 W4* A_3 W5"], "another camera's photo comes in")
+        XCTAssertEqual(changes.landed, ["W1 W4* A_3 W5"])
+
+        now.insert("CamA/zee.jpg", at: try XCTUnwrap(now.firstIndex(of: "CamA/W4.jpg")) + 1)
+        changes = try paneChanges(viewer, landed: { self.places(viewer) == now }) {
+            try write("CamA/zee.jpg", camera: "A", seconds: 2)
+            viewer.rescanFolder()
+        }
+        XCTAssertEqual(changes.held, ["W1 W4* A_3 W5"], "a photo of the burst comes in")
+        XCTAssertEqual(changes.landed.last, "W1 W4* zee A_3")
+
+        changes = try paneChanges(viewer, landed: { viewer.pipeline.files.count == picks.count },
+                                  steps: [.next, .next, .previous]) { viewer.perform(.picksOnly) }
+        XCTAssertEqual(changes.held, ["W1 W4* zee A_3", "W1 W4* W5 W6", "W1 W4 W5* W6", "W1 W4 W5 W6*",
+                                      "W1 W4 W5* W6"], "the picks")
+        XCTAssertEqual(changes.landed, ["W1 W4 W5* W6"])
+    }
+
+    /// A clock synced moves another camera's photos along the timeline, and its bursts among the others: the panes stay.
+    func testThePanesStayWhileAClockIsSynced() throws {
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer)
+        burstView(viewer)
+        viewer.perform(.next)
+        viewer.perform(.syncClock)
+        viewer.perform(.nextBurst)
+        XCTAssertEqual(panes(viewer, after: [.last, .compare(2)]).last, "B_5* C_0")
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        spin(1)
+        // B's last photo is as late as A's second.
+        let synced = (0..<4).map { "CamB/B_\($0).jpg" }
+        let changes = try paneChanges(viewer, landed: { Array(self.places(viewer).prefix(4)) == synced }) {
+            viewer.perform(.syncClock)
+            XCTAssertEqual(self.panes(viewer, after: [.previous, .next]), ["B_4* B_5", "B_4 B_5*"])
+        }
+        XCTAssertEqual(changes.held.last, "B_4 B_5*")
+        XCTAssertEqual(changes.landed, ["B_4 B_5*"])
+        XCTAssertEqual(panes(viewer, after: [.nextBurst, .previousBurst]), ["B_5 A_0*", "B_0* B_1"])
+    }
+
+    /// A photo that is moved away, alone or right after another, gives way to the pane beside it, and comes back to its
+    /// place with the undo; one that goes from another pane, to the one before. All of it the same before the bursts are made
+    /// as after.
+    func testAPhotoThatLeavesThePanesGivesWayToItsBurst() throws {
+        let viewer = try makeViewer(toml: merging + wideGap + "[slots]\nkeep = \"./_keep\"\n")
+        try openBursts(viewer)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.next, .compare(2), .next]).last, "A_1 A_2*")
+        spin(1)
+        func settled(_ expected: String, line: UInt = #line) {
+            for _ in 0..<2 { spin(0.4) { XCTAssertEqual(self.panes(viewer), expected, line: line); return false } }
+        }
+        XCTAssertEqual(panes(viewer, after: [.move("keep"), .move("keep")]), ["A_1 A_3*", "A_1 A_4*"])
+        settled("A_1 A_4*")
+        XCTAssertEqual(panes(viewer, after: [.undo, .undo]), ["A_1 A_3*", "A_1 A_2*"])
+        settled("A_1 A_2*")
+        XCTAssertEqual(panes(viewer, after: [.next, .previous, .move("keep")]), ["A_2 A_3*", "A_2* A_3", "A_1* A_3"], "backwards")
+        settled("A_1* A_3")
+        XCTAssertEqual(panes(viewer, after: [.undo]), ["A_1 A_2*"], "the panes begin with the first photo they show still")
+        settled("A_1 A_2*")
+        XCTAssertEqual(panes(viewer, after: [.next, .next, .next, .move("keep")]), ["A_2 A_3*", "A_3 A_4*", "A_4 A_5*", "A_4 B_0*"],
+                       "the burst's last")
+        settled("A_4 B_0*")
+
+        XCTAssertEqual(panes(viewer, after: [.next, .next]), ["B_0 B_1*", "B_1 B_2*"])
+        spin(1)
+        let left = inTurn.filter { !["CamA/A_5.jpg", "CamB/B_1.jpg"].contains($0) }
+        let changes = try paneChanges(viewer, landed: { self.places(viewer) == left }) {
+            try FileManager.default.removeItem(at: url("CamB/B_1.jpg"))
+            viewer.rescanFolder()
+        }
+        XCTAssertEqual(changes.held, ["B_1 B_2*", "B_0 B_2*"], "the other pane's: the one before it, and B_2 stays")
+        XCTAssertEqual(changes.landed, ["B_0 B_2*"])
+
+        // The last photo of all: the one before it, though the user browses forwards.
+        XCTAssertEqual(panes(viewer, after: [.nextBurst, .nextBurst, .next, .bursts, .last, .bursts]).last, "A_6 shot*")
+        spin(1)
+        XCTAssertEqual(panes(viewer, after: [.move("keep")]), ["C_5 A_6*"], "the order's last")
+        settled("C_5 A_6*")
+    }
+
+    /// Every reject moved at once, the photo on screen and the one after it in its burst among them: the next that stays takes
+    /// over, or the one before them where no other follows.
+    func testRejectsThatLeaveThePanesGiveWayToTheBurst() throws {
+        let viewer = try makeViewer(toml: merging + wideGap)
+        for camera in ["A", "B"] { for k in 0..<6 { try write("Cam\(camera)/\(camera)_\(k).jpg", camera: camera, seconds: k) } }
+        try pick([])
+        openTree(viewer)
+        waitFor(viewer, (0..<6).flatMap { k in ["A", "B"].map { "Cam\($0)/\($0)_\(k).jpg" } })
+        viewer.perform(.first)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.compare(4), .next, .next, .flag("reject"), .previous, .flag("reject")]).last, "A_0 A_1* A_2 A_3")
+        guard FileOperations.isRejected(url("CamA/A_1.jpg")) else { throw XCTSkip("volume does not store Finder tags") }
+        spin(1)
+        func moveRejects(_ count: Int, _ expected: String, line: UInt = #line) throws {
+            let changes = try paneChanges(viewer, line: line, landed: { viewer.pipeline.files.count == count && !viewer.isRunningFileOperation }) {
+                viewer.perform(.moveRejects("./_rejects"))
+            }
+            XCTAssertEqual(changes.held.last, expected, line: line)
+            XCTAssertEqual(changes.held.count, 2, "\(changes.held)", line: line)
+            XCTAssertEqual(changes.landed, [expected], line: line)
+        }
+        viewer.perform(.next)
+        viewer.perform(.previous)
+        viewer.perform(.first)
+        viewer.perform(.next)
+        try moveRejects(10, "A_0 A_3* A_4 A_5")
+        // B's last two, the order's: browsing forwards, to the one before them.
+        XCTAssertEqual(panes(viewer, after: [.nextBurst, .last, .flag("reject"), .previous, .flag("reject")]).last, "B_2 B_3 B_4* B_5")
+        spin(1)
+        viewer.perform(.first)
+        for _ in 0..<4 { viewer.perform(.next) }
+        try moveRejects(8, "B_0 B_1 B_2 B_3*")
+    }
+
+    /// The photo on screen is taken away by another app: the pane beside it takes over, as when the app moves it (the one
+    /// before while the user browses backwards; at the burst's end the next burst's first), among the picks alone too, and in
+    /// the single view the next of its burst. Never another camera's, which lies in its place in the timeline.
+    func testAPhotoAnotherAppTakesGivesWayToItsBurst() throws {
+        let picks = ["CamA/A_0.jpg", "CamA/A_1.jpg", "CamA/A_4.jpg", "CamB/B_1.jpg", "CamB/B_2.jpg", "CamC/C_1.jpg", "CamC/C_2.jpg"]
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer, picks: picks)
+        waitForPicks(viewer, picks.count)
+        burstView(viewer)
+        var count = inTurn.count
+        func take(_ path: String, _ expected: String, line: UInt = #line) throws {
+            XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete }, line: line)
+            spin(1)
+            let before = panes(viewer)
+            count -= 1
+            let changes = try paneChanges(viewer, line: line, landed: { viewer.pipeline.files.count == count }) {
+                try FileManager.default.removeItem(at: url(path))
+                viewer.rescanFolder()
+            }
+            XCTAssertEqual(changes.held, [before, expected], line: line)
+            XCTAssertEqual(changes.landed, [expected], line: line)
+        }
+        XCTAssertEqual(panes(viewer, after: [.compare(2), .next, .next]).last, "A_1 A_2*")
+        try take("CamA/A_2.jpg", "A_1 A_3*")
+        XCTAssertEqual(panes(viewer, after: [.next, .next]).last, "A_4 A_5*")
+        try take("CamA/A_5.jpg", "A_4 B_0*")
+        XCTAssertEqual(panes(viewer, after: [.next, .next, .next, .next, .previous]).last, "B_3* B_4")
+        try take("CamB/B_3.jpg", "B_2* B_4")
+
+        XCTAssertEqual(panes(viewer, after: [.previousBurst, .next, .picksOnly]).last, "A_0 A_1*")
+        XCTAssertTrue(spin(20) { self.hudParts(viewer).contains("Burst 2/3") }, "\(hudParts(viewer))")
+        count = picks.count
+        try take("CamA/A_1.jpg", "A_0 A_4*")
+
+        XCTAssertEqual(panes(viewer, after: [.compare(2)]), ["off"])
+        viewer.perform(.nextBurst)
+        XCTAssertEqual(shown(viewer), "CamB/B_1.jpg")
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        spin(1)
+        try FileManager.default.removeItem(at: url("CamB/B_1.jpg"))
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(20) { viewer.pipeline.files.count == count - 1 })
+        XCTAssertEqual(shown(viewer), "CamB/B_2.jpg", "the single view")
+
+        // A whole card at once, every photo of the burst with it; then the last one's, on from the photo on screen.
+        viewer.perform(.picksOnly)
+        XCTAssertTrue(spin(20) { self.hudParts(viewer).contains("Burst 2/4") }, "\(hudParts(viewer))")
+        XCTAssertEqual(panes(viewer, after: [.previous, .compare(2)]).last, "B_0* B_2")
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        spin(1)
+        try FileManager.default.removeItem(at: url("CamB"))
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(20) { !self.places(viewer).contains { $0.hasPrefix("CamB") } }, "\(places(viewer))")
+        XCTAssertEqual(shown(viewer), "CamA/A_4.jpg", "backwards: the last of A's burst")
+        XCTAssertTrue(spin(20) { self.panes(viewer) == "A_4* C_0" }, panes(viewer))
+        XCTAssertEqual(panes(viewer, after: [.nextBurst]).last, "A_4 C_0*")
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        spin(1)
+        try FileManager.default.removeItem(at: url("CamC"))
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(20) { !self.places(viewer).contains { $0.hasPrefix("CamC") } }, "\(places(viewer))")
+        XCTAssertEqual(shown(viewer), "CamA/A_6.jpg", "forwards: the first of A's next burst")
+        XCTAssertTrue(spin(20) { self.panes(viewer) == "A_4 A_6*" }, panes(viewer))
+    }
+
+    /// An undo brings a photo back to the pane it left, the first and the last of a burst too, before the bursts are made
+    /// again, also once the user has gone on to another burst: never beside another camera's photo for a moment.
+    func testAnUndoneMoveFillsThePanesAtOnce() throws {
+        let viewer = try makeViewer(toml: merging + wideGap + "[slots]\nkeep = \"./_keep\"\n")
+        try openBursts(viewer)
+        burstView(viewer)
+        func undoes(_ moved: String, _ back: String, line: UInt = #line) throws {
+            XCTAssertEqual(panes(viewer, after: [.move("keep")]), [moved], line: line)
+            spin(1)
+            XCTAssertEqual(panes(viewer), moved, line: line)
+            let changes = try paneChanges(viewer, line: line, landed: { viewer.pipeline.files.count == self.inTurn.count }) {
+                viewer.perform(.undo)
+            }
+            XCTAssertEqual(changes.held, [moved, back], line: line)
+            XCTAssertEqual(changes.landed, [back], line: line)
+        }
+        for (count, first, afterFirst, last, afterLast) in [
+            (2, "B_0* B_1", "B_1* B_2", "B_4 B_5*", "B_4 C_0*"),
+            (4, "B_0* B_1 B_2 B_3", "B_1* B_2 B_3 B_4", "B_2 B_3 B_4 B_5*", "B_2 B_3 B_4 C_0*"),
+        ] {
+            viewer.perform(.nextBurst)
+            XCTAssertEqual(panes(viewer, after: [.compare(count)]), [first])
+            try undoes(afterFirst, first)
+            XCTAssertEqual(panes(viewer, after: Array(repeating: .next, count: 5)).last, last)
+            try undoes(afterLast, last)
+            XCTAssertEqual(panes(viewer, after: [.compare(count), .previousBurst]), ["off", "off"])
+        }
+
+        // With the burst view off and on meanwhile.
+        XCTAssertEqual(panes(viewer, after: [.nextBurst, .compare(2), .move("keep")]).last, "B_1* B_2")
+        spin(1)
+        XCTAssertEqual(panes(viewer, after: [.bursts, .bursts]), ["B_1* C_1", "B_1* B_2"])
+        XCTAssertEqual(panes(viewer, after: [.undo]), ["B_0* B_1"])
+        spin(1)
+        XCTAssertEqual(panes(viewer, after: [.previousBurst, .compare(2)]), ["A_0* A_1", "off"])
+
+        // From another burst.
+        XCTAssertEqual(panes(viewer, after: [.nextBurst, .compare(2), .move("keep")]).last, "B_1* B_2")
+        spin(1)
+        XCTAssertEqual(panes(viewer, after: [.previousBurst, .previousBurst, .next, .next]).last, "A_1 A_2*")
+        let changes = try paneChanges(viewer, landed: { viewer.pipeline.files.count == self.inTurn.count }, steps: [.next, .previous]) {
+            viewer.perform(.undo)
+        }
+        XCTAssertEqual(changes.held.first, "A_1 A_2*")
+        XCTAssertTrue(["B_0* B_1", "A_5 B_0*"].contains(changes.held[1]), "\(changes.held)")
+        XCTAssertFalse(changes.held.dropFirst().contains { $0.contains("C_") || $0.contains("A_0") }, "\(changes.held)")
+        XCTAssertTrue(changes.held.contains { $0.contains("B_1*") }, "\(changes.held)")
+        XCTAssertEqual(changes.landed, [changes.held.last])
+    }
+
+    /// Among the picks alone an undo takes the pick back from a photo of another pane: it leaves the panes with the set.
+    func testAnUndoneFlagLeavesThePanes() throws {
+        let picks = ["CamA/A_0.jpg", "CamA/A_1.jpg", "CamA/A_5.jpg", "CamB/B_0.jpg"]
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer, picks: picks)
+        waitForPicks(viewer, picks.count)
+        for (merged, shown, without) in [(true, "A_1* A_3", "A_1* A_5"), (false, "A_1* A_3", "A_1* A_5")] {
+            if merged { burstView(viewer) } else {
+                XCTAssertEqual(panes(viewer, after: [.compare(2), .picksOnly]), ["off", "off"])
+                var config = AppConfig.default
+                config.sort = .captured
+                config.mergeFolders = false
+                viewer.apply(try applied(config, to: viewer))
+                XCTAssertTrue(spin(20) { self.places(viewer).prefix(7) == (0..<7).map { "CamA/A_\($0).jpg" }[...] }, "\(places(viewer))")
+                spin(1)
+                viewer.perform(.bursts)
+                viewer.perform(.first)
+            }
+            for _ in 0..<3 { viewer.perform(.next) }
+            XCTAssertEqual(self.shown(viewer), "CamA/A_3.jpg")
+            viewer.perform(.flag("pick"))
+            waitForPicks(viewer, picks.count + 1)
+            viewer.perform(.picksOnly)
+            spin(1)
+            viewer.perform(.previous)
+            XCTAssertEqual(panes(viewer, after: [.compare(2)]), [shown], "merged \(merged)")
+            spin(1)
+            viewer.perform(.undo)
+            XCTAssertEqual(viewer.pipeline.files.count, picks.count, "merged \(merged)")
+            XCTAssertEqual(panes(viewer), without, "merged \(merged)")
+            for _ in 0..<2 { spin(0.4) { XCTAssertEqual(self.panes(viewer), without, "merged \(merged)"); return false } }
+        }
+    }
+
+    /// A photo saved anew by another app keeps its place in the timeline, in its burst and in its pane until its capture time
+    /// is read again, on screen and in another pane.
+    func testAPhotoSavedAnewKeepsItsPane() throws {
+        let decoder = LoggingDecoder()
+        defer { decoder.release() }
+        let viewer = try makeViewer(toml: merging + wideGap, decoder: decoder)
+        try openBursts(viewer)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.next, .next, .compare(4)]).last, "A_2* A_3 A_4 A_5")
+        for (k, name) in [(2, "A_2"), (4, "A_4")] {
+            XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+            spin(1)
+            // The sweep waits while a photo decodes.
+            decoder.hold("\(name).jpg")
+            let revision = viewer.pipeline.filesRevision
+            var orders: [[String]] = [places(viewer)], shown = [panes(viewer)]
+            func look() {
+                if orders.last != places(viewer) { orders.append(places(viewer)) }
+                if shown.last != panes(viewer) { shown.append(panes(viewer)) }
+            }
+            try write("CamA/.saving.jpg", camera: "A", seconds: k, width: 660)
+            XCTAssertEqual(Darwin.rename(url("CamA/.saving.jpg").path, url("CamA/\(name).jpg").path), 0)
+            viewer.rescanFolder()
+            XCTAssertTrue(spin(20) { look(); return viewer.pipeline.filesRevision != revision }, name)
+            spin(0.7) { look(); return false }
+            XCTAssertFalse(viewer.pipeline.isMetadataComplete, "\(name): read already")
+            decoder.release()
+            XCTAssertTrue(spin(20) { look(); return viewer.pipeline.isMetadataComplete }, name)
+            spin(0.7) { look(); return false }
+            XCTAssertEqual(orders, [inTurn], name)
+            XCTAssertEqual(shown, ["A_2* A_3 A_4 A_5"], name)
+        }
+    }
+
+    /// Steps past the panes while the bursts are being made, where the photo that comes next is not known: the step waits for
+    /// them, then goes to the burst's next, or stays at its end; no step lands on another camera's photo.
+    func testAStepWaitsForTheBurstsWhereNothingIsKnown() throws {
+        let picks = ["CamA/A_0.jpg", "CamA/A_5.jpg"] + (0..<6).map { "CamB/B_\($0).jpg" }
+        let viewer = try makeViewer(toml: merging + wideGap)
+        for camera in ["A", "B"] { for k in 0..<6 { try write("Cam\(camera)/\(camera)_\(k).jpg", camera: camera, seconds: k) } }
+        try pick(picks)
+        openTree(viewer)
+        let all = (0..<6).flatMap { k in ["A", "B"].map { "Cam\($0)/\($0)_\(k).jpg" } }
+        waitFor(viewer, all)
+        waitForPicks(viewer, picks.count)
+        viewer.perform(.first)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.compare(2)]), ["A_0* A_1"])
+        var changes = try paneChanges(viewer, landed: { viewer.pipeline.files.count == picks.count }, steps: [.next]) {
+            viewer.perform(.picksOnly)
+        }
+        XCTAssertEqual(changes.held, ["A_0* A_1", "A_0* -"])
+        XCTAssertEqual(changes.landed.last, "A_0 A_5*")
+
+        // Back to the pane beside, the last photo of the burst before: it lies later in the timeline.
+        XCTAssertEqual(panes(viewer, after: [.nextBurst]), ["A_5 B_0*"])
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        spin(1)
+        changes = try paneChanges(viewer, landed: { viewer.pipeline.files.count == picks.count - 1 }, steps: [.previous]) {
+            try FileManager.default.removeItem(at: url("CamB/B_3.jpg"))
+            viewer.rescanFolder()
+        }
+        XCTAssertEqual(changes.held, ["A_5 B_0*", "A_5* B_0"])
+        XCTAssertEqual(viewer.pipeline.navigation.direction, -1)
+
+        XCTAssertEqual(panes(viewer, after: [.nextBurst, .last]).last, "B_4 B_5*")
+        spin(1)
+        changes = try paneChanges(viewer, landed: { viewer.pipeline.files.count == picks.count - 2 }, steps: [.next]) {
+            try FileManager.default.removeItem(at: url("CamA/A_0.jpg"))
+            viewer.rescanFolder()
+        }
+        XCTAssertEqual(changes.held, ["B_4 B_5*"])
+        XCTAssertEqual(changes.landed, ["B_4 B_5*"])
+        XCTAssertEqual(toastText(viewer), "Last in burst · ⌥→: next burst")
+    }
+
+    /// In the burst view the photos decoded are the burst's, as in a folder of one camera (and the first of the next burst,
+    /// where a burst key goes): four cameras, two and four panes and the single view, through the burst and back, and while
+    /// the bursts are made again. None is decoded for a pane or a step that does not come, and none twice.
+    func testOnlyTheBurstIsDecoded() throws {
+        let decoder = LoggingDecoder()
+        let viewer = try makeViewer(toml: merging + wideGap, decoder: decoder)
+        let cameras = ["A", "B", "C", "D"]
+        for k in 0..<20 { for camera in cameras { try write(String(format: "Cam%@/%@_%02d.jpg", camera, camera, k), camera: camera, seconds: k) } }
+        openTree(viewer)
+        let all = (0..<20).flatMap { k in cameras.map { String(format: "Cam%@/%@_%02d.jpg", $0, $0, k) } }
+        waitFor(viewer, all)
+        viewer.perform(.first)
+        burstView(viewer, "Burst 1/20")
+        spin(1)
+        for count in [0, 2, 4] {
+            viewer.perform(.nextBurst)
+            if count > 0 { viewer.perform(.compare(count)) }
+            spin(0.7)
+            let camera = "Cam\(cameras[(all.firstIndex(of: try XCTUnwrap(shown(viewer))) ?? 0) % 4])", from = decoder.decoded.count
+            for _ in 0..<12 { viewer.perform(.next); spin(0.12) }
+            let landed = viewer.pipeline.files.count + 1
+            _ = try paneChanges(viewer, landed: { viewer.pipeline.files.count == landed }) {
+                try write("CamA/late_\(count).jpg", camera: "A", seconds: 300 + 60 * count)
+                viewer.rescanFolder()
+            }
+            for _ in 0..<4 { viewer.perform(.previous); spin(0.12) }
+            spin(0.5)
+            let decoded = decoder.decoded[from...].filter { !$0.contains("late") }
+            XCTAssertGreaterThanOrEqual(decoded.count, 8, "\(count) panes: \(decoded)")
+            XCTAssertEqual(decoded.filter { !$0.hasPrefix(camera) && !$0.hasSuffix("_00.jpg") }, [], "\(count) panes: decoded for nobody")
+            XCTAssertEqual(Set(decoded).count, decoded.count, "\(count) panes: decoded again: \(decoded)")
+            if count > 0 { viewer.perform(.compare(count)) }
+        }
+    }
+
+    /// Among the picks alone a photo un-picked leaves with the next step, which goes to the pane beside.
+    func testAnUnpickedPhotoLeavesThePanes() throws {
+        let picks = ["CamA/A_0.jpg", "CamA/A_1.jpg", "CamA/A_3.jpg", "CamA/A_5.jpg", "CamB/B_0.jpg", "CamB/B_4.jpg", "CamC/C_2.jpg"]
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer, picks: picks)
+        waitForPicks(viewer, picks.count)
+        burstView(viewer)
+        viewer.perform(.picksOnly)
+        XCTAssertTrue(spin(20) { self.hudParts(viewer).contains("Burst 1/4") }, "\(hudParts(viewer))")
+        XCTAssertEqual(panes(viewer, after: [.compare(2), .next, .flag("none"), .next]),
+                       ["A_0* A_1", "A_0 A_1*", "A_0 A_1*", "A_0 A_3*"])
+        for _ in 0..<2 { spin(0.4) { XCTAssertEqual(self.panes(viewer), "A_0 A_3*"); return false } }
+        XCTAssertEqual(panes(viewer, after: [.last, .nextBurst, .next]), ["A_3 A_5*", "A_5 B_0*", "B_0 B_4*"])
+        // Every photo again: B_4 keeps its pane.
+        let changes = try paneChanges(viewer, landed: { viewer.pipeline.files.count == self.inTurn.count }) {
+            viewer.perform(.picksOnly)
+        }
+        XCTAssertEqual(changes.held, ["B_0 B_4*"])
+        XCTAssertEqual(changes.landed.last, "B_3 B_4*")
+    }
+
+    /// A filter leaves none of the photos after the one on screen in its panes: they are empty until the bursts say which
+    /// come next, and that photo keeps its pane all along.
+    func testPanesStayEmptyUntilTheBurstsSayWhatComes() throws {
+        let picks = (1...3).map { "CamA/A_\($0).jpg" } + (1...5).map { "CamC/C_\($0).jpg" }
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer, picks: picks)
+        waitForPicks(viewer, picks.count)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.next, .next, .next, .compare(4)]).last, "A_3* A_4 A_5 B_0")
+        let changes = try paneChanges(viewer, landed: { viewer.pipeline.files.count == picks.count }) { viewer.perform(.picksOnly) }
+        XCTAssertEqual(changes.held, ["A_3* A_4 A_5 B_0", "A_3* - - -"])
+        XCTAssertEqual(changes.landed.last, "A_3* C_1 C_2 C_3")
+    }
+
+    /// A photo that comes in has a pane after the bursts, beside those without a time, until its own is read: a step goes to
+    /// it and back. Then it is one of its burst's, and the photo on screen keeps its pane.
+    func testAPhotoNotReadYetHasItsPaneAfterTheBursts() throws {
+        // The sweep waits while a photo decodes.
+        let decoder = LoggingDecoder(holding: ["B_9.jpg"])
+        defer { decoder.release() }
+        let viewer = try makeViewer(toml: merging + wideGap, decoder: decoder)
+        try openBursts(viewer)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.bursts, .last, .bursts, .compare(4)]).last, "C_4 C_5 A_6 shot*")
+        XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
+        spin(1)
+        try write("CamB/B_9.jpg", camera: "B", seconds: 5)
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(20) { self.panes(viewer) == "C_5 A_6 B_9 shot*" }, panes(viewer))
+        XCTAssertEqual(panes(viewer, after: [.previous, .previous, .next, .next]),
+                       ["C_5 A_6 B_9* shot", "C_5 A_6* B_9 shot", "C_5 A_6 B_9* shot", "C_5 A_6 B_9 shot*"])
+        decoder.release()
+        XCTAssertTrue(spin(20) { self.panes(viewer) == "C_4 C_5 A_6 shot*" }, panes(viewer))
+    }
+
+    /// Bursts made again that leave every pane its photo (more of the timeline read, say) do not end a drag across the panes.
+    func testADragGoesOnWhenTheBurstsLand() throws {
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.compare(2), .zoomActual]).last, "A_0* A_1")
+        let compare = try XCTUnwrap(viewer.comparePanesForTests)
+        let view: ViewerView = try XCTUnwrap(property(viewer, "viewerView"))
+        XCTAssertTrue(spin(10) { compare.panes.allSatisfy { $0.renderer.image != nil } && viewer.pipeline.isMetadataComplete })
+        spin(1)
+        viewer.viewer(view, dragBy: .zero, phase: .began)
+        viewer.viewer(view, dragBy: CGVector(dx: 20, dy: 10), phase: .changed)
+        XCTAssertTrue(compare.renderers.allSatisfy(\.isInteracting))
+        let bursts = try XCTUnwrap(viewer.burstsForTests)
+        try write("CamB/B_9.jpg", camera: "B", seconds: 5)
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(20) { viewer.burstsForTests.map { !$0.isSame(as: bursts) && $0.fileCount == self.inTurn.count + 1 } ?? false })
+        XCTAssertTrue(compare.renderers.allSatisfy(\.isInteracting), "the drag ended")
+        viewer.viewer(view, dragBy: .zero, phase: .ended)
+        XCTAssertEqual(panes(viewer), "A_0* A_1")
+    }
+
+    /// Folders taken apart while comparing show each folder's photos next to each other, burst view or not; merged again,
+    /// the bursts.
+    func testThePanesFollowAMergeAndItsEnd() throws {
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer)
+        burstView(viewer)
+        XCTAssertEqual(panes(viewer, after: [.compare(2), .nextBurst]).last, "A_5 B_0*")
+        var config = AppConfig.default
+        config.sort = .captured
+        for (merges, expected) in [(false, "A_6 B_0*"), (true, "A_5 B_0*")] {
+            config.mergeFolders = merges
+            viewer.apply(try applied(config, to: viewer))
+            XCTAssertTrue(spin(20) { self.panes(viewer) == expected }, "merged \(merges): \(panes(viewer))")
+        }
+    }
+
+    /// Eight cameras: the photos a step brings into the panes are decoded and prepared in the pane that will show them,
+    /// though seven others lie between, so the step makes no GPU image; and no farther one of the burst is decoded.
+    func testWhatComesIntoThePanesIsReady() throws {
+        let viewer = try makeViewer(toml: merging + wideGap)
+        let cameras = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        for k in 0..<9 { for camera in cameras { try write("Cam\(camera)/\(camera)_\(k).jpg", camera: camera, seconds: k) } }
+        openTree(viewer)
+        waitFor(viewer, (0..<9).flatMap { k in cameras.map { "Cam\($0)/\($0)_\(k).jpg" } })
+        viewer.perform(.first)
+        burstView(viewer, "Burst 1/9")
+        let pipeline = viewer.pipeline
+        func sharp(_ k: Int) -> DecodedImage? {
+            pipeline.files.first { $0.name == "A_\(k).jpg" }.flatMap(pipeline.best).flatMap { $0.tier == .preview ? nil : $0 }
+        }
+        for count in [2, 4] {
+            viewer.perform(.first)
+            viewer.perform(.compare(count))
+            let compare = try XCTUnwrap(viewer.comparePanesForTests)
+            XCTAssertTrue(spin(20) { (0..<count + 2).allSatisfy { sharp($0) != nil } }, "\(count) panes: the next two")
+            spin(0.5)
+            if count == 2 { XCTAssertEqual((0..<9).filter { sharp($0) != nil }, [0, 1, 2, 3], "decoded for nobody") }
+            for _ in 1..<count { viewer.perform(.next); spin(0.35) }
+            for next in [count, count + 1] {
+                XCTAssertTrue(spin(20) { sharp(next).map(compare.panes[0].renderer.isPrepared) ?? false },
+                              "\(count) panes: A_\(next) was not prepared")
+                let taker = compare.panes[0].renderer, made = taker.preparedStats.made
+                viewer.perform(.next)
+                XCTAssertTrue(compare.panes[count - 1].renderer === taker)
+                XCTAssertEqual(compare.panes[count - 1].file?.name, "A_\(next).jpg")
+                XCTAssertTrue(taker.image.map { $0.tier >= .screen } ?? false, "\(count) panes: not sharp at once")
+                XCTAssertEqual(taker.preparedStats.made, made, "\(count) panes: the step made a GPU image")
+                spin(0.35)
+            }
+            XCTAssertTrue(spin(20) { sharp(1).map(compare.panes[count - 1].renderer.isPrepared) ?? false }, "\(count) panes: the previous")
+            viewer.perform(.compare(count))
+        }
+    }
+
     /// The photo the timeline begins with is no beginning of the tree as it opens: it is remembered like any other, and
     /// the tree opens at it, then merges around it.
     func testTheTreeOpensAgainAtThePhotoItWasLeftOn() throws {
@@ -633,6 +1256,7 @@ final class MergedFoldersTests: ViewerTestCase {
         init(holding held: Set<String> = []) { self.held = held }
 
         var decoded: [String] { lock.withLock { log } }
+        func hold(_ name: String) { lock.withLock { _ = held.insert(name) } }
         func release() { lock.withLock { held = []; lock.broadcast() } }
 
         func probe(_ url: URL) throws -> ImageInfo { try decoder.probe(url) }

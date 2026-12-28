@@ -66,6 +66,31 @@ final class CompareTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.pinnedFiles.map(\.name), ["img00.jpg"])
     }
 
+    /// Photos that leave the folder or come into it elsewhere move no pane; the photo on screen keeps its pane
+    /// when another one's leaves.
+    func testThePanesStayWhenTheFolderChangesElsewhere() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(8)
+        openAndWait(viewer, [urls[3]])
+        viewer.perform(.compare(2))
+        viewer.perform(.next)
+        let compare = try panes(viewer)
+        XCTAssertEqual(names(compare), ["img03.jpg", "img04.jpg"])
+        spin(1)
+        func change(_ count: Int, _ expected: [String], line: UInt = #line, _ act: () throws -> Void) rethrows {
+            try act()
+            viewer.rescanFolder()
+            XCTAssertTrue(spin(20) { viewer.pipeline.files.count == count }, line: line)
+            XCTAssertEqual(names(compare), expected, line: line)
+            XCTAssertEqual(compare.selected, 1, line: line)
+            XCTAssertEqual(current(viewer), "img04.jpg", line: line)
+        }
+        try change(7, ["img03.jpg", "img04.jpg"]) { try FileManager.default.removeItem(at: urls[0]) }
+        change(8, ["img03.jpg", "img04.jpg"]) { writeImage(folder.appendingPathComponent("img015.jpg"), width: 600, height: 400, gray: 0.5) }
+        try change(7, ["img02.jpg", "img04.jpg"]) { try FileManager.default.removeItem(at: urls[3]) }
+        try change(6, ["img02.jpg", "img04.jpg"]) { try FileManager.default.removeItem(at: urls[5]) }
+    }
+
     /// Four panes in two rows: opened on the last photos, they end with the last one, the photo on screen selected; the
     /// other key goes to two panes, and the same key again to the single view.
     func testFourPanesEndWithTheLastPhoto() throws {
@@ -366,12 +391,15 @@ final class CompareTests: ViewerTestCase {
             XCTAssertTrue(spin(5) { !compare.renderers.contains(where: \.deferredRaster) })
             viewer.perform(.next)
             spin(0.2)
-            // (A pane that gets no drawable in time, on a slow machine, skips the frame: only one that all of them drew counts.)
+            // Only a frame that every pane drew counts, with its canvas or without it for the limit's sake: on a slow machine
+            // a pane may get no drawable in time, or draw the gesture path while its photo's pyramid level is still made.
             XCTAssertTrue(spin(10) {
                 let before = compare.renderers.map(\.frames)
                 for r in compare.renderers { r.discardCanvas() }
                 viewer.redraw()
-                return zip(compare.renderers, before).allSatisfy { $0.frames > $1 }
+                return zip(compare.renderers, before).allSatisfy {
+                    $0.frames > $1 && ($0.lastFrameRasterised || $0.deferredRaster)
+                }
             }, "\(count) panes: no frame")
             let rasterised = compare.renderers.filter(\.lastFrameRasterised)
             XCTAssertEqual(rasterised.count, min(count, Renderer.canvasesPerFrame), "\(count) panes")

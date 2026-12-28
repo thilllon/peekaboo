@@ -203,13 +203,43 @@ public struct NavModel: Sendable, Equatable {
     /// Predicted milliseconds until the user arrives at image `j`.
     public func eta(_ j: Int, now: UInt64, tuning: PrefetchTuning) -> Double {
         let offset = offset(j)
-        let distance = abs(offset)
-        if distance == 0 { return 0 }
-        let ie = iEff(now: now)
-        if let partner = abPartner, j == partner { return ie }
-        if offset.signum() == direction { return Double(distance) * ie }
-        return Double(distance) * max(ie, tuning.behindMinIntervalMs) + tuning.reversalMs
+        if offset != 0, let partner = abPartner, j == partner { return iEff(now: now) }
+        return eta(steps: offset, now: now, tuning: tuning)
     }
+
+    /// Predicted milliseconds until the user arrives at the image `steps` away (+ forwards, − backwards).
+    public func eta(steps: Int, now: UInt64, tuning: PrefetchTuning) -> Double {
+        guard steps != 0 else { return 0 }
+        let distance = Double(abs(steps)), ie = iEff(now: now)
+        if steps.signum() == direction { return distance * ie }
+        return distance * max(ie, tuning.behindMinIntervalMs) + tuning.reversalMs
+    }
+}
+
+/// Which photos a step goes to from which (`ImagePipeline.browsingOrder`): the windows, what is kept and what is evicted
+/// first go by it.
+public enum BrowsingOrder: Sendable {
+    /// The next one in the browsing set.
+    case positions
+    /// The next one burst after burst: in the burst view of folders merged into one timeline (#205) other cameras' photos lie
+    /// between. It has two ends, whether the set wraps or not.
+    case bursts(Bursts)
+    /// Those bursts are being made again: for the moment nothing is planned ahead, and what is decoded stays
+    /// (`ImagePipeline.prefetchHintsChanged()` ends it).
+    case unknown
+
+    fileprivate var bursts: Bursts? {
+        if case .bursts(let bursts) = self { return bursts }
+        return nil
+    }
+
+    var isUnknown: Bool {
+        if case .unknown = self { return true }
+        return false
+    }
+
+    /// How many steps it is from photo `i` to photo `j`, where that is not `NavModel.offset`.
+    func steps(from i: Int, to j: Int) -> Int? { bursts.map { $0.place(of: j) - $0.place(of: i) } }
 }
 
 /// Which pool of lanes a job runs on and how it is gated.
@@ -278,6 +308,7 @@ struct PlanContext {
     var comparedFull: [Int] = []
     /// Where a key may jump next (`ImagePipeline.prefetchHints`): screen tiers planned once nothing else is.
     var hints: [Int] = []
+    var order = BrowsingOrder.positions
 }
 
 /// The pure body of the P4 scheduler's replan (research a2 §4): what should be queued right now.
@@ -293,14 +324,22 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
     // A set that wraps (`nav.ring`, #118): the windows and the sweep reach across its ends, each file once; the windows
     // the way `nav.offset` counts it: up to `ringBehind` behind, every other file ahead (the window ahead keeps its
     // reach in a small set).
-    let ring = nav.ring == c.count ? c.count : 0
+    // Burst after burst they reach along the places there (`BrowsingOrder.bursts`), which do not wrap.
+    let bursts = c.order.bursts, byBursts = bursts != nil
+    let ring = nav.ring == c.count && !byBursts ? c.count : 0
     let behindReach = ring > 0 ? nav.ringBehind : Int.max
     let aheadReach = ring > 0 ? ring - 1 - nav.ringBehind : Int.max
-    let place = { (offset: Int) -> Int? in
-        let j = i + offset
-        if inRange(j) { return j }
-        guard ring > 0, abs(offset) < ring else { return nil }
-        return j < 0 ? j + ring : j - ring
+    let place: (Int) -> Int?
+    if let bursts {
+        let from = bursts.place(of: i)
+        place = { inRange(from + $0) ? bursts.photo(at: from + $0) : nil }
+    } else {
+        place = { offset in
+            let j = i + offset
+            if inRange(j) { return j }
+            guard ring > 0, abs(offset) < ring else { return nil }
+            return j < 0 ? j + ring : j - ring
+        }
     }
     let sharp = { (j: Int) in c.cached(j, .screen) || c.cached(j, .full) }
 
@@ -370,12 +409,12 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
     let k0 = min(max(4 + Int((t.previewLookMs / ie).rounded(.up)), 4), t.previewMaxAhead)
     var candidates: [(eta: Double, j: Int, tier: Tier, behind: Bool)] = []
     candidates.reserveCapacity(2 * (k0 + k1))
-    let reach = min(max(k0, k1, t.previewBehind, t.screenBehind), max(aheadReach, behindReach))
+    let reach = c.order.isUnknown ? 0 : min(max(k0, k1, t.previewBehind, t.screenBehind), max(aheadReach, behindReach))
     if reach >= 1 {
         for k in 1...reach {
             for (offset, behind) in [(nav.direction * k, false), (-nav.direction * k, true)] {
                 guard k <= (behind ? behindReach : aheadReach), let j = place(offset) else { continue }
-                let e = nav.eta(j, now: now, tuning: t)
+                let e = byBursts ? nav.eta(steps: offset, now: now, tuning: t) : nav.eta(j, now: now, tuning: t)
                 let inScreen = k <= (behind ? t.screenBehind : k1) && e <= t.screenHorizonMs
                 let inPreview = k <= (behind ? t.previewBehind : k0) && e <= t.previewHorizonMs
                 if inScreen { plan.screenWindow.append(j) } else if inPreview { plan.previewWindow.append(j) }

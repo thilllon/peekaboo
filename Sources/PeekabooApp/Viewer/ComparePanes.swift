@@ -8,12 +8,12 @@ import QuartzCore
 /// its own, above the viewer's layer and below the HUD. Made when the mode begins, never at launch; the single view's
 /// renderer stays as it was meanwhile and draws nothing.
 ///
-/// The panes show consecutive photos: the selected one is the photo on screen (the pipeline's current file), so the
-/// arrows move the selection, and past the last or the first pane the panes move on by one. A pane keeps its renderer
-/// while its photo stays in view (its texture, pyramid and canvas with it) and only moves; a photo that comes into view
-/// takes the renderer of one that left. Each renderer keeps two GPU images (`Renderer.preparedLimit`): the one it shows
-/// and the one the next slide by one would bring into it (`prepareIncoming`), so the panes never evict each other's,
-/// nor the single view's neighbours.
+/// The panes show consecutive photos of the set, or of the bursts where those go by one camera's photos (`Order`): the
+/// selected one is the photo on screen (the pipeline's current file), so the arrows move the selection, and past the last
+/// or the first pane the panes move on by one. A pane keeps its renderer while its photo stays in view (its texture,
+/// pyramid and canvas with it) and only moves; a photo that comes into view takes the renderer of one that left. Each
+/// renderer keeps two GPU images (`Renderer.preparedLimit`): the one it shows and the one the next slide by one would
+/// bring into it (`prepareIncoming`), so the panes never evict each other's, nor the single view's neighbours.
 ///
 /// The selected pane's renderer is the one the viewer zooms, pans and asks (`selectedRenderer`); the others follow it
 /// before each frame (`sync`): the same zoom mode and the same point of each picture relative to its size at the
@@ -132,11 +132,76 @@ final class ComparePanes {
         }
     }
 
+    /// The order the panes show the photos in: they hold consecutive places of it. A photo's place is its position in the
+    /// set, or in the burst view of folders merged into one timeline (#239) its place burst after burst (`Bursts`), as in
+    /// a folder of its camera's alone.
+    struct Order {
+        let files: [ImageFile]
+        /// Of which set (`ImagePipeline.filesRevision`) it is the own order; nil: of none, it goes by bursts.
+        fileprivate let revision: Int?
+        private let bursts: Bursts?
+        /// While the bursts are being made again (`held`), the positions of the photos whose order is known, and whether
+        /// others follow them.
+        private let known: [Int]?
+        fileprivate var isHeld: Bool { known != nil }
+        fileprivate let goesOn: Bool
+        /// How many places there are.
+        let count: Int
+
+        init(_ files: [ImageFile], revision: Int) { self.init(files, revision: revision, bursts: nil) }
+        init(_ files: [ImageFile], bursts: Bursts) { self.init(files, revision: nil, bursts: bursts) }
+
+        private init(_ files: [ImageFile], revision: Int?, bursts: Bursts?) {
+            self.files = files
+            self.revision = revision
+            self.bursts = bursts
+            known = nil
+            goesOn = false
+            count = files.count
+        }
+
+        /// `room`: as many places without a photo after those known, if others follow them.
+        fileprivate init(_ files: [ImageFile], known: [Int], goesOn: Bool, room: Int) {
+            self.files = files
+            revision = nil
+            bursts = nil
+            self.known = known
+            self.goesOn = goesOn
+            count = known.count + (goesOn ? room : 0)
+        }
+
+        /// The place of the photo at position `i` of the set (nil: not known).
+        func place(of i: Int) -> Int? {
+            if let known { return known.firstIndex(of: i) }
+            return bursts?.place(of: i) ?? i
+        }
+
+        /// The position in the set of the photo at `place` (nil: none there, or not known).
+        func photo(at place: Int) -> Int? {
+            if let known { return known.indices.contains(place) ? known[place] : nil }
+            guard files.indices.contains(place) else { return nil }
+            return bursts?.photo(at: place) ?? place
+        }
+
+        /// Where browsing goes on when photo `i` leaves the set, with those `leaves` names: to the one beside it that stays,
+        /// the next one or (`backward`) the one before, else the other way.
+        func next(from i: Int, backward: Bool, leaves: (Int) -> Bool) -> Int? {
+            guard let place = place(of: i) else { return nil }
+            func staying(_ places: some Sequence<Int>) -> Int? {
+                for place in places { if let j = photo(at: place), !leaves(j) { return j } }
+                return nil
+            }
+            func after() -> Int? { staying(stride(from: place + 1, to: count, by: 1)) }
+            func before() -> Int? { staying(stride(from: place - 1, through: 0, by: -1)) }
+            return backward ? before() ?? after() : after() ?? before()
+        }
+    }
+
     /// 2 or 4.
     let count: Int
     /// In screen order: left to right, then top to bottom.
     private(set) var panes: [Pane]
-    /// Position in the browsing set of the first pane's photo.
+    /// The first pane's place in the order they were given last.
     private(set) var first = 0
     /// The pane of the photo on screen.
     private(set) var selected = 0
@@ -144,6 +209,22 @@ final class ComparePanes {
     var overlay: [Renderer.OverlayBox] = []
     /// Black behind the panes (the gaps between them), above the single view's last frame.
     private let container = CALayer()
+    /// Where a photo is in the set now (nil: it left).
+    private let position: (ImageFile) -> Int?
+    /// The set whose own order they were given last (`Order.revision`).
+    private var revision: Int?
+    /// A part of an order: photos in it one after another, and whether others follow them.
+    private struct Stretch {
+        var files: [ImageFile] = []
+        var goesOn = false
+    }
+    /// The photos in the panes and as many before and after them as there are panes, as the bursts had them last (`held`).
+    /// Empty while the order is the set's.
+    private var around = Stretch()
+    /// The photos of `around` that left the set, the last one last, each with what was around it: an undo brings it back
+    /// there (`held`), also once the burst view was off for a while. The oldest go.
+    private var left: [(file: ImageFile, around: Stretch)] = []
+    private static let leftLimit = 64
     /// Marks the selected pane: four boxes of white at 75 % along its edges, drawn in its frame with the HUD's (a step
     /// that moves the selection commits no Core Animation layer). Made for the pane size by `layout`.
     private var border: [Renderer.OverlayBox] = []
@@ -172,9 +253,10 @@ final class ComparePanes {
     /// Every pane draws its next frame (`ViewerWindowController.redraw`).
     func invalidate() { for pane in panes { pane.needsFrame = true } }
 
-    /// `count` panes in `view`: their layers go below its overlay layer (the HUD).
-    init(count: Int, in view: ViewerView) {
+    /// `count` panes in `view`: their layers go below its overlay layer (the HUD). `position`: where a photo is in the set.
+    init(count: Int, in view: ViewerView, position: @escaping (ImageFile) -> Int?) {
         self.count = count
+        self.position = position
         panes = (0..<count).map { _ in Pane() }
         let none: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "sublayers": NSNull(),
                                         "contents": NSNull(), "hidden": NSNull()]
@@ -283,25 +365,83 @@ final class ComparePanes {
 
     // MARK: Photos
 
-    /// The first pane's position that shows `index` among `files` photos: the panes stay where they are while it is in
-    /// view, and move on just far enough to show it otherwise; never past the end of the set.
+    /// The first pane's place that shows the photo at place `index` of `files`: the panes stay where they are while it is
+    /// in view, and move on just far enough to show it otherwise; never past the end.
     static func first(for index: Int, from current: Int, panes: Int, files: Int) -> Int {
         var first = current
         if index < first { first = index } else if index >= first + panes { first = index - panes + 1 }
         return max(0, min(first, files - panes))
     }
 
-    /// Show the photos of `files` from where `index` puts the panes on, `index` selected: `image` gives each photo's
-    /// pixels and `key` its renderer key. A photo that stays in view keeps its pane (which moves, if it must); one that
-    /// comes into view takes a pane whose photo left. Every pane then shows `view` (the selected pane's before: the
-    /// zoom and pan stay with the selection). `starting`: the panes begin at `index` (as far as the end of the set lets
-    /// them). True when a pane moved or shows another photo.
+    /// `first(for:from:panes:files:)` for the photo at position `index` of the set, in `order`. The panes are where they
+    /// were in the set they show (one comparison), and while the first and the selected one's photos have the places they
+    /// had (two looks). Otherwise the set or the order changed: the photo on screen keeps its pane; when another one is on
+    /// screen now (that one left the set, or an undo brought one back), the first of the panes' photos that is still there
+    /// comes first.
+    private func first(for index: Int, in order: Order) -> Int {
+        let place = order.place(of: index) ?? 0
+        func isInPlace(_ k: Int) -> Bool {
+            guard let file = panes[k].file, let i = order.photo(at: first + k) else { return false }
+            return order.files[i].url == file.url
+        }
+        var from = first
+        if order.revision == nil || order.revision != revision, !isInPlace(selected) || selected > 0 && !isInPlace(0) {
+            if let shown = panes[selected].file, order.files.indices.contains(index), order.files[index].url == shown.url {
+                from = place - selected
+            } else {
+                from = panes.lazy.compactMap { $0.file.flatMap(self.position).flatMap(order.place) }.first ?? place
+            }
+        }
+        return Self.first(for: place, from: from, panes: count, files: order.count)
+    }
+
+    /// The order while the bursts are being made again (the set changed, or their gap), a few milliseconds: that of the
+    /// photos around the panes by the last bursts, those still in the set, with the photo at position `index` among them.
+    /// So a pane keeps its photo, and one whose photo left the set goes on to the next of its burst, until the new bursts
+    /// are there; one with none known stays empty meanwhile. A photo an undo brings back is among those it left (`left`). A
+    /// few lookups by name.
+    func held(_ files: [ImageFile], showing index: Int) -> Order {
+        var around = around.files.isEmpty ? Stretch(files: self.files, goesOn: true) : around
+        var known = around.files.compactMap(position)
+        if !known.contains(index), let before = left.last(where: { $0.file.url == files[index].url }) {
+            around = before.around
+            known = around.files.compactMap(position)
+        }
+        if !known.contains(index) {
+            // Gone to, or back after many others left: where its position in the set fits, nearest to the photo on screen
+            // before.
+            let near = panes[selected].file.flatMap(position).flatMap(known.firstIndex) ?? 0
+            let fits = (0...known.count).filter {
+                ($0 == 0 || known[$0 - 1] < index) && ($0 == known.count || index < known[$0])
+            }
+            known.insert(index, at: fits.min { abs($0 - near) < abs($1 - near) } ?? 0)
+        }
+        return Order(files, known: known, goesOn: around.goesOn, room: count)
+    }
+
+    /// Show the photos of `order` from where the one at position `index` of the set puts the panes on, that one selected:
+    /// `image` gives each photo's pixels and `key` its renderer key. A photo that stays in view keeps its pane (which
+    /// moves, if it must); one that comes into view takes a pane whose photo left. Every pane then shows `view` (the
+    /// selected pane's before: the zoom and pan stay with the selection). The first time, the panes begin at that photo
+    /// (as far as the end lets them). True when a pane moved or shows another photo.
     @discardableResult
-    func update(files: [ImageFile], index: Int, starting: Bool = false, view: Renderer.SharedView,
+    func update(_ order: Order, index: Int, view: Renderer.SharedView,
                 image: (ImageFile) -> DecodedImage?, key: (ImageFile) -> AnyHashable,
                 failure: (ImageFile) -> String? = { _ in nil }) -> Bool {
-        first = Self.first(for: index, from: starting ? index : first, panes: count, files: files.count)
-        let wanted: [ImageFile?] = (0..<count).map { files.indices.contains(first + $0) ? files[first + $0] : nil }
+        first = first(for: index, in: order)
+        revision = order.revision
+        if revision == nil {
+            // The set has changed since `around` was made: the bursts are not there yet.
+            if order.isHeld {
+                for file in around.files where position(file) == nil { left.append((file, around)) }
+                if left.count > Self.leftLimit { left.removeFirst(left.count - Self.leftLimit) }
+            }
+            around.files = (max(first - count, 0)..<first + 2 * count).compactMap(order.photo).map { order.files[$0] }
+            around.goesOn = order.goesOn || first + 2 * count < order.count
+        } else if !around.files.isEmpty {
+            around = Stretch()
+        }
+        let wanted = (first..<first + count).map { order.photo(at: $0).map { order.files[$0] } }
         var free = panes
         var placed: [Pane?] = Array(repeating: nil, count: count)
         for (k, file) in wanted.enumerated() {
@@ -324,8 +464,11 @@ final class ComparePanes {
             placed[k] = pane
         }
         let moved = zip(placed, panes).contains { $0 !== $1 }
+        let wasSelected = selected
+        selected = min(max((order.place(of: index) ?? 0) - first, 0), count - 1)
+        // The bursts were made again and every pane shows its photo: a gesture in progress goes on.
+        guard moved || changed || selected != wasSelected else { return false }
         panes = placed.map { $0! }
-        selected = min(max(index - first, 0), count - 1)
         for pane in panes { pane.renderer.follow(view, interacting: false) }
         // Only a pane that moved changes a layer (the selection is drawn in the frame).
         if moved {
@@ -344,29 +487,36 @@ final class ComparePanes {
             let renamed = file.following(renames)
             pane.rename(to: renamed, key: key(renamed))
         }
+        func following(_ stretch: Stretch) -> Stretch {
+            Stretch(files: stretch.files.map { $0.following(renames) }, goesOn: stretch.goesOn)
+        }
+        around = following(around)
+        left = left.map { ($0.file, following($0.around)) }
     }
 
     /// The photos a slide by one brings in, next and previous: each prepared (its GPU image and fit canvas, off the main
     /// thread) in the renderer that will show it, the first pane's for the next photo and the last pane's for the
     /// previous one (`update` gives a photo coming in the pane whose photo left), so that the step that slides makes
     /// none of it. `image`: a photo's sharp tier, if decoded.
-    func prepareIncoming(files: [ImageFile], image: (ImageFile) -> DecodedImage?) {
-        if let next = incoming(files: files, forward: true), let pixels = image(next) { panes[0].renderer.prepare(pixels) }
-        if let previous = incoming(files: files, forward: false), let pixels = image(previous) {
+    func prepareIncoming(showing index: Int, in order: Order, image: (ImageFile) -> DecodedImage?) {
+        if let next = incoming(1, showing: index, in: order), let pixels = image(order.files[next]) {
+            panes[0].renderer.prepare(pixels)
+        }
+        if let previous = incoming(-1, showing: index, in: order), let pixels = image(order.files[previous]) {
             panes[count - 1].renderer.prepare(pixels)
         }
     }
 
-    /// The photos the panes show once `index` of `files` is selected (`update`'s), in pane order.
-    func files(showing index: Int, of files: [ImageFile]) -> [ImageFile] {
-        let start = Self.first(for: index, from: first, panes: count, files: files.count)
-        return (start..<min(start + count, files.count)).map { files[$0] }
+    /// The photos the panes show once the one at position `index` of the set is selected (`update`'s), in pane order.
+    func files(showing index: Int, in order: Order) -> [ImageFile] {
+        let start = first(for: index, in: order)
+        return (start..<start + count).compactMap { order.photo(at: $0).map { order.files[$0] } }
     }
 
-    /// The photo a slide by one forward (or back) brings in, if any.
-    func incoming(files: [ImageFile], forward: Bool) -> ImageFile? {
-        let j = forward ? first + count : first - 1
-        return files.indices.contains(j) ? files[j] : nil
+    /// The position in the set of the photo that slides by one bring in, with the one at position `index` selected: the next
+    /// (`offset` 1), the previous (−1), or one farther that way; nil when there is none.
+    func incoming(_ offset: Int, showing index: Int, in order: Order) -> Int? {
+        order.photo(at: first(for: index, in: order) + (offset > 0 ? count - 1 : 0) + offset)
     }
 
     /// Show `image` (nil: its error) of `file`, the photo on screen, in its pane.
