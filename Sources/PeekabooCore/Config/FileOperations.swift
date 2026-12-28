@@ -103,6 +103,9 @@ public final class FileOperations {
     /// Tests: runs right before each file of a rename gets its new name, after every check, on the renaming thread (stands
     /// in for another app that takes a name, or for a slow card).
     nonisolated(unsafe) static var beforeRenaming: ((_ url: URL, _ name: String) -> Void)?
+    /// Tests: runs right after each file of a rename got its new name, before anyone is told of it, on the renaming thread
+    /// (stands in for a read of the file by its old name that comes in between).
+    nonisolated(unsafe) static var afterRenaming: ((_ url: URL, _ name: String) -> Void)?
     /// Tests: runs right before the tags of a file are written, and again before its label (stands in for a rename that comes
     /// in between).
     nonisolated(unsafe) static var beforeTagging: ((_ url: URL) -> Void)?
@@ -2133,6 +2136,7 @@ public final class FileOperations {
             do {
                 let to = Item(name, in: file.url.deletingLastPathComponent())
                 _ = try renameItem(file.url, as: name, folders)
+                afterRenaming?(file.url, name)
                 done.append((file, to))
                 folders.given.insert(to.url.path)
                 report(file.url, to.url)

@@ -889,7 +889,9 @@ viewers score 21–26 dB and alias 10–25× more.
   back, the name can be another photo's. Within one listing `FileActions.current` is exact: no rename gives away a name
   that a listed photo has left before the listing shows that. So a read that waits or runs while a listing takes renames
   is dropped, and made again where it is still asked for (`FileActions.reading(of:)`, by a count of those listings: the
-  image list's pictures, tags, the AF point; the metadata window by the same count): two locks, no `stat`. In the
+  image list's pictures, tags, the AF point; the metadata window by the same count): two locks, no `stat`. A rename is done
+  on disk a moment before `RenamesInFlight` is told, and in between the old name finds no file: who remembers what is read
+  asks whether one is there when nothing is found (one `access`), and else keeps what it knew (#264). In the
   pipeline the file ID tells, with the size and the date (`FileStamp`, from the `stat`s that bracket every decode and
   every read of the metadata sweep; the key of the decoder's probes, which keep nothing when it is another one after the
   read), and a decode that began before the last but one listing with renames is made again

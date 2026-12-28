@@ -2578,6 +2578,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 let tags = FileOperations.tags(of: URL(fileURLWithPath: $0.path, isDirectory: false))
                 return tags == none ? nil : tags
             }
+            // No file at that name (#264): a rename has just taken it away and is not noted yet, say.
+            let isMissing = read.map { $0.result == nil && access($0.place.path, F_OK) != 0 } ?? false
             let tags = read?.result ?? none
             let result = FileTags(names: tags.names, labelNumber: tags.label)
             let marks = FileOperations.marks(of: tags, star: star)
@@ -2588,6 +2590,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 // read ahead for a neighbour can still be in flight when a copy reads the folder's tags).
                 // Nor is anything known of it when the photos were listed by new names meanwhile.
                 guard picksGeneration == self.picksReadGeneration, read != nil else { return self.loadTags(for: file, force: true) }
+                // That says nothing of the photo: what is known of it stays, and its tags are read when they are needed next,
+                // by the name it is listed by then.
+                guard !isMissing else { return }
                 if self.tags.count > self.tagCacheLimit { self.trimTagCache() }
                 let changed = self.tags[url] != result
                 let summary = result.summary

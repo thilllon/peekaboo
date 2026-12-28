@@ -359,8 +359,8 @@ struct QuickSteps {
     }
 }
 
-/// Holds a rename (#125) as it is about to give the file of a name its new one (`FileOperations.beforeRenaming`, which the
-/// test clears as it ends), on the renaming thread.
+/// Holds a rename (#125) as it is about to give the file of a name its new one, or right after it did, before the viewer knows
+/// (`FileOperations.beforeRenaming` and `afterRenaming`, which the test clears as it ends), on the renaming thread.
 final class RenameHold: @unchecked Sendable {
     private let reached = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
 
@@ -368,6 +368,15 @@ final class RenameHold: @unchecked Sendable {
         FileOperations.beforeRenaming = { [self] url, _ in
             guard url.lastPathComponent == name else { return }
             FileOperations.beforeRenaming = nil
+            reached.signal()
+            _ = go.wait(timeout: .now() + 30)
+        }
+    }
+
+    init(after name: String) {
+        FileOperations.afterRenaming = { [self] url, _ in
+            guard url.lastPathComponent == name else { return }
+            FileOperations.afterRenaming = nil
             reached.signal()
             _ = go.wait(timeout: .now() + 30)
         }
