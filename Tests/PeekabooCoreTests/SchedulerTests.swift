@@ -105,6 +105,57 @@ final class SchedulerTests: XCTestCase {
         XCTAssertFalse(planPrefetch(fast, now: then + ms, tuning: PrefetchTuning(), context: c).jobs.contains { $0.index == 190 })
     }
 
+    /// In a set whose steps go burst after burst (`BrowsingOrder.bursts`: four cameras in turn, one burst each) the windows
+    /// and the sweep are those of a folder of one camera, over the places of that order: none of another camera's photos
+    /// beside the cursor, and no way round the ends of a set that wraps. While the bursts are being made there are none.
+    func testTheWindowsGoByTheBursts() {
+        // The burst's middle, its last photo and the last photo of all; then a set smaller than the windows, where a way
+        // round the ends would count the farthest photo ahead as one behind.
+        expectWindowsByTheBursts(cameras: 4, each: 50, places: [70, 99, 199])
+        expectWindowsByTheBursts(cameras: 2, each: 3, places: [1, 2, 5])
+    }
+
+    private func expectWindowsByTheBursts(cameras: Int, each: Int, places: [Int]) {
+        let count = cameras * each
+        let files = (0..<count).map { i in
+            ImageFile(url: URL(fileURLWithPath: "/photos/\(i).jpg"), name: "\(i).jpg", byteSize: 1, modified: 1, fileID: UInt64(i))
+        }
+        var entries: [URL: CaptureIndex.Entry] = [:]
+        for (i, file) in files.enumerated() {
+            entries[file.url] = CaptureIndex.Entry(stamp: FileStamp(file)!, metadata: CaptureMetadata(
+                time: CaptureTime(local: Double(i / cameras)), camera: "camera \(i % cameras)"))
+        }
+        let bursts = Bursts(files, index: CaptureIndex(entries: entries, isComplete: true), gap: 2, interleaved: true)
+        func photo(_ place: Int) -> Int { place / each + place % each * cameras }
+        XCTAssertEqual((0..<count).map(bursts.photo), (0..<count).map(photo), "camera after camera")
+
+        for (interval, isRepeat) in [(1000.0, false), (150, false), (33, true)] {
+            for place in places {
+                for (direction, wraps) in [(1, false), (-1, false), (1, true)] where place + direction < count {
+                    var (single, now) = steady(place, steps: 12, intervalMs: interval, direction: direction, isRepeat: isRepeat, count: count)
+                    now += 700 * ms
+                    let expected = planPrefetch(single, now: now, tuning: PrefetchTuning(), context: context(count: count, sweepSlots: 40))
+                    single.reindex(to: photo(place))
+                    if wraps { single.wrap(around: count) }
+                    var c = context(count: count, sweepSlots: 40)
+                    c.order = .bursts(bursts)
+                    var plan = planPrefetch(single, now: now, tuning: PrefetchTuning(), context: c)
+                    let what = "\(count) photos, \(interval) ms, place \(place), \(direction), wraps \(wraps)"
+                    XCTAssertEqual(plan.screenWindow, expected.screenWindow.map(photo), what)
+                    XCTAssertEqual(plan.previewWindow, expected.previewWindow.map(photo), what)
+                    XCTAssertFalse(plan.screenWindow.isEmpty, what)
+                    XCTAssertEqual(plan.jobs.map { "\($0.index) \($0.tier) \($0.kind) \($0.prio)" },
+                                   expected.jobs.map { "\(photo($0.index)) \($0.tier) \($0.kind) \($0.prio)" }, what)
+                    c.order = .unknown
+                    plan = planPrefetch(single, now: now, tuning: PrefetchTuning(), context: c)
+                    XCTAssertEqual(plan.screenWindow + plan.previewWindow, [], what)
+                    XCTAssertTrue(plan.jobs.allSatisfy { $0.kind != .prefetch || $0.tier == .full }, "\(what): \(plan.jobs)")
+                    XCTAssertTrue(plan.jobs.contains { $0.kind == .visible && $0.index == photo(place) }, what)
+                }
+            }
+        }
+    }
+
     func testFastWindowsGrowWithVelocity() {
         let (nav, now) = steady(100, steps: 12, intervalMs: 150)
         let plan = planPrefetch(nav, now: now + ms, tuning: PrefetchTuning(), context: context())

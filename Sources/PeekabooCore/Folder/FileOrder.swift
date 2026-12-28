@@ -118,7 +118,8 @@ public struct CaptureTimes: Sendable {
     /// `OffsetTimeOriginal` added to the folder turns the whole index to clock times.
     public init(index: CaptureIndex, offsets: [String: Double] = [:], utcOffsets: [String: Double]? = nil) {
         self.index = index
-        let usesUTC = index.entries.values.allSatisfy { $0.metadata.time.map { $0.offsetMinutes != nil } ?? true }
+        func givesUTC(_ metadata: CaptureMetadata) -> Bool { metadata.time.map { $0.offsetMinutes != nil } ?? true }
+        let usesUTC = index.entries.values.allSatisfy { givesUTC($0.metadata) } && index.outdated.values.allSatisfy(givesUTC)
         self.usesUTC = usesUTC
         self.offsets = usesUTC ? utcOffsets ?? offsets : offsets
     }
@@ -131,9 +132,9 @@ public struct CaptureTimes: Sendable {
         return times
     }
 
-    /// When `file` was taken, corrected by its camera's offset; nil when the index does not know it (not read, or written
-    /// since) or it has no capture time. One hash of its URL.
-    public func time(of file: ImageFile) -> Double? { index.metadata(of: file).flatMap(time(of:)) }
+    /// When `file` was taken, corrected by its camera's offset; nil when the index does not know it (not read) or it has no
+    /// capture time. One written since keeps its time until it is read again. One hash of its URL.
+    public func time(of file: ImageFile) -> Double? { index.lastMetadata(of: file).flatMap(time(of:)) }
 
     /// When a photo of `metadata` was taken, as `time(of:)` counts it.
     public func time(of metadata: CaptureMetadata) -> Double? {

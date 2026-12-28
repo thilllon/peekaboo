@@ -11,6 +11,8 @@ public struct CaptureIndex: Sendable {
     }
 
     var entries: [URL: Entry] = [:]
+    /// What was known of the files of the set that were written since, until they are read again.
+    var outdated: [URL: CaptureMetadata] = [:]
     /// The sweep has been through every file of its set (`ImagePipeline.isMetadataComplete` says it of the set given
     /// last). A file written while it was read has no entry: it is read again when the set is given next.
     var isComplete = false
@@ -19,8 +21,9 @@ public struct CaptureIndex: Sendable {
 
     public init() {}
 
-    init(entries: [URL: Entry], isComplete: Bool) {
+    init(entries: [URL: Entry], outdated: [URL: CaptureMetadata] = [:], isComplete: Bool) {
         self.entries = entries
+        self.outdated = outdated
         self.isComplete = isComplete
     }
 
@@ -30,10 +33,19 @@ public struct CaptureIndex: Sendable {
     /// What `file`'s properties say: nil until the sweep or a decode has read them, and for a version of the file other
     /// than the one listed (written since). One hash of its URL (two while files renamed since are not in the entries).
     public func metadata(of file: ImageFile) -> CaptureMetadata? {
-        guard let entry = entries[(renamed.isEmpty ? nil : renamed[file.url]) ?? file.url] else { return nil }
+        guard let entry = entries[key(of: file)] else { return nil }
         if let listed = FileStamp(file), listed != entry.stamp { return nil }
         return entry.metadata
     }
+
+    /// `metadata(of:)`, and for a file written since what the version before said: a photo saved again in another app keeps
+    /// its place by capture time and in its burst until it is read again, which nearly always says the same.
+    public func lastMetadata(of file: ImageFile) -> CaptureMetadata? {
+        let key = key(of: file)
+        return entries[key]?.metadata ?? outdated[key]
+    }
+
+    private func key(of file: ImageFile) -> URL { (renamed.isEmpty ? nil : renamed[file.url]) ?? file.url }
 
     /// Files were renamed (`old`: new URL to old): their entries are found under the new names. O(1), unless some were
     /// renamed since the entries were made: then O(`old`).
@@ -46,7 +58,9 @@ public struct CaptureIndex: Sendable {
     mutating func move(_ old: [URL: URL]) {
         // Taken out first, then put in: a name one file left may be another's now.
         let moved = old.compactMap { to, from in entries.removeValue(forKey: from).map { (to, $0) } }
+        let movedOutdated = old.compactMap { to, from in outdated.removeValue(forKey: from).map { (to, $0) } }
         for (to, entry) in moved { entries[to] = entry }
+        for (to, metadata) in movedOutdated { outdated[to] = metadata }
     }
 }
 
@@ -316,20 +330,24 @@ final class MetadataSweep: @unchecked Sendable {
     }
 
     /// A new set: the index keeps the files of it it knows as listed (the others' entries go: another folder's, files
-    /// that left it, changed ones), and the rest is read, from the file after `start` on, then the files before it.
+    /// that left it; those of changed ones are `outdated`), and the rest is read, from the file after `start` on, then the
+    /// files before it.
     private func begin(_ set: [ImageFile], from start: ImageFile?, generation: Int) {
         let began = Trace.now()
         var kept = [URL: CaptureIndex.Entry](minimumCapacity: set.count)
+        var outdated: [URL: CaptureMetadata] = [:]
         var todo: [ImageFile] = []
         var split = 0
         members = Set(minimumCapacity: set.count)
         for file in set {
             members.insert(file.url)
             if let start, file.name == start.name, file.url == start.url { split = todo.count }
-            if let entry = index.entries[file.url], FileStamp(file).map({ $0 == entry.stamp }) ?? true {
+            let entry = index.entries[file.url]
+            if let entry, FileStamp(file).map({ $0 == entry.stamp }) ?? true {
                 kept[file.url] = entry
             } else {
                 todo.append(file)
+                if let known = entry?.metadata ?? index.outdated[file.url] { outdated[file.url] = known }
             }
         }
         if split > 0 { todo = Array(todo[split...] + todo[..<split]) }
@@ -339,7 +357,7 @@ final class MetadataSweep: @unchecked Sendable {
             if stars > 0 { ratingChanges.append(CapturedRating(url: url, stars: stars)) }
         }
         // The index replaced is freed here, or with the main thread's copy (off the main thread too).
-        index = CaptureIndex(entries: kept, isComplete: todo.isEmpty)
+        index = CaptureIndex(entries: kept, outdated: outdated, isComplete: todo.isEmpty)
         work = todo
         next = 0
         pass = (set.count, set.count - todo.count, 0, began)

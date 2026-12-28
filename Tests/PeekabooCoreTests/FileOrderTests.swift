@@ -134,10 +134,16 @@ final class FileOrderTests: XCTestCase {
         XCTAssertEqual(FileOrder.captured.arrange(listing, captures: nil), listing, "name order until the times are read")
         XCTAssertEqual(FileOrder.capturedDescending.arrange(listing, captures: nil), listing)
         XCTAssertEqual(FileOrder.captured.arrange(listing, captures: captures([])), listing)
-        // A file written since it was read is not known: it goes with the photos without a time.
-        let rewritten = ImageFile(url: a1.url, name: a1.name, byteSize: 2, modified: 1, fileID: 0)
-        XCTAssertEqual(names(FileOrder.captured.arrange([rewritten, a2, b1], captures: times)),
-                       ["A_002.jpg", "B_001.jpg", "A_001.jpg"])
+        // A file written since it was read keeps its place until it is read again, and its time still says whether every
+        // photo gives its offset from UTC.
+        let rewritten = ImageFile(url: a2.url, name: a2.name, byteSize: 2, modified: 1, fileID: 0)
+        XCTAssertEqual(names(FileOrder.captured.arrange([a1, rewritten, b1, shot], captures: times)),
+                       ["A_001.jpg", "A_002.jpg", "B_001.jpg", "Screenshot.png"])
+        let zoned = captures([(a1, 100, 60, "Canon")]).index.entries
+        for (known, utc) in [(CaptureTime(local: 200), false), (CaptureTime(local: 200, offsetMinutes: 60), true)] {
+            let index = CaptureIndex(entries: zoned, outdated: [a2.url: CaptureMetadata(time: known)], isComplete: false)
+            XCTAssertEqual(CaptureTimes(index: index).usesUTC, utc)
+        }
         // The listing arranges by the times the viewer set (`FolderScanner.captures`) when the order is by capture.
         FolderScanner.captures = synced
         defer { FolderScanner.captures = nil }

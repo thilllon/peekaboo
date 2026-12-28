@@ -361,13 +361,14 @@ of each lines up their cameras. It applies to `"captured"` and `"captured-desc"`
   them are read. The merge runs in the background and lists no folder again; the photo on screen stays, with every photo
   decoded around it.
 - Photos taken at the same moment go in the order of their folders, then by name. Photos without a capture time come
-  after the others, folder after folder, and so does a photo that joins later, until its time is read.
+  after the others, folder after folder, and so does a photo that joins later, until its time is read. One that another
+  app saves again keeps its place meanwhile.
 - Every photo names its own folder, in the HUD, the title and on its row of the image list (`CamB › IMG_0042.jpg`).
 - `opt+down` and `opt+up` go to the nearest photo of another folder, after or before the one on screen: what the other
   photographer took next, or last. At an end a toast says so (`No photo of another folder after this one`).
 - A [burst](#bursts) is one camera's, whatever the other cameras took between its photos.
-- [Compare](#compare) shows the photo on screen and those after it in the timeline, in the burst view too: a pane may show
-  another camera's photo.
+- [Compare](#compare) shows the photo on screen and those after it in the timeline: a pane may show another camera's
+  photo. In the burst view it shows the next photos of the burst instead, as in a folder of one camera.
 - An undo puts a photo back at its place in the timeline, and a change in one folder lists that folder alone. A
   [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) is found within its folder, as before. The picks, the filters, compare, the
   slideshow and `wrap` go by the timeline, and [resume](#resume) by the photo.
@@ -738,6 +739,10 @@ is for picking the best frame of a burst: the eyes, the expression, the focus.
   photo's full resolution, as many as `[cache]`'s full-resolution share holds together, a camera RAW's full-size JPEG
   first ([RAW at 100 %](#raw-at-100-)). Rotation and flips are each pane's own; the photo on screen keeps its own
   into its pane and back to one photo.
+- In the [burst view](#bursts) of folders merged into [one timeline](#one-timeline-from-several-folders) the panes go by
+  the burst: they show its photos one after another, whatever other cameras took between them, and past its last one the
+  next burst's. A photo in no burst has its own place among the bursts: one without a capture time comes after them all,
+  and so does one whose time is not read yet, until it is.
 - Again, Esc, or the other key: one photo (the selected one, at the zoom and pan the panes share) or the other count.
 
 #### Slideshow
@@ -1182,7 +1187,8 @@ another camera's photos lie between: the burst view steps over those, and the ne
   session. While it is on, next, previous, first, last and the jumps stay within the burst on screen (a step past its
   end stays there, with a toast naming the key that goes on: `Last in burst · ⌥→: next burst`), and the HUD says
   where in it the photo is: `IMG_0042.jpg · 42/5000 · Burst 3/7 · …` (`No capture time` on a photo in no burst, whose
-  steps go where they would without the view). The browsing set does not change: every photo decoded stays.
+  steps go where they would without the view, in one timeline of several folders to the photo next to it burst after
+  burst). The browsing set does not change: every photo decoded stays.
 
 Once a burst key or the burst view has been used, the first photos of the next and previous burst are decoded ahead,
 after the photos around the one on screen and only while nothing else decodes, so `opt+right` and `opt+left` show them

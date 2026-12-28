@@ -372,6 +372,68 @@ final class PipelineTests: PipelineTestCase {
         XCTAssertEqual(pipeline.stats.cachedBytes, cached)
     }
 
+    /// Steps that go burst after burst (`browsingOrder`: eight cameras in turn) decode the burst's photos alone, each once: what
+    /// is ahead there is neither dropped when it lands nor evicted from a budget that is over, though its position is the
+    /// farthest: the other cameras' photos decoded before go first. Memory pressure keeps the photos nearest there too. While
+    /// the bursts are being made again what is decoded stays.
+    func testWhatIsKeptGoesByTheBursts() {
+        let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 5, .full: 10])
+        let pipeline = makePipeline(decoder) { config in
+            config.screenBudget = 6 << 20
+            config.sweepLanes = 0
+        }
+        let cameras = 8, files = makeFiles(cameras * 20)
+        var entries: [URL: CaptureIndex.Entry] = [:]
+        for (i, file) in files.enumerated() {
+            entries[file.url] = CaptureIndex.Entry(stamp: FileStamp(file)!, metadata: CaptureMetadata(
+                time: CaptureTime(local: Double(i / cameras)), camera: "camera \(i % cameras)"))
+        }
+        let bursts = Bursts(files, index: CaptureIndex(entries: entries, isComplete: true), gap: 2, interleaved: true)
+        var order = BrowsingOrder.positions
+        pipeline.browsingOrder = { order }
+        func photo(_ k: Int) -> ImageFile { files[3 + k * cameras] }  // the fourth camera's
+        pipeline.setFiles(files, index: 3)
+        let before = [files[2], files[4], files[5]]  // decoded before the user turns to the bursts
+        XCTAssertTrue(spin { ([files[3]] + before).allSatisfy { self.has(pipeline, $0, .screen) } })
+        order = .bursts(bursts)
+        pipeline.prefetchHintsChanged()
+        XCTAssertTrue(spin { self.has(pipeline, photo(1), .screen) && self.has(pipeline, photo(2), .screen) })
+        spin(for: 0.3)
+        XCTAssertTrue([0, 1, 2].allSatisfy { has(pipeline, photo($0), .screen) }, "evicted for other cameras' photos")
+        for k in 1...15 {
+            spin(for: 0.15)
+            XCTAssertTrue(spin { self.has(pipeline, photo(k), .screen) }, "\(k) not decoded ahead")
+            pipeline.navigate(to: 3 + k * cameras, isRepeat: false, heading: 1)
+        }
+        spin(for: 0.3)
+        XCTAssertGreaterThan(pipeline.stats.evictions, 0)
+        XCTAssertLessThanOrEqual(pipeline.cachedBytes(for: .screen), 6 << 20)
+        let decoded = decoder.calls(.screen).map(\.url)
+        XCTAssertEqual(decoded.count, Set(decoded).count, "decoded again: \(decoded.map(\.lastPathComponent))")
+        // And the last of the third camera's, which lies before the first of the fourth's.
+        XCTAssertTrue(Set(decoded).isSubset(of: (0..<20).map { photo($0).url } + (before + [files[2 + 19 * cameras]]).map(\.url)),
+                      "\(decoded.map(\.lastPathComponent))")
+        for k in [14, 16] { XCTAssertTrue(has(pipeline, photo(k), .screen), "\(k)") }
+        XCTAssertFalse(has(pipeline, photo(3), .screen), "far behind goes first")
+
+        // The bursts are being made again, over budget: nothing goes, nor is anything new decoded ahead.
+        order = .unknown
+        pipeline.prefetchHintsChanged()
+        let evictions = pipeline.stats.evictions
+        var config = pipeline.config
+        config.screenBudget = 3 << 20
+        pipeline.updateConfig(config)
+        spin(for: 0.3)
+        XCTAssertEqual(pipeline.stats.evictions, evictions)
+        XCTAssertEqual(decoder.calls(.screen).count, decoded.count)
+        order = .bursts(bursts)
+        config.screenBudget = 32 << 20
+        pipeline.updateConfig(config)
+        pipeline.handleMemoryPressure(critical: false)
+        XCTAssertTrue(has(pipeline, photo(14), .screen), "one step away")
+        for k in 0..<11 { XCTAssertFalse(has(pipeline, photo(k), .screen), "\(k)") }
+    }
+
     func testMemoryPressureTrimsTiers() {
         let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 3, .full: 5])
         let pipeline = makePipeline(decoder)

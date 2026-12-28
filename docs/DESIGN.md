@@ -277,7 +277,9 @@ time-to-sharp equal to no-prefetch.
   at most). The viewer hands it the browsing set once the tags are read (the whole folder while a filter is on), so
   nothing runs before the first frame; its thread starts the first time the image on screen is sharp. A file a decode
   probed is not read again (the worker hands the probe's `ImageInfo.capture` over), nor one known from a set given
-  before and unchanged (a rescan, a filter): only new and changed files are read; another folder's are let go. Results
+  before and unchanged (a rescan, a filter): only new and changed files are read; another folder's are let go. Until a
+  changed file is read, what the version before said decides its place in a capture-time order and its burst, and nothing
+  else (`CaptureIndex.lastMetadata`): saved again in another app, it does not go to the timeline's end and back. Results
   reach the main thread as a new `CaptureIndex` at most every 0.5 s, when a set is given and when a pass ends, never per
   file: the main thread swaps a value (the index it replaces is freed off it). Navigation does not pay for it: the
   self-test's steps (40 at 3 Hz, 20 at 30 Hz) through a 5,000-file folder of fresh clones while it reads all along
@@ -845,10 +847,18 @@ viewers score 21–26 dB and alias 10–25× more.
   their photos' positions burst after burst (`members`) and every question is asked of a photo's place there, and in the
   burst view the neighbours are the burst's own (`Bursts.neighbour`: the next, the previous and the next but one, however
   many photos of other cameras lie between): they are hinted, prepared on the GPU with their fit canvases and have their
-  HUD lines drawn ahead, as the photos at ±1 and +2 are elsewhere, so a step costs what an ordinary one does. A photo
-  that leaves the set in that view gives way to its burst's neighbour (`Bursts.next`), one of those prepared. A merge that
+  HUD lines drawn ahead, as the photos at ±1 and +2 are elsewhere, so a step costs what an ordinary one does. The
+  pipeline goes by the same places there (`ImagePipeline.browsingOrder`, a `BrowsingOrder.bursts`): the prefetch windows
+  and the sweep reach along them and do not wrap, and the ETA that says what a late decode is worth, what a full budget
+  evicts first and what memory pressure keeps counts steps, not positions (by positions the windows decoded other cameras'
+  photos, and the burst's next, farthest away, went first and was decoded again). While the bursts are being made
+  (`.unknown`, milliseconds) no window is planned, no decode is dropped as late and no full budget evicts; memory pressure
+  alone lets go by position. Any other set pays one optional closure per plan, late decode and eviction pass. A photo that
+  leaves the set in that view gives way to its burst's neighbour
+  (`Bursts.next`), one of those prepared, whether the app moved it or a listing comes without it. A merge that
   moves no photo sets no files, so its landing asks for the bursts itself; until they are made, those of the other kind
-  count as none (`burstsAsMade`).
+  count as none (`burstsAsMade`). A step from a photo in no burst counts places too, so the step back undoes the one that
+  went to it.
 - Slideshow (#123, `view.slideshow`): a main-queue work item every `[slideshow] interval` seconds runs an ordinary
   step to the next photo (`navigate`: the burst view's clamp, the filter's set and the prefetch as for →), so each step
   is a prefetch hit: at a step the rhythm the plan sees is at most 2 s (`NavModel` caps the interval it learns), within
@@ -1074,6 +1084,23 @@ viewers score 21–26 dB and alias 10–25× more.
   (`setCompared`): screen tiers right after the current one's, gating prefetch, pinned like the current file; with the
   view beyond the screen tiers, their full tiers after the current one's, as many as `fullBudget` holds (a RAW's
   full-size JPEG first, #97). Navigation outside the mode pays one optional check per `renderer` access and frame.
+  In the burst view of folders merged by capture time (#239) the panes hold consecutive places burst after burst
+  (`ComparePanes.Order`) instead of positions, so a step goes to the pane beside or to the photo that slides in, as in a
+  folder of one camera: what the pipeline is told to decode (`files(showing:in:)`, the hints), what the renderers prepare
+  and what replaces a photo that leaves (`Order.next`) ask the same order. A photo in no burst has its place there like any
+  other; one whose time was never read is among the last until it is. Everywhere else the order is the set's. While the
+  bursts are being made again, the panes go by the photos around them in the last ones (`held`: a screenful on each side,
+  those still in the set), so a pane changes only when its photo left; if that takes more photos than those, it stays empty
+  until the bursts land, which then move the panes as far as they must, and a step to a photo not known yet waits for them
+  as a burst key does (`pendingBurstStep`). A photo that leaves is remembered with what was around it (`left`, the last
+  64), so an undo puts it back there at once; one not remembered goes where its position fits. When the set or the order
+  changed, in any folder, the photo on screen keeps its pane; if it left, the first of the panes' photos still there leads.
+  A step's key in that view (four cameras, 5,000 photos; main-thread instructions, release, headless, medians of 3 rounds
+  interleaved with the build before) takes 0.69 M when the panes slide and 0.49 M within them for 2 panes, 0.79 M and
+  0.56 M for 4 (0.81 and 0.78, 1.25 and 0.54 M while the panes went by the timeline); in a plain folder of 5,000 photos
+  0.64 and 0.46 M, 0.73 and 0.51 M, as before to 3 %: an unchanged set costs one comparison (`Order.revision`). Fifteen
+  steps on from the panes' end decode 15 photos sharp there, with 2 panes, with 4 and in the single view (59, 67 and 58
+  while the panes and the windows went by the timeline).
   Measured on M4 Pro (release, headless, ≥ 85 % idle, interleaved with the build before these changes): entering
   takes 1.5 ms of the main thread for 2 panes and 1.5 ms for 4, leaving 0.5–0.9 ms; a step within the mode 0.32 ms
   on a performance core and 1.07–1.14 ms on an efficiency core (before: 0.38–0.44 / 1.29 ms; the single view's step
