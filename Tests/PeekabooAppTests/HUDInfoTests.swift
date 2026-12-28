@@ -842,6 +842,9 @@ final class HUDInfoTests: ViewerTestCase {
         // Two frames (of four): the frame after them is not the one shown last with the info.
         play(2)
         XCTAssertEqual(property(viewer, "hudUpdates") as Int?, updates, "details built while the info was hidden")
+        // The details follow the frames at most 10 times a second: on a slow Mac the next one may be due sooner than that.
+        let deadline = giveUp(after: 10)
+        while let due = playing.deadline, due - CACurrentMediaTime() < 0.15, Date() < deadline { play(1) }
         viewer.perform(.hudHide)
         play(1)
         XCTAssertEqual(frameRow(), "\((last ?? -1) + 1)/4", "the first frame after the info shows again names another")

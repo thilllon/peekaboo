@@ -128,6 +128,12 @@ final class PendingListingTests: ViewerTestCase {
         for url in jpegs { try FileOperations.write(FileOperations.flag("reject", in: FileOperations.Tags()), to: url) }
     }
 
+    /// Until the folder's marks are known: what acts on the rejects is refused before that.
+    private func waitForTheTags(_ viewer: ViewerWindowController, line: UInt = #line) {
+        XCTAssertTrue(spin(20) { (self.property(viewer, "picksListing") as [ImageFile]?)?.isEmpty == false }, "the tags were not read",
+                      line: line)
+    }
+
     /// Empty folders again, but `other`.
     private func startOver(_ more: URL...) throws {
         for directory in [folder!, trash] + more { try? FileManager.default.removeItem(at: directory) }
@@ -341,7 +347,7 @@ final class PendingListingTests: ViewerTestCase {
         let viewer = try makeViewer()
         viewer.confirm = { _, _, _ in true }
         openAndWait(viewer, [jpegs[1]])
-        spin(0.3)
+        waitForTheTags(viewer)
         let batch = HeldTrash(of: "T.JPG")
         viewer.perform(.trashRejects)
         XCTAssertTrue(spin(20) { batch.isThere })
@@ -372,7 +378,7 @@ final class PendingListingTests: ViewerTestCase {
         let viewer = try makeViewer()
         viewer.confirm = { _, _, _ in true }
         openAndWait(viewer, [folder, other], file: "A.JPG")
-        spin(0.3)
+        waitForTheTags(viewer)
         let batch = HeldTrash(of: "A.JPG")
         viewer.perform(.trashRejects)
         XCTAssertTrue(spin(20) { batch.isThere })
@@ -587,7 +593,7 @@ final class PendingListingTests: ViewerTestCase {
             let viewer = try makeViewer()
             viewer.confirm = { _, _, _ in true }
             openAndWait(viewer, [jpegs[2]])
-            spin(0.3)
+            waitForTheTags(viewer)
             var trash: HeldTrash?, back: HeldMove?
             if undoing {
                 viewer.perform(.trashRejects)
@@ -638,7 +644,7 @@ final class PendingListingTests: ViewerTestCase {
         let viewer = try makeViewer()
         viewer.confirm = { _, _, _ in true }
         openAndWait(viewer, [jpegs[2]])
-        spin(0.3)
+        waitForTheTags(viewer)
         let batch = HeldTrash(of: "A.JPG")
         viewer.perform(.trashRejects)
         XCTAssertTrue(spin(20) { batch.isThere })
@@ -1087,7 +1093,7 @@ final class PendingListingTests: ViewerTestCase {
             let viewer = try makeViewer()
             viewer.confirm = { _, _, _ in true }
             openAndWait(viewer, [cards[1].appendingPathComponent("M.JPG")])
-            spin(0.3)
+            waitForTheTags(viewer)
             var trash: HeldTrash?, back: HeldMove?
             if undoing {
                 viewer.perform(.trashRejects)
@@ -1164,7 +1170,7 @@ final class PendingListingTests: ViewerTestCase {
         let viewer = try makeViewer()
         viewer.confirm = { _, _, _ in true }
         openAndWait(viewer, [third.appendingPathComponent("U.JPG")])
-        spin(0.3)
+        waitForTheTags(viewer)
         let batch = HeldTrash(of: "T.JPG")
         viewer.perform(.trashRejects)
         XCTAssertTrue(spin(20) { batch.isThere })
@@ -1197,7 +1203,7 @@ final class PendingListingTests: ViewerTestCase {
             let viewer = try makeViewer()
             viewer.confirm = { _, _, _ in true }
             openAndWait(viewer, inSet ? [folder, other] : [folder], file: "A.JPG")
-            spin(0.3)
+            waitForTheTags(viewer)
             let more = inSet ? ["o00.jpg"] : []
             viewer.perform(.trashRejects)
             settles(viewer, ["C.JPG + C.CR3 + C.xmp"] + more)
@@ -1917,7 +1923,7 @@ final class PendingListingTests: ViewerTestCase {
             let viewer = try makeViewer()
             viewer.confirm = { _, _, _ in true }
             openAndWait(viewer, urls)
-            spin(0.3)
+            waitForTheTags(viewer)
             viewer.perform(.trashRejects)
             settles(viewer, ["img00.jpg", "img02.jpg", "img04.jpg"])
             viewer.perform(.undo)

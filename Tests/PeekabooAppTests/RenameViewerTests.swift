@@ -1928,7 +1928,11 @@ final class RenameViewerTests: ViewerTestCase {
         }
         openAndWait(viewer, [folder], file: "a00.jpg")
         XCTAssertTrue(spin(20) { self.names(viewer).count == 6 && !viewer.isListingPendingForTests })
-        spin(0.5)
+        // The folder events of the photos above may come late, and would have their folders listed with the renamed one's.
+        // Events come in order: with this file's all of them are in. (Another of its own may follow, for the same folder.)
+        let last = folder.appendingPathComponent("Card B/last.jpg")
+        XCTAssertTrue(FileManager.default.createFile(atPath: last.path, contents: nil))
+        XCTAssertTrue(spin(60) { self.names(viewer).count == 7 && !viewer.isListingAgainForTests })
         viewer.perform(.jump(2))
         for (action, name) in [(Action.rename("W"), "W.jpg"), (.undo, "a00.jpg")] {
             let serial = viewer.lastSetRescan.serial
@@ -1942,12 +1946,12 @@ final class RenameViewerTests: ViewerTestCase {
         let there = folder.appendingPathComponent("Card B", isDirectory: true)
         for i in 0..<3000 { FileManager.default.createFile(atPath: there.appendingPathComponent("x\(i).jpg").path, contents: nil) }
         func inFlight() -> Bool { property(viewer, "rescanInFlight") ?? false }
-        XCTAssertTrue(spin(20) { viewer.pipeline.files.count == 3006 && !inFlight() })
+        XCTAssertTrue(spin(20) { viewer.pipeline.files.count == 3007 && !inFlight() })
         spin(0.5)
         try Data("new".utf8).write(to: there.appendingPathComponent("y.jpg"))
         XCTAssertTrue(spin(20, until: inFlight))
         viewer.perform(.rename("W"))
-        XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.name == "W.jpg" && viewer.pipeline.files.count == 3007 && !inFlight() })
+        XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.name == "W.jpg" && viewer.pipeline.files.count == 3008 && !inFlight() })
         XCTAssertEqual(viewer.lastSetRescan.listed.count, 1, "listed \(viewer.lastSetRescan.listed)")
     }
 
