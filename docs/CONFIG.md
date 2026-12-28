@@ -995,8 +995,37 @@ Missing folders are created. A file never overwrites another one: a name that is
 broken symbolic link) becomes `name 2.jpg`, `name 3.jpg`, … (like Finder's Keep Both), decided by an
 exclusive rename, so a file that appears at the last moment is not replaced either. Undo moves the file
 back (or removes the copy). Copies, and moves to another volume, run in the background: the next image
-shows at once, and a failure brings the file back. So do their undo and redo; another ⌘Z or ⇧⌘Z waits
-until the one in progress has finished.
+shows at once, and a failure brings the file back. So do their undo and redo; another ⌘Z or ⇧⌘Z does
+nothing until the one in progress has finished, and the toast says so.
+
+While photos are on their way:
+
+- **⌘Z takes back the last thing you did**, also while a photo is still being copied, moved to another volume or trashed
+  with its RAW: what you did since goes first, at once. Then ⌘Z waits for that photo, and the toast says so (`Undo waits ·
+  still copying IMG_0042.JPG to Selects`), and takes it back when it is there. Should the copy fail, that ⌘Z does nothing,
+  nor do those behind it; one for a newer change still goes ahead. When a ⌘Z or ⇧⌘Z itself fails, all that wait behind it
+  are dropped. Another file action meanwhile drops a ⌘Z that waits, and so does opening another folder; the toast says so
+  (`the undo that waited is dropped`). Quitting drops it too. A batch refuses ⌘Z and ⇧⌘Z while it runs.
+- **Nothing waits for ever**: when the photo is still on its way after a minute (a network share went away), ⌘Z gives up
+  and says so (`Still copying IMG_0042.JPG to NAS · ⌘Z again undoes the change before it`). From then on ⌘Z goes past it, to
+  the changes before it that are not about that photo, whatever it was called and wherever it was then; those stay, and can
+  be undone once the copy has ended. The folder does not wait for the copy any more either: it is listed with what is there,
+  and again when the copy ends. It is the same with a batch, an undo or a redo that has not got on for a minute: ⌘Z says so,
+  and the next one goes past it. Not with a rename. What ends after all is undone in its turn; a ⌘Z that waits meanwhile
+  still goes past it. A ⇧⌘Z of something about a photo that was left behind so does nothing until that has ended, and the
+  toast says what runs (`Still undoing the last change: wait for it to finish`).
+- **A photo that is being copied keeps its files**: the Trash, a delete, a move and a rename of it are refused until it is
+  copied (`Still copying IMG_0042.JPG to Selects: wait for it to finish`), of a batch for the photos it has yet to do. The
+  same goes for a photo that ⌘Z or ⇧⌘Z puts back, moves or copies in the background. A photo that is being moved, trashed or
+  put back, or whose copy still gets its RAW, is not copied, rated, labelled or flagged there either, when the folder is listed
+  meanwhile: it may be there without its RAW. One that waits for its new name, or for its old one back, is. Other photos do
+  not wait, except for a rename: it waits for any photo that is on its way with its RAW or a sidecar, and for a batch, an undo
+  and a redo.
+- **No copy starts in a folder that is losing files**: while ⌘Z, ⇧⌘Z, a move, a rename or the Trash (of a photo with its RAW,
+  or of many) still changes files there, a copy into it is refused, and the toast says what runs. It would take a RAW that
+  goes a moment later for one that is there already.
+- When another app took the RAW or a sidecar that a copy was to take along, the toast names it: `Copied to Selects without
+  IMG_0042.CR3`.
 
 Safety rules:
 
@@ -1018,7 +1047,7 @@ Safety rules:
   is left as it is (`IMG_0042.jpg changed during the move: copied to Card, original left as it is`).
   If the file was written to during the copy, the copy may be torn: it is removed again and nothing
   moves. Undo and redo of a move across volumes follow the same rule.
-- A copy holds the whole photo, Finder tags included, also when that goes to the Trash, is moved, renamed or deleted
+- A copy holds the whole photo, Finder tags included, also when another app trashes, moves, renames or deletes that
   while its RAW still waits to be copied to a card. A file that another app writes to while it is copied is not copied
   (`Cannot copy IMG_0042.CR3: it changed while it was being copied`): copy it again.
 - Undo and redo leave a file alone if it was replaced or edited since the action (`IMG_0042.jpg was replaced or edited
@@ -1448,7 +1477,7 @@ you and it.
 | nothing open, an empty folder, the window closed | `No image is open`; for a folder that is not there or cannot be read, the reason the window shows |
 | a photo that cannot be opened | its file can be moved, copied, rated; a zoom or a rotation is an error with the reason |
 | you opened a folder, or went to another photo, before it could run | `A folder was opened first: nothing done`, `Another photo came on screen first: nothing done` |
-| an undo or redo that waited for a [rename](#rename), when you did something else first, or the change before it failed | `Another action came first: nothing done`, `The change before it failed: nothing done` |
+| an undo or redo that waited for a [rename](#rename) or for a [photo on its way](#move-and-copy), when you did something else first, the change before it failed, or a minute went by | `Another action came first: nothing done`, `The change before it failed: nothing done`, `Still copying IMG_0042.JPG to NAS · ⌘Z again undoes the change before it` |
 | `exec:` | an error: a script has a shell of its own |
 | `file.print`, in a batch too | an error: macOS's print panel prints with Return, which you may be typing for something else when it comes. Press ⌘P or ⇧⌘P in Peekaboo, or print the files of `list photos` in the script itself |
 | a folder that is not under `[slots]` by its full path (`/…`, `~/…`), an app that is not under `[apps]` (`file.copy:~/Album`, `file.open_with:Preview`, in a batch too) | `file.copy:~/Album does not run for another app: name a folder by its full path under [slots] in config.toml`. Nor does a slot with a relative path (`./_keep`, `../Selects`): its folder depends on the path the photo was opened by, which the other app may have chosen. Nor does `last`: a script cannot know which folder that is. `ask` does. Your own bindings take any folder and app |
@@ -1459,11 +1488,13 @@ you and it.
   the ratings in the photos ([`[rating] xmp`](#xmp-ratings)) or their capture times (a list or a batch rename in
   [capture-time order](#capture-time-order), `nav.next_burst`), those too; for a list, the end of a batch that moves or
   trashes photos; for a list and what goes by the names of files (`file.…`, `meta.…`, a batch, an undo,
-  `view.slideshow`), the end of a [rename](#rename) and the folder listed with its new names; and for every action, the
-  end of a menu that is open. A minute at most: then nothing runs, and the error names what is still missing (`Still
-  reading the folder: try again in a moment`). `app.open`, `app.close`, `app.quit`, `app.make_default` and those of the
-  config are about no photo and wait for an open menu alone. AppleScript gives up after two minutes unless `with timeout`
-  says otherwise (`--run` waits a day); the batch goes on, and stopping the script does not stop it.
+  `view.slideshow`), the end of a [rename](#rename) and the folder listed with its new names; for `file.…`, `meta.…` and a
+  batch, the folder listed again when a photo that could not go came back, or one that ⌘Z had gone past has ended, as it may
+  lack its RAW until then; and for every action, the end of a menu that is open. A minute at most: then nothing runs, and the
+  error names what is still missing (`Still reading the folder: try again in a moment`). `app.open`, `app.close`, `app.quit`,
+  `app.make_default` and those of the config are about no photo and wait for an open menu alone. AppleScript gives up after
+  two minutes unless `with timeout` says otherwise (`--run` waits a day); the batch goes on, and stopping the script does not
+  stop it.
 - **Which photo**: an action on the photo on screen (`file.trash`, `meta.rate:5`) means the one that is there when its turn
   comes, once the folder is listed, by the name it has then; a batch and a list, the folder that was open when they were sent.
 - **Questions** (`file.delete`, a batch to the Trash, `file.rename`, `ask`, `app.open`) are asked as for a key, but

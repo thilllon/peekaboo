@@ -276,8 +276,9 @@ final class UndoAwayTests: XCTestCase {
         // A batch of copies that was recorded while another batch renamed the photos it copied.
         let late = FileOperations(), folder = cards[0].mountPoint.appendingPathComponent("late", isDirectory: true)
         let photos = try write(["a.JPG", "b.JPG"], in: folder)
+        let renaming = late.begin()
         late.record(FileOperations.copyAll(photos, toFolder: folder.appendingPathComponent("copies", isDirectory: true)).batch)
-        late.record(FileOperations.renameAll(photos.map { .init(url: $0, name: "L-\($0.lastPathComponent)") }), since: 0)
+        late.record(FileOperations.renameAll(photos.map { .init(url: $0, name: "L-\($0.lastPathComponent)") }), at: renaming)
         let after = works[0].map(state)
         cards[0].detach()
         // The other card as the change left the first: what an undo looks for is there.

@@ -139,7 +139,7 @@ final class StoredNameTests: XCTestCase {
             let ops = FileOperations()
             ops.trashesUndoneCopies = false
             try ops.copy(urls[0], toFolder: keep)
-            for names in [[pair[0]], pair, pair] {
+            for (round, names) in [[pair[0]], pair, pair].enumerated() {
                 for _ in 1...2 {
                     XCTAssertEqual(stored(keep), spelled(names))
                     XCTAssertNotNil(try ops.undo())
@@ -148,7 +148,7 @@ final class StoredNameTests: XCTestCase {
                 }
                 XCTAssertNotNil(try ops.undo())
                 XCTAssertEqual(stored(shoot), spelled(pair))
-                if ops.recordedChanges == 1 {
+                if round == 0 {
                     ops.record(try FileOperations.transfer(urls[0], companions: companions, toFolder: keep, copy: true))
                 } else {
                     ops.record(FileOperations.copyAll([urls[0]], companions: [companions], toFolder: keep).batch)

@@ -1805,6 +1805,66 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(listing(trash), ["X.jpg"])
     }
 
+    /// The Trash of a pair fails while another pair is on its way there, which holds the folder's listing: until that is made,
+    /// the photo that came back may lack its RAW (#229). A command that takes photos waits for it, where the key is refused, and
+    /// then does its work with the RAW. An undo and the slideshow do not need it, and go ahead as their keys do.
+    func testWhatTakesPhotosWaitsForTheListingOfOneThatCameBack() throws {
+        let pair = ["img00.CR3", "img00.jpg"], last = ["img02.CR3", "img02.jpg"]
+        let done: [(id: String, says: String, leaves: [String])] = [
+            ("file.trash", "Moved to Trash with img00.CR3 · ⌘Z", last),
+            ("file.copy:out", "Copied to out with img00.CR3 · ⌘Z", pair + last),
+            ("file.rename:W", "Renamed to W.jpg with img00.CR3 · ⌘Z", ["W.CR3", "W.jpg"] + last),
+            ("file.copy_picks:out", "Copied 1 pick to out · ⌘Z", pair + last),
+            ("batch.picks:file.move:out", "Moved 1 pick to out · ⌘Z", last),
+            ("meta.rate:3", "★★★", pair + ["img00.xmp"] + last + ["img02.xmp"]),  // the RAWs' own
+        ]
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        defer { chmod(trash.path, 0o755) }
+        for (id, says, leaves) in done {
+            let viewer = try makeViewer(toml: slots + "[slideshow]\nshuffle = true\ninterval = 60\n[rating]\n"
+                                        + "xmp = \(id == "meta.rate:3")\n")
+            let urls = writeSequence(3)
+            for url in urls { try Data("RAW".utf8).write(to: url.deletingPathExtension().appendingPathExtension("CR3")) }
+            try FileOperations.write(FileOperations.flag("pick", in: FileOperations.tags(of: urls[0])), to: urls[0])
+            guard FileOperations.isPicked(urls[0]) else { throw XCTSkip("volume does not store Finder tags") }
+            openAndWait(viewer, [urls[1]])
+            XCTAssertEqual(names(wait(list(viewer, "picks"))), ["img00.jpg"])
+            let gate = Gate()
+            viewer.perform(.trash)
+            XCTAssertTrue(spin(20) { gate.reached == 1 })
+            viewer.perform(.first)
+            chmod(trash.path, 0o555)
+            viewer.perform(.trash)
+            XCTAssertTrue(spin(20) { self.toastText(viewer)?.hasPrefix("Cannot move img00.jpg to the Trash") == true },
+                          toastText(viewer) ?? "-")
+            chmod(trash.path, 0o755)
+            viewer.perform(.last)
+            viewer.perform(.flag("pick"))
+            XCTAssertTrue(spin(20) { FileOperations.isPicked(urls[2]) })
+            viewer.perform(.first)
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, "img00.jpg")
+
+            viewer.commandPatience = 0.2
+            XCTAssertEqual(run(viewer, id), .failed("Still busy with the last photo: wait for it to finish"), id)
+            XCTAssertEqual(run(viewer, "view.slideshow"), .text("Slideshow: 60 s · shuffled · any key stops it"))
+            XCTAssertEqual(run(viewer, "view.slideshow"), .text("Slideshow stopped"), "which would hold the listing for good")
+            XCTAssertEqual(run(viewer, "app.undo"), .text("Undo: Tags"))
+            XCTAssertFalse(FileOperations.isPicked(urls[2]))
+            viewer.commandPatience = 60
+            let answer = send(viewer, id)
+            spin(0.2)
+            XCTAssertNil(answer.value, id)
+            gate.open.signal()
+            XCTAssertEqual(wait(answer), .text(says), id)
+            idle(viewer)
+            XCTAssertTrue(spin(20) { self.listing(self.folder) == leaves }, "\(id): \(listing(folder))")
+            viewer.close()
+            for folder in [folder!, out, trash] {
+                for name in listing(folder) { try FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
+            }
+        }
+    }
+
     /// A slideshow holds the listing after a rename until it stops, and would show names that no file has: it waits as well.
     func testASlideshowWaitsForARename() throws {
         let viewer = try makeViewer(toml: "[slideshow]\nshuffle = true\ninterval = 60\n")
@@ -1932,7 +1992,7 @@ final class CommandTests: ViewerTestCase {
         idle(viewer)
         XCTAssertEqual(toastText(viewer), "Undo: Rename 4 photos")
 
-        // A copy that began before the rename fails while the undo waits for that.
+        // The copy of another photo that began before the rename fails while the undo waits for that.
         let locked = root.appendingPathComponent("locked", isDirectory: true)
         try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o555])
@@ -1940,7 +2000,9 @@ final class CommandTests: ViewerTestCase {
         let copy = send(viewer, "file.copy:ask")
         try fileActions(viewer).pickDestination = { _ in nil }
         XCTAssertEqual(wait(copy), .cancelled)
+        viewer.perform(.next)
         viewer.perform(.copy(locked.path))
+        viewer.perform(.previous)
         viewer.perform(.rename("W"))
         viewer.perform(.undo)
         XCTAssertTrue(spin(20) { self.toastText(viewer)?.hasPrefix("Cannot copy") == true }, toastText(viewer) ?? "-")
