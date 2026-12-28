@@ -432,7 +432,10 @@ final class VoiceOverTests: ViewerTestCase {
             said = []
             body()
             voiceOver.sceneMayHaveChanged()
-            spin(0.1)
+            // The main queue runs what is due in its order: this comes after the check, however late both are.
+            var checked = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2 * voiceOver.quietTime) { checked = true }
+            XCTAssertTrue(spin(10) { checked })
             return said
         }
         XCTAssertEqual(change { (scene.photo, scene.awaits, words) = (URL(fileURLWithPath: "/b.jpg"), [.count, .marks], "b.jpg, listing") },
