@@ -642,6 +642,17 @@ viewers score 21–26 dB and alias 10–25× more.
   on by a later change. And not always on a nearly full card, which can give the ID of a photo that was moved away to the
   next one that comes back: of two photos of exactly one size that had one ID in turn, the undo of one's rename is refused
   as if the photo had been replaced.
+- The Trash of a card (#259): on some mounts of exFAT and FAT32 (of exFAT disk images one in three in one hour, one in
+  twenty in another) `FileManager.trashItem` fails for every file for as long as the card stays in (`NSCocoaErrorDomain` 512
+  over `NSOSStatusErrorDomain` -36), though it has just made `.Trashes/<uid>` there and a rename into it works.
+  `FileOperations.renameIntoTrash` does that then: after that very error only, so that a Trash that works costs nothing
+  more, under a free name, and only while neither folder is a symbolic link, as a card may come from anywhere. Whatever
+  else fails keeps macOS's error; a locked file gets the same one there, and its rename fails. What `trashItem` would add
+  is the note for Finder's Put Back, in the `.DS_Store` there.
+- exFAT has no exclusive rename (`renamex_np` fails with `ENOTSUP`): a name is looked up, then taken, and two photos of one
+  name from two folders, trashed or moved at the same moment, replaced each other. So one thread at a time does both
+  (`FileOperations.takingAName`), by volume: a network share that hangs keeps no card waiting. A file that another app makes
+  between the two could still be replaced.
 - The order of the undos (#229): what runs off the main thread (a copy, a move to another volume, a photo with its
   companions, a batch, a slow undo or redo) takes its place on the undo stack as it begins (`FileOperations.begin`): an
   entry that only holds it, until `record(_:at:)` puts the change there, below those recorded since, or `drop` takes it
