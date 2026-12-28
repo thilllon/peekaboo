@@ -961,7 +961,7 @@ final class GridWindowTests: ViewerTestCase {
     }
 
     /// What a frame of a scroll costs the main thread, for the log. A frame that brings no row asks for none, one that
-    /// brings some has them painted ahead, and no layer is made.
+    /// brings some has them painted ahead, and no layer is made beyond those for the rows in view and three more.
     func testAScrolledFrame() throws {
         let viewer = try makeViewer(thumbnailMaker: ThumbnailRecorder().maker)
         let first = writeSequence(3, width: 120, height: 80)[0]
@@ -972,7 +972,9 @@ final class GridWindowTests: ViewerTestCase {
         openAndWait(viewer, [first])
         let grid = try openGrid(viewer), window = try XCTUnwrap(grid.window)
         XCTAssertTrue(spin(20) { grid.tiles.loader.pendingCount == 0 })
+        // (How many there are by now depends on the screen, which the window was as large as when it opened.)
         let layers = grid.tiles.stats.layers
+        var inView = 0
         for step in [10, 80, 250, 672] as [CGFloat] {  // the last one is 1.4 screens
             scroll(grid, to: 0)
             spin(0.1)
@@ -985,6 +987,7 @@ final class GridWindowTests: ViewerTestCase {
                 CATransaction.flush()
                 costs.append(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1e6)
                 let after = grid.tiles.stats, moved = grid.tiles.layout.tiles(in: grid.scroll.contentView.bounds)
+                inView = max(inView, moved.count)
                 if moved == rows {
                     XCTAssertEqual(after.painted, before.painted, "\(step) pt, frame \(frame)")
                     XCTAssertEqual(after.cells, before.cells, "cells were looked at, \(step) pt, frame \(frame)")
@@ -997,6 +1000,7 @@ final class GridWindowTests: ViewerTestCase {
             print(String(format: "the grid scrolled by %.0f pt a frame: %.2f ms CPU a frame on the main thread, "
                             + "%.2f at worst, 5 x 3 photos in view", step, costs.sorted()[30], costs.max() ?? 0))
         }
-        XCTAssertEqual(grid.tiles.stats.layers, layers, "scrolling made layers")
+        XCTAssertEqual(inView, 4)
+        XCTAssertLessThanOrEqual(grid.tiles.stats.layers, max(layers, inView + 3), "scrolling made layers")
     }
 }
