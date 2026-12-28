@@ -1581,6 +1581,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         if hadFailed { hud.setMessage(nil) }
+        // Another version than its tags are known of, which no listing said (a file written in place, #266).
+        if !knowsTags(of: file), tagReadSerials[file.url] == nil { loadTags(for: file) }
         if pipeline.isSwitched(mainRenderer.image), !pipeline.isSwitched(image) {
             if image.tier != .preview { mainRenderer.prepare(image) }   // for the way back (`switchHDR`), which shows it at once
             updateHUD()
@@ -2794,6 +2796,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if filter == nil, pipeline.index(of: rating.url, name: name) == nil { continue }
             var marks = picks.marks(of: rating.url)
             guard !marks.fromSidecar, marks.fileRating != rating.stars else { continue }
+            // With a filter on the pipeline does not say so: one that left is among the forgotten, unless it came back.
+            if filter != nil, picksForgotten.contains(rating.url),
+               !allFiles.contains(where: { $0.name == name && $0.url == rating.url }) { continue }
             marks.fileRating = rating.stars
             guard let flips = setMarks(rating.url, marks, refiltering: false) else { continue }
             changed += 1
@@ -2872,6 +2877,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func finishReadingPicks(_ read: PicksRead, ms: Double) {
         let before = picks.urls
         let wasKnown = picksKnown
+        let isStale = picks.lostFilesDuringRead
         // The marks the read replaces (a folder's rejects, say) are freed off the main thread.
         Retired.release(picks)
         picks.finishRead(read)
@@ -2880,9 +2886,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Retired.release(picksListing)
         picksListing = read.listing
         // The tags are read: the metadata sweep goes on over the same listing (the array `picksListing` keeps, so the
-        // sweep adds no reference to the pipeline's set).
+        // sweep adds no reference to the pipeline's set), but for photos that left meanwhile: it would bring their ratings back.
         holdSweep()
-        pipeline.sweepMetadata(of: read.listing)
+        pipeline.sweepMetadata(of: isStale ? browsingSet : read.listing)
         Trace.log(String(format: "picks: %d of %d files, %d rejects, %d rated (%d read in %.1f ms)", picks.count,
                          read.listing.count, picks.rejectCount, picks.ratedCount(atLeast: 1), read.read, ms))
         if let filter {
