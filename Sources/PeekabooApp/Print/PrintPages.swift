@@ -12,6 +12,7 @@ final class PrintPages: NSView {
         let saved: URL?
         let problem: String?
         let unread: [String]
+        let layout: SheetLayout
     }
 
     let photos: [SheetPhoto]
@@ -27,20 +28,22 @@ final class PrintPages: NSView {
     var onPreview: () -> Void = {}
 
     private let lock = NSLock()
-    private var chosenLayout = SheetLayout()
-    /// The main thread sets it, from the panel; the others read it.
+    private var chosenLayout: SheetLayout
+    /// The main thread sets it, from the panel, which then asks for its pages anew: no page asked for before is made any
+    /// more. The others read it.
     var layout: SheetLayout {
         get { lock.withLock { chosenLayout } }
-        set { lock.withLock { chosenLayout = newValue } }
+        set { lock.withLock { (chosenLayout, round, wanted) = (newValue, 0, 0) } }
     }
     /// The job's, on AppKit's thread: the pages drawn (nil before it begins), and what went wrong.
     private var drawnPages: Int?
     private var problem: String?
     private var unread: [String] = []
 
-    init(_ photos: [SheetPhoto], pipeline: ImagePipeline) {
+    init(_ photos: [SheetPhoto], layout: SheetLayout, pipeline: ImagePipeline) {
         self.photos = photos
         self.pipeline = pipeline
+        chosenLayout = layout
         pool = PixelBufferPool(device: pipeline.pool.device, maxRetainedBytes: 0)
         super.init(frame: .zero)
     }
@@ -94,19 +97,21 @@ final class PrintPages: NSView {
     /// drawn on the main thread and never waits. False when the job must not go on.
     func draw(page: Int, in area: CGRect, dpi: CGFloat?, into context: CGContext) -> Bool {
         let layout = layout, onPage = layout.photos(on: page, of: photos.count)
+        let cell = { layout.cell($0 - onPage.lowerBound, in: area) }, size = layout.cell(0, in: area).size
         guard let dpi else {
-            let pictures = previews(of: Preview(photos: onPage, pixels: layout.pixels(in: area.size, dpi: 72)))
-            for i in onPage { layout.draw(pictures[i] ?? nil, in: area, into: context) }
+            let pictures = previews(of: Preview(photos: onPage, pixels: layout.pixels(in: size, dpi: 72)))
+            for (k, i) in onPage.enumerated() {
+                layout.draw(photos[i], k < pictures.count ? pictures[k] : nil, in: cell(i), into: context)
+            }
             return true
         }
         for i in onPage {
             autoreleasepool {
-                let longSide = { @Sendable in layout.pixels(of: $0, in: area.size, dpi: dpi) }
-                let decoded = decode(i, longSide: longSide) { [self] in !isStopped() }
-                guard !isStopped() else { return }
-                let picture = decoded?.image().map { layout.cut($0, to: area.size) }
+                let longSide = { @Sendable in layout.pixels(of: $0, in: size, dpi: dpi) }
+                guard let decoded = decode(i, longSide: longSide, while: { [self] in !isStopped() }), !isStopped() else { return }
+                let picture = decoded?.image().map { layout.cut($0, to: size) }
                 if picture == nil { noteUnread(photos[i]) }
-                layout.draw(picture.flatMap { SheetPicture.jpeg($0) ?? $0 }, in: area, into: context)
+                layout.draw(photos[i], picture.flatMap { SheetPicture.jpeg($0) ?? $0 }, in: cell(i), into: context)
             }
             if isStopped() || problem != nil { return false }
         }
@@ -121,13 +126,14 @@ final class PrintPages: NSView {
         if access(folder.path, F_OK) != 0 { problem = "Printing stopped: \(folder.lastPathComponent) is no longer there" }
     }
 
-    /// Photo `i` decoded once the viewer has nothing to decode, so that browsing never waits for a page; nil when it cannot be
-    /// read, or is not `wanted` any more before its turn comes. The idle slot is free again before the picture is scaled.
-    private func decode(_ i: Int, longSide: @escaping @Sendable (CGSize) -> Int, while wanted: () -> Bool) -> SheetPicture? {
+    /// Photo `i` decoded once the viewer has nothing to decode, so that browsing never waits for a page: `.some(nil)` when it
+    /// cannot be read, nil when it is not `wanted` any more before its turn comes. The idle slot is free again before the
+    /// picture is scaled.
+    private func decode(_ i: Int, longSide: @escaping @Sendable (CGSize) -> Int, while wanted: () -> Bool) -> SheetPicture?? {
         let photo = photos[i], decoder = pipeline.decoder, pool = pool
         let decode = { @Sendable in SheetPicture(photo, decoder: decoder, pool: pool, longSide: longSide) }
         // The main thread, were AppKit to draw a job there, must not wait: the pipeline needs it.
-        guard !Thread.isMainThread else { return decode() }
+        guard !Thread.isMainThread else { return .some(decode()) }
         nonisolated(unsafe) var decoded: SheetPicture?  // written before the signal, read after it
         let ready = DispatchSemaphore(value: 0)
         let ticket = pipeline.runWhenIdle(lane: decoder.lane(for: photo.url, info: nil, tier: .screen), deferred: true) {
@@ -137,7 +143,7 @@ final class PrintPages: NSView {
         while ready.wait(timeout: .now() + 0.1) == .timedOut {
             if !wanted(), pipeline.cancelWhenIdle(ticket) { return nil }
         }
-        return decoded
+        return .some(decoded)
     }
 
     // MARK: The panel's preview
@@ -148,55 +154,76 @@ final class PrintPages: NSView {
         let pixels: Int
     }
 
-    /// The pages the panel drew last, the newest at the end (32 at most: 2 MB each on A4, twice that when cropped), and the
-    /// pictures of those made. Under `lock`, as `isMaking`: `makePreviews` runs, or is about to.
+    /// The pages the panel drew last, the one to make first at the front: those it asked for since it was told of pictures
+    /// (`round` of them, in its order: the first is in sight), then those before, then those of the layouts before this one
+    /// (from `wanted` on), which are not made any more but keep their pictures. 32 at most: 2 MB each on A4, twice that when
+    /// cropped. Under `lock`, as all of these.
     private var asked: [Preview] = []
-    private var previews: [Preview: [Int: CGImage?]] = [:]
+    private var round = 0, wanted = 0
+    /// The pictures of the pages asked for, in the order of their photos, as far as they are made; nil for one that cannot be
+    /// read.
+    private var previews: [Preview: [CGImage?]] = [:]
+    /// `makePreviews` runs, or is about to.
     private var isMaking = false
 
     /// What there is of a page's pictures. The missing ones are made, then the panel draws the page again.
-    private func previews(of page: Preview) -> [Int: CGImage?] {
+    private func previews(of page: Preview) -> [CGImage?] {
         lock.withLock {
-            asked.removeAll { $0 == page }
-            asked.append(page)
-            if asked.count > 32 { asked.removeFirst() }
-            if previews[page] == nil, !isMaking {
+            if !asked.prefix(round).contains(page) {
+                if let i = asked.firstIndex(of: page) {
+                    asked.remove(at: i)
+                    if i < wanted { wanted -= 1 }
+                }
+                asked.insert(page, at: round)
+                (round, wanted) = (round + 1, wanted + 1)
+                if asked.count > 32 { previews[asked.removeLast()] = nil }
+                (round, wanted) = (min(round, asked.count), min(wanted, asked.count))
+            }
+            let pictures = previews[page] ?? []
+            if pictures.count < page.photos.count, !isMaking {
                 isMaking = true
                 // By way of the main queue: once the panel has asked for all it shows.
                 DispatchQueue.main.async { [weak self] in
                     DispatchQueue.global(qos: .utility).async { self?.makePreviews() }
                 }
             }
-            return previews[page] ?? [:]
+            return pictures
         }
     }
 
-    /// Makes the pages asked for, the newest first. The panel drops every page it has at each `onPreview` and asks for those
-    /// in sight again: that is twice a round, for the first page made and when none is missing, and never for nothing made,
-    /// or it would not end.
+    /// Makes the pages asked for, photo by photo: after each, another page can be the one wanted first. The panel drops every
+    /// page it has at each `onPreview` and asks for those in sight again: that is once for each page made, and never for
+    /// nothing made, or it would not end.
     private func makePreviews() {
-        var made = 0
-        while true {
-            let next: Preview? = lock.withLock {
-                previews = previews.filter { asked.contains($0.key) }
-                let next = asked.last { previews[$0] == nil }
-                isMaking = next != nil
-                return next
-            }
-            guard let next else { break }
-            let isAsked = { [self] in lock.withLock { asked.contains(next) } }
-            var pictures: [Int: CGImage?] = [:]
-            for i in next.photos {
-                pictures[i] = .some(decode(i, longSide: { _ in next.pixels }, while: isAsked)?.image())
-            }
-            lock.withLock { if asked.contains(next) { previews[next] = pictures } }
-            made += 1
-            if made == 1 { DispatchQueue.main.async { [weak self] in self?.onPreview() } }
-        }
-        if made > 1 { DispatchQueue.main.async { [weak self] in self?.onPreview() } }
+        while autoreleasepool(invoking: makeNextPicture) {}
     }
 
-    private func forgetPreviews() { lock.withLock { (asked, previews) = ([], [:]) } }
+    /// False when none is missing.
+    private func makeNextPicture() -> Bool {
+        let next: (page: Preview, made: Int)? = lock.withLock {
+            let next = asked.prefix(wanted).lazy.map { ($0, self.previews[$0]?.count ?? 0) }.first { $1 < $0.photos.count }
+            isMaking = next != nil
+            return next
+        }
+        guard let (page, made) = next else { return false }
+        let isWanted = { [self] in lock.withLock { asked.prefix(wanted).contains(page) } }
+        guard let decoded = decode(page.photos.lowerBound + made, longSide: { _ in page.pixels }, while: isWanted) else {
+            return true
+        }
+        let picture = decoded?.image()
+        let isWhole: Bool = lock.withLock {
+            // (Forgotten meanwhile, and maybe asked for again since: this is not the next picture then.)
+            guard asked.contains(page), previews[page]?.count ?? 0 == made else { return false }
+            previews[page, default: []].append(picture)
+            guard made + 1 == page.photos.count else { return false }
+            round = 0
+            return true
+        }
+        if isWhole { DispatchQueue.main.async { [weak self] in self?.onPreview() } }
+        return true
+    }
+
+    private func forgetPreviews() { lock.withLock { (asked, round, wanted, previews) = ([], 0, 0, [:]) } }
 
     // MARK: The end
 
@@ -210,7 +237,7 @@ final class PrintPages: NSView {
         let pages = drawnPages.map(String.init) ?? "no"
         Trace.log("print: ended, success \(success), \(pages) pages, \(info.jobDisposition.rawValue), \(unread.count) not read"
                   + (problem.map { ", \($0)" } ?? ""))
-        onEnd(End(succeeded: success, pages: drawnPages, saved: saved, problem: problem, unread: unread))
+        onEnd(End(succeeded: success, pages: drawnPages, saved: saved, problem: problem, unread: unread, layout: layout))
     }
 
     /// AppKit reports success for a PDF that a full disk cut short. The end of a whole one names the byte at which its table

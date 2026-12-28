@@ -1,3 +1,5 @@
+import CoreGraphics
+
 /// Finder's colour labels of a file, a bit per label number (1 gray, 2 green, 3 purple, 4 blue, 5 yellow, 6 red,
 /// 7 orange): the colours of its tags and that of its label number (which is all a label set through
 /// `NSURLLabelNumberKey` carries), read with its flags and rating (`FileOperations.marks(of:star:)`). A colour means
@@ -17,6 +19,15 @@ public struct ColorLabels: OptionSet, Hashable, Sendable {
 
     /// The colours' names, in Finder's order (`Action.labels`: red, orange, yellow, green, blue, purple, gray).
     public var colors: [String] { Action.labels.filter { ColorLabels(color: $0).map(contains) ?? false } }
+
+    /// Each label with its colour as the system draws it on a dark ground, in Finder's order: the dots of the thumbnail grid
+    /// and of a contact sheet.
+    static let paint: [(label: ColorLabels, color: CGColor)] = [
+        (6, 255, 66, 69), (7, 255, 146, 48), (5, 255, 214, 0), (2, 48, 209, 88), (4, 0, 145, 255), (3, 219, 52, 242),
+        (1, 152, 152, 157),
+    ].map { number, red, green, blue in
+        (ColorLabels(number: number), CGColor(srgbRed: red / 255, green: green / 255, blue: blue / 255, alpha: 1))
+    }
 }
 
 /// What the browsing set is narrowed to (#98): an AND of optional criteria on what a photo's Finder tags say (its flag,

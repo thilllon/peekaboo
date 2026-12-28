@@ -146,7 +146,7 @@ public final class TilePainter: Sendable {
                 context.fillPath()
             }
         }
-        dots = Self.labels.map { label, color in
+        dots = ColorLabels.paint.map { label, color in
             (label, mark(8, 8, color) { $0.fillEllipse(in: CGRect(x: 0, y: 0, width: 8, height: 8)) })
         }
     }
@@ -362,14 +362,6 @@ public final class TilePainter: Sendable {
     private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
     /// Of letters, stars and the cross.
     private static let text = white(1, alpha: 0.8)
-
-    /// The Finder's label colours as the system draws them on a dark ground, in its order.
-    private static let labels: [(ColorLabels, CGColor)] = [
-        (6, 255, 66, 69), (7, 255, 146, 48), (5, 255, 214, 0), (2, 48, 209, 88), (4, 0, 145, 255), (3, 219, 52, 242),
-        (1, 152, 152, 157),
-    ].map { number, red, green, blue in
-        (ColorLabels(number: number), CGColor(srgbRed: red / 255, green: green / 255, blue: blue / 255, alpha: 1))
-    }
 
     /// Between black and white, in the surface's colour space: nothing is converted to draw it.
     private static func white(_ value: CGFloat, alpha: CGFloat = 1) -> CGColor {

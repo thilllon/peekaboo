@@ -757,16 +757,33 @@ viewers score 21–26 dB and alias 10–25× more.
   Printing (#133, `file.print`, `batch.*:file.print`) is a job that changes nothing: undo and redo do not wait for it,
   but for those that rename photos (`renamesNext`), as it goes by their names. macOS's print panel is a sheet on the
   window in front (`NSPrintOperation.runModal`), and with it closed AppKit asks for the pages on a thread of its own
-  (`canSpawnSeparateThread`; `PrintPages`, one view of the paper's size that draws page after page). Each page's photo is
+  (`canSpawnSeparateThread`; `PrintPages`, one view of the paper's size that draws page after page). `SheetLayout` says which
+  photos a page has and where, a grid of equal cells, and draws a photo and its caption in one; it is all that the panel's
+  section changes and that is remembered (`ViewerUIState`, once a print was made). Each photo is
   decoded as idle work, deferred (`runWhenIdle`), at the size it has on paper, once the viewer has nothing to decode; the
   scaling and the JPEG that goes into the PDF as it is are made on AppKit's thread. One photo is held at a time, in a
-  buffer pool that keeps none. A stop (Esc, a quit) is seen within 0.1 s or after the decode under way: the page sets the
+  buffer pool that keeps none; Core Graphics keeps a copy of every JPEG of a PDF until the last page is drawn.
+  Names and marks are those of the moment of the key, one value with the photo's file (`SheetPhoto`), so no page number or
+  chosen range can part a photo from its name. `SheetName` looks at all names of a print at once: the number of each is the run
+  of digits that has many values among them, at its place from the front or from the back, so not the year they share, and among
+  those that have one number in common the run that has most values there too (a day, a roll); photos of one name get the last
+  folder names that differ. A cut (`CaptionName`) takes letters out between what must stay (those numbers, the folder's first
+  letters that differ), and never a part of a number. All captions are set in one font and drawn at their
+  size: a line in a font just made costs Core Text six times as much, and `⚑`, which the system font lacks, has its own font
+  named (12 by 12 cells with names and marks: 17 ms before, 5–6 ms so; Hangul names 7–10 ms, Japanese ones 13 ms, as Core Text
+  looks for their fonts). A stop (Esc, a quit) is seen within 0.1 s or after the decode under way: the page sets the
   job's disposition to `.cancel`, and AppKit drops the job and the PDF begun. The panel's preview draws on the main thread
-  and never waits: grey boxes, until the pictures of the pages it asked for are made. The end of a PDF and the start of the
-  table it points to are checked, as AppKit calls one that a full disk cut short a success (`isWhole`). An undo or redo of
+  and never waits: grey boxes, until the pictures of the pages it asked for are made, photo by photo, the page it asked for
+  first before the others, and none any more for a grid that was changed or a panel that was closed (300 photos, the grid
+  changed twice in 1.5 s: page 1 is there after 2–3 s, 20–59 s when the pages asked for before were made first). The end of
+  a PDF and the start of the table it points to are checked, as AppKit calls one that a full disk cut short a success
+  (`isWhole`). An undo or redo of
   a batch may run beside a print: the toasts show the progress of the one that began last (`toasting`). Debug build: 40
-  different photos of 11–60 MP take 4 s, for a PDF of 21 MB (Core Graphics stores an identical picture once), with no turn
-  of the main thread above 1.1 ms; ⌘P with 5,000 picks takes it 8 ms before the panel opens.
+  different photos of 11–60 MP, one a page, take 4 s, for a PDF of 21 MB (Core Graphics stores an identical picture once), with
+  no turn of the main thread above 1.1 ms. Release build: 5,000 photos of 1,200 px at 5 by 7 take 14 s, for 143 pages of
+  120 MB, and at most 157 MB beside the viewer's; whole camera files take 88 ms (JPEG, 11–60 MP) or 25 ms (HEIC) each; ⌘P
+  with 5,000 picks takes the main thread 4–6 ms before the panel opens (12 ms and more when two folders have every name in
+  common), and a page of the preview 2 ms at 4 by 5 and 9 ms at 12 by 12 with marks.
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the

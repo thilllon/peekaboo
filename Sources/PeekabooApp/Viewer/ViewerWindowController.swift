@@ -3136,8 +3136,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         handle(fileActions.removeAll(rejects, to: destination))
     }
 
-    /// `file.print` and `batch.*:file.print` (#133): `files` in the print panel, a sheet on the window in front, one a page. The
-    /// photo on screen prints as it is turned there, and alone it turns the paper when it is a landscape photo.
+    /// `file.print` and `batch.*:file.print` (#133): `files` in the print panel, a sheet on the window in front, laid out as
+    /// the last ones printed (one photo, and several, each have their own). The photo on screen prints as it is turned there, and
+    /// alone it turns the paper when it is a landscape photo. Two photos of one name, from two folders, are captioned with their
+    /// folders.
     private func printPhotos(_ files: [ImageFile]) {
         guard let window = frontWindow, window.isVisible, let first = files.first else { return }
         // Right after a step the photo before is still on screen, turned its own way.
@@ -3147,9 +3149,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if files.count == 1, let info = pipeline.info(for: first) {
             isLandscape = turn(first).rawValue < 5 ? info.orientedWidth > info.orientedHeight : info.orientedHeight > info.orientedWidth
         }
-        let title = files.count == 1 ? (first.name as NSString).deletingPathExtension : BrowseSet.folderName(of: first.url)
-        fileActions.print(files.map { SheetPhoto(url: FileActions.current($0.url), turn: turn($0)) }, isLandscape: isLandscape,
-                          title: title, pipeline: pipeline, window: window)
+        let several = files.count > 1
+        let title = several ? BrowseSet.folderName(of: first.url) : (first.name as NSString).deletingPathExtension
+        // By the names they have now; the marks are kept by those they are listed by.
+        let renames = FileActions.renamesInFlight, now = renames.isEmpty ? files : files.map { $0.following(renames) }
+        let names = SheetName.names(of: now.map(\.name), path: several && spansFolders ? { now[$0].url.path } : nil)
+        let photos = files.indices.map {
+            SheetPhoto(url: now[$0].url, name: names[$0], marks: picks.marks(of: files[$0]), turn: turn(files[$0]))
+        }
+        fileActions.print(photos, layout: uiState.printLayout(several), isLandscape: isLandscape, title: title,
+                          pipeline: pipeline, window: window) { [uiState] in uiState.setPrintLayout(several, $0) }
     }
 
     /// `batch.picks:<action>` / `batch.filtered:<action>` (#124): `action` (`Action.isBatchable`) on every photo of the

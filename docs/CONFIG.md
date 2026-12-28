@@ -1285,7 +1285,7 @@ action is one of these, written as on its own:
 | `file.copy:<target>` | the same as `file.copy_picks` / `file.copy_filtered`: never replacing a file, skipping copies made before |
 | `file.open_with:<app>` | in one app, all at once |
 | `file.rename`, `file.rename:<template>` | one [rename](#rename) template for every photo, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
-| `file.print` | one print, a photo a page, on paper or as a PDF (see [print](#print)) |
+| `file.print` | one print, on contact sheets or a photo a page, on paper or as a PDF (see [print](#print)) |
 | `exec:<command>` | the command, once per photo, one after another: `{index}` and `{count}` count among the photos of the batch |
 
 ```toml
@@ -1517,13 +1517,24 @@ The share picker and the menu are made when you ask for them: nothing of them is
 
 `file.print` (`cmd+p`, File › Print…) prints the photo on screen, `batch.picks:file.print` (`cmd+shift+p`, File › All Picks:
 Print…) every pick and `batch.filtered:file.print` every photo the [filter](#filters) keeps, in the order they are browsed,
-one a page. macOS's print panel opens on the window with its preview, printers, paper and pages; its **PDF** menu saves
-them as a PDF, or opens them in Preview, instead.
+on contact sheets or one a page. macOS's print panel opens on the window with its preview, printers, paper and pages; its
+**PDF** menu saves them as a PDF, or opens them in Preview, instead. Its section **Photos** says how they lie on a page:
 
-- **A page** shows its photo whole, as large as the printer can print and in the middle of the paper; a photo alone turns the
-  paper to its own shape. The panel's section **Photos** has two choices: *Crop to fill* fills the page and cuts off what does
-  not fit, *Turn to fit* (for several photos) turns those a quarter that are larger so. The photo on screen prints as it is
-  turned there, all others as their files say.
+- **On a page**: 1 to 12 *columns* and *rows* of equal cells over all that the printer can print on. The first time, several
+  photos are 4 by 5 with their names; 1 by 1 is one a page. A photo alone (`file.print`, or a single pick) has the page to
+  itself and turns the paper to its own shape.
+- **Caption**: one line below each photo. *File name* is the name; where it is too long for its cell it is cut, but never in the
+  photo's number, by which a client picks: `0043 Anna and …g 2026.jpg`. Of several numbers in a name that is the one that tells
+  the photos of this print apart, not a year, a date or an ISO value they share; where it takes two, both stay
+  (`…23_Canon EOS R5_001.jpg` and `…24_Canon EOS R5_001.jpg`, of two days). Photos of one name, from several folders, have
+  the part of the folders' names in front that is not the same (`Ceremony › IMG_0001.jpg` and `Party › IMG_0001.jpg`, from
+  `Ceremony/100CANON` and `Party/100CANON`), and a cut keeps enough of it. *Rating, flag and labels* adds `★3`, `⚑` (Pick) or `✗`
+  (Reject) and a dot in the colour of each label, as they were when you pressed the key.
+- **Photos**: each is whole in its cell; *Crop to fill* fills the cell and cuts off what does not fit, *Turn to fit* (for several
+  photos) turns those a quarter that are larger so, with their captions. The photo on screen prints as it is turned there, all
+  others as their files say.
+- **The next print starts as the last one**, one photo and several each as theirs; a print that was cancelled or stopped changes
+  nothing. The two are in Peekaboo's defaults (`PeekabooPrintLayoutOne`, `PeekabooPrintLayoutSeveral`), not in this file.
 - **The picture**: 300 pixels an inch on paper, 200 in a PDF, never more than the photo has; Display P3 with its profile, in
   SDR. A RAW prints from the JPEG the camera embedded when that is large enough. A PDF holds the pixels alone: none of
   the file's EXIF or GPS, nothing of what was cut off.
@@ -1532,9 +1543,9 @@ them as a PDF, or opens them in Preview, instead.
   renames and the undo of a rename wait for its end; every other undo works.
 - **Esc stops it** (`Stopping…`, `Printing stopped`), as quitting does: nothing is printed, and no PDF is left. Until it has
   ended, Esc only stops it, as for a [batch](#batches).
-- A photo that cannot be read is a grey box, and the toast names it. If its folder is gone (a card pulled out), the print
-  stops there. A file that was cut short (a copy that broke off) prints as far as it can be read, as on screen, and is
-  named only when nothing can.
+- A photo that cannot be read, or is no longer there, is a grey box over its name, and the toast names it. If its folder is
+  gone (a card pulled out), the print stops there. A file that was cut short (a copy that broke off) prints as far as it can be
+  read, as on screen, and is named only when nothing can.
 - Only you print: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 
 ### Default viewer
