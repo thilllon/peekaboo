@@ -3002,10 +3002,10 @@ final class FileActions {
     }
 
     /// What Export in the sheet answers: what its fields hold then. A text that an assistive app has just set there may be a wrong
-    /// one before the sheet has seen it: nothing is exported, and a toast says why.
+    /// one before the sheet has seen it: nothing is exported, and a toast says why. The undos that wait are for something else.
     func exported(_ form: ExportForm) -> ExportRecipe? {
         form.look()
-        if form.recipe == nil { onLateResult?(.failed("Nothing exported: \(form.key.stringValue)")) }
+        if form.recipe == nil { onLateResult?(.failed("Nothing exported: \(form.key.stringValue)", .incomplete, seconds: 6)) }
         return form.recipe
     }
 

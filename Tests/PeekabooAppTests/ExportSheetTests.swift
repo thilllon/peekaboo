@@ -400,6 +400,33 @@ final class ExportSheetTests: ViewerTestCase {
         XCTAssertTrue(toastText(viewer)?.hasPrefix("Nothing exported: unknown placeholder {foo}") == true, toastText(viewer) ?? "")
     }
 
+    /// An undo that waits for a photo on its way still runs when Export then finds a text that it cannot take.
+    func testARefusedAnswerLeavesTheUndosInLineAlone() throws {
+        let viewer = try makeViewer(), actions = try fileActions(viewer), urls = writeSequence(3, width: 300, height: 200)
+        let out = root.appendingPathComponent("out", isDirectory: true), moving = Hold()
+        defer {
+            moving.release()
+            (FileOperations.movesByCopying, FileOperations.whileCopying) = (false, nil)
+        }
+        openAndWait(viewer, [urls[0]])
+        FileOperations.movesByCopying = true
+        FileOperations.whileCopying = { _ in moving.pass() }
+        viewer.perform(.move(out.path))
+        XCTAssertTrue(spin(30) { moving.isReached }, "it is not being moved")
+        viewer.perform(.undo)
+        XCTAssertEqual(toastText(viewer), "Undo waits · still moving img00.jpg to out")
+        viewer.answerExport = { question in
+            let form = actions.exportSheet(question).form
+            form.name.cell?.accessibilitySetValue("{foo}", forAttribute: .value)
+            return actions.exported(form)
+        }
+        viewer.perform(.export(nil))
+        XCTAssertTrue(toastText(viewer)?.hasPrefix("Nothing exported: unknown placeholder {foo}") == true, toastText(viewer) ?? "")
+        moving.release()
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation && self.names(out).isEmpty }, "it was not undone: \(names(out))")
+        XCTAssertEqual(names(folder), ["img00.jpg", "img01.jpg", "img02.jpg"])
+    }
+
     /// VoiceOver says why Export is off once it has begun to read the sheet, and then every other reason, each once.
     func testEveryReasonIsSaid() throws {
         let (alert, form) = try sheet("to=3", in: makeViewer())
@@ -660,6 +687,10 @@ final class ExportSheetTests: ViewerTestCase {
         XCTAssertEqual(names(export), ["img00.jpg", "img01.jpg", "img03.jpg"])
         var name: ((String?) -> Void)?
         actions.askRename = { _, _, done in name = done }
+        viewer.run([.batch(.picks, .rename(nil)), .next])
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img00.jpg")
+        try XCTUnwrap(name)(nil)
+        name = nil
         viewer.run([.rename(nil), .next])
         try XCTUnwrap(name)("first")
         done(viewer)
