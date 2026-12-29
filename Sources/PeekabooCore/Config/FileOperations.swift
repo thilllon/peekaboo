@@ -120,6 +120,9 @@ public final class FileOperations {
     /// Tests: runs right before the tags of a file are written, and again before its label (stands in for a rename that comes
     /// in between).
     nonisolated(unsafe) static var beforeTagging: ((_ url: URL) -> Void)?
+    /// Tests: runs right before the export of a photo is made, on the exporting thread (so that a test can hold a batch between
+    /// two photos).
+    nonisolated(unsafe) static var beforeExporting: ((_ url: URL) -> Void)?
     /// Tests: the folder below which other disks are mounted, for a disk image of a test's own (`Disks`).
     nonisolated(unsafe) static var mounts = "/Volumes/"
     /// Tests: false renames as on a volume without exclusive renames.
@@ -1606,39 +1609,92 @@ public final class FileOperations {
     /// Make one new file in `folder` (created if missing) from the photo at `url`: `make` gives its name and its bytes, once the
     /// folder is known to take a file. Thread-safe, not recorded. Nothing is ever replaced: a name that is taken gets a number,
     /// and so does one that would make a shot of the export and another photo's RAW or sidecar there (`freeExportName`). Throws,
-    /// and leaves nothing there, nor the folder if it made that, when it cannot be made, or when the folder holds that very file
+    /// and leaves nothing there, nor the folders that it made, when it cannot be made, or when the folder holds that very file
     /// already.
-    public static func export(_ url: URL, toFolder typed: URL, make: () throws -> (name: String, data: Data)) throws -> Grouped {
-        let photo = try requireItem(url), folder = typed.standardizedFileURL, folders = StemIndex()
+    public static func export(_ url: URL, toFolder folder: URL, make: () throws -> (name: String, data: Data)) throws -> Grouped {
+        do {
+            return Grouped(entry: try exported(url, toFolder: folder, in: StemIndex(), make: make).entry, failures: [])
+        } catch let there as ThereAlready {
+            throw Failure("\(there.name) is in \(folder.standardizedFileURL.lastPathComponent) already")
+        }
+    }
+
+    /// `export` each of `urls` into its folder (`folder(url)`), one after another: `make(i)` gives the name and the bytes of the
+    /// `i`-th. The exports made before it are files of the folder as any other: of two photos of one name, from two folders, the
+    /// second gets a number. One whose folder holds that very file already is counted (`alreadyThere`), one that fails named, and
+    /// the others go on, but not on a full disk: then the rest counts as `stopped`. Each folder is listed once, unless `folders`
+    /// has it: the names that were there then stay taken. Not recorded: `record(_:)` its `batch` on the owning thread. Off the
+    /// main thread; `stop` and `progress` as `copyAll` has them.
+    public static func exportAll(_ urls: [URL], toFolder folder: (URL) -> URL, in folders: StemIndex = StemIndex(),
+                                 stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in },
+                                 make: (Int) throws -> (name: String, data: Data)) -> BatchCopy {
+        var result = BatchCopy()
+        for (i, url) in urls.enumerated() {
+            if stop() {
+                result.stopped = urls.count - i
+                break
+            }
+            defer { progress(i + 1) }
+            do {
+                let (entry, other) = try exported(url, toFolder: folder(url), in: folders) { try make(i) }
+                result.batch.append(entry)
+                result.bytes += entry.stamp?.size ?? 0
+                if let other {
+                    result.renamed += 1
+                    result.firstRenamed = result.firstRenamed ?? other
+                } else {
+                    result.copied += 1
+                }
+            } catch is ThereAlready {
+                result.alreadyThere += 1
+            } catch {
+                result.failures.append("\(error)")
+                result.failed.append(url.lastPathComponent)
+                guard let code = (error as? NotExported)?.code, code == ENOSPC || code == EDQUOT else { continue }
+                result.stopped = urls.count - i - 1
+                break
+            }
+        }
+        result.batch.finish()
+        return result
+    }
+
+    /// The new file of `export`, and its name if that is another one than `make` gave it. Throws `ThereAlready` or why there is
+    /// none.
+    private static func exported(_ url: URL, toFolder typed: URL, in folders: StemIndex,
+                                 make: () throws -> (name: String, data: Data)) throws -> (entry: Entry, other: String?) {
+        beforeExporting?(url)
+        let photo = try requireItem(url), folder = typed.standardizedFileURL
         let temporary = Item(".peekaboo-\(UUID().uuidString).tmp", in: folder)
-        var isPlaced = itemExists(folder)
-        defer { if !isPlaced { rmdir(folder.path) } }  // unless something else is in it by now
+        var made = missing(folder)
+        defer { _ = made.first { rmdir($0) != 0 && errno != ENOENT } }  // up to one that something else is in by now
         do {
             try makeFolder(folder, as: typed)
         } catch {
-            throw Failure("Cannot export \(photo.name): cannot create the folder \(folder.lastPathComponent) (\(reason(error)))")
+            throw NotExported(photo, "cannot create the folder \(folder.lastPathComponent) (\(reason(error)))", code(of: error))
         }
         do {
             let file = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
             guard file >= 0 else { throw PlaceFailure(errno) }
             var isLeft = true
             defer { if isLeft { discard(temporary, folders) } }
-            let made = Result { try make() }.flatMap { made in
-                write(made.data, to: file, at: 0) ? .success(made) : .failure(PlaceFailure(errno))
+            let export = Result { try make() }.flatMap { export in
+                write(export.data, to: file, at: 0) ? .success(export) : .failure(PlaceFailure(errno))
             }
             guard close(file) == 0 else { throw PlaceFailure(errno) }
-            let (name, data) = try made.get()
+            let (name, data) = try export.get()
             let free = try freeExportName(name, in: folder, folders, data)
             let there = try give(free, in: folder, folders, to: temporary.path, reachable: true)
-            (isLeft, isPlaced) = (false, true)
-            return Grouped(entry: Entry(change: .created(there.url, trashed: nil), stamp: Stamp(there.path), name: there.name),
-                           failures: [])
+            (isLeft, made) = (false, [])
+            return (Entry(change: .created(there.url, trashed: nil), stamp: Stamp(there.path), name: there.name),
+                    there.name == name ? nil : there.name)
         } catch let there as ThereAlready {
-            throw Failure("\(there.name) is in \(folder.lastPathComponent) already")
+            throw there
         } catch let failure as PlaceFailure {
-            throw Failure("Cannot export \(photo.name): \(failure.reason)")
+            throw NotExported(photo, failure.reason, failure.code)
         } catch {
-            throw Failure("Cannot export \(photo.name): \(error)")
+            let code = code(of: error)
+            throw NotExported(photo, code == nil ? "\(error)" : reason(error), code)
         }
     }
 
@@ -1646,8 +1702,20 @@ public final class FileOperations {
         let name: String
     }
 
+    private struct NotExported: Error, CustomStringConvertible {
+        /// `Cannot export IMG_0042.CR3: No space left on device`.
+        let description: String
+        /// The system's error number, if it is one of its errors.
+        let code: Int32?
+
+        init(_ photo: Item, _ why: String, _ code: Int32?) {
+            (description, self.code) = ("Cannot export \(photo.name): \(why)", code)
+        }
+    }
+
     /// `name`, or the first "stem 2.ext", "stem 3.ext", … of `folder` that is free and whose stem no RAW and no sidecar there has:
-    /// the listing would take the export for that RAW's JPEG (#107), hide the RAW behind it and trash them together. Throws
+    /// the listing would take the export for that RAW's JPEG (#107), hide the RAW behind it and trash them together. Free: no file
+    /// has it, nor had when `folders` listed the folder: an undo may bring back one that was trashed or moved since. Throws
     /// `ThereAlready` when one of those taken holds `data`.
     private static func freeExportName(_ name: String, in folder: URL, _ folders: StemIndex, _ data: Data? = nil) throws -> String {
         var n = 1
@@ -1655,7 +1723,9 @@ public final class FileOperations {
             let target = folders.item(numbered(name, n), in: folder)
             if itemExists(target.path) {
                 if let data, holds(target, data) { throw ThereAlready(name: target.name) }
-            } else if try !folders.files(ofStem: stem(target.name), in: folder).contains(where: { $0.isRAW || isSidecar($0.name) }) {
+            } else if try !folders.files(ofStem: stem(target.name), in: folder).contains(where: {
+                $0.isRAW || isSidecar($0.name) || folded($0.name) == folded(target.name)
+            }) {
                 return target.name
             }
             n += 1
@@ -1948,6 +2018,13 @@ public final class FileOperations {
                 }
             }
             return folders[path]?[FileOperations.folded(stem)] ?? []
+        }
+
+        /// List `folder` now, if it is there: what is asked of it later finds these files, beside those of a list made before.
+        public func list(_ folder: URL) {
+            let path = folder.standardizedFileURL.path, before = folders.removeValue(forKey: path)
+            _ = try? files(ofStem: "", in: folder.standardizedFileURL)
+            if let before { folders[path, default: [:]].merge(before) { $0 + $1 } }
         }
 
         /// Every file in `folder` that the listing could take together with one of the files `names`: those of its stem, and,
@@ -2407,8 +2484,8 @@ public final class FileOperations {
 
     // MARK: Many files at once
 
-    /// What `trashAll`, `moveAll`, `copyAll` or `tagAll` did to its files: a change for each file it trashed, moved, copied or
-    /// marked, in their order, to record as one change (`record(_:)`), whose undo puts every file back.
+    /// What `trashAll`, `moveAll`, `copyAll`, `exportAll` or `tagAll` did to its files: a change for each file it trashed, moved,
+    /// copied, made or marked, in their order, to record as one change (`record(_:)`), whose undo puts every file back.
     public struct Batch: Equatable, Sendable {
         /// Each change with the identity of the item its undo acts on, read right after it.
         fileprivate var parts: [Entry] = []
@@ -2520,7 +2597,7 @@ public final class FileOperations {
         return batch
     }
 
-    /// What `copyAll` did.
+    /// What `copyAll` did, or `exportAll`, whose exports count as copies here.
     public struct BatchCopy: Equatable, Sendable {
         /// Files copied under their own name.
         public var copied = 0
@@ -2533,8 +2610,11 @@ public final class FileOperations {
         public var alreadyThere = 0
         /// Why each of the others could not be copied, e.g. `Cannot copy IMG_0042.jpg: Permission denied`.
         public var failures: [String] = []
-        /// Files not reached because `stop` said so (Esc, #124).
+        /// Files not reached because `stop` said so (Esc, #124), or because the disk is full (exports).
         public var stopped = 0
+        /// The size of the exports made, and the names of the photos of which there is none (`failures` says why, in this order).
+        public var bytes: Int64 = 0
+        public var failed: [String] = []
         /// The copies made, to record as one change (`record(_:)`): its undo puts them away as `copy(_:toFolder:)`'s does.
         public var batch = Batch()
 
@@ -2765,12 +2845,16 @@ public final class FileOperations {
     }
 
     private static func reason(_ error: Error) -> String {
+        if let code = code(of: error) { return String(cString: strerror(code)) }
         let ns = error as NSError
-        if ns.domain == NSPOSIXErrorDomain { return String(cString: strerror(Int32(ns.code))) }
-        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError, underlying.domain == NSPOSIXErrorDomain {
-            return String(cString: strerror(Int32(underlying.code)))
-        }
         return ns.localizedFailureReason ?? ns.localizedDescription
+    }
+
+    /// The system's error number that `error` is of; nil when it is none of the system's.
+    private static func code(of error: Error) -> Int32? {
+        let ns = error as NSError
+        return [ns, ns.userInfo[NSUnderlyingErrorKey] as? NSError].lazy.compactMap { $0 }
+            .first { $0.domain == NSPOSIXErrorDomain }.map { Int32($0.code) }
     }
 
     // MARK: Placing files safely
@@ -3133,6 +3217,16 @@ public final class FileOperations {
         }
         // What is not there now is made as any URL spells it, or this says why not.
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
+    /// The paths of `folder` and of its parents that are not there, the innermost first.
+    private static func missing(_ folder: URL) -> [String] {
+        var path = folder.path, missing: [String] = []
+        while !itemExists(path), path.utf8.count > 1 {
+            missing.append(path)
+            path = (path as NSString).deletingLastPathComponent
+        }
+        return missing
     }
 
     /// No URL reaches `item`, there or not: composed its name fits the volume, decomposed it is too long.

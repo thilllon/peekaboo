@@ -72,6 +72,35 @@ final class PipelineIdleWorkTests: PipelineTestCase {
         XCTAssertLessThan(after, Self.promptMs, "idle work started \(after) ms after the last decode")
     }
 
+    /// Nor does a batch of exports take its next photo while a decode runs (#127), unless it is to end, or has waited long enough.
+    func testAJobGivesWayToTheDecodes() throws {
+        let files = makeFiles(6), goes = Gate(), returned = LockedValue<UInt64?>(nil)
+        let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 1, .full: 1])
+        decoder.hold = { url, _ in
+            if url == files[0].url { goes.wait() }
+            return true
+        }
+        defer { goes.open() }
+        let pipeline = makePipeline(decoder)
+        pipeline.setFiles(files, index: 0)
+        XCTAssertTrue(spin(timeout: 10) { decoder.calls.contains { $0.url == files[0].url } })
+        pipeline.givingWay(atMost: 60)({ true })
+        pipeline.givingWay(atMost: 0.05)({ false })
+        XCTAssertFalse(has(pipeline, files[0], .preview), "decoded already")
+        let way = pipeline.givingWay(atMost: 60)
+        Thread.detachNewThread {
+            way { false }
+            returned.value = Trace.now()
+        }
+        spin(for: 0.2)
+        let opened = Trace.now()
+        XCTAssertNil(returned.value, "it did not wait")
+        goes.open()
+        XCTAssertTrue(spin(timeout: 10) { returned.value != nil }, "it waits on")
+        XCTAssertGreaterThan(try XCTUnwrap(returned.value), opened)
+        XCTAssertTrue(has(pipeline, files[0], .screen) && has(pipeline, files[1], .screen), "before the decodes were done")
+    }
+
     /// No idle work starts in a skim, over photos that are decoded already too, whose plans have nothing to decode; it starts
     /// once the skim ends, without another navigation.
     func testIdleWorkWaitsForTheEndOfASkim() throws {

@@ -429,9 +429,9 @@ extension Action {
         let name = id.split(separator: ":").first.map(String.init) ?? id
         if name == "batch.picks" || name == "batch.filtered" {
             let action = String(id.dropFirst(name.count + 1))
-            if action.hasPrefix("file.rename:") { return suggestion(for: action) }
+            if action.hasPrefix("file.rename:") || action.hasPrefix("file.export:") { return suggestion(for: action) }
             return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename, "
-                + "file.print, meta.rate:<n>, meta.label:<colour>, meta.flag:<flag> or exec:<command>)"
+                + "file.export:<recipe>, file.print, meta.rate:<n>, meta.label:<colour>, meta.flag:<flag> or exec:<command>)"
         }
         if name == "file.rename", let colon = id.firstIndex(of: ":") {
             do {

@@ -92,12 +92,16 @@ public struct ExportRecipe: Equatable, Sendable {
         }
     }
 
-    /// The name that the export of `file` is to have. `capture`: what is known of its capture metadata, else read from it when the
-    /// name asks for that. Off the main thread. Throws when it is no name a file can have.
-    public func fileName(for file: ImageFile, capture: CaptureMetadata?) throws -> String {
+    /// The name that the export of `file` is to have, the `index`-th (0-based) of `count` exported together. `capture`: what is
+    /// known of its capture metadata, else read from it when the name asks for that. Off the main thread. Throws when it is no
+    /// name a file can have.
+    public func fileName(for file: ImageFile, index: Int, count: Int, capture: CaptureMetadata?) throws -> String {
         let template = try RenameTemplate(name), capture = template.readsCapture ? capture ?? CaptureMetadata.read(file.url) : nil
-        return try template.name(for: file.url, index: 0, count: 1, capture: capture, modified: file.modified, ext: format.ext)
+        return try template.name(for: file.url, index: index, count: count, capture: capture, modified: file.modified, ext: format.ext)
     }
+
+    /// The names count the photos of a batch: their order matters.
+    public var numbers: Bool { (try? RenameTemplate(name))?.numbers == true }
 
     private static func unknown(_ word: String) -> Invalid {
         Invalid(reason: "unknown setting \(word) (\(settings.map(\.key).joined(separator: ", ")))")

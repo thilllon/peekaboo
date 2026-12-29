@@ -3261,7 +3261,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// summary; Esc stops it before its next photo. A copy is the picks' copy (`file.copy_picks`); a trash (after a
     /// confirmation that says how many) or a move takes the photos out of the browsing set at once and is one undo, as
     /// the rejects' are; an open with hands every photo to the app at once; an `exec:` runs once per photo, each waited
-    /// for, `{index}` and `{count}` counting among them; a rating, a label or a flag (#115) asks nothing, is one undo, and shows
+    /// for, `{index}` and `{count}` counting among them; an export (#127) makes a new file of each, not turned as on screen, and is
+    /// one undo; a rating, a label or a flag (#115) asks nothing, is one undo, and shows
     /// on all of them at once when it ends. The folder's rescans wait for a trash, a move or an `exec:` to end, which lists the
     /// folder once. The photos are those the viewer knows (the folder's tag read and every mark since).
     private func runBatch(_ scope: Action.BatchScope, _ action: Action) {
@@ -3302,8 +3303,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         switch action {
         case .move, .trash, .rename:
             if let still = stillHeld(files) { return refuse(still) }  // before it asks
-        case .rate, .label, .flag:
-            // As a mark on one of them is (`waitsForCompanions`): then none of them is marked.
+        case .rate, .label, .flag, .export:
+            // As a mark on one of them is (`waitsForCompanions`): then none of them is marked, or exported.
             if let still = fileActions.stillParts(files) ?? (awaitsListing(files) ? stillReading : nil) { return refuse(still) }
         default: break
         }
@@ -3331,6 +3332,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             printPhotos(files)
         case .rate, .label, .flag:
             handle(fileActions.markAll(action, files, photos: photos))
+        case .export(let recipe):
+            // A turn on screen is of one photo there, not of the photos of a set.
+            handle(fileActions.exportAll(files, fromRAW: pipeline.rawChoices, as: recipe, captures: pipeline.captureIndex, of: photos,
+                                         givingWay: pipeline.givingWay(), context: context))
         case .rename(let template?):
             handle(fileActions.renameAll(files, as: template, captures: pipeline.captureIndex, photos: photos))
         case .rename(nil):
@@ -4821,7 +4826,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// capture order, a filter by the ratings in the files (`[rating] xmp`) and what runs on its photos, a burst step. The
     /// keys do what they can and say `so far`; a script cannot see that. A step in capture order goes to the photo the
     /// window has next, as its key does, and a batch of the picks has the same photos in any order, but a rename numbers
-    /// them in it.
+    /// them in it, and so does an export whose names count them.
     private func needsMetadata(_ command: Command) -> Bool {
         let kept: BrowseFilter?
         switch command.action {
@@ -4833,6 +4838,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .filter(let criterion)?: kept = (filter ?? BrowseFilter()).toggling(criterion)
         case .picksOnly?: kept = (filter ?? BrowseFilter()).toggling("picks")
         case .batch(_, .rename)? where sortsByCapture: return true
+        case .batch(_, .export(let recipe))? where sortsByCapture && (try? ExportRecipe(recipe))?.numbers == true: return true
         case .copyFiltered?, .batch(.filtered, _)?: kept = filter
         default: return false
         }

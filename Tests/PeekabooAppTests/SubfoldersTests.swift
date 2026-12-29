@@ -654,6 +654,39 @@ final class SubfoldersTests: ViewerTestCase {
         }
     }
 
+    /// A batch of them (#127) makes a folder next to each photo: none is listed, also while it runs.
+    func testABatchOfExportsStaysOut() throws {
+        let viewer = try makeViewer()
+        let r = photos(2, in: folder, prefix: "r"), c = photos(3, in: sub("Ceremony"), prefix: "c")
+        try tag([r[1], c[0], c[2]]) { FileOperations.flag("pick", in: $0) }
+        openTree(viewer, at: "r00.jpg")
+        waitForPicks(viewer, 3)
+        let all = places(viewer), reached = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+        FileOperations.beforeExporting = {
+            guard $0 == c[2] else { return }
+            reached.signal()
+            _ = go.wait(timeout: .now() + 60)
+        }
+        defer {
+            go.signal()
+            FileOperations.beforeExporting = nil
+        }
+        func listAgain(_ when: String) {
+            let compared = viewer.rescanStats.compared
+            viewer.rescanFolder()
+            XCTAssertTrue(spin(30) { viewer.rescanStats.compared > compared && !viewer.isListingAgainForTests }, when)
+            XCTAssertEqual(places(viewer), all, when)
+        }
+        viewer.perform(.batch(.picks, .export("size=100 to=./Web")))
+        XCTAssertTrue(spin(30) { reached.wait(timeout: .now()) == .success })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sub("Ceremony/Web/c00.jpg").path))
+        listAgain("while it runs")
+        go.signal()
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation })
+        XCTAssertTrue(toastText(viewer)?.hasPrefix("Exported 3 picks to Web · ") == true, toastText(viewer) ?? "")
+        listAgain("once it is done")
+    }
+
     /// A batch move of the picks across the tree to a relative target (#124): each pick goes to `_keep` next to it, the
     /// set loses them, and opened again the tree leaves every `_keep` out, as it does a `file.move:` binding's.
     func testABatchMoveOfThePicksAcrossTheTreeStaysOut() throws {

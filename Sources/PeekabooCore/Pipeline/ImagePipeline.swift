@@ -265,7 +265,9 @@ public final class ImagePipeline {
         var hasPixels: Bool { preview != nil || screen != nil || full != nil }
         /// Something was decoded from the file (that a change on disk makes stale).
         var hasDecoded: Bool { hasPixels || failed != 0 || deferred != 0 }
-        var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 || raw != nil || pairRAW != nil }
+        var hasState: Bool { hasDecoded || info != nil || unsettled || advised != 0 || hasChoice }
+        /// The user chose what the full tier comes from (`setDecodesRAW`).
+        var hasChoice: Bool { raw != nil || pairRAW != nil }
         /// Something waits for the next `stat` of the file (`revalidate`).
         var asksForFile: Bool { unsettled || deferred != 0 || failedWithoutFile }
 
@@ -288,10 +290,13 @@ public final class ImagePipeline {
     /// Bytes cached per tier, set aside included.
     private var tierBytes = [0, 0, 0]
 
-    /// The slot of a file that left the browsing set while it held pixels, with the file as it was in that set.
+    /// The slot of a file that left the browsing set while it held pixels, or a choice of the user's (`Slot.hasChoice`), with the
+    /// file as it was in that set.
     private struct SetAside {
         var file: ImageFile
         var slot: Slot
+        /// A choice stays when an eviction has taken the pixels.
+        var isKept: Bool { slot.hasPixels || slot.hasChoice }
 
         /// Tiers decoded where `stat` failed take the stamp of the listing the file leaves: what it comes back with is
         /// compared with that. The slot is moved in, not copied.
@@ -308,7 +313,8 @@ public final class ImagePipeline {
     /// decoded (#149): a file that comes back (`setFiles`) has its tiers, metadata and lanes again if it is the same
     /// file (URL and file ID) and unchanged on disk. Their pixels count against the budgets and are the first to go
     /// (`enforceBudgets`), from the front: the oldest set aside first, and of one change, the files farthest from the
-    /// photo on screen. The files that held pixels: the photo's neighbours and the sweep's previews, a few hundred at most.
+    /// photo on screen. The files that held pixels: the photo's neighbours and the sweep's previews, a few hundred at most
+    /// (and the few whose RAW or JPEG was chosen, which come back with that choice, however long ago they were decoded).
     /// An entry an eviction leaves without pixels stays in place, skipped, until such entries are half of them or the set
     /// changes (`compactSetAside`).
     private var setAside: [SetAside] = []
@@ -567,7 +573,7 @@ public final class ImagePipeline {
             }
             if let j, !slots[j].hasState {
                 take(&oldSlots[i], at: j, looks: &looks)
-            } else if settingAside, oldSlots[i].hasPixels {
+            } else if settingAside, oldSlots[i].hasPixels || oldSlots[i].hasChoice {
                 leaving.append((distance(i, previousIndex, count: oldFiles.count), i))
             } else {
                 release(oldSlots[i])  // removed: pixels are released
@@ -586,7 +592,7 @@ public final class ImagePipeline {
         // entries that leave `setAside` are emptied here and taken out in one pass, which keeps the others' order, with
         // those that evictions emptied before.
         var back = 0, emptied = false
-        for k in setAside.indices where setAside[k].slot.hasPixels {
+        for k in setAside.indices where setAside[k].isKept {
             guard let j = position(of: setAside[k].file.url, name: setAside[k].file.name) else {
                 guard !settingAside else { continue }
                 Self.count(setAside[k].slot, in: &setAsideBytes, -1)
@@ -608,7 +614,7 @@ public final class ImagePipeline {
             release(setAside[k].slot)
             setAside[k].slot = Slot()
         }
-        if emptied || setAsideEmptied > 0 { setAside.removeAll { !$0.slot.hasPixels } }
+        if emptied || setAsideEmptied > 0 { setAside.removeAll { !$0.isKept } }
         setAsideEmptied = 0
         setAsideHead = 0
         // The newest go last, and of them the nearest to the file on screen last of all: what the next set may show
@@ -831,7 +837,7 @@ public final class ImagePipeline {
             cachedIndices = cached
         }
         // Its bytes stay counted, as set aside.
-        if slot.hasPixels {
+        if slot.hasPixels || slot.hasChoice {
             Self.count(slot, in: &setAsideBytes)
             setAside.append(SetAside(file, slot))
         }
@@ -972,6 +978,27 @@ public final class ImagePipeline {
     public func decodesRAW(_ file: ImageFile) -> Bool {
         guard let i = slotIndex(of: file) else { return file.pairedRAW == nil && !config.embeddedJPEG }
         return files[i].pairedRAW != nil ? slots[i].pairRAW == true : wantsRAW(i)
+    }
+
+    /// `decodesRAW` of any photo, also of one that a filter leaves out, for a job that asks for many of them on a thread of its own.
+    public struct RAWChoices: Sendable {
+        fileprivate var chosen: [ImageFile: (fileID: UInt64, raw: Bool?, pairRAW: Bool?)] = [:]
+        fileprivate let decodesRAWs: Bool
+
+        public func decodesRAW(_ file: ImageFile) -> Bool {
+            var choice = chosen[file]
+            if let own = choice, own.fileID != file.fileID, own.fileID != 0, file.fileID != 0 { choice = nil }  // another file's
+            return file.pairedRAW != nil ? choice?.pairRAW == true : choice?.raw ?? decodesRAWs
+        }
+    }
+
+    /// The choices as they are now: one look at each slot, for the few that have one.
+    public var rawChoices: RAWChoices {
+        var choices = RAWChoices(decodesRAWs: !config.embeddedJPEG)
+        func add(_ file: ImageFile, _ slot: Slot) { choices.chosen[file] = (file.fileID, slot.raw, slot.pairRAW) }
+        for k in setAside.indices where setAside[k].slot.hasChoice { add(setAside[k].file, setAside[k].slot) }
+        for i in slots.indices where slots[i].hasChoice { add(files[i], slots[i]) }
+        return choices
     }
 
     /// `file` (a camera RAW) holds no full-size JPEG, as far as its tiers decoded so far tell (`RAWSource.rawOnly`: no
@@ -1192,11 +1219,14 @@ public final class ImagePipeline {
     /// Trim the cache. `.warning`: drop full resolution of other images, keep screen tiers within ±4 and previews
     /// within ±128 (round the ends of a set that wraps, #118; in the order the steps go in, `browsingOrder`), pause the
     /// sweeps and halve the budgets for 60 s (`pressureHold`; its end plans again). `.critical`: keep only
-    /// the current image's sharp tiers and previews within ±32. Either drops everything set aside.
+    /// the current image's sharp tiers and previews within ±32. Either drops all pixels set aside.
     public func handleMemoryPressure(critical: Bool) {
-        for entry in setAside { release(entry.slot) }
+        for k in setAside.indices {
+            release(setAside[k].slot)
+            for tier in Tier.allCases { setAside[k].slot[tier] = nil }
+        }
         for tier in Tier.allCases { tierBytes[tier.rawValue] -= setAsideBytes[tier.rawValue] }
-        setAside = []
+        setAside.removeAll { !$0.isKept }
         setAsideBytes = [0, 0, 0]
         setAsideEmptied = 0
         setAsideHead = 0
@@ -1331,6 +1361,18 @@ public final class ImagePipeline {
     /// Nothing is queued or decoding, and the plan that followed the last decode asked for no more (tests). What the
     /// preview sweep decoded last may still be on its way to the main thread: no plan follows a sweep's decode.
     var isDecodingDone: Bool { scheduler.isIdle }
+
+    /// For a job that goes from photo to photo for minutes on a thread of its own (a batch of exports, #127), which calls it
+    /// between two of them: it returns once the viewer has decoded what is shown and its neighbours and the user does not skim, or
+    /// when `ends` says that the job is to end; after `seconds` in any case, so that the job gets on beside a key held down for long.
+    /// (Beside a held key each photo exported took the decoders from some that the next steps came to.)
+    public func givingWay(atMost seconds: TimeInterval = 5) -> @Sendable (_ ends: () -> Bool) -> Void {
+        let scheduler = scheduler!
+        return { ends in
+            let last = Date(timeIntervalSinceNow: seconds)
+            while scheduler.isDecoding, !ends(), Date() < last { usleep(10_000) }
+        }
+    }
 
     /// Files whose cache entries are never evicted by budget: the current image, its A/B partner and the files compared
     /// beside it (`setCompared`).
@@ -2280,12 +2322,12 @@ public final class ImagePipeline {
         return false
     }
 
-    /// The entries set aside that evictions left without pixels go (their metadata alone is not kept), once they are
+    /// The entries set aside that evictions left without pixels go (their metadata alone is not kept, a choice is), once they are
     /// half of them: each taken out moves every entry after it, and the sweep's landings, as its previews take the place
     /// of those set aside, empty one at a time. Until then evictions skip them from `setAsideHead`.
     private func compactSetAside() {
         guard setAsideEmptied > 0, setAsideEmptied * 2 >= setAside.count else { return }
-        setAside.removeAll { !$0.slot.hasPixels }
+        setAside.removeAll { !$0.isKept }
         setAsideEmptied = 0
         setAsideHead = 0
     }

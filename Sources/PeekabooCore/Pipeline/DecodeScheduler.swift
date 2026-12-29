@@ -260,6 +260,18 @@ final class DecodeScheduler: @unchecked Sendable {
         return !stopped && planIsIdle && runningTotal == 0 && queued.isEmpty && idleWaiting == 0 && idleRunning == nil
     }
 
+    /// The viewer decodes what is shown, or soon is, or the user skims: idle work does not start, and a batch of exports waits
+    /// between two photos (`ImagePipeline.givingWay`). Any thread.
+    var isDecoding: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return !stopped && !lanesAreIdle
+    }
+
+    /// No decode-lane work is queued or running, and the plan after the last decode is made and queued none (`planIsIdle`).
+    private var lanesAreIdle: Bool {
+        planIsIdle && runningTotal == runningSweep && !queued.values.contains { $0.kind != .sweep }
+    }
+
     var debugState: String {
         condition.lock(); defer { condition.unlock() }
         let q = queued.values.map { "\($0.key.url.lastPathComponent):\($0.key.tier.rawValue):\($0.kind):\($0.lane)" }
@@ -388,8 +400,7 @@ final class DecodeScheduler: @unchecked Sendable {
     /// running or a decode's outcome awaits its plan, none on the hardware engines while a sweep job is on them, and none
     /// for a picture of a file whose preview the sweep makes.
     private func pickIdleLocked() -> Int? {
-        guard !idleHeld, planIsIdle, !idle.isEmpty, runningTotal == runningSweep,
-              !queued.values.contains(where: { $0.kind != .sweep }) else { return nil }
+        guard !idleHeld, !idle.isEmpty, lanesAreIdle else { return nil }
         let enginesBusy = sweepByLane[.hardware, default: 0] > 0
         func mayStart(_ job: IdleJob) -> Bool { (job.lane != .hardware || !enginesBusy) && !sweepMakes(job) }
         return idle.firstIndex { !$0.deferred && mayStart($0) } ?? idle.firstIndex(where: mayStart)

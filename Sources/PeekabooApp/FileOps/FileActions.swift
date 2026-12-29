@@ -747,6 +747,8 @@ final class FileActions {
         let progress: ProgressJob?
         /// It sets, or takes back, the marks of many photos (`isMarking`).
         let marks: Bool
+        /// It makes new files of many photos, and changes none of them (`refusing`).
+        let exports: Bool
         private let began = Date()
         /// It does not get on, and an undo has given it up: the undos go past it.
         var isPassedOver = false
@@ -757,7 +759,7 @@ final class FileActions {
         init(_ doing: String, at place: FileOperations.Place, isAwaited: Bool = false, to folder: URL? = nil,
              holds: ((ImageFile, Bool) -> Bool)? = nil, changes: ChangedFolders? = nil, halfway: ChangedFolders? = nil,
              photos: @escaping @autoclosure () -> PhotosOnTheWay? = nil, holdsListings: Bool, writes: URL? = nil,
-             progress: ProgressJob? = nil, marks: Bool = false) {
+             progress: ProgressJob? = nil, marks: Bool = false, exports: Bool = false) {
             self.place = place
             self.doing = doing
             self.isAwaited = isAwaited
@@ -770,6 +772,7 @@ final class FileActions {
             self.writes = writes
             self.progress = progress
             self.marks = marks
+            self.exports = exports
         }
 
         /// Whether it holds one of `files`, by any path to the folders that it has photos halfway in.
@@ -977,15 +980,22 @@ final class FileActions {
         }
     }
 
-    /// What every undo and redo is refused for: a batch, an undo or a redo that runs.
-    private var refusing: InFlight? { inFlight.last { !$0.isAwaited && !$0.isPassedOver } }
+    /// What an undo (`undo`) or a redo is refused for: a batch, an undo or a redo that runs. A batch of exports (#127), which may
+    /// take minutes, changes none of the photos: what was done since it began is undone and redone beside it (a wrong mark, a
+    /// photo trashed), and only the undo that comes to the batch itself is refused, and a redo when nothing was undone since.
+    private func refusing(undo: Bool) -> InFlight? {
+        inFlight.last {
+            guard !$0.isAwaited, !$0.isPassedOver else { return false }
+            return !$0.exports || (undo ? operations.undoAwaits == $0.place : operations.redoStack.isEmpty)
+        }
+    }
 
     /// Why an undo or a redo does nothing now, nil when it can go ahead. Not for good (#229): what has not got on for
     /// `patience` may never end (a share that went away), so this press says so and the next one goes past it. Not past a
     /// rename: the names its files have are not known until it ends. One that renames photos, or turns one, waits for a print
     /// (#133) too, which reads them by their names, turned as they were on screen.
     private func refused(undo: Bool) -> FileActionResult? {
-        guard let operation = refusing else {
+        guard let operation = refusing(undo: undo) else {
             guard let printing, operations.changesPhotosNext(undo: undo) else { return nil }
             return .failed(printing, .incomplete)
         }
@@ -1002,6 +1012,18 @@ final class FileActions {
         return "Still \(operation.doing) · ⌘Z again undoes the \(operations.keepsEnded ? "last change" : "change before it")"
     }
 
+    /// The batch of exports that the undos go past.
+    private var exportsPassedOver: InFlight? { inFlight.first { $0.exports && $0.isPassedOver } }
+
+    /// An undo or a redo that goes past `batch`, a batch of exports, changes `folders`: when the batch exports into one of them it
+    /// ends before its next photo. What it finds there now, and counts as there already, may be on its way to the Trash. Asked as
+    /// the undo begins, and again on its own thread before its first file goes: only there are the folders looked up, and one may
+    /// have two paths.
+    private static func end(_ batch: InFlight?, exportingInto folders: ChangedFolders?) {
+        guard let batch, let folders, batch.halfway?.paths.isDisjoint(with: folders.paths) == false else { return }
+        batch.progress?.cancel(losingExports: true)
+    }
+
     /// The photo whose copy, move or trash the next undo would take back, and which is still on its way. One flag when nothing
     /// is.
     private var awaited: InFlight? {
@@ -1010,10 +1032,10 @@ final class FileActions {
     }
 
     /// Why the next undo (`undo`) or redo waits, or is refused, as `Still …` says it; nil when it can go ahead.
-    func undoWaits(_ undo: Bool) -> String? { (refusing ?? (undo ? awaited : nil))?.doing }
+    func undoWaits(_ undo: Bool) -> String? { (refusing(undo: undo) ?? (undo ? awaited : nil))?.doing }
 
     /// `undoWaits` for a photo that is on its way, not for what refuses an undo.
-    var undoAwaits: String? { refusing == nil ? awaited?.doing : nil }
+    var undoAwaits: String? { refusing(undo: true) == nil ? awaited?.doing : nil }
 
     /// The undo that waits has waited long enough: from now on the undos go past the photo it waits for (#229), and the folder's
     /// rescans wait for that no more. `lists`: it waits for one of these, after a rename (#125), which a photo with its RAW holds
@@ -1052,6 +1074,8 @@ final class FileActions {
         let photos = Self.photos(of: slow)
         var writes: URL?
         if case .turned(let url, _, _) = slow.change { writes = url }
+        let exports = exportsPassedOver
+        Self.end(exports, exportingInto: changed)
         let operation = begins(InFlight(slow.isUndo ? "undoing the last change" : "redoing the last change", at: slow.place,
                                         to: slow.folder, holds: { photos.photo(of: $0, parted: $1) != nil }, changes: changed,
                                         halfway: changed, photos: photos, holdsListings: slow.changesFolder, writes: writes))
@@ -1084,6 +1108,7 @@ final class FileActions {
         work.begin()
         DispatchQueue.global(qos: .userInitiated).async { [renames] in
             changed?.lookUp()
+            Self.end(exports, exportingInto: changed)
             let result = FileOperations.perform(slow, guarding: Self.guarding)
             work.end()
             DispatchQueue.main.async {
@@ -1142,6 +1167,8 @@ final class FileActions {
         progress.setTotal(total)
         startToasts(progress)
         let photos = Self.photos(of: slow)
+        let exports = exportsPassedOver
+        Self.end(exports, exportingInto: changed)
         let operation = begins(InFlight(progress.busy, at: slow.place, to: slow.folder,
                                         holds: isMarks ? Self.holds(photos, progress, sidecars: changesFolder)
                                             : { progress.isYetToDo(photos.photo(of: $0, parted: $1)) },
@@ -1158,6 +1185,7 @@ final class FileActions {
         DispatchQueue.global(qos: .utility).async {
             photos.find()
             changed?.lookUp()
+            Self.end(exports, exportingInto: changed)
             if !isUndo {
                 // The files a redone trash or move takes out of the browsing set, as the batch did: named here, before the
                 // files go (4,000 names made in the turn of the key cost it 2.4 ms, and their lookups 3 ms more).
@@ -1231,17 +1259,21 @@ final class FileActions {
         let count = done.map { $0 == changes.count ? "\($0)" : "\($0) of \(changes.count)" } ?? "\(changes.count)"
         if isRenames(changes) { return "Rename \(count) \(count == "1" ? "photo" : "photos")" }
         if isMarks(changes) { return "Tags of \(count) \(count == "1" ? "photo" : "photos")" }
-        return "\(isCopies(changes) ? "Copy" : "Move") \(count) \(count == "1" ? "photo" : "photos") to \(place(of: changes))"
+        return "\(isCopies(changes) ? "Copy" : isExports(changes) ? "Export" : "Move") \(count) "
+            + "\(count == "1" ? "photo" : "photos") to \(place(of: changes))"
     }
 
     /// What happens to a batch's files while its undo (`undo`) or redo runs: a redo does the batch again (`moving 4000
     /// photos to the Trash…`, `copying 37 photos to Selects…`), an undo puts the files back (`moving 4000 photos back…`)
-    /// or its copies away (`moving 37 copies to the Trash…`).
+    /// or its copies away (`moving 37 copies to the Trash…`); exports go to the Trash and come back from there.
     static func batchText(running changes: [FileOperations.Change], undo: Bool) -> String {
         let count = changes.count
         if isRenames(changes) { return "renaming \(count) \(count == 1 ? "photo" : "photos")\(undo ? " back" : "")…" }
         if isMarks(changes) { return "\(undo ? "putting back" : "setting") the tags of \(count) \(count == 1 ? "photo" : "photos")…" }
         let copies = isCopies(changes)
+        if isExports(changes) {
+            return "moving \(count) exported \(count == 1 ? "photo" : "photos") to \(undo ? "the Trash" : place(of: changes))…"
+        }
         guard undo else {
             return "\(copies ? "copying" : "moving") \(count) \(count == 1 ? "photo" : "photos") to \(place(of: changes))…"
         }
@@ -1255,7 +1287,7 @@ final class FileActions {
         func place(_ change: FileOperations.Change?) -> String {
             switch change {
             case .trashed?: return "the Trash"
-            case .moved(_, let to)?, .copied(_, let to)?: return to.deletingLastPathComponent().lastPathComponent
+            case .moved(_, let to)?, .copied(_, let to)?, .created(let to, _)?: return to.deletingLastPathComponent().lastPathComponent
             default: return ""
             }
         }
@@ -1272,6 +1304,12 @@ final class FileActions {
     /// The batch renamed its files (#125): its first change says so (a batch is of one action).
     private static func isRenames(_ changes: [FileOperations.Change]) -> Bool {
         if case .renamed? = changes.first { return true }
+        return false
+    }
+
+    /// The batch exported its photos (#127): its first change says so.
+    private static func isExports(_ changes: [FileOperations.Change]) -> Bool {
+        if case .created? = changes.first { return true }
         return false
     }
 
@@ -1762,6 +1800,7 @@ final class FileActions {
         private var doneCount = 0
         private var totalCount: Int?
         private var cancelled = false
+        private var losing = false
         /// When it last did a file, or learned how many there are.
         private var moved = Date()
         private var chosen: PhotosOnTheWay?
@@ -1775,10 +1814,14 @@ final class FileActions {
             return cancelled
         }
 
+        /// It exports into a folder that an undo takes files out of (`end(_:exportingInto:)`), which stopped it.
+        var losesExports: Bool { lock.withLock { losing } }
+
         /// Stop before the next file; an `exec:` batch's running command is terminated too.
-        func cancel() {
+        func cancel(losingExports: Bool = false) {
             lock.lock()
             cancelled = true
+            if losingExports { losing = true }
             let process = running
             lock.unlock()
             if let process { terminate(process) }
@@ -2016,34 +2059,49 @@ final class FileActions {
     /// under a new name (IMG_0042 2.jpg) · ⌘Z`.
     static func summary(of result: FileOperations.BatchCopy, total: Int, folder: String,
                         photos: CopiedPhotos = .picks) -> FileActionResult {
+        guard total > 0 else { return FileActionResult(toast: "Nothing to copy: \(photos.noneNow)", toastSeconds: 2.5, ending: .failed) }
+        return summary(of: result, total: total, folder: folder, Noun(one: photos.one, many: photos.many), done: "copied")
+    }
+
+    /// The toast after a batch of copies, or of exports (`done`: `exported`), which says how large those are and names every
+    /// photo of which there is none, as far as a toast has room: `Exported 34 of 37 picks to Web · 48 MB · 3 failed: Cannot
+    /// export IMG_0042.CR3: Damaged file or not an image (also IMG_0050.CR3, IMG_0061.jpg) · ⌘Z`.
+    private static func summary(of result: FileOperations.BatchCopy, total: Int, folder: String, _ photos: Noun,
+                                done: String) -> FileActionResult {
         let copied = result.copied + result.renamed
         var text: String
-        if total == 0 {
-            text = "Nothing to copy: \(photos.noneNow)"
-        } else if copied == 0, result.failures.isEmpty, result.stopped == 0 {
+        if copied == 0, result.failures.isEmpty, result.stopped == 0 {
             text = total == 1 ? "The \(photos.one) is already in \(folder)"
                 : "All \(total) \(photos.many) are already in \(folder)"
         } else {
-            text = copied == total ? "Copied \(total) \(total == 1 ? photos.one : photos.many) to \(folder)"
-                : "Copied \(copied) of \(total) \(photos.many) to \(folder)"
+            text = sentence(done) + (copied == total ? " \(photos.counted(total))" : " \(copied) of \(total) \(photos.many)")
+                + " to \(folder)"
+            if result.bytes > 0 { text += " · " + size(result.bytes) }
             if let name = result.firstRenamed {
                 // A file of that name was there already (it is left as it is).
                 text += result.renamed == 1 ? " · 1 saved under a new name (\(name))"
                     : " · \(result.renamed) saved under new names (\(name), …)"
             }
             if result.alreadyThere > 0 { text += " · \(result.alreadyThere) already there" }
-            if result.stopped > 0 { text += " · stopped: \(result.stopped) not copied" }
+            if result.stopped > 0 { text += " · stopped: \(result.stopped) not \(done)" }
             if let first = result.failures.first {
+                let named = result.failed.dropFirst().prefix(12), more = result.failures.count - 1 - named.count
                 text += " · \(result.failures.count) failed: \(first)"
-                    + (result.failures.count > 1 ? " (+\(result.failures.count - 1) more)" : "")
+                if !named.isEmpty {
+                    text += " (also " + named.joined(separator: ", ") + (more > 0 ? " and \(more) more)" : ")")
+                } else if more > 0 {
+                    text += " (+\(more) more)"
+                }
             }
-            // One undo puts every copy made in the Trash.
+            // One undo puts every one made in the Trash.
             if copied > 0 { text += " · ⌘Z" }
         }
-        return FileActionResult(toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : 6,
+        return FileActionResult(toast: text, toastSeconds: result.failures.isEmpty ? 2.5 : result.failed.count > 3 ? 12 : 6,
                                 ending: ending(total - result.stopped - result.failures.count,
                                                whole: result.stopped == 0 && result.failures.isEmpty))
     }
+
+    private static func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 
     // MARK: Trash or move every reject, or every photo of a batch
 
@@ -2066,17 +2124,79 @@ final class FileActions {
         case trash
         case folder(URL, made: Bool)
         case target(String)
+
+        /// The folder that the photo at `url` goes to; nil: none (the Trash).
+        func folder(for url: URL, slots: [String: String]) -> URL? {
+            switch self {
+            case .trash: nil
+            case .folder(let folder, _): folder
+            case .target(let target): FileOperations.destination(for: target, slots: slots, imageURL: url)
+            }
+        }
+
+        /// The folders that photos in `folders` go to.
+        func folders(for folders: Set<URL>, slots: [String: String]) -> Set<URL> {
+            Set(folders.compactMap { folder(for: $0.appendingPathComponent("photo", isDirectory: false), slots: slots) })
+        }
+
+        /// The one that `files` all go to, which asks none of them, or those next to each.
+        func folders(for files: [ImageFile], slots: [String: String]) -> Set<URL> {
+            if case .target(let target) = self, FileOperations.isRelative(slot: slots[target] ?? target) {
+                return folders(for: FileActions.folders(of: files), slots: slots)
+            }
+            return Set([files.first.flatMap { folder(for: $0.url, slots: slots) }].compactMap { $0 })
+        }
+    }
+
+    /// The folders that `files` are in. Those of a folder follow each other: thousands of URLs without their last part cost the turn
+    /// of a key a frame, and a look at where that begins an eighth of it.
+    static func folders(of files: [ImageFile]) -> Set<URL> {
+        var folders: Set<URL> = [], last: [UInt8] = []
+        for file in files {
+            var text = file.url.absoluteString
+            let isSame = text.withUTF8 { text in
+                let folder = text[..<(text.lastIndex(of: UInt8(ascii: "/")) ?? 0)]
+                if folder.elementsEqual(last) { return true }
+                last = Array(folder)
+                return false
+            }
+            if !isSame { folders.insert(file.url.deletingLastPathComponent()) }
+        }
+        return folders
+    }
+
+    /// The folders that the photos of a batch go to, each looked up once for all the photos of one folder (a relative target is
+    /// a folder next to each of them), and whether it was there before the first of them came. Off the main thread.
+    private final class BatchFolders {
+        private(set) var used: [FileActionResult.Destination] = []
+        private let destination: BatchDestination, slots: [String: String]
+        private var byFolder: [String: URL] = [:]
+
+        init(_ destination: BatchDestination, slots: [String: String]) { (self.destination, self.slots) = (destination, slots) }
+
+        func folder(for url: URL) -> URL {
+            let parent = url.deletingLastPathComponent()
+            if let folder = byFolder[parent.path] { return folder }
+            let folder = destination.folder(for: url, slots: slots) ?? parent
+            byFolder[parent.path] = folder
+            if !used.contains(where: { $0.folder.path == folder.path }) {
+                var made = !FileManager.default.fileExists(atPath: folder.path)
+                if case .folder(_, made: true) = destination { made = true }
+                used.append(FileActionResult.Destination(folder: folder, made: made))
+            }
+            return folder
+        }
     }
 
     /// `file.move_rejects:<target>` (and `batch.*:file.move:<target>`): where to move the browsing set's `count` rejects
     /// (`ask`: the picker, headed "Move 4000 Rejects to…"), or nil with the reason in a toast (none when the picker was
-    /// dismissed).
-    func batchDestination(_ target: String, count: Int, of photos: Noun = .rejects,
+    /// dismissed). `verb`: what the batch does with them (`Export`).
+    func batchDestination(_ target: String, count: Int, of photos: Noun = .rejects, verb: String = "Move",
                           context: FileActionContext) -> (BatchDestination?, toast: String?) {
         switch target {
         case "ask":
             let noun = (count == 1 ? photos.one : photos.many).capitalized
-            guard let chosen = askDestination(title: "Move \(count) \(noun) to…", prompt: "Move \(noun) Here",
+            guard let chosen = askDestination(title: "\(verb) \(count) \(noun) to…", prompt: "\(verb) \(noun) Here",
                                               context: context) else { return (nil, nil) }
             // A slot chosen there is resolved next to each photo, as `file.move_rejects:<slot>` is: a relative one is a
             // folder in each photo's own folder, not only in the folder of the photo on screen.
@@ -2107,19 +2227,10 @@ final class FileActions {
         // Each reject's companions go with it (#107): a pair's RAW, the sidecars.
         let companions = rejects.contains { !$0.companions.isEmpty } ? rejects.map(\.companionURLs) : []
         let slots = config().slots
-        let place: String
         /// Of a target that is next to each photo, the one for the first.
-        var folder: URL?
-        switch destination {
-        case .trash: place = "the Trash"
-        case .folder(let url, _):
-            place = url.lastPathComponent
-            folder = url
-            lastDestination = url
-        case .target(let target):
-            folder = urls.first.flatMap { FileOperations.destination(for: target, slots: slots, imageURL: $0) }
-            place = folder?.lastPathComponent ?? target
-        }
+        let folder = urls.first.flatMap { destination.folder(for: $0, slots: slots) }
+        let place = folder?.lastPathComponent ?? "the Trash"
+        if case .folder(let url, _) = destination { lastDestination = url }
         let job = ProgressJob(busy: "moving the \(photos.many) to \(place)") { done, total in
             "Moving \(photos.many) to \(place): \(done) of \(total)…"
         }
@@ -2127,15 +2238,7 @@ final class FileActions {
         self.job = job
         let changed = ChangedFolders(elsewhere: true) {
             let from = Set(urls.map { $0.deletingLastPathComponent() })
-            let to: [URL] = switch destination {
-            case .trash: []
-            case .folder(let folder, _): [folder]
-            case .target(let target): from.compactMap {
-                FileOperations.destination(for: target, slots: slots,
-                                           imageURL: $0.appendingPathComponent("photo", isDirectory: false))
-            }
-            }
-            return from.union(to)
+            return from.union(destination.folders(for: from, slots: slots))
         }
         let followed = began()
         startToasts(job)
@@ -2144,14 +2247,7 @@ final class FileActions {
         // The changes recorded while it runs (a photo trashed or flagged meanwhile) stay above its own: they came after
         // it, and the next undo reaches them first.
         let onTheWay = PhotosOnTheWay {
-            rejects.map { photo in
-                let to: URL? = switch destination {
-                case .trash: nil
-                case .folder(let folder, _): folder
-                case .target(let target): FileOperations.destination(for: target, slots: slots, imageURL: photo.url)
-                }
-                return PhotosOnTheWay.Photo(photo, leaves: true, to: to)
-            }
+            rejects.map { PhotosOnTheWay.Photo($0, leaves: true, to: destination.folder(for: $0.url, slots: slots)) }
         }
         let from = ChangedFolders(elsewhere: true) { Set(urls.map { $0.deletingLastPathComponent() }) }
         let operation = begins(InFlight(job.busy, at: operations.begin { onTheWay.photo(at: $0) != nil }, to: folder,
@@ -2166,35 +2262,16 @@ final class FileActions {
             from.lookUp()
             let skipping: (URL) -> Bool = { checksRejects && !FileOperations.isRejected($0) }
             let stop = { job.isCancelled || work.isStopping }
-            var folders: [FileActionResult.Destination] = []
+            let folders = BatchFolders(destination, slots: slots)
             let batch: FileOperations.Batch
-            switch destination {
-            case .trash:
-                batch = FileOperations.trashAll(urls, companions: companions, skipping: skipping, stop: stop) {
-                    job.setDone($0)
-                }
-            case .folder(let folder, let made):
-                folders = [FileActionResult.Destination(folder: folder,
-                                                        made: made || !FileManager.default.fileExists(atPath: folder.path))]
-                batch = FileOperations.moveAll(urls, companions: companions, toFolder: { _ in folder },
+            if case .trash = destination {
+                batch = FileOperations.trashAll(urls, companions: companions, skipping: skipping, stop: stop) { job.setDone($0) }
+            } else {
+                batch = FileOperations.moveAll(urls, companions: companions, toFolder: { folders.folder(for: $0) },
                                                skipping: skipping, stop: stop) { job.setDone($0) }
-            case .target(let target):
-                // Resolved once per folder of the photos: a relative target is a folder next to each of them.
-                var byFolder: [String: URL] = [:]
-                batch = FileOperations.moveAll(urls, companions: companions, toFolder: { url in
-                    let parent = url.deletingLastPathComponent()
-                    if let folder = byFolder[parent.path] { return folder }
-                    let folder = FileOperations.destination(for: target, slots: slots, imageURL: url) ?? parent
-                    byFolder[parent.path] = folder
-                    if !folders.contains(where: { $0.folder.path == folder.path }) {
-                        folders.append(FileActionResult.Destination(folder: folder,
-                                                                    made: !FileManager.default.fileExists(atPath: folder.path)))
-                    }
-                    return folder
-                }, skipping: skipping, stop: stop) { job.setDone($0) }
             }
             work.end()
-            let destinations = folders
+            let destinations = folders.used
             DispatchQueue.main.async {
                 job.timer?.invalidate()
                 guard let actions = owner.value else { return }
@@ -2864,6 +2941,49 @@ final class FileActions {
     /// One after another: each may need as much memory as the RAW decode on screen, and the viewer needs the cores. (A test holds
     /// it.)
     static let exports = DispatchQueue(label: "peekaboo.exports", qos: .utility)
+    /// Tests: runs once a photo that is exported was looked at, before it is read, on the exporting thread (stands in for an app
+    /// that writes to it meanwhile).
+    nonisolated(unsafe) static var whileExporting: ((_ source: URL) -> Void)?
+
+    /// What a batch of them finds as its key is pressed, however long it then waits for its turn, is looked up here. (A test waits
+    /// for it.)
+    static let exportLooks = DispatchQueue(label: "peekaboo.exports.look", qos: .userInitiated)
+
+    /// The photos of a batch of exports and the folders that these go to, as they were when it was asked for.
+    private final class ExportBatch: @unchecked Sendable {
+        let photos: [ExportPhoto]
+        let folders: BatchFolders
+        /// The names in those folders: what is trashed or moved from there meanwhile may come back, and under its own.
+        let names = FileOperations.StemIndex()
+        /// Of the file that each photo is made from: another one may have its name by its turn. Of one that is gone already, as the
+        /// viewer lists it: it may come back.
+        let fileIDs: [UInt64]
+
+        init(_ files: [ImageFile], fromRAW: ImagePipeline.RAWChoices, to destination: BatchDestination, slots: [String: String]) {
+            photos = files.map { ExportPhoto(file: $0, fromRAW: fromRAW.decodesRAW($0)) }
+            fileIDs = photos.map { photo in
+                let there = FileOperations.imageFile(at: photo.source).fileID
+                return there != 0 || photo.source != photo.file.url ? there : photo.file.fileID
+            }
+            folders = BatchFolders(destination, slots: slots)
+            for file in files { _ = folders.folder(for: file.url) }
+            for used in folders.used { names.list(used.folder) }
+        }
+    }
+
+    /// What `exportLooks` makes.
+    private final class Look<Found>: @unchecked Sendable {
+        private let group = DispatchGroup()
+        private var found: Found!
+
+        init(_ find: @escaping () -> Found) { FileActions.exportLooks.async(group: group) { self.found = find() } }
+
+        /// Off the main thread: it waits.
+        func get() -> Found {
+            group.wait()
+            return found
+        }
+    }
 
     /// `file.export:<recipe>`: a new file made from `photo` on a queue of its own, after those asked for before. Until then nothing
     /// takes the photo away, renames it or writes to it, as while it is copied; one that is on its way itself, or that its
@@ -2898,28 +3018,132 @@ final class FileActions {
                                         to: folder, holds: { photos.photo(of: $0, parted: $1) != nil }, holdsListings: false))
         inBackground(operation, removes: nil, into: folder, on: Self.exports, work: {
             try FileOperations.export(file.url, toFolder: folder) {
-                let started = Trace.now()
-                defer { Trace.log(String(format: "export %@ (%@): made in %.1f ms", file.name, text, Trace.ms(since: started))) }
-                let data = Result { try PhotoExporter(recipe, device: RenderContext.shared.device).data(for: photo) }
-                let there = FileOperations.imageFile(at: source).fileID
-                guard there == fileID else {
-                    let name = source.lastPathComponent
-                    throw FileOperations.Failure(there == 0 ? "\(name) is no longer there"
-                                                     : "another file has the name \(name) now")
-                }
-                do {
-                    return (try recipe.fileName(for: file, capture: capture), try data.get())
-                } catch let error as DecodeError {
-                    throw FileOperations.Failure(DecodeError.reason(error, for: file))
+                try Self.made(photo, fileID: fileID, by: PhotoExporter(recipe, device: RenderContext.shared.device)) {
+                    try recipe.fileName(for: file, index: 0, count: 1, capture: capture)
                 }
             }
         }, finished: { done in
             guard case .created(let url, _) = done.change else { return nil }
-            let size = ByteCountFormatter.string(fromByteCount: done.byteSize ?? 0, countStyle: .file)
-            return FileActionResult(toast: "Exported \(url.lastPathComponent) to \(folder.lastPathComponent) · \(size) · ⌘Z",
-                                    toastSeconds: 2.5)
+            return FileActionResult(toast: "Exported \(url.lastPathComponent) to \(folder.lastPathComponent) · "
+                                        + "\(Self.size(done.byteSize ?? 0)) · ⌘Z", toastSeconds: 2.5)
         })
         return FileActionResult(toast: "Exporting \(file.name)…", destinations: [placed])
+    }
+
+    /// The name and the bytes of the export of `photo`, whose file had the ID `fileID` when that was asked for. Throws when another
+    /// file has its name by now, or when it was written to while it was read, which may give half of a picture.
+    private static func made(_ photo: ExportPhoto, fileID: UInt64, by exporter: PhotoExporter,
+                             name: () throws -> String) throws -> (name: String, data: Data) {
+        let started = Trace.now(), source = photo.source
+        defer { Trace.log(String(format: "export %@: made in %.1f ms", photo.file.name, Trace.ms(since: started))) }
+        func there() throws -> FileStamp? {
+            let file = FileOperations.imageFile(at: source), name = file.name
+            guard file.fileID == fileID else {
+                throw FileOperations.Failure(file.fileID == 0 ? "\(name) is no longer there" : "another file has the name \(name) now")
+            }
+            return FileStamp(file)
+        }
+        let before = try there()
+        whileExporting?(source)
+        let made = Result { (name: try name(), data: try exporter.data(for: photo)) }
+        guard try there() == before else { throw FileOperations.Failure("it was changed while it was exported") }
+        do {
+            return try made.get()
+        } catch let error as DecodeError {
+            throw FileOperations.Failure(DecodeError.reason(error, for: photo.file))
+        }
+    }
+
+    /// `batch.*:file.export:<recipe>`: a new file made from each of `files`, or of its RAW (`fromRAW`), one after another in their
+    /// order (`{index}` counts among them), on the queue of the exports, so behind those asked for before, with progress toasts and
+    /// a summary. A photo of which none can be made is named in it, and the others go on, but not on a full disk. Its change joins
+    /// the undo stack as one: ⌘Z puts them all in the Trash. Esc stops it before its next photo. `captures`: as `renameAll` has
+    /// them. `givingWay`: called between two photos, and waits there while the viewer needs the decoders
+    /// (`ImagePipeline.givingWay`).
+    ///
+    /// It may take minutes, so it holds none of the photos: they are marked, trashed and moved as ever, and one that is gone when
+    /// its turn comes is named. Only what gives photos other names or writes into them waits (`busy`), as does another batch.
+    func exportAll(_ files: [ImageFile], fromRAW: ImagePipeline.RAWChoices, as text: String, captures: CaptureIndex, of noun: Noun,
+                   givingWay: @escaping (_ ends: () -> Bool) -> Void, context: FileActionContext) -> FileActionResult {
+        let recipe: ExportRecipe
+        do {
+            recipe = try ExportRecipe(text)
+        } catch {
+            return .failed("Cannot export the \(noun.many): \(error)")
+        }
+        let total = files.count, slots = config().slots
+        let (chosen, refusal) = batchDestination(recipe.folder, count: total, of: noun, verb: "Export", context: context)
+        guard let destination = chosen else { return refusal.map { .failed($0) } ?? .dismissed }
+        let folder = files.first.flatMap { destination.folder(for: $0.url, slots: slots) }
+        let place = folder?.lastPathComponent ?? ""
+        let job = ProgressJob(busy: "exporting the \(noun.many)") { done, total in
+            "Exporting \(noun.many) to \(place): \(done) of \(total)…"
+        }
+        job.setTotal(total)
+        self.job = job
+        let changed = ChangedFolders(elsewhere: true) { destination.folders(for: files, slots: slots) }
+        let asked = Look { ExportBatch(files, fromRAW: fromRAW, to: destination, slots: slots) }
+        let others = inFlight
+        let followed = began()
+        startToasts(job)
+        let owner = WeakFileActions(self)
+        // What is recorded while it runs (a photo flagged or trashed meanwhile) stays above its own change: it came after it.
+        let operation = begins(InFlight(job.busy, at: operations.begin(), to: folder, halfway: changed, holdsListings: false,
+                                        progress: job, exports: true))
+        let work = work
+        work.begin()
+        Self.exports.async {
+            let started = Trace.now()
+            // macOS slows down an app that shows no window (App Nap), and the user may do something else meanwhile.
+            let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Exporting photos")
+            changed.lookUp()
+            let batch = asked.get(), used = batch.folders.used
+            for folder in used { batch.names.list(folder.folder) }  // what came while it waited
+            // Known before there is a file in them: a tree leaves them out, and a listing under way is stale.
+            DispatchQueue.main.async { owner.value?.onLateResult?(FileActionResult(destinations: used, changed: changed)) }
+            var result = FileOperations.BatchCopy(), refusal: String?
+            if let other = others.first(where: { other in used.contains { other.changes?.has($0.folder) == true } }) {
+                refusal = Self.still(other.doing)
+            } else {
+                let exporter = PhotoExporter(recipe, device: RenderContext.shared.device)
+                let ends = { job.isCancelled || work.isStopping }
+                let stop = {
+                    givingWay(ends)
+                    return ends()
+                }
+                result = FileOperations.exportAll(files.map(\.url), toFolder: { batch.folders.folder(for: $0) }, in: batch.names,
+                                                  stop: stop, progress: { job.setDone($0) }) { i in
+                    try Self.made(batch.photos[i], fileID: batch.fileIDs[i], by: exporter) {
+                        try recipe.fileName(for: files[i], index: i, count: total, capture: captures.metadata(of: files[i]))
+                    }
+                }
+            }
+            ProcessInfo.processInfo.endActivity(activity)
+            work.end()
+            DispatchQueue.main.async { [result] in
+                job.timer?.invalidate()
+                guard let actions = owner.value else { return }
+                actions.job = nil
+                actions.ends(operation)
+                defer { actions.ended(followed) }
+                var result = result
+                if job.losesExports { (result.stopped, result.alreadyThere) = (result.stopped + result.alreadyThere, 0) }
+                Trace.log(String(format: "export %@: %d of %d to %@ in %.0f ms, %@, %d already there, %d stopped, %d failed", noun.many,
+                                 result.copied + result.renamed, total, place, Trace.ms(since: started), Self.size(result.bytes),
+                                 result.alreadyThere, result.stopped, result.failures.count))
+                for failure in result.failures { Trace.log("export \(noun.many): \(failure)") }
+                var summary = refusal.map { .failed($0) }
+                    ?? Self.summary(of: result, total: total, folder: place, noun, done: "exported")
+                summary.changed = changed
+                if result.batch.count == 0 {
+                    summary.endsUndos = actions.dropped(operation)
+                } else {
+                    actions.operations.record(result.batch, at: operation.place)
+                }
+                actions.report(summary, followed, of: operation)
+            }
+        }
+        return FileActionResult(toast: "Exporting \(noun.counted(total)) to \(place)…", progress: .start)
     }
 
     /// Rename `file` to what `text` makes of it (a plain name, or a template: `RenameTemplate`), its extension kept, in the
