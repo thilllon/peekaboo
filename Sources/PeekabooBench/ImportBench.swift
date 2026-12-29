@@ -4,11 +4,11 @@ import PeekabooCore
 
 /// `peekaboo-bench import <source> <to> [<backup>] [--files N] [--chunk MB]`
 ///
-/// An import (#131) from all of a card, or any folder, into a new folder in `<to>` (and one in `<backup>`), which is deleted at the end:
-/// what #169 measures cards, readers and disks with. First a plain read of the same files past the page cache, one after another
-/// in pieces of `--chunk` MB (default 8), which is as fast as an import can be; then the import, checked, with where its time
-/// went; then a second import into the same folder, which finds everything there. `--files`: only the first N. Nothing is written
-/// to the source.
+/// An import (#131) from a folder, or all of a card, into a new folder in `<to>` (and one in `<backup>`), which is deleted at the
+/// end: what #169 measures cards, readers and disks with. First a plain read of the same files past the page cache, one after
+/// another in pieces of `--chunk` MB (default 8), which is as fast as an import can be; then the import, checked, with where its
+/// time went; then a second import into the same folder, which finds everything there. `--files`: only the first N. Nothing is
+/// written to the source: a `<to>` in it is refused.
 func runImportBench(_ args: ArraySlice<String>) throws {
     var paths: [URL] = [], count = Int.max, piece = 8 << 20
     var it = args.makeIterator()

@@ -364,8 +364,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        // Something may have come into a folder, or To may have changed, in Finder meanwhile.
-        replan()
+        // Something may have come into a folder, or To may have changed, in Finder meanwhile. (What a press on Import waits for is
+        // listed anew already.)
+        if !isStarting { replan() }
     }
 
     private func showProblem() {
@@ -391,8 +392,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             before.first { $0.source == card && !$0.isAdded } ?? Row(source: card, isAdded: false, isTicked: !holdsTo)
         } + before.filter { row in row.isAdded && !cards.contains { $0.card.root.path == row.source.root.path } }
         hasLooked = true
-        if rows.map(\.source) != before.map(\.source) { offer = nil }
-        if offer == nil || rows.contains(where: \.isLooking) { forgetComparisons() }
+        let isOther = rows.map(\.source) != before.map(\.source)
+        if isOther { offer = nil }
+        if isOther || rows.contains(where: \.isLooking) { forgetComparisons() }
         // (Always: To's disk may be what came.)
         replan()
         redraw()
