@@ -25,6 +25,7 @@ final class BatchExportTests: ViewerTestCase {
         FileOperations.beforeExporting = nil
         FileActions.exports.sync {}
         spin(0.05)
+        (FileOperations.movesByCopying, FileOperations.whileCopying) = (false, nil)
         FileOperations.trashFolder = nil
         super.tearDown()
     }
@@ -453,11 +454,7 @@ final class BatchExportTests: ViewerTestCase {
             writing.pass(URL(fileURLWithPath: "/" + step))
             return nil
         }
-        defer {
-            FileOperations.movesByCopying = false
-            FileOperations.whileCopying = nil
-            FileOperations.beforeRewriting = nil
-        }
+        defer { FileOperations.beforeRewriting = nil }
         viewer.perform(.move(out.path))
         reach(leaving)
         openAndWait(viewer, [urls[1]])  // the folder lists it as long as it is there
@@ -526,7 +523,198 @@ final class BatchExportTests: ViewerTestCase {
         XCTAssertEqual(said(viewer), "Exported 2 picks to Web · N KB · ⌘Z")
     }
 
+    // MARK: What changes while it waits for its turn
+
+    /// Asks for the exports, which wait for their turn until `body` has run.
+    private func inLine(_ viewer: ViewerWindowController, _ action: Action, _ body: () throws -> Void) rethrows {
+        FileActions.exports.suspend()
+        defer { FileActions.exports.resume() }
+        viewer.perform(action)
+        FileActions.exportLooks.sync {}
+        try body()
+    }
+
+    /// The photos picked are exported, not what has their names by then: the RAW of a pair too, when that was chosen.
+    func testAFileThatTookAPicksNameBeforeItsTurnIsNamed() throws {
+        let viewer = try makeViewer()
+        let raw = folder.appendingPathComponent("img04.CR3")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("raw".utf8).write(to: raw)
+        let urls = try openPicks(viewer, at: 4)
+        viewer.perform(.raw)
+        try inLine(viewer, picks("size=150")) {
+            for url in [urls[2], raw] {
+                try FileManager.default.moveItem(at: url, to: root.appendingPathComponent(url.lastPathComponent))
+                try FileManager.default.copyItem(at: urls[0], to: url)
+            }
+        }
+        done(viewer)
+        XCTAssertEqual(said(viewer), "Exported 3 of 5 picks to Web · N KB · 2 failed: Cannot export img02.jpg: another file has the name "
+            + "img02.jpg now (also img04.jpg) · ⌘Z")
+        XCTAssertEqual(names(web), ["img01.jpg", "img06.jpg", "img07.jpg"])
+    }
+
+    /// Trashed while the batch waits, and put back once it runs: it is the same file.
+    func testAPickThatIsBackByItsTurnIsExported() throws {
+        let viewer = try makeViewer()
+        _ = try openPicks(viewer, at: 6)
+        let hold = hold(at: "img01.jpg")
+        inLine(viewer, picks("size=150")) {
+            viewer.perform(.trash)
+            XCTAssertEqual(names(trash), ["img06.jpg"])
+        }
+        reach(hold)
+        viewer.perform(.undo)
+        XCTAssertEqual(names(trash), [])
+        hold.release()
+        done(viewer)
+        XCTAssertEqual(said(viewer), "Exported 5 picks to Web · N KB · ⌘Z")
+    }
+
+    /// The name of a photo that was trashed meanwhile is not free: its undo brings it back under that.
+    func testAnExportLeavesAPhotoThatIsInTheTrashItsName() throws {
+        let viewer = try makeViewer()
+        let urls = try openPicks(viewer, at: 3), before = try Data(contentsOf: urls[3])
+        inLine(viewer, .batch(.picks, .export("size=150 name=img{index:2} to=."))) { viewer.perform(.trash) }
+        done(viewer)
+        XCTAssertEqual(said(viewer), "Exported 5 picks to \(folder.lastPathComponent) · N KB · 5 saved under new names (img01 2.jpg, …) · ⌘Z")
+        XCTAssertFalse(names(folder).contains("img03.jpg"), "\(names(folder))")
+        XCTAssertTrue(names(folder).contains("img03 2.jpg"), "\(names(folder))")
+        viewer.perform(.undo)
+        XCTAssertEqual(try Data(contentsOf: urls[3]), before)
+    }
+
+    // MARK: Undos in line
+
+    /// Holds the move of the photo on screen, which an undo then waits for, while the batch is at `hold`.
+    private func moveAway(_ viewer: ViewerWindowController, _ name: String, to out: URL) -> Hold {
+        let moving = Hold(name)
+        holds.append(moving)
+        FileOperations.movesByCopying = true
+        FileOperations.whileCopying = { moving.pass($0) }
+        viewer.perform(.move(out.path))
+        reach(moving)
+        return moving
+    }
+
+    /// Two undos in line, for a photo on its way and for the batch: once that has made nothing there is nothing to undo of it, and
+    /// not the change before it instead.
+    func testAnUndoOfABatchThatMadeNothingUndoesNothingElse() throws {
+        let viewer = try makeViewer()
+        let urls = try openPicks(viewer), out = root.appendingPathComponent("out", isDirectory: true)
+        XCTAssertEqual(run(viewer, picks("size=150")), "Exported 5 picks to Web · N KB · ⌘Z")
+        show(viewer, "img03.jpg")
+        viewer.perform(.rate(4))
+        let rated = FileOperations.tags(of: urls[3]).names
+        XCTAssertFalse(rated.isEmpty)
+        let hold = hold(at: "img01.jpg")
+        viewer.perform(picks("size=150"))
+        reach(hold)
+        show(viewer, "img05.jpg")
+        let moving = moveAway(viewer, "img05.jpg", to: out)
+        viewer.perform(.undo)
+        viewer.perform(.undo)
+        XCTAssertEqual(toastText(viewer), "Undo waits · still moving img05.jpg to out")
+        hold.release()
+        XCTAssertTrue(spin(20) { self.toastText(viewer) == "All 5 picks are already in Web" }, toastText(viewer) ?? "")
+        moving.release()
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation && self.names(out).isEmpty }, "\(names(out))")
+        drainMainQueue()
+        done(viewer)
+        XCTAssertEqual(FileOperations.tags(of: urls[3]).names, rated, "an older change was undone")
+        XCTAssertEqual(names(web).count, 5)
+    }
+
+    /// An undo in line for a photo on its way is not for the batch before it: it runs, also when nothing came of that.
+    func testABatchThatFailsLeavesTheUndosInLineAlone() throws {
+        let viewer = try makeViewer()
+        let urls = try openPicks(viewer, at: 5), out = root.appendingPathComponent("out", isDirectory: true)
+        let hold = hold(at: "img01.jpg")
+        viewer.perform(picks("size=150"))
+        reach(hold)
+        let moving = moveAway(viewer, "img05.jpg", to: out)
+        viewer.perform(.undo)
+        XCTAssertEqual(toastText(viewer), "Undo waits · still moving img05.jpg to out")
+        for i in [1, 2, 4, 6, 7] { try FileManager.default.removeItem(at: urls[i]) }
+        hold.release()
+        XCTAssertTrue(spin(20) { self.toastText(viewer)?.hasPrefix("Exported 0 of 5 picks") == true }, toastText(viewer) ?? "")
+        moving.release()
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation && self.names(out).isEmpty }, "it was not undone: \(names(out))")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: urls[5].path))
+    }
+
+    /// A batch that does not get on is passed over by the undos (#229). One that takes earlier exports out of its folder ends it:
+    /// what it finds there is on its way to the Trash. One of something else leaves it alone.
+    func testAnUndoOfEarlierExportsEndsABatchThatWasPassedOver() throws {
+        let viewer = try makeViewer()
+        let urls = try openPicks(viewer)
+        let actions = try fileActions(viewer), patience = actions.patience
+        XCTAssertEqual(run(viewer, picks("size=150")), "Exported 5 picks to Web · N KB · ⌘Z")
+        viewer.perform(.rate(4))
+        let hold = hold(at: "img02.jpg"), trashing = Hold("img07.jpg")
+        holds.append(trashing)
+        viewer.perform(picks("size=150"))
+        reach(hold)
+        actions.patience = { 0 }
+        viewer.perform(.undo)
+        XCTAssertEqual(toastText(viewer), "Still exporting the picks · ⌘Z again undoes the change before it")
+        actions.patience = patience
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(20) { FileOperations.tags(of: urls[0]).names.isEmpty }, "the rating")
+        let next = self.hold(at: "img04.jpg")
+        hold.release()
+        reach(next)  // it goes on
+        FileOperations.afterTrashing = { trashing.pass($0) }
+        defer { FileOperations.afterTrashing = nil }
+        // Refused until the one before it has ended, and once it runs itself.
+        XCTAssertTrue(spin(20) {
+            viewer.perform(.undo)
+            return trashing.isReached
+        }, toastText(viewer) ?? "")
+        next.release()
+        XCTAssertTrue(spin(20) { self.toastText(viewer)?.hasPrefix("Exported") == true }, toastText(viewer) ?? "")
+        XCTAssertEqual(toastText(viewer), "Exported 0 of 5 picks to Web · stopped: 5 not exported")
+        trashing.release()
+        done(viewer)
+        XCTAssertEqual(names(web), [])
+        XCTAssertEqual(run(viewer, picks("size=150")), "Exported 5 picks to Web · N KB · ⌘Z")
+    }
+
+    // MARK: The RAW of a pair
+
+    /// `batch.picks` is of all picks, whatever the filter shows: the RAW chosen for one that it leaves out is what is exported.
+    func testTheRAWChosenOfAPickThatAFilterLeavesOut() throws {
+        let viewer = try makeViewer()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("raw".utf8).write(to: folder.appendingPathComponent("img04.CR3"))
+        _ = try openPicks(viewer, at: 4)
+        viewer.perform(.raw)
+        viewer.perform(.filter("label:red"))
+        XCTAssertTrue(spin(20) { self.shown(viewer).allSatisfy { ["img02.jpg", "img04.jpg", "img06.jpg"].contains($0) } })
+        show(viewer, "img02.jpg")
+        XCTAssertTrue(spin(20) { self.shown(viewer) == ["img02.jpg", "img06.jpg"] }, "\(shown(viewer))")
+        viewer.perform(picks("size=150"))
+        done(viewer)
+        XCTAssertEqual(said(viewer), "Exported 4 of 5 picks to Web · N KB · 1 failed: Cannot export img04.jpg: Unsupported format (img04.CR3) · ⌘Z",
+                       "of the RAW, which is none here")
+        viewer.perform(.filter("none"))
+        show(viewer, "img04.jpg")
+        XCTAssertTrue(viewer.pipeline.decodesRAW(try XCTUnwrap(viewer.pipeline.currentFile)))
+    }
+
     // MARK: Listings
+
+    /// The folders that relative targets go beside, found without a look at every photo's.
+    func testTheFoldersOfPhotos() {
+        let names = ["/a/1.jpg", "/a/2.jpg", "/a/b/1.jpg", "/a/b c/1.jpg", "/a/b%2F/1.jpg", "/a/\u{D558}\u{B8E8}/\u{C0AC}\u{C9C4}.jpg", "/a/1 2.jpg",
+                     "/ab/1.jpg", "/1.jpg"]
+        let files = names.map { name in
+            ImageFile(url: URL(fileURLWithPath: name), name: (name as NSString).lastPathComponent, byteSize: 1, modified: 1, fileID: 1)
+        }
+        XCTAssertEqual(FileActions.folders(of: files), Set(files.map { $0.url.deletingLastPathComponent() }))
+        XCTAssertEqual(FileActions.folders(of: files).count, 7)
+        XCTAssertEqual(FileActions.folders(of: []), [])
+    }
 
     /// Exports into the folder browsed: its listing waits for the last one, and has them all.
     func testExportsIntoTheBrowsedFolderAreListedOnce() throws {

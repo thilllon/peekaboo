@@ -1490,8 +1490,9 @@ needs a slot.
   [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars), which otherwise gives its JPEG. A photo that macOS cannot decode, a HEIC cut
   short say, gives no file: `Cannot export IMG_0042.HEIC: Damaged file or not an image`.
 - **Nothing is ever replaced**: a name that is taken gets a number (`IMG_0042 2.jpg`). So does one that would make the
-  export the JPEG of a RAW, or the photo of an `.xmp`, that is in that folder. When the folder has exactly the same export
-  already, nothing is made, and the toast says so (`IMG_0042.jpg is in Web already`).
+  export the JPEG of a RAW, or the photo of an `.xmp`, that is in that folder, and in a batch the name of a photo that was there
+  when you pressed the key and is gone since: ⌘Z may bring it back. When the folder has exactly the same export already, nothing
+  is made, and the toast says so (`IMG_0042.jpg is in Web already`).
 - **In the background**, one after another: you can go on browsing at once (`Exporting IMG_0042.CR3…`, then `Exported
   IMG_0042.jpg to Web · 1.4 MB · ⌘Z`). What you turn after the key is not in it. Until it is done the photo is not trashed,
   moved, renamed or saved with its rotation (`Still exporting IMG_0042.CR3 to Web: wait for it to finish`), but rated and
@@ -1513,9 +1514,10 @@ needs a slot.
   as Esc does (`· stopped: 21 not exported`).
 - **You go on culling while a batch runs**, which may take minutes and gives way to the photos you look at: its photos are
   rated, trashed and moved as ever, also those it has not come to. One that is gone when its turn comes, or whose name
-  another file has by then, is named as failed. ⌘Z undoes what you did since the batch began; the exports themselves once it
-  has ended. A rename, a saved rotation and another batch wait for that (`Still exporting the picks: wait for it to finish`),
-  and a photo exported on its own comes after the batch. A quit ends it after the photo at hand.
+  another file has got since the key, is named as failed. ⌘Z undoes what you did since the batch began; the exports themselves
+  once it has ended. A rename, a saved rotation, a print and another batch are refused until then (`Still exporting the picks:
+  wait for it to finish`), and a photo exported on its own comes after the batch. A quit ends it after the photo at hand, and so
+  does a ⌘Z that [goes past it](#move-and-copy), as it has not got on for a minute, and changes the folder it exports into.
 
 ### Save the rotation
 
@@ -1616,10 +1618,10 @@ sheet shows; what you choose in it is between you and it.
 
 - **Waiting**: commands run in the order they came, each once all it needs is there: the folder listed and the photo on
   screen shown; the folder's tags and its subfolders, unless it is about the file of that photo alone; for what needs
-  the ratings in the photos ([`[rating] xmp`](#xmp-ratings)) or their capture times (a list or a batch rename in
-  [capture-time order](#capture-time-order), `nav.next_burst`), those too; for a list, the end of a batch that moves or
-  trashes photos, or exports into the folder; for a list and what goes by the names of files (`file.…`, `meta.…`, a batch, an undo,
-  `view.slideshow`), the end of a [rename](#rename) and the folder listed with its new names; for `file.…`, `meta.…` and a
+  the ratings in the photos ([`[rating] xmp`](#xmp-ratings)) or their capture times (a list, a batch rename or a batch of
+  exports whose names count the photos in [capture-time order](#capture-time-order), `nav.next_burst`), those too; for a list,
+  the end of a batch that moves or trashes photos, or exports into the folder; for a list and what goes by the names of files
+  (`file.…`, `meta.…`, a batch, an undo, `view.slideshow`), the end of a [rename](#rename) and the folder listed with its new names; for `file.…`, `meta.…` and a
   batch, the folder listed again when a photo that could not go came back, or one that ⌘Z had gone past has ended, as it may
   lack its RAW until then; and for every action, the end of a menu that is open. A minute at most: then nothing runs, and the
   error names what is still missing (`Still reading the folder: try again in a moment`). `app.open`, `app.close`, `app.quit`,

@@ -3334,8 +3334,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             handle(fileActions.markAll(action, files, photos: photos))
         case .export(let recipe):
             // A turn on screen is of one photo there, not of the photos of a set.
-            handle(fileActions.exportAll(files.map { ExportPhoto(file: $0, fromRAW: pipeline.decodesRAW($0)) }, as: recipe,
-                                         captures: pipeline.captureIndex, of: photos, givingWay: pipeline.givingWay(), context: context))
+            handle(fileActions.exportAll(files, fromRAW: pipeline.rawChoices, as: recipe, captures: pipeline.captureIndex, of: photos,
+                                         givingWay: pipeline.givingWay(), context: context))
         case .rename(let template?):
             handle(fileActions.renameAll(files, as: template, captures: pipeline.captureIndex, photos: photos))
         case .rename(nil):

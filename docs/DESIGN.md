@@ -259,8 +259,9 @@ time-to-sharp equal to no-prefetch.
   once: its recheck went while it was set aside. So is one that was gone when it was to be decoded, or went meanwhile
   (another app deletes a photo and writes it anew, #238), with the next listing and when it is reached: what failed then
   tells nothing of the file that is there now. On screen it is also looked at 500 ms after it failed, and after a listing
-  that finds nothing new. The slots of the files that held pixels, a few hundred at most:
-  setting them aside and taking them back are a sort and a name lookup each. Evictions take them from the front, and
+  that finds nothing new. A photo whose RAW or JPEG was chosen (`view.raw`) keeps that choice the same way, also without pixels.
+  The slots of the files that held pixels, a few hundred at most: setting them aside and taking them back are a sort and a
+  name lookup each. Evictions take them from the front, and
   the entries they leave without pixels stay in place until they are half: taken out one by one, each would move
   every entry after it (the sweep's landings, whose previews take the place of those set aside, empty one each).
 - **Persistent cache**: none of our own (disk is scarce). The QuickLook thumbnail cache (`QLThumbnailGenerator`)
@@ -897,11 +898,17 @@ viewers score 21–26 dB and alias 10–25× more.
   trash of 500 photos for two minutes would cost the cull more than one named as gone in the summary), no undo of what was done
   since it began (`FileActions.refusing`), and no listing but those of the folders it exports into, which show all of them at once
   (`halfway`). Those folders are looked up first on its thread and told to the viewer before there is a file in them, so that a
-  tree leaves them out from the start. What gives photos other names or writes into them, and every other batch, is refused
-  meanwhile (`busy`). Esc and a quit end it before its next photo, a full disk as well. Between two photos it waits while the
-  viewer decodes or the user skims, as idle work does (`ImagePipeline.givingWay`; 5 s at most, so that it gets on beside a key
-  held down for long). Without that, a key held down right after a folder was opened found 79 % of its photos sharp instead of
-  86 %, and the photo it stopped at was sharp after 171 ms instead of 93 (`pipeline --cold --trace burst`, 15 runs each).
+  tree leaves them out from the start. However long the batch then waits for its turn, it exports what the key was pressed on:
+  the file ID of each photo, and the names in those folders, which stay taken (an undo may bring a trashed photo back), are read at
+  once on another queue (`exportLooks`), and which photos have their RAW chosen comes along as a value, those a filter leaves out
+  too (`ImagePipeline.rawChoices`). So the key's turn on the main thread looks at none of the photos, unless a relative target is
+  a folder beside each of them. An undo that went past a batch which does not get on, and changes a folder that this exports
+  into, ends it (`endExports`): what is there now would count as there already. What gives photos other names or writes into them,
+  a print, and every other batch, is refused meanwhile (`busy`). Esc and a quit end it before its next photo, a full disk as
+  well. Between two photos it waits while the viewer decodes or the user skims, as idle work does (`ImagePipeline.givingWay`;
+  5 s at most, so that it gets on beside a key held down for long). Without that, a key held down right after a folder was opened
+  found 79 % of its photos sharp instead of 86 %, and the photo it stopped at was sharp after 171 ms instead of 93
+  (`pipeline --cold --trace burst`, 15 runs each).
   Release build at utility QoS, median of 9 in a row, 2,048 px and full size: JPEG of 24 MP 94 and 207 ms, HEIC of 50 MP 56
   and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP, which has
   no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them back;
