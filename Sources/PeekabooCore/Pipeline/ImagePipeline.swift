@@ -1289,6 +1289,9 @@ public final class ImagePipeline {
 
     var schedulerState: String { scheduler.debugState }
 
+    /// Nothing is queued or decoding, and what was decoded has landed (tests).
+    var isDecodingDone: Bool { scheduler.isIdle }
+
     /// Files whose cache entries are never evicted by budget: the current image, its A/B partner and the files compared
     /// beside it (`setCompared`).
     public var pinnedFiles: [ImageFile] {

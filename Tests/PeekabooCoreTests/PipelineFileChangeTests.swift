@@ -252,7 +252,8 @@ final class PipelineFileChangeTests: PipelineTestCase {
         let files = try FolderScanner.scan(directory)
         let pipeline = makePipeline(FileContentDecoder()) { $0.tuning.fullMaxCostMs = 0 }
         pipeline.setFiles(files, index: 0)
-        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } })
+        // The previews too, which may land after the screen tiers.
+        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } && pipeline.isDecodingDone })
         let image = try XCTUnwrap(pipeline.best(for: files[0])), decodes = pipeline.stats.decodes
         var isWriting = true
         pipeline.isBeingWritten = { isWriting && $0 == files[0] }
@@ -296,7 +297,8 @@ final class PipelineFileChangeTests: PipelineTestCase {
         let files = try FolderScanner.scan(directory)
         let pipeline = makePipeline(FileContentDecoder()) { $0.tuning.fullMaxCostMs = 0 }
         pipeline.setFiles(files, index: 1)
-        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } })
+        // The previews too, which may land after the screen tiers.
+        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } && pipeline.isDecodingDone })
         let image = try XCTUnwrap(pipeline.best(for: files[0]))
         pipeline.setFiles([files[1]], index: 0)
         try write("a.jpg", bytes: 1036, age: 3500)

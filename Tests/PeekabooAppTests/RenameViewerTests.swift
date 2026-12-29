@@ -459,10 +459,7 @@ final class RenameViewerTests: ViewerTestCase {
         let decoder = HeldDecoder(holding: "C.tif")
         let viewer = try makeViewer(decoder: decoder)
         defer { decoder.release() }
-        // QuickLook has no picture of C.tif either, however long it is waited for.
-        var config = viewer.pipeline.config
-        config.quickLookSweep = false
-        viewer.pipeline.updateConfig(config)
+        withoutQuickLook(viewer)  // it has no picture of C.tif either, however long it is waited for
         try writeTwin("A.tif", gray: 0.2)
         let light = FileOperations.imageFile(at: try writeTwin("B.tif", gray: 0.8)).fileID
         try writeTwin("C.tif", gray: 0.5)
@@ -776,6 +773,12 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: out.path), why, line: line)
     }
 
+    private func withoutQuickLook(_ viewer: ViewerWindowController) {
+        var config = viewer.pipeline.config
+        config.quickLookSweep = false
+        viewer.pipeline.updateConfig(config)
+    }
+
     /// `steps`, each as the one before it ends, then `check` as the last one ends: all of it before the listing after them.
     private func beforeTheListing(_ viewer: ViewerWindowController, _ steps: [Action], line: UInt = #line, _ check: @escaping () -> Void) {
         let compared = viewer.rescanStats.compared
@@ -903,6 +906,7 @@ final class RenameViewerTests: ViewerTestCase {
         let decoder = HeldDecoder(holding: "A.JPG")
         defer { decoder.release() }
         let viewer = try makeViewer(decoder: decoder)
+        withoutQuickLook(viewer)  // which may have made a preview of A.JPG by the time it goes
         let urls = try ["A", "B", "X"].map { try write($0, 0.4, in: folder) }
         let renamed = FileOperations.imageFile(at: urls[1]).fileID
         openAndWait(viewer, [urls[2]])
