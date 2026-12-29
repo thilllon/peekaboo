@@ -4257,7 +4257,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Run what a key, a menu item or a script asks for, as the window in front means it: in the thumbnail grid a step goes
     /// the way its key points (`chord`), and what is about the picture is done in the viewer, which comes forward. The list
     /// ends at a mark, a copy, a move, a delete or a Trash that is refused as the photo's companions are not known yet (#217), or
-    /// as the photo is on its way (#244) or its rotation is being saved (#126).
+    /// as the photo is on its way (#244) or its rotation is being saved (#126), and at an action that asks in a sheet, whose answer
+    /// is for what is on screen then.
     func run(_ actions: [Action], chord: KeyChord? = nil, isRepeat: Bool = false) {
         for action in actions {
             let waits = waitsForCompanions(action) != nil
@@ -4266,7 +4267,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             } else {
                 perform(action, isRepeat: isRepeat)
             }
-            if waits { break }
+            if waits || Self.asksInSheet(action) { break }
+        }
+    }
+
+    private static func asksInSheet(_ action: Action) -> Bool {
+        switch action {
+        case .rename(nil), .export(nil), .batch(_, .rename(nil)), .batch(_, .export(nil)): return true
+        default: return false
         }
     }
 

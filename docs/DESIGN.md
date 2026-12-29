@@ -924,7 +924,7 @@ viewers score 21–26 dB and alias 10–25× more.
   picked, and nobody tells of a syllable while it is composed. Export reads them once more: an assistive app may set a field
   without an event. The slots are the config's of the moment, as Settings can be open behind the sheet. The answer is checked
   against what the sheet asked about (the photo, the folder's opening, the filter), because a sheet stays open for as long as
-  it likes; the picks are read again. Pop-ups and sliders take the
+  it likes; the picks are read again. For the same reason a key's list of actions ends at a sheet. Pop-ups and sliders take the
   keyboard only with macOS's Keyboard navigation on, which is off at first, so theirs are subclasses that always do. The rows
   are placed by hand, as Auto Layout took 18 ms more. Release build: 89 ms from the key to the finished sheet the first time,
   55 ms after that; 20 ms of each is drawing it.

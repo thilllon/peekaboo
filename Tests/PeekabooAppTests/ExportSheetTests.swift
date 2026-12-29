@@ -642,6 +642,33 @@ final class ExportSheetTests: ViewerTestCase {
         XCTAssertEqual(names(folder), ["img00 2.jpg", "img00.jpg"])
     }
 
+    /// The sheet is about the photo on screen: a key's list of actions ends there, and does not go on to the next photo behind it.
+    func testAListOfActionsEndsAtTheSheet() throws {
+        let viewer = try makeViewer(), actions = try fileActions(viewer)
+        _ = try openPicks(viewer)
+        var answer: ((ExportRecipe?) -> Void)?
+        actions.askExport = { _, _, done in answer = done }
+        viewer.run([.export(nil), .next])
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img00.jpg")
+        try XCTUnwrap(answer)(ExportRecipe())
+        done(viewer)
+        XCTAssertEqual(names(export), ["img00.jpg"])
+        answer = nil
+        viewer.run([.batch(.picks, .export(nil)), .batch(.picks, .flag("none"))])
+        try XCTUnwrap(answer)(ExportRecipe())
+        done(viewer)
+        XCTAssertEqual(names(export), ["img00.jpg", "img01.jpg", "img03.jpg"])
+        var name: ((String?) -> Void)?
+        actions.askRename = { _, _, done in name = done }
+        viewer.run([.rename(nil), .next])
+        try XCTUnwrap(name)("first")
+        done(viewer)
+        XCTAssertTrue(names(folder).contains("first.jpg"), "\(names(folder))")
+        viewer.run([.export("size=50 to=./Small"), .next])
+        done(viewer)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img01.jpg", "no sheet, no end")
+    }
+
     /// The photo under the name that another app gave it meanwhile is still the one that the sheet asked about.
     func testAPhotoRenamedBehindTheSheetIsExported() throws {
         let viewer = try makeViewer(), url = writeSequence(1, width: 300, height: 200)[0]

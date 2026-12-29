@@ -574,8 +574,9 @@ Bindings live in two tables:
   `[keys]`. (`[keys.normal]` is accepted as another name for `[keys]`.)
 
 Each entry is `"chord" = "action"` or `"chord" = ["action", "action", …]`; a list runs its actions in
-order, so `"shift+3" = ["meta.rate:3", "nav.next"]` rates and advances. `[keymap] defaults` says what
-the entries go on:
+order, so `"shift+3" = ["meta.rate:3", "nav.next"]` rates and advances. It ends at `file.rename` and
+`file.export`, in a batch too, when they ask in a sheet: with a template or a recipe it goes on.
+`[keymap] defaults` says what the entries go on:
 
 - **`defaults = false`: the file is the whole keymap.** This is the file Peekaboo writes: every default
   binding is a line of `[keys]` or `[keys.zoomed]`, grouped under short headings. Delete a line (or a key
