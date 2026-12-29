@@ -1332,6 +1332,18 @@ public final class ImagePipeline {
     /// preview sweep decoded last may still be on its way to the main thread: no plan follows a sweep's decode.
     var isDecodingDone: Bool { scheduler.isIdle }
 
+    /// For a job that goes from photo to photo for minutes on a thread of its own (a batch of exports, #127), which calls it
+    /// between two of them: it returns once the viewer has decoded what is shown and its neighbours and the user does not skim, or
+    /// when `ends` says that the job is to end; after `seconds` in any case, so that the job gets on beside a key held down for long.
+    /// (Beside a held key each photo exported took the decoders from some that the next steps came to.)
+    public func givingWay(atMost seconds: TimeInterval = 5) -> @Sendable (_ ends: () -> Bool) -> Void {
+        let scheduler = scheduler!
+        return { ends in
+            let last = Date(timeIntervalSinceNow: seconds)
+            while scheduler.isDecoding, !ends(), Date() < last { usleep(10_000) }
+        }
+    }
+
     /// Files whose cache entries are never evicted by budget: the current image, its A/B partner and the files compared
     /// beside it (`setCompared`).
     public var pinnedFiles: [ImageFile] {

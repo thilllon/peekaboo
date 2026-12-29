@@ -12,7 +12,7 @@ import PeekabooCore
 /// trace starts, as the viewer does once a folder's tags are read: with a large folder it reads all along the trace
 /// (one arm per run: A/B against a run without it; the lines end with the files it read during the trace). `--export` exports
 /// the folder's photos meanwhile, one after another at 2,048 px, as a batch of them does (#127: `PhotoExporter` on one utility
-/// thread), over and over until the trace ends (A/B likewise; the lines end with how many, and how long each took).
+/// thread, which gives way between two photos), over and over until the trace ends (A/B likewise; the lines end with how many, and how long each took).
 ///
 /// Replays navigation traces against the real decoder and reports, per trace, the share of navigations that found
 /// the sharp tier cached (hit rate), time-to-first-pixel, time-to-early (the first screen-or-better tier, an early
@@ -183,12 +183,16 @@ private final class ExportLoad: @unchecked Sendable {
     private let queue = DispatchQueue(label: "peekaboo.bench.exports", qos: .utility), lock = NSLock()
     private var ends = false, times: [Double] = []
 
-    init(_ files: [ImageFile], _ device: MTLDevice) throws {
+    init(_ files: [ImageFile], _ device: MTLDevice, givingWay: @escaping (_ ends: () -> Bool) -> Void) throws {
         let exporter = PhotoExporter(try ExportRecipe("size=2048"), device: device)
         queue.async { [self] in
-            for i in 0... where !lock.withLock({ ends }) {
+            var next = 0
+            while true {
+                givingWay { lock.withLock { ends } }
+                if lock.withLock({ ends }) { return }
                 let start = Trace.now()
-                if (try? exporter.data(for: ExportPhoto(file: files[i % files.count]))) != nil { times.append(Trace.ms(since: start)) }
+                if (try? exporter.data(for: ExportPhoto(file: files[next % files.count]))) != nil { times.append(Trace.ms(since: start)) }
+                next += 1
             }
         }
     }
@@ -254,7 +258,7 @@ private func replay(_ trace: NavTrace, files: [ImageFile], device: MTLDevice, sc
     CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .defaultMode)
     defer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .defaultMode) }
 
-    let exports = options.export ? try ExportLoad(files, device) : nil
+    let exports = options.export ? try ExportLoad(files, device, givingWay: pipeline.givingWay()) : nil
     let origin = Trace.now()
     for event in trace.events {
         let due = origin + UInt64(event.atMs * 1e6)

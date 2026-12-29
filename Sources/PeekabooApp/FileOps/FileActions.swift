@@ -2964,12 +2964,13 @@ final class FileActions {
     /// `batch.*:file.export:<recipe>`: a new file made from each of `photos`, one after another in their order (`{index}` counts
     /// among them), on the queue of the exports, so behind those asked for before, with progress toasts and a summary. A photo of
     /// which none can be made is named in it, and the others go on, but not on a full disk. Its change joins the undo stack as
-    /// one: ⌘Z puts them all in the Trash. Esc stops it before its next photo. `captures`: as `renameAll` has them.
+    /// one: ⌘Z puts them all in the Trash. Esc stops it before its next photo. `captures`: as `renameAll` has them. `givingWay`:
+    /// called between two photos, and waits there while the viewer needs the decoders (`ImagePipeline.givingWay`).
     ///
     /// It may take minutes, so it holds none of the photos: they are marked, trashed and moved as ever, and one that is gone when
     /// its turn comes is named. Only what gives photos other names or writes into them waits (`busy`), as does another batch.
     func exportAll(_ photos: [ExportPhoto], as text: String, captures: CaptureIndex, of noun: Noun,
-                   context: FileActionContext) -> FileActionResult {
+                   givingWay: @escaping (_ ends: () -> Bool) -> Void, context: FileActionContext) -> FileActionResult {
         let recipe: ExportRecipe
         do {
             recipe = try ExportRecipe(text)
@@ -3015,8 +3016,13 @@ final class FileActions {
                 // Another app may give the photos' names to other files from now on.
                 let fileIDs = photos.map { FileOperations.imageFile(at: $0.source).fileID }
                 let exporter = PhotoExporter(recipe, device: RenderContext.shared.device)
-                result = FileOperations.exportAll(photos.map(\.file.url), toFolder: { folders.folder(for: $0) },
-                                                  stop: { job.isCancelled || work.isStopping }, progress: { job.setDone($0) }) { i in
+                let ends = { job.isCancelled || work.isStopping }
+                let stop = {
+                    givingWay(ends)
+                    return ends()
+                }
+                result = FileOperations.exportAll(photos.map(\.file.url), toFolder: { folders.folder(for: $0) }, stop: stop,
+                                                  progress: { job.setDone($0) }) { i in
                     try Self.made(photos[i], fileID: fileIDs[i], by: exporter) {
                         try recipe.fileName(for: photos[i].file, index: i, count: total, capture: captures.metadata(of: photos[i].file))
                     }

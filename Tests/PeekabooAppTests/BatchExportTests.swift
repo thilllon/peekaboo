@@ -505,6 +505,27 @@ final class BatchExportTests: ViewerTestCase {
         XCTAssertEqual(run(viewer, picks("size=150")), "Exported 5 picks to Web · N KB · ⌘Z")
     }
 
+    /// What is decoded for the screen goes first: the batch takes no photo meanwhile (for 5 s at most).
+    func testItWaitsBetweenTwoPhotosWhileTheViewerDecodes() throws {
+        let decoder = StuckDecoder("img05.jpg"), viewer = try makeViewer(decoder: decoder)
+        defer { decoder.open() }
+        let urls = writeSequence(8, width: 300, height: 200)
+        try pick([1, 2].map { urls[$0] })
+        viewer.open([urls[5]])
+        waitForTags(viewer, 2)
+        XCTAssertTrue(spin(20) { decoder.isReached })
+        let began = Date(), early = Locked(0)
+        FileOperations.beforeExporting = { _ in
+            if !decoder.isOpen, Date().timeIntervalSince(began) < 5 { early.mutate { $0 += 1 } }
+        }
+        viewer.perform(picks("size=150"))
+        spin(0.3)
+        decoder.open()
+        done(viewer)
+        XCTAssertEqual(early.value, 0)
+        XCTAssertEqual(said(viewer), "Exported 2 picks to Web · N KB · ⌘Z")
+    }
+
     // MARK: Listings
 
     /// Exports into the folder browsed: its listing waits for the last one, and has them all.
@@ -586,5 +607,34 @@ final class BatchExportTests: ViewerTestCase {
         }
         print("exported meanwhile: \(exported.value)")
         XCTAssertGreaterThan(exported.value, 10, "nothing ran beside it")
+    }
+}
+
+/// ImageIO's decoder, but for one photo, which it gives once the test opens it.
+private final class StuckDecoder: ImageDecoder, @unchecked Sendable {
+    private let base = ImageIODecoder(), name: String, lock = NSCondition()
+    private var opened = false, reached = false
+
+    init(_ name: String) { self.name = name }
+
+    var isReached: Bool { lock.withLock { reached } }
+    var isOpen: Bool { lock.withLock { opened } }
+    func open() {
+        lock.withLock {
+            opened = true
+            lock.broadcast()
+        }
+    }
+
+    func probe(_ url: URL) throws -> ImageInfo { try base.probe(url) }
+
+    func decode(_ url: URL, tier: Tier, targetLongSide: Int, pool: PixelBufferPool) throws -> DecodedImage {
+        if url.lastPathComponent == name {
+            lock.lock()
+            reached = true
+            while !opened, lock.wait(until: Date(timeIntervalSinceNow: 30)) {}
+            lock.unlock()
+        }
+        return try base.decode(url, tier: tier, targetLongSide: targetLongSide, pool: pool)
     }
 }

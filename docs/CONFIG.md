@@ -1511,7 +1511,7 @@ needs a slot.
   (`Exported 34 of 37 picks to Web · 48 MB · 3 failed: Cannot export IMG_0042.CR3: Damaged file or not an image (also
   IMG_0050.CR3, IMG_0061.jpg) · ⌘Z`; it has room for 13 names). The same key again tries these once more. A full disk ends the batch,
   as Esc does (`· stopped: 21 not exported`).
-- **You go on culling while a batch runs**, which may take minutes: its photos are rated, trashed and moved as ever, also those it
+- **You go on culling while a batch runs**, which may take minutes and gives way to the photos you look at: its photos are rated, trashed and moved as ever, also those it
   has not come to. One that is gone when its turn comes, or whose name another file has by then, is named as failed. ⌘Z undoes what
   you did since the batch began; the exports themselves once it has ended. A rename, a saved rotation and another batch wait for
   that (`Still exporting the picks: wait for it to finish`), and a photo exported on its own comes after the batch. A quit ends it
