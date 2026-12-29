@@ -913,35 +913,38 @@ viewers score 21–26 dB and alias 10–25× more.
   and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP, which has
   no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them back;
   Apple's RAW decoder takes 3.5 GB for that ARW (3.3 GB to show it).
-  Importing (#131, `app.import`) is not a file action of the viewer: a window of its own (`ImportWindowController`), built at
-  the first ⇧⌘I, over four types of the core. `ImportSource` finds cards without touching anything else: the mount table names
-  the volumes, DiskArbitration describes the local ones under `/Volumes` that no other person mounted, and only one that is no
-  disk image and whose medium comes out, or that is exFAT or FAT, gets the one lookup for its `DCIM`. The window looks again
-  when a volume comes or goes, and only while it is open. A card is read where cameras write (`DCIM`, the clip folders), a
-  folder that somebody added whole; a folder is known by its device and inode, as every volume counts its own from the same
-  numbers, and one that comes twice is read once, which is said. There is no kept listing: each plan, that of the window
-  coming to the front and that of a press on Import alike, begins with listing what is ticked (30 ms for 10,000 files on the
-  SSD), and the copier gets no other plan than the one made for the press. `ImportPlan` decides what is new and what each file
-  is called: a shot's files (one stem in one folder) share the day of the oldest and, where that name is another photo's, one
-  number. A file is there when the folder has its name, size and time; a size that several files of its kind have, or that is
-  the only one of its kind, proves nothing, and then the first and last 64 KB of both are compared, once while the window is
-  open. The names of folders, links and hidden files there count as taken. `ImportCopier` reads each file once and past the
-  page cache (`F_NOCACHE`), which stays the viewer's: a reader for each disk that photos come from, up to four pieces of 8 MB
+  Importing (#131, `app.import`) is not a file action of the viewer: a window of its own (`ImportWindowController`), built
+  at the first ⇧⌘I, over four types of the core. `ImportSource` finds cards without touching anything else: the mount table
+  names the volumes, DiskArbitration describes the local ones under `/Volumes` that no other person mounted, and only one
+  that is no disk image and whose medium comes out, or that is exFAT or FAT, gets the one lookup for its `DCIM`. The window
+  looks again when a volume comes or goes, and only while it is open. A card is read where cameras write (`DCIM`, the clip
+  folders), a folder that somebody added whole; a folder is known by its device and inode, as every volume counts its own
+  from the same numbers, and one that comes twice is read once, which is said. Where a file system has no bulk listing of
+  its own (FAT; exFAT's driver is not published), macOS emulates `getattrlistbulk` and leaves out what it cannot look up, as
+  on a damaged card, without an error: so the names that `readdir` gives are compared with each listing, and one that is not
+  in it is looked up by itself, and is added or named. There is no kept listing: each plan, that of the window coming to the
+  front and that of a press on Import alike, begins with listing what is ticked (30 ms for 10,000 files on the SSD), and the
+  copier gets no other plan than the one made for the press. `ImportPlan` decides what is new and what each file is called:
+  a shot's files (one stem in one folder) share the day of the oldest and, where that name is another photo's, one number. A
+  file is there when the folder has its name, size and time; a size that several files of its kind have, or that is the only
+  one of its kind, proves nothing, and then the first and last 64 KB of both are compared, once while the window is open.
+  The names of folders, links and hidden files there count as taken. `ImportCopier` reads each file once and past the page
+  cache (`F_NOCACHE`), which stays the viewer's: a reader for each disk that photos come from, up to four pieces of 8 MB
   ahead, and a worker that hashes and writes them into `.peekaboo-import` in the destination. The copy is flushed
   (`F_BARRIERFSYNC`), read back from the disk and compared with the hash of what was read, and only then gets its name by an
   exclusive rename (`FileOperations.renameExclusively`: on exFAT and FAT under the lock that every operation of Peekaboo's
   takes there); the folders that got something are kept open for their own flush at the end (`fsync`, at most 16 at a time:
   one renamed in Finder meanwhile is flushed too), and a full flush (`F_FULLFSYNC`) ends the import; what fails there, or a
-  destination that is gone by then, is in the report. A lock on a file in that folder keeps a second import out, and only who
-  holds it clears what a crash left. A file whose size or time changed while it was read, a copy that differs and a name taken
-  meanwhile are failures by name; a card that is gone, or a disk that is gone or full, ends its part of the import. Reads
-  leave the access times on the card alone. A quit asks, stops the import and waits for it in `FileActions.FileWork`, and a
-  restart into an update asks before its installer starts; a press on Import that still waits for a listing counts as an
-  import for both. The main thread has the labels and numbers: the lists of files and the plan are made, and freed, on the
-  threads that work on them, and the text of the report is made there, so that no turn of it grows with the number of photos
-  (showing a report does with the files it names). What changes is drawn once, in a turn of its own, only the controls that
-  say something else, never while somebody steps through photos (`isQuiet`) nor while the window is closed; so is the
-  progress, twice a second (0.3 ms).
+  destination that is gone by then, is in the report. A lock on a file in that folder keeps a second import out, and only
+  who holds it clears what a crash left. A file whose size or time changed while it was read, a copy that differs and a name
+  taken meanwhile are failures by name; a card that is gone, or a disk that is gone or full, ends its part of the import.
+  Reads leave the access times on the card alone. A quit asks, stops the import and waits for it in `FileActions.FileWork`,
+  and a restart into an update asks before its installer starts; a press on Import that still waits for a listing counts as
+  an import for both. The main thread has the labels and numbers: the lists of files and the plan are made, and freed, on
+  the threads that work on them, and the text of the report is made there, so that no turn of it grows with the number of
+  photos (showing a report does with the files it names). What changes is drawn once, in a turn of its own, only the
+  controls that say something else, never while somebody steps through photos (`isQuiet`) nor while the window is closed; so
+  is the progress, twice a second (0.3 ms).
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the

@@ -176,9 +176,10 @@ public struct ImportSource: Equatable, Sendable {
         }
     }
 
-    /// A listing takes the files with their sizes and times from macOS in one go. On exFAT and FAT, macOS then leaves out what it
-    /// cannot look up, as on a damaged card, without a word. So everything that has a name there and is not in the listing is looked
-    /// up by itself: files and folders that can be are added to it, and those that cannot are returned, with the reason.
+    /// A listing takes the files with their sizes and times from macOS in one go. Where the file system cannot give them so
+    /// (FAT), macOS leaves out what it cannot look up, as on a damaged card, without a word. So everything that has a name
+    /// there and is not in the listing is looked up by itself: files and folders that can be are added to it, and those that
+    /// cannot are returned, with the reason.
     private func leftOut(of folder: URL, _ files: inout [ImageFile], _ found: inout FolderScanner.FolderEntries?) throws -> [String] {
         let known = Set(files.map(\.name)).union(found?.subfolders ?? [])
         var unread: [String] = [], isGone: [String] = []

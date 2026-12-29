@@ -1741,10 +1741,10 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   **To** that is not there (its disk is not connected) is never made.
 - **What is copied**: from a card every visible file in `DCIM`, and the clips that some cameras keep elsewhere
   (`PRIVATE/M4ROOT/CLIP`, `PRIVATE/AVCHD/BDMV/STREAM`); from a folder you add every visible file in it and its subfolders,
-  also when it is a copied card with more than its `DCIM`, but for packages (a Photos library) and links. (Adding a card that is
-  in the list only ticks it: add the folder beside its `DCIM` that you want too.) RAW, JPEG, video,
-  sound, sidecars and what Peekaboo does not know: it may belong to the shoot. Only two lists that cameras keep for themselves
-  in `DCIM` stay behind (`NC_FLLST.DAT`, `*.CTG`).
+  also when it is a copied card with more than its `DCIM`, but for packages (a Photos library) and links. (Adding a card
+  that is in the list only ticks it: add the folder beside its `DCIM` that you want too.) RAW, JPEG, video, sound,
+  sidecars and what Peekaboo does not know: it may belong to the shoot. Only two lists that cameras keep for themselves in
+  `DCIM` stay behind (`NC_FLLST.DAT`, `*.CTG`).
 - **Names stay**, with the time a file was last changed (and made, where the disk takes it) and its Finder tags. Another photo
   of the same name becomes `IMG_0042 2`, its RAW, JPEG and sidecars alike, and so does one whose name a folder, a link or a
   hidden file has there; nothing is ever overwritten. A RAW on one card and its JPEG on another come together as a pair, and
@@ -1760,10 +1760,10 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
 - **Stop** ends it within about a second, at whole files, and so does **Stop and Quit**, which Peekaboo offers when you quit
   meanwhile. **Import** then goes on where it stopped. The window can be closed: the import goes on, and a toast says how it
   went. The Mac does not go to sleep meanwhile, unless its lid is closed.
-- **At the end** the window says how many files were copied and checked, and names every file that was not, with the reason
-  (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card or a disk that was taken out and a disk that is full.
-  A file or folder of a damaged card that macOS cannot even look up is named too. A bad file does not stop the others. **Show
-  Photos** opens the folders they went to.
+- **At the end** the window says how many files were copied and checked, and names every file that was not, with the
+  reason (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card or a disk that was taken out and a disk
+  that is full. A file or folder of a damaged card that macOS cannot even look up is named too. A bad file does not stop
+  the others. **Show Photos** opens the folders they went to.
 - 1 GB stays free on the startup disk: an import that would take it does not begin.
 - Only you import: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 
