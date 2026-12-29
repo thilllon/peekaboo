@@ -465,13 +465,36 @@ public enum AppInstall {
         }.map(\.url)
     }
 
-    /// The volume mounted at `url` lies on a disk image (attached by Finder or `hdiutil`): its device, as
-    /// DiskArbitration describes it (0.2–0.5 ms).
-    public static func isDiskImage(_ url: URL) -> Bool {
+    /// The volume mounted at `url` lies on a disk image (attached by Finder or `hdiutil`).
+    public static func isDiskImage(_ url: URL) -> Bool { DiskDescription(url)?.isDiskImage == true }
+}
+
+/// The disk that a volume is on, as DiskArbitration describes it (0.05–0.5 ms): nothing on it is read.
+public struct DiskDescription: Equatable, Sendable {
+    public var isDiskImage: Bool
+    /// Its media comes out (a card in its reader). Not `Ejectable`, which any USB drive may be.
+    public var isRemovable: Bool
+    /// `exfat`, `msdos`, `apfs`, …
+    public var fileSystem: String
+    /// The name the volume has itself: it is mounted under another one next to a second volume of that name.
+    public var volumeName: String
+
+    public init(isDiskImage: Bool = false, isRemovable: Bool = false, fileSystem: String, volumeName: String) {
+        self.isDiskImage = isDiskImage
+        self.isRemovable = isRemovable
+        self.fileSystem = fileSystem
+        self.volumeName = volumeName
+    }
+
+    /// Of the volume mounted at `volume`; nil when DiskArbitration knows none there (a network share).
+    public init?(_ volume: URL) {
         guard let session = DASessionCreate(kCFAllocatorDefault),
-              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, volume as CFURL),
               let description = DADiskCopyDescription(disk) as? [String: Any]
-        else { return false }
-        return description[kDADiskDescriptionDeviceModelKey as String] as? String == "Disk Image"
+        else { return nil }
+        self.init(isDiskImage: description[kDADiskDescriptionDeviceModelKey as String] as? String == "Disk Image",
+                  isRemovable: description[kDADiskDescriptionMediaRemovableKey as String] as? Bool == true,
+                  fileSystem: description[kDADiskDescriptionVolumeKindKey as String] as? String ?? "",
+                  volumeName: description[kDADiskDescriptionVolumeNameKey as String] as? String ?? "")
     }
 }

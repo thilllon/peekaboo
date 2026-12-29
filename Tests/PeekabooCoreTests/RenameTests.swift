@@ -1128,7 +1128,7 @@ final class RenameTests: XCTestCase {
         // A lookup that fails says nothing: the name is not taken for free.
         let long = String(repeating: "x", count: 300) + ".jpg"
         XCTAssertThrowsError(try FileOperations.renameItem(photo, as: long)) {
-            XCTAssertEqual("\($0)", "Cannot rename a.jpg: \(long) is taken")
+            XCTAssertEqual("\($0)", "Cannot rename a.jpg: File name too long")
         }
         XCTAssertEqual(try FileOperations.renameItem(photo, as: "A.jpg").lastPathComponent, "A.jpg")
         XCTAssertEqual(try FileOperations.renameItem(root.appendingPathComponent("A.jpg"), as: "c.jpg").lastPathComponent, "c.jpg")
