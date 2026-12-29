@@ -49,6 +49,8 @@ final class ExportRecipeTests: XCTestCase {
         // Nothing but a word of lower-case letters begins a setting.
         XCTAssertEqual(try ExportRecipe("to=/Photos/A=B 1=2 결혼=식").folder, "/Photos/A=B 1=2 결혼=식")
         XCTAssertEqual(try ExportRecipe("  size=2048   quality=70 ").quality, 70)
+        XCTAssertEqual(try ExportRecipe("to=/Photos/Large size and quality").folder, "/Photos/Large size and quality")
+        XCTAssertEqual(try ExportRecipe("to=/Photos/Jane's \"best\"").folder, "/Photos/Jane's \"best\"")
     }
 
     /// The name of the export: the photo's own by the template, with the extension of what is made, whatever the photo's is.
@@ -81,6 +83,15 @@ final class ExportRecipeTests: XCTestCase {
             ("to=", "to is empty"),
             ("to= size=2048", "to is empty"),
             ("name={stem}/{nope}", "unknown placeholder {nope}"),
+            ("size = 2048", "size needs its value without spaces: size=2048"),
+            ("size =2048", "size needs its value without spaces: size=2048"),
+            ("size= 2048", "size needs its value without spaces: size=2048"),
+            ("quality", "quality needs its value without spaces: quality=85"),
+            ("to=./Web size = 1024", "size needs its value without spaces: size=2048"),
+            ("to=./Web size =1024", "size needs its value without spaces: size=2048"),
+            ("name={stem} to = ./Web", "to needs its value without spaces: to=./Web"),
+            ("to=\"~/My Web\"", "to takes no quotes: to=~/My Web"),
+            ("name='{stem} web' size=2048", "name takes no quotes: name={stem} web"),
         ]
         for (text, why) in refused {
             XCTAssertTrue(reason(text)?.hasPrefix(why) == true, "\(text): \(reason(text) ?? "accepted")")

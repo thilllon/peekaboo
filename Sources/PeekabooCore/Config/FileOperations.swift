@@ -1606,10 +1606,13 @@ public final class FileOperations {
     /// Make one new file in `folder` (created if missing) from the photo at `url`: `make` gives its name and its bytes, once the
     /// folder is known to take a file. Thread-safe, not recorded. Nothing is ever replaced: a name that is taken gets a number,
     /// and so does one that would make a shot of the export and another photo's RAW or sidecar there (`freeExportName`). Throws,
-    /// and leaves nothing there, when it cannot be made, or when the folder holds that very file already.
+    /// and leaves nothing there, nor the folder if it made that, when it cannot be made, or when the folder holds that very file
+    /// already.
     public static func export(_ url: URL, toFolder typed: URL, make: () throws -> (name: String, data: Data)) throws -> Grouped {
         let photo = try requireItem(url), folder = typed.standardizedFileURL, folders = StemIndex()
         let temporary = Item(".peekaboo-\(UUID().uuidString).tmp", in: folder)
+        var isPlaced = itemExists(folder)
+        defer { if !isPlaced { rmdir(folder.path) } }  // unless something else is in it by now
         do {
             try makeFolder(folder, as: typed)
         } catch {
@@ -1618,8 +1621,8 @@ public final class FileOperations {
         do {
             let file = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
             guard file >= 0 else { throw PlaceFailure(errno) }
-            var isPlaced = false
-            defer { if !isPlaced { discard(temporary, folders) } }
+            var isLeft = true
+            defer { if isLeft { discard(temporary, folders) } }
             let made = Result { try make() }.flatMap { made in
                 write(made.data, to: file, at: 0) ? .success(made) : .failure(PlaceFailure(errno))
             }
@@ -1627,7 +1630,7 @@ public final class FileOperations {
             let (name, data) = try made.get()
             let free = try freeExportName(name, in: folder, folders, data)
             let there = try give(free, in: folder, folders, to: temporary.path, reachable: true)
-            isPlaced = true
+            (isLeft, isPlaced) = (false, true)
             return Grouped(entry: Entry(change: .created(there.url, trashed: nil), stamp: Stamp(there.path), name: there.name),
                            failures: [])
         } catch let there as ThereAlready {

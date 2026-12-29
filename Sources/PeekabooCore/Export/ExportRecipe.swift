@@ -33,28 +33,37 @@ public struct ExportRecipe: Equatable, Sendable {
         public var description: String { reason }
     }
 
-    private static let settings = ["format", "size", "quality", "color", "metadata", "to", "name"]
+    /// Each with a value it may have.
+    private static let settings: KeyValuePairs = ["format": "heic", "size": "2048", "quality": "85", "color": "original",
+                                                  "metadata": "all", "to": "./Web", "name": "{stem}"]
 
     /// Every word with lower-case letters and a `=` in front begins a setting, so that a typo is no part of a folder's name. The
     /// words after one that names a folder or a file go on with it.
     public init(_ text: String) throws {
-        var values: [(setting: String, value: String)] = []
+        var values: [(setting: String, value: String)] = [], before = ""
         for word in text.split(separator: " ", omittingEmptySubsequences: false) {
             let setting = word.prefix { ("a"..."z").contains($0) }
             if !setting.isEmpty, word.dropFirst(setting.count).first == "=" {
                 values.append((String(setting), String(word.dropFirst(setting.count + 1))))
+            } else if word.first == "=", let spaced = Self.spaced(before) {
+                throw spaced
             } else if let last = values.last, last.setting == "to" || last.setting == "name" {
                 values[values.count - 1].value += " " + word
             } else if !word.isEmpty {
-                throw Self.unknown(String(word))
+                throw Self.spaced(String(word)) ?? (values.last?.value.isEmpty == true ? Self.spaced(values.last!.setting) : nil)
+                    ?? Self.unknown(String(word))
             }
+            if !word.isEmpty { before = String(word) }
         }
         var seen: Set<String> = []
         for (setting, text) in values {
-            guard Self.settings.contains(setting) else { throw Self.unknown(setting) }
+            guard Self.settings.contains(where: { $0.key == setting }) else { throw Self.unknown(setting) }
             guard seen.insert(setting).inserted else { throw Invalid(reason: "\(setting) is given twice") }
             let value = text.trimmingCharacters(in: .whitespaces)
             guard !value.isEmpty else { throw Invalid(reason: "\(setting) is empty") }
+            if value.count > 1, let quote = value.first, quote == "\"" || quote == "'", value.last == quote {
+                throw Invalid(reason: "\(setting) takes no quotes: \(setting)=\(value.dropFirst().dropLast())")
+            }
             func refused(_ what: String) -> Invalid { Invalid(reason: "\(setting) must be \(what), got \(value)") }
             switch setting {
             case "format":
@@ -91,6 +100,12 @@ public struct ExportRecipe: Equatable, Sendable {
     }
 
     private static func unknown(_ word: String) -> Invalid {
-        Invalid(reason: "unknown setting \(word) (\(settings.joined(separator: ", ")))")
+        Invalid(reason: "unknown setting \(word) (\(settings.map(\.key).joined(separator: ", ")))")
+    }
+
+    /// Of `size = 2048` and the like, when `word` is a setting.
+    private static func spaced(_ word: String) -> Invalid? {
+        guard let (setting, value) = settings.first(where: { $0.key == word }) else { return nil }
+        return Invalid(reason: "\(setting) needs its value without spaces: \(setting)=\(value)")
     }
 }

@@ -187,15 +187,25 @@ final class FileOperationsExportTests: XCTestCase {
         }
         isRefused(out, "Permission denied")
         isRefused(out.appendingPathComponent("Web"), "cannot create the folder Web (Permission denied)")
+        XCTAssertTrue(FileOperations.itemExists(out), "it was there before")
         try fm.removeItem(at: photo)
         XCTAssertEqual(message { try export() }, "IMG_1.CR3 is no longer there")
     }
 
-    /// A picture that cannot be made, or that does not fit on the disk, leaves nothing.
+    /// A picture that cannot be made, or that does not fit on the disk, leaves nothing: a folder made for it goes too, unless
+    /// something else came into it, and one that was there stays.
     func testAShortWriteLeavesNothingBehind() throws {
         XCTAssertEqual(message { try FileOperations.export(photo, toFolder: out) { throw FileOperations.Failure("Damaged file") } },
                        "Cannot export IMG_1.CR3: Damaged file")
-        XCTAssertEqual(listing(), [])
+        XCTAssertFalse(FileOperations.itemExists(out))
+        XCTAssertNotNil(message {
+            try FileOperations.export(photo, toFolder: out) {
+                try put("other.txt")
+                throw FileOperations.Failure("Damaged file")
+            }
+        })
+        XCTAssertEqual(listing(), ["other.txt"])
+        try fm.removeItem(at: out.appendingPathComponent("other.txt"))
         var limit = rlimit(), before = rlimit()
         XCTAssertEqual(getrlimit(RLIMIT_FSIZE, &before), 0)
         let handler = signal(SIGXFSZ, SIG_IGN)
@@ -205,6 +215,7 @@ final class FileOperationsExportTests: XCTestCase {
         XCTAssertEqual(setrlimit(RLIMIT_FSIZE, &before), 0)
         signal(SIGXFSZ, handler)
         XCTAssertEqual(said, "Cannot export IMG_1.CR3: File too large")
+        XCTAssertTrue(FileOperations.itemExists(out))
         XCTAssertEqual(listing(), [])
         XCTAssertEqual(url(try export().change), "IMG_1.jpg")
     }
