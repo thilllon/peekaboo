@@ -26,6 +26,57 @@ final class ImportSourceTests: ImportTestCase {
         XCTAssertNil(try card.list(isStopped: { true }))
     }
 
+    /// What somebody adds is read whole, also when a card was copied into it: what lies beside the `DCIM` may be photos too.
+    func testAnAddedFolderIsReadWholeAlsoWithADCIM() throws {
+        for path in ["DCIM/100NIKON/IMG_0001.JPG", "DCIM/100NIKON/NC_FLLST.DAT", "Drone/DJI_0001.JPG", "top.JPG"] { try write("Shoot/" + path) }
+        let added = try folder("Shoot")
+        XCTAssertFalse(added.isCard)
+        XCTAssertEqual(try paths(added), ["top.JPG", "DCIM/100NIKON/IMG_0001.JPG", "Drone/DJI_0001.JPG"], "all but the camera's list")
+        XCTAssertEqual(try paths(source("Shoot")), ["DCIM/100NIKON/IMG_0001.JPG"], "a card has a place for its photos")
+    }
+
+    /// Every volume counts its folders from the same numbers: two disks in one folder are two, and a folder that comes again on one
+    /// disk (as a damaged card may have it) is read once, which is said.
+    func testAFolderIsKnownByItsDiskToo() throws {
+        for path in ["A/DCIM/IMG_0001.JPG", "B/DCIM/IMG_0002.JPG"] { try write("Volumes/" + path) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Volumes/C"), withIntermediateDirectories: true)
+        defer { ImportSource.identity = nil }
+        let volumes = try folder("Volumes")
+        func number(_ url: URL) -> UInt64 { url.lastPathComponent == "Volumes" ? 1 : url.lastPathComponent == "DCIM" ? 3 : 2 }
+        ImportSource.identity = { url in (url.path.contains("/Volumes/A") ? 1 : url.path.contains("/Volumes/B") ? 2 : 3, number(url)) }
+        XCTAssertEqual(try volumes.list(), try .init(files: ["A/DCIM/IMG_0001.JPG", "B/DCIM/IMG_0002.JPG"].map(file)))
+        ImportSource.identity = { url in (1, number(url)) }
+        XCTAssertEqual(try volumes.list(), try .init(files: ["A/DCIM/IMG_0001.JPG"].map(file),
+                                                     unread: ["Volumes/B: it is the same folder as Volumes/A"]), "nothing is in C")
+    }
+
+    private func file(_ path: String) throws -> ImageFile {
+        let url = root.appendingPathComponent("Volumes/" + path)
+        return try XCTUnwrap(FolderScanner.listBulk(url.deletingLastPathComponent())?.first { $0.name == url.lastPathComponent })
+    }
+
+    func testSourcesOfOneNameAreToldApart() throws {
+        for path in ["Canon/DCIM", "Nikon/DCIM", "x/a/CARD", "y/a/CARD", "EOS"] { try write(path + "/IMG_0001.JPG") }
+        let all = try ["Canon/DCIM", "EOS", "Nikon/DCIM", "x/a/CARD", "y/a/CARD"].map(folder)
+        let apart = ImportSource.apart(all)
+        XCTAssertEqual(apart.map(\.name), ["Canon/DCIM", "EOS", "Nikon/DCIM", "x/a/CARD", "y/a/CARD"])
+        XCTAssertEqual(apart.map(\.root), all.map(\.root))
+        XCTAssertEqual(apart[0].title(of: apart[0].root.appendingPathComponent("IMG_0001.JPG")), "Canon/DCIM/IMG_0001.JPG")
+        XCTAssertEqual(ImportSource.apart([all[0], all[1]]).map(\.name), ["DCIM", "EOS"])
+    }
+
+    /// The disk of a folder may come back under another device number: then the source is what was listed last, or every file that
+    /// cannot be read would say that the folder was taken out.
+    func testASourceIsWhatItWasWhenItWasListed() throws {
+        try write("CARD/DCIM/IMG_0001.JPG")
+        var card = try source("CARD")
+        card.device += 1
+        XCTAssertFalse(card.isThere)
+        XCTAssertTrue(card.refreshed().isThere)
+        try FileManager.default.removeItem(at: card.root)
+        XCTAssertFalse(card.refreshed().isThere)
+    }
+
     func testLinksPackagesAndCameraListsAreLeftOut() throws {
         try write("CARD/DCIM/100NIKON/DSC_0001.NEF")
         try write("CARD/DCIM/100NIKON/NC_FLLST.DAT")

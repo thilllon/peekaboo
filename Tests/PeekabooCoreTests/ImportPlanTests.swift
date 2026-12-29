@@ -134,6 +134,34 @@ final class ImportPlanTests: ImportTestCase {
         XCTAssertEqual(names(try plan(["CARD"])), ["\(day)/IMG_0042 7.JPG"], "and its JPEG goes beside it")
     }
 
+    /// A folder, a link and a hidden file keep their names from the photos too: the shot gets the next number, and is there then.
+    func testANameThatIsNoPhotosIsTaken() throws {
+        let fm = FileManager.default
+        for kind in ["folder", "link", "hidden", "dead link"] {
+            let to = root.appendingPathComponent(kind, isDirectory: true), taken = to.appendingPathComponent("\(day)/img_0042.JPG")
+            try write("CARD/DCIM/100CANON/IMG_0042.CR3", Data(kind.utf8))
+            try write("CARD/DCIM/100CANON/IMG_0042.JPG", Data(kind.utf8))
+            try fm.createDirectory(at: taken.deletingLastPathComponent(), withIntermediateDirectories: true)
+            switch kind {
+            case "folder": try fm.createDirectory(at: taken, withIntermediateDirectories: true)
+            case "link": try fm.createSymbolicLink(at: taken, withDestinationURL: write("Elsewhere/other.JPG"))
+            case "hidden":
+                try Data([1]).write(to: taken)
+                XCTAssertEqual(chflags(taken.path, UInt32(UF_HIDDEN)), 0)
+            default: try fm.createSymbolicLink(at: taken, withDestinationURL: root.appendingPathComponent("nowhere"))
+            }
+            let first = try plan(["CARD"], onto: [to])
+            XCTAssertEqual(names(first).sorted(), ["\(day)/IMG_0042 2.CR3", "\(day)/IMG_0042 2.JPG"], kind)
+            XCTAssertTrue(copy(first).isAllWell, kind)
+            XCTAssertEqual(try plan(["CARD"], onto: [to]).items.count, 0, kind)
+        }
+        // One that has no extension, and what is in the way of nothing.
+        try write("CARD/DCIM/100CANON/README", Data([1]))
+        try fm.createDirectory(at: to.appendingPathComponent("\(day)/readme"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: to.appendingPathComponent("\(day)/IMG_0042"), withIntermediateDirectories: true)
+        XCTAssertEqual(names(try plan(["CARD"])).sorted(), ["\(day)/IMG_0042.CR3", "\(day)/IMG_0042.JPG", "\(day)/README 2"])
+    }
+
     func testNamesThatDifferInLetterCaseAreOneName() throws {
         try write("Pictures/\(day)/img_0042.cr3")
         try write("CARD/DCIM/100CANON/IMG_0042.CR3")

@@ -22,7 +22,8 @@ public final class ImportCopier: @unchecked Sendable {
 
     public let plan: ImportPlan
     private let pieceSize: Int
-    private let destinations: [Destination]
+    /// Made by `run`, before its lanes: that looks at their disks.
+    private var destinations: [Destination] = []
     private let state: OSAllocatedUnfairLock<State>
 
     // For tests. `reads` and `writes` give the error of reading a source's file or of writing a copy of it (0: none).
@@ -30,6 +31,8 @@ public final class ImportCopier: @unchecked Sendable {
     var writes: ((_ copy: URL, _ source: URL) -> Int32)?
     /// A copy is written, but neither checked nor named.
     var afterWriting: ((_ copy: URL, _ source: URL) -> Void)?
+    /// The folder of a checked copy is there, and the copy is about to get its name in it.
+    var beforeNaming: ((_ folder: URL) -> Void)?
     /// A file is through, copied or not.
     var afterFile: ((_ source: URL) -> Void)?
     /// The lane of a source instead of its disk's.
@@ -39,8 +42,7 @@ public final class ImportCopier: @unchecked Sendable {
     public init(_ plan: ImportPlan, pieceSize: Int = 8 << 20) {
         self.plan = plan
         self.pieceSize = pieceSize
-        destinations = plan.request.destinations.map(Destination.init)
-        state = OSAllocatedUnfairLock(initialState: State(destinations: destinations.count))
+        state = OSAllocatedUnfairLock(initialState: State(destinations: plan.request.destinations.count))
     }
 
     private struct State {
@@ -50,8 +52,8 @@ public final class ImportCopier: @unchecked Sendable {
         var ends: [(name: String, reason: String)?]
         /// By source that was taken out: the files not copied from it.
         var gone: [Int: Int] = [:]
-        /// Files that are through, copied or not.
-        var through = 0
+        /// Files that are through, copied or not, and those of them that every destination which lacked them got.
+        var through = 0, whole = 0
         var lanes: [Load] = []
         var report = ImportReport()
 
@@ -92,6 +94,7 @@ public final class ImportCopier: @unchecked Sendable {
     /// Copies everything and says what happened. Blocks: call it on a utility queue, once.
     public func run() -> ImportReport {
         let started = Trace.now()
+        destinations = plan.request.destinations.map(Destination.init)
         state.withLock { $0.report.total = plan.items.count }
         for (n, destination) in destinations.enumerated() {
             guard let refused = destination.begin() else { continue }
@@ -115,9 +118,13 @@ public final class ImportCopier: @unchecked Sendable {
             DispatchQueue(label: "peekaboo.import.copy", qos: .utility).async(group: group) { Lane(self, n, items).run() }
         }
         group.wait()
-        let notes = destinations.flatMap { $0.end() }
+        let away = state.withLock { $0.ends.map { $0?.reason == Destination.takenOut } }
+        let notes = zip(destinations, away).flatMap { $0.end(isKnownAway: $1) }
         return state.withLock { state in
             state.report.notes += notes
+            // (What Stop left is not missing, unless there was no place for it any more.)
+            let isLeft = state.isStopped && state.ends.contains { $0 == nil }
+            state.report.missing = (isLeft ? state.through : plan.items.count) - state.whole
             state.report.isStopped = state.isStopped && state.through < plan.items.count
             for (n, end) in state.ends.enumerated() {
                 guard let end else { continue }
@@ -144,10 +151,25 @@ public final class ImportCopier: @unchecked Sendable {
         private let work: String
         private let device: dev_t
         private let inode: ino_t
+        static let takenOut = "was taken out"
         /// The file `lock` in the working folder, held while the import runs.
         private var lock: Int32 = -1
-        /// The folders that got files or folders.
-        private let folders = OSAllocatedUnfairLock(initialState: Set<String>())
+        /// The folders that got files or folders, open, by inode: one that is renamed in Finder meanwhile is flushed all the same.
+        private struct Changed {
+            var folders: [ino_t: Int32] = [:]
+            var isEmpty = true
+            /// Why something may not be kept.
+            var error: Int32 = 0
+
+            mutating func flushed(_ code: Int32) { if code != 0, ![ENOTSUP, EINVAL, ENOTTY].contains(errno) { error = errno } }
+
+            mutating func flush(_ inode: ino_t) {
+                guard let folder = folders.removeValue(forKey: inode) else { return }
+                flushed(fsync(folder))
+                close(folder)
+            }
+        }
+        private let changed = OSAllocatedUnfairLock(initialState: Changed())
 
         init(_ root: URL) {
             self.root = root
@@ -201,24 +223,38 @@ public final class ImportCopier: @unchecked Sendable {
             return "Another Peekaboo is importing into this folder."
         }
 
-        /// Has the disk keep what it got and takes the working folder away. What may not have been kept is said.
-        func end() -> [String] {
+        /// Has the disk keep what it got and takes the working folder away. What may not have been kept is said, but for a disk
+        /// whose end the report has already (`isKnownAway`).
+        func end(isKnownAway: Bool = false) -> [String] {
             guard lock >= 0 else { return [] }
             defer { close(lock) }
-            guard isThere else { return [] }
-            var failed: Int32 = 0
-            func flushed(_ code: Int32) { if code != 0, ![ENOTSUP, EINVAL, ENOTTY].contains(errno) { failed = errno } }
-            let folders = folders.withLock { $0 }
-            for folder in folders {
-                let file = open(folder, O_RDONLY | O_CLOEXEC)
-                guard file >= 0 else { continue }
-                flushed(fsync(file))
-                close(file)
+            let isThere = isThere
+            let (isEmpty, error) = changed.withLock { [lock] changed in
+                for inode in Array(changed.folders.keys) { changed.flush(inode) }
+                if isThere, !changed.isEmpty, fcntl(lock, F_FULLFSYNC) != 0 { changed.flushed(fsync(lock)) }
+                return (changed.isEmpty, changed.error)
             }
-            if !folders.isEmpty, fcntl(lock, F_FULLFSYNC) != 0 { flushed(fsync(lock)) }
+            guard isThere else {
+                guard !isEmpty, !isKnownAway else { return [] }
+                return ["\(name) \(Self.takenOut) before everything was written to it. Import again to see what is missing."]
+            }
             unlink(work + "/lock")
             rmdir(work)
-            return failed == 0 ? [] : ["\(volume) may not have kept everything: \(reason(failed)). Import again to see what is missing."]
+            return error == 0 ? [] : ["\(volume) may not have kept everything: \(reason(error)). Import again to see what is missing."]
+        }
+
+        /// The folder at `path` got something that the disk is to keep. It is flushed at the end, or when many are open.
+        private func gotSomething(_ path: String) {
+            changed.withLock { changed in
+                changed.isEmpty = false
+                var st = stat()
+                guard stat(path, &st) == 0 else { return changed.error = errno }
+                guard changed.folders[st.st_ino] == nil else { return }
+                let folder = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                guard folder >= 0 else { return changed.error = errno }
+                if changed.folders.count == 16, let any = changed.folders.keys.first { changed.flush(any) }
+                changed.folders[st.st_ino] = folder
+            }
         }
 
         /// A new, empty file in the working folder.
@@ -234,22 +270,27 @@ public final class ImportCopier: @unchecked Sendable {
         }
 
         /// Gives the finished copy at `url` its name in `folder`, which is made when it is not there: 0, or why not.
-        func place(_ url: URL, as name: String, in folder: String, _ names: FileOperations.StemIndex) -> Int32 {
-            var at = root, made: [String] = []
-            for part in folder.split(separator: "/") {
-                let item = names.item(String(part), in: at)
-                if mkdir(item.path, 0o755) == 0 { made.append(item.path) } else if errno != EEXIST { return undone(errno) }
-                at = item.url
+        func place(_ url: URL, as name: String, in folder: String, _ names: FileOperations.StemIndex, before: ((URL) -> Void)?) -> Int32 {
+            func once() -> Int32 {
+                var at = root, made: [String] = []
+                for part in folder.split(separator: "/") {
+                    let item = names.item(String(part), in: at)
+                    if mkdir(item.path, 0o755) == 0 { made.append(item.path) } else if errno != EEXIST { return undone(errno) }
+                    at = item.url
+                }
+                func undone(_ code: Int32) -> Int32 {
+                    for path in made.reversed() { rmdir(path) }
+                    return code
+                }
+                before?(at)
+                let code = FileOperations.renameExclusively(url.path, to: names.item(name, in: at).path)
+                guard code == 0 else { return undone(code) }
+                for path in [at.path] + made.map({ ($0 as NSString).deletingLastPathComponent }) { gotSomething(path) }
+                return 0
             }
-            func undone(_ code: Int32) -> Int32 {
-                for path in made.reversed() { rmdir(path) }
-                return code
-            }
-            let code = FileOperations.renameExclusively(url.path, to: names.item(name, in: at).path)
-            guard code == 0 else { return undone(code) }
-            let changed = [at.path] + made.map { ($0 as NSString).deletingLastPathComponent }
-            folders.withLock { $0.formUnion(changed) }
-            return 0
+            let code = once()
+            // Somebody renamed the folder at that moment: it is made again, as it is for the next file.
+            return code == ENOENT && access(url.path, F_OK) == 0 && isThere ? once() : code
         }
     }
 
@@ -474,7 +515,7 @@ public final class ImportCopier: @unchecked Sendable {
             let destination = copier.destinations[n], isThere = destination.isThere
             let end: (name: String, reason: String)
             switch code {
-            case _ where !isThere: end = (destination.name, "was taken out")
+            case _ where !isThere: end = (destination.name, Destination.takenOut)
             case ENOSPC, EDQUOT: end = (destination.volume, "is full")
             case EROFS: end = (destination.volume, "can only be read")
             case EEXIST: return problem = "its name was taken meanwhile"
@@ -527,8 +568,10 @@ public final class ImportCopier: @unchecked Sendable {
                     failed(copy.destination, code)
                 }
             }
+            let isWhole = placed.count == item.needs.count { $0 }
             copier.state.withLock { [problem, placed, notes] state in
                 state.through += 1
+                if isWhole { state.whole += 1 }
                 for n in placed { state.placed[n] += 1 }
                 state.report.notes += notes
                 if let problem {
@@ -566,7 +609,7 @@ public final class ImportCopier: @unchecked Sendable {
             }
             guard timed(\.flushing, { fcntl(copy.file, F_BARRIERFSYNC) == 0 || fsync(copy.file) == 0 }) else { return .failed(errno) }
             if let outcome = timed(\.checking, { check(copy, digest) }) { return outcome }
-            let code = copier.destinations[copy.destination].place(copy.url, as: item.name, in: item.folder, names)
+            let code = copier.destinations[copy.destination].place(copy.url, as: item.name, in: item.folder, names, before: copier.beforeNaming)
             return code == 0 ? .placed(withoutAttributes: withoutAttributes) : .failed(code)
         }
 

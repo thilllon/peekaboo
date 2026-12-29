@@ -2,11 +2,13 @@ import Foundation
 
 /// What an import did (#131). Everything that went wrong is in it by name.
 public struct ImportReport: Sendable {
-    /// Files that every destination has, checked, and their bytes.
+    /// Files that got their names, checked, and their bytes: on every destination, but for one that is in `ended`.
     public internal(set) var copied = 0
     public internal(set) var bytes: Int64 = 0
     /// How many there were to copy.
     public internal(set) var total = 0
+    /// How many of them a destination still lacks, each counted once whatever the reasons; without those that Stop left.
+    public internal(set) var missing = 0
     public internal(set) var seconds = 0.0
     /// The files that were not copied, each with the reason: `EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`.
     public internal(set) var failures: [String] = []
@@ -20,7 +22,7 @@ public struct ImportReport: Sendable {
     }
     public internal(set) var gone: [Gone] = []
 
-    /// Destinations that stopped taking files, with those that are not on them: `Macintosh HD` `is full`.
+    /// Destinations that stopped taking files, with all those that are not on them, for whatever reason: `Macintosh HD` `is full`.
     public struct Ended: Equatable, Sendable {
         public let name: String
         public let reason: String
@@ -47,8 +49,6 @@ public struct ImportReport: Sendable {
     }
     public internal(set) var timing = Timing()
 
-    /// Files that were to be copied and are not, but for those that Stop left.
-    public var missing: Int { failures.count + gone.reduce(0) { $0 + $1.files } + ended.reduce(0) { $0 + $1.files } }
     public var isAllWell: Bool { missing == 0 && notes.isEmpty && !isStopped && refused == nil }
 
     /// What the import window says at the end: what was copied, then disks, cards and files.

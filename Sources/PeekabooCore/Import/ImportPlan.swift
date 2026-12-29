@@ -244,6 +244,13 @@ public struct ImportPlan: Sendable {
         var files: [String: [String: ImageFile]] = [:]
         /// The numbers in use after a stem: 2 and 3 for `IMG_0042 2` and `IMG_0042 3`.
         var numbers: [String: Set<Int>] = [:]
+        /// The names of what is no visible file there: folders, links, hidden files. No photo can have them either.
+        var others: Set<String> = []
+
+        /// Something has the name of `stemKey` and `extKey`.
+        func isTaken(_ stemKey: String, _ extKey: String) -> Bool {
+            files[stemKey]?[extKey] != nil || !others.isEmpty && others.contains(extKey.isEmpty ? stemKey : stemKey + "." + extKey)
+        }
 
         mutating func add(_ file: ImageFile, _ stemKey: String, _ extKey: String) {
             files[stemKey, default: [:]][extKey] = file
@@ -293,16 +300,21 @@ public struct ImportPlan: Sendable {
                     throw Refused(description: "\(url.lastPathComponent) is on another disk than \(to.lastPathComponent): choose it instead.")
                 }
                 var entries: FolderScanner.FolderEntries?
-                let files: [ImageFile]
+                let files: [ImageFile], names: [String]
                 do {
                     files = try FolderScanner.listBulk(url, entries: &entries, links: false)
                         ?? FolderScanner.listWithFileManager(url, entries: &entries, links: false)
+                    names = try FileManager.default.contentsOfDirectory(atPath: url.path)
                 } catch {
                     throw Refused(description: "Cannot look into \(url.lastPathComponent): \(FileOperations.reason(error))")
                 }
                 let named = files.map(Named.init)
                 vague.formUnion(ImportPlan.vagueSizes(named))
                 for file in named { stems.add(file.file, file.stemKey, file.extKey) }
+                if names.count > files.count {
+                    let visible = Set(files.map(\.name))
+                    for name in names where !visible.contains(name) { stems.others.insert(FileOperations.folded(name)) }
+                }
                 return stems
             }
         }
@@ -346,9 +358,10 @@ public struct ImportPlan: Sendable {
             /// from another card (the JPEG of its RAW).
             func fits(_ n: Int) -> Bool {
                 there.indices.allSatisfy { d in
-                    guard !lacks[d].isEmpty, let others = there[d].files[keyed(n)] else { return true }
-                    return !lacks[d].contains { others[$0.extKey] != nil }
-                        && (holds(d, n) || others.values.contains { abs($0.modified - time) <= 3 })
+                    let key = keyed(n)
+                    guard !lacks[d].contains(where: { there[d].isTaken(key, $0.extKey) }) else { return false }
+                    guard !lacks[d].isEmpty, let others = there[d].files[key] else { return true }
+                    return holds(d, n) || others.values.contains { abs($0.modified - time) <= 3 }
                 }
             }
             let number = used.first { n in there.indices.contains { holds($0, n) } && fits(n) } ?? (1...).first(where: fits)!

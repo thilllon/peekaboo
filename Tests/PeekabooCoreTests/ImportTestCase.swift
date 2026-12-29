@@ -45,8 +45,18 @@ class ImportTestCase: XCTestCase {
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: time)], ofItemAtPath: url.path)
     }
 
-    /// The folder `name` of the test as a source: a card when it holds a `DCIM`.
+    /// The folder `name` of the test as a source: a card that is in when it holds a `DCIM`, else a folder somebody added.
     func source(_ name: String) throws -> ImportSource {
+        let url = root.appendingPathComponent(name, isDirectory: true)
+        let volume = AppInstall.Volume(url: url, isReadOnly: false, isLocal: true, owner: getuid())
+        let cards = ImportSource.cards(in: [volume], under: root.path + "/") { _ in
+            DiskDescription(isDiskImage: false, isRemovable: true, fileSystem: "exfat", volumeName: url.lastPathComponent)
+        }
+        return try cards.first ?? folder(name)
+    }
+
+    /// The folder `name` of the test as somebody adds it.
+    func folder(_ name: String) throws -> ImportSource {
         try XCTUnwrap(ImportSource(folder: root.appendingPathComponent(name, isDirectory: true)))
     }
 
