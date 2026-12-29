@@ -556,7 +556,7 @@ public final class FileOperations {
         /// Why each companion that could not follow its photo failed (#107).
         var failures: [String] = []
         /// The companions that an undo could not put back beside their photo as their disk went meanwhile: a change of their own,
-        /// for when it is there again.
+        /// for when it is there again. Or a photo whose marks were undone, or redone, but for its sidecar (`marked`).
         var rest: Entry?
 
         init(_ slow: SlowChange) {
@@ -618,12 +618,10 @@ public final class FileOperations {
             if !removed, let away = work.away(entry) { throw away }
             done = Entry(change: entry.change, stamp: nil, was: removed ? entry.stamp : nil, name: entry.name)
             done.beside = entry.beside
-        case .tagged(let url, let before, _):
-            _ = try requireItem(url)
-            try write(before, to: url)
-            done = Entry(change: entry.change, stamp: nil)
+        case .tagged(let url, let before, let after):
+            return try marked(entry, url, before, isChange: before != after, &work)
         case .sidecar(let raw, _, let replaced):
-            try XMPSidecar.write(replaced, for: raw)
+            try XMPSidecar.write(replaced, for: raw, unlessSaid: {})
             return entry
         case .turned(let url, _, let edits):
             return try turned(entry, url, edits.reversed, back: true, &work)
@@ -769,18 +767,8 @@ public final class FileOperations {
         case .copied(let from, let to):
             done = try transfer(from, companions: companions(of: requireItem(from), since: "copied"),
                                 toFolder: work.spelled(to.deletingLastPathComponent()), copy: true, in: work.folders)
-        case .tagged(let url, _, let after):
-            _ = try requireItem(url)
-            try write(after, to: url)
-            var marked = Entry(change: entry.change, stamp: nil)
-            for sidecar in entry.companions {
-                do {
-                    marked.companions.append(try redone(sidecar, &work))
-                } catch {
-                    work.failures.append("\(error)")
-                }
-            }
-            return marked
+        case .tagged(let url, let before, let after):
+            return try marked(entry, url, after, isChange: before != after, &work)
         case .sidecar(let raw, let wrote, _):
             // Another app may have written it since: that is what the next undo puts back.
             let replaced = try XMPSidecar.write(wrote, for: raw).replaced
@@ -795,6 +783,31 @@ public final class FileOperations {
             work.files.add(file.was ?? file.stamp, ([done.entry] + done.entry.companions).first { $0.origin == file.origin }?.stamp)
         }
         return done.entry
+    }
+
+    /// The undo, or the redo, of the marks of the photo at `url`: `tags`, then its sidecar (`tagAll`). Marks that changed the
+    /// sidecar alone (`isChange` false) write no tags: it may have others by now, or be locked. A sidecar that cannot be written
+    /// (locked, or another app is at it) is told, and is all that is left of the change, for another try.
+    private static func marked(_ entry: Entry, _ url: URL, _ tags: Tags, isChange: Bool, _ work: inout Work) throws -> Entry {
+        _ = try requireItem(url)
+        if isChange { try write(tags, to: url) }
+        var done = Entry(change: entry.change, stamp: nil)
+        for sidecar in entry.companions {
+            do {
+                done.companions.append(work.isUndo ? try undone(sidecar, &work) : try redone(sidecar, &work))
+            } catch {
+                // No other try brings back a RAW that is gone, but for one whose disk is out.
+                let isGone = !sidecar.places(undo: work.isUndo).allSatisfy(itemExists)
+                let failure = work.away(sidecar) ?? Failure("\(error)", permanent: isGone)
+                guard isChange else { throw failure }
+                work.failures.append("\(failure)")
+                guard !failure.permanent else { continue }
+                var rest = Entry(change: .tagged(url, before: tags, after: tags), stamp: nil)
+                rest.companions = [sidecar]
+                work.rest = rest
+            }
+        }
+        return done
     }
 
     /// The `.xmp` sidecars in `folder` that belong to the photo of `files` now (its images, the sidecars it has), but for
@@ -1225,8 +1238,9 @@ public final class FileOperations {
         /// read off the main thread too (a lookup on a card or a share can take milliseconds). A batch's holds the files
         /// it did.
         fileprivate let result: Result<Entry, Error>
-        /// A batch's files that failed in a way that may pass (a read-only folder, a full disk), and the companions whose disk
-        /// went after an undo had put their photo back: they stay on their stack, for another try.
+        /// A batch's files that failed in a way that may pass (a read-only folder, a full disk), the companions whose disk
+        /// went after an undo had put their photo back, and the sidecars that did not follow the marks of their photo: they stay
+        /// on their stack, for another try.
         fileprivate var kept: [Entry] = []
         /// A batch's: why each file it did not do failed (`IMG_0042.jpg is no longer in the Trash`), in its order.
         /// Also, for one change or a batch, why each companion (#107) that could not follow its photo failed.
@@ -2467,7 +2481,9 @@ public final class FileOperations {
     /// `trashAll` does. A photo that has them already is left alone (`Batch.skipped`), whatever their order, and so is one whose
     /// tags cannot be read or written (`Batch.failures`): they would be lost. `sidecar`: what the marks set (`[rating] xmp`),
     /// written to the XMP sidecar of each camera RAW, or pair's RAW, among them too, in the same step, through `guarding`, and
-    /// undone and redone with its photo. One that cannot be written is told, and its photo stays marked.
+    /// undone and redone with its photo. One that says it already is left alone, and none is made to say that there is no mark.
+    /// One that cannot be written is told, and its photo stays marked. When only the sidecar differs it alone is written, but not
+    /// if the photo's tags could not be (it is locked): that photo is named, as a mark on it alone would be refused.
     public static func tagAll(_ files: [ImageFile], sidecar property: XMPSidecar.Edit.Property? = nil, star: String = "★",
                               stop: () -> Bool = { false }, guarding: RenameGuard = { $0 { _, _ in } },
                               progress: (Int) -> Void = { _ in }, change: (Tags) -> Tags) -> Batch {
@@ -2483,13 +2499,17 @@ public final class FileOperations {
                 _ = try requireItem(file.url)
                 let before = try readTags(of: file.url), after = change(before), isChange = !before.isSame(as: after)
                 if isChange { try replace(before, with: after, of: file.url) }
-                var entry = Entry(change: .tagged(file.url, before: before, after: after), stamp: nil)
+                var entry = Entry(change: .tagged(file.url, before: before, after: isChange ? after : before), stamp: nil)
                 if let property, let raw = XMPSidecar.subject(of: file) {
                     let edit = XMPSidecar.Edit(from: before, to: after, star: star, setting: property)
                     var written: Result<XMPSidecar.Written, Error>?
-                    guarding { _ in written = Result { try XMPSidecar.write(edit, for: raw) } }
+                    guarding { _ in
+                        written = Result {
+                            try XMPSidecar.write(edit, for: raw) { if !isChange { try requireTaggable(file.url) } }
+                        }
+                    }
                     switch written {
-                    case .success(let done) where isChange || done.created || done.replaced != edit:
+                    case .success(let done) where done.isWritten:
                         entry.companions = [Entry(change: .sidecar(raw: raw, wrote: edit, replaced: done.replaced), stamp: nil)]
                     case .failure(let error):
                         batch.failures.append("\(error)")
@@ -3548,6 +3568,12 @@ public final class FileOperations {
         } catch {
             throw Failure("Cannot label \(url.lastPathComponent): \(reason(error))")
         }
+    }
+
+    /// Throws what writing its tags would.
+    private static func requireTaggable(_ url: URL) throws {
+        guard access(url.path, _WEXT_OK) != 0 else { return }
+        throw Failure("Cannot tag \(url.lastPathComponent): \(String(cString: strerror(errno)))")
     }
 
     /// `write` in place of the tags `before`, which stay whole when the label cannot be written: its names go first.

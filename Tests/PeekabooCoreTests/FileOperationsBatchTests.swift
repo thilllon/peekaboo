@@ -548,7 +548,7 @@ final class FileOperationsBatchTests: XCTestCase {
     }
 
     /// With a `sidecar` property the RAW's sidecar, a pair's too, is written, undone and redone with its photo, each in one turn
-    /// of `guarding`. It is written also for a photo whose tags are right already, unless it says the same.
+    /// of `guarding`. It is written also for a photo whose tags are right already.
     func testTagAllWritesAndUndoesTheSidecarWithItsPhoto() throws {
         let (photos, raws) = try makeRAWs()
         let operations = FileOperations()
@@ -626,6 +626,175 @@ final class FileOperationsBatchTests: XCTestCase {
         XCTAssertEqual(try step(operations, undo: true), [])
         XCTAssertEqual(stored(photos[1].url).entries, ["x\n0"])
         XCTAssertEqual(try Data(contentsOf: XMPSidecar.url(for: raws[1])), garbage)
+    }
+
+    /// Locked in Finder, or by the camera; false lets it go.
+    private func lock(_ url: URL, _ isLocked: Bool = true) {
+        XCTAssertEqual(chflags(url.path, isLocked ? UInt32(UF_IMMUTABLE) : 0), 0, url.lastPathComponent)
+    }
+
+    /// Marks that change nothing but a sidecar leave the photo's tags alone, and so do their undo and their redo: tags set since
+    /// stay, and a photo locked since does not keep the undo from its sidecar and from the changes before.
+    func testTheUndoOfASidecarAloneDoesNotTouchTheTags() throws {
+        guard getuid() != 0 else { throw XCTSkip("root ignores permissions") }
+        let (photos, raws) = try makeRAWs(), jpeg = photos[1].url, other = try make("shoot/other.jpg")
+        let operations = FileOperations()
+        try operations.setTags(FileOperations.Tags(names: ["Earlier"]), of: other)
+        try FileOperations.write(FileOperations.Tags(names: ["★★", "Kim"]), to: jpeg)
+        let batch = FileOperations.tagAll(photos, sidecar: .rating, change: rated(2))
+        XCTAssertEqual([batch.count, batch.skipped, batch.failures.count], [2, 0, 0])
+        XCTAssertEqual(stored(jpeg).entries, ["★★\n0", "Kim\n0"])
+        XCTAssertEqual(sidecar(raws[1]), ["2", "Blue", "+0.35"])
+        operations.record(batch)
+        // In Finder: another tag, and the lock.
+        try FileOperations.write(FileOperations.Tags(names: ["★★", "Kim", "Delivered"]), to: jpeg)
+        lock(jpeg)
+        defer { lock(jpeg, false) }
+        for _ in 0..<2 {
+            XCTAssertEqual(try step(operations, undo: true), [])
+            XCTAssertEqual(sidecar(raws[1]), ["4", "Blue", "+0.35"])
+            XCTAssertEqual(stored(jpeg).entries, ["★★\n0", "Kim\n0", "Delivered\n0"])
+            XCTAssertEqual(stored(raws[0]).entries, [])
+            XCTAssertEqual(try step(operations, undo: false), [])
+            XCTAssertEqual(sidecar(raws[1]), ["2", "Blue", "+0.35"])
+            XCTAssertEqual(stored(jpeg).entries, ["★★\n0", "Kim\n0", "Delivered\n0"])
+        }
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertNotNil(try operations.undo(), "the change before the batch")
+        XCTAssertEqual(stored(other).entries, [])
+    }
+
+    /// A photo whose tags cannot be written is not marked, though its tags are right and only its sidecar is not: it is named, as
+    /// a mark on it alone would name it, and its sidecar is left. One that has all of it already is no failure.
+    func testTheSidecarOfALockedPhotoIsLeftAlone() throws {
+        guard getuid() != 0 else { throw XCTSkip("root ignores permissions") }
+        let (photos, raws) = try makeRAWs(), jpeg = photos[1].url
+        for (spoil, mend, reason) in [
+            ({ self.lock(jpeg) }, { self.lock(jpeg, false) }, "Operation not permitted"),
+            ({ XCTAssertEqual(chmod(jpeg.path, 0o444), 0) }, { XCTAssertEqual(chmod(jpeg.path, 0o644), 0) }, "Permission denied"),
+        ] {
+            spoil()
+            defer { mend() }
+            XCTAssertThrowsError(try FileOperations().setTags(FileOperations.Tags(names: ["x"]), of: jpeg)) {
+                XCTAssertEqual("\($0)", "Cannot tag b.JPG: \(reason)")
+            }
+            var batch = FileOperations.tagAll(photos, sidecar: .rating, change: rated(0))
+            XCTAssertEqual(batch.failures, ["Cannot tag b.JPG: \(reason)"])
+            XCTAssertEqual([batch.count, batch.skipped], [0, 1])
+            batch = FileOperations.tagAll(photos, sidecar: .pick, change: { FileOperations.flag("none", in: $0) })
+            XCTAssertEqual([batch.count, batch.skipped, batch.failures.count], [0, 2, 0])
+            XCTAssertEqual(sidecar(raws[1]), ["4", "Blue", "+0.35"])
+        }
+    }
+
+    /// A sidecar that cannot be written as its photo's tags are undone, or done again, is named and stays for another try, alone:
+    /// the photo's tags are right by then. That of a RAW that is gone does not.
+    func testASidecarThatCannotFollowNowWaitsForAnotherTry() throws {
+        guard getuid() != 0 else { throw XCTSkip("root ignores permissions") }
+        let (photos, raws) = try makeRAWs(), xmp = XMPSidecar.url(for: raws[1]), jpeg = photos[1].url
+        let operations = FileOperations(), refused = ["Cannot write b.xmp: Operation not permitted"]
+        operations.record(FileOperations.tagAll(photos, sidecar: .rating, change: rated(1)))
+        defer { chflags(xmp.path, 0) }
+        // The tags of both and the sidecar of one, then nothing but the other one's.
+        lock(xmp)
+        for _ in 0..<3 {
+            XCTAssertEqual(try step(operations, undo: true), refused)
+            XCTAssertEqual(photos.map { stored($0.url).entries }, [[], ["x\n0"]])
+            XCTAssertEqual(raws.map { sidecar($0)?[0] }, ["0", "1"])
+            XCTAssertEqual([operations.undoStack.count, operations.redoStack.count], [1, 1])
+        }
+        lock(xmp, false)
+        try FileOperations.write(FileOperations.Tags(names: ["x", "Kim"]), to: jpeg)
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(sidecar(raws[1]), ["4", "Blue", "+0.35"])
+        XCTAssertEqual(stored(jpeg).entries, ["x\n0", "Kim\n0"])
+        try FileOperations.write(FileOperations.Tags(names: ["x"]), to: jpeg)
+        XCTAssertEqual(operations.undoStack, [])
+        // Two redos do it all again, and two undos take it back.
+        for _ in 0..<2 {
+            for _ in 0..<2 { XCTAssertEqual(try step(operations, undo: false), []) }
+            XCTAssertEqual(operations.redoStack, [])
+            XCTAssertEqual(raws.map { sidecar($0)?[0] }, ["1", "1"])
+            XCTAssertEqual(photos.map { stored($0.url).entries }, [["★\n0"], ["x\n0", "★\n0"]])
+            for _ in 0..<2 { XCTAssertEqual(try step(operations, undo: true), []) }
+            XCTAssertEqual(raws.map { sidecar($0)?[0] }, ["0", "4"])
+            XCTAssertEqual(photos.map { stored($0.url).entries }, [[], ["x\n0"]])
+        }
+
+        // A redo that cannot write it.
+        let again = FileOperations()
+        again.record(FileOperations.tagAll(photos, sidecar: .rating, change: rated(1)))
+        XCTAssertEqual(try step(again, undo: true), [])
+        lock(xmp)
+        for _ in 0..<2 {
+            XCTAssertEqual(try step(again, undo: false), refused)
+            XCTAssertEqual(stored(jpeg).entries, ["x\n0", "★\n0"])
+            XCTAssertEqual([again.undoStack.count, again.redoStack.count], [1, 1])
+        }
+        lock(xmp, false)
+        XCTAssertEqual(try step(again, undo: false), [])
+        XCTAssertEqual(sidecar(raws[1]), ["1", "Blue", "+0.35"])
+        for _ in 0..<2 { XCTAssertEqual(try step(again, undo: true), []) }
+        XCTAssertEqual(sidecar(raws[1]), ["4", "Blue", "+0.35"])
+        XCTAssertEqual(stored(jpeg).entries, ["x\n0"])
+
+        // The RAW of the pair went, with its sidecar: nothing to wait for.
+        let last = FileOperations()
+        last.record(FileOperations.tagAll(photos, sidecar: .rating, change: rated(1)))
+        try fm.removeItem(at: raws[1])
+        try fm.removeItem(at: xmp)
+        XCTAssertEqual(try step(last, undo: true), ["Cannot write b.xmp: b.CR3 is no longer there"])
+        XCTAssertEqual(last.undoStack, [])
+        XCTAssertEqual(stored(jpeg).entries, ["x\n0"])
+    }
+
+    /// A sidecar that says it already is not written, and none is made to say that a RAW has no flag, no label or no rating: such
+    /// a photo had it, unless its tags say otherwise. The rating a RAW carries itself is one to clear.
+    func testNoSidecarIsWrittenThatHasNothingNewToSay() throws {
+        let (photos, raws) = try makeRAWs(), xmp = XMPSidecar.url(for: raws[1])
+        let bytes = try Data(contentsOf: xmp), item = try XCTUnwrap(FileOperations.Stamp(xmp.path))
+        /// Clears, or sets, it on both: how many got it, and how many had it.
+        func run(_ property: XMPSidecar.Edit.Property,
+                 _ change: @escaping (FileOperations.Tags) -> FileOperations.Tags) -> [Int] {
+            let batch = FileOperations.tagAll(photos, sidecar: property, change: change)
+            XCTAssertEqual(batch.failures, [])
+            return [batch.count, batch.skipped]
+        }
+        XCTAssertEqual(run(.pick) { FileOperations.flag("none", in: $0) }, [0, 2])
+        XCTAssertEqual(listing("shoot"), ["a.CR3", "b.CR3", "b.JPG", "b.xmp"])
+        // Flagged and rated before the setting was on: the tags alone are cleared.
+        try FileOperations.write(FileOperations.Tags(names: ["Pick", "★★★"]), to: raws[0])
+        XCTAssertEqual(run(.pick) { FileOperations.flag("none", in: $0) }, [1, 1])
+        try FileOperations.write(FileOperations.Tags(names: ["x", "★★★★"]), to: photos[1].url)
+        XCTAssertEqual(run(.rating, rated(4)), [1, 1])  // a's stars become four; b has them in both
+        XCTAssertEqual(sidecar(raws[0]), ["4", nil, nil])
+        XCTAssertEqual(try Data(contentsOf: xmp), bytes)
+        XCTAssertEqual(FileOperations.Stamp(xmp.path)?.inode, item.inode)
+        try fm.removeItem(at: XMPSidecar.url(for: raws[0]))
+        // As Lightroom writes no label and no flag, and a sidecar without a rating.
+        try Data("""
+            <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description \
+            rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/" \
+            xmp:Label="" xmpDM:pick="0"/></rdf:RDF></x:xmpmeta>
+            """.utf8).write(to: xmp)
+        try FileOperations.write(FileOperations.Tags(), to: raws[0])
+        try FileOperations.write(FileOperations.Tags(), to: photos[1].url)
+        let empty = FileOperations.Stamp(xmp.path)?.inode
+        XCTAssertEqual(run(.pick) { FileOperations.flag("none", in: $0) }, [0, 2])
+        XCTAssertEqual(run(.label) { FileOperations.label("none", in: $0) }, [0, 2])
+        XCTAssertEqual(run(.rating, rated(0)), [0, 2])
+        XCTAssertEqual(FileOperations.Stamp(xmp.path)?.inode, empty)
+        XCTAssertEqual(listing("shoot"), ["a.CR3", "b.CR3", "b.JPG", "b.xmp"])
+
+        // RAWs that the camera rated four stars (ImageIO reads a JPEG by its bytes): a has no sidecar, b's has no rating.
+        for raw in raws { try XMPSidecarTests.jpeg(rating: 4).write(to: raw) }
+        guard CaptureMetadata.read(raws[0])?.rating == 4 else { throw XCTSkip("ImageIO does not read this stand-in's rating") }
+        let operations = FileOperations(), batch = FileOperations.tagAll(photos, sidecar: .rating, change: rated(0))
+        XCTAssertEqual([batch.count, batch.skipped], [2, 0])
+        XCTAssertEqual(raws.map { sidecar($0)?[0] }, ["0", "0"])
+        operations.record(batch)
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(raws.map(XMPSidecar.rating(for:)), [4, nil])
     }
 
     /// The photos of a batch of marks, and their RAWs, get other names while a batch of names that began before it still runs: its

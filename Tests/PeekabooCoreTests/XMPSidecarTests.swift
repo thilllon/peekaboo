@@ -162,7 +162,7 @@ final class XMPSidecarTests: XCTestCase {
     }
 
     /// A small JPEG the camera rated `rating`.
-    private static func jpeg(rating: Int) -> Data {
+    static func jpeg(rating: Int) -> Data {
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         let context = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!

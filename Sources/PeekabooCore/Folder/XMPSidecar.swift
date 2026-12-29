@@ -59,6 +59,14 @@ public enum XMPSidecar {
             if tags.names.contains(FileOperations.rejectTag) { return -1 }
             return nil
         }
+
+        /// A sidecar that has `there` of the properties this sets says all of it. Lightroom writes an empty label and a pick of 0
+        /// for none.
+        func isSaid(by there: Edit) -> Bool {
+            func text(_ label: String??) -> String { (label ?? nil) ?? "" }
+            func number(_ pick: Int??) -> Int { (pick ?? nil) ?? 0 }
+            return rating == there.rating && text(label) == text(there.label) && number(pick) == number(there.pick)
+        }
     }
 
     public struct Failure: Error, CustomStringConvertible {
@@ -159,6 +167,8 @@ public enum XMPSidecar {
     /// What `write` did.
     public struct Written: Sendable {
         public let sidecar: URL
+        /// False: it said all of it already, or there is none and nothing to say (`write(_:for:unlessSaid:)`).
+        public let isWritten: Bool
         /// There was no sidecar: this write made it.
         public let created: Bool
         /// The values the write replaced, of the properties it set: writing them back undoes it (a property the sidecar
@@ -173,8 +183,10 @@ public enum XMPSidecar {
     /// rating, the edit's or else the one the photo carries (`CaptureMetadata.rating`, 0 for none), since Lightroom and
     /// Capture One read the sidecar instead of the photo; a photo that is gone (renamed or moved meanwhile) gets none. It has
     /// the photo's name letter for letter, and one that is there keeps its own (#216), but on a card (`StemIndex.spelled`).
+    /// `unlessSaid`: a sidecar that says all of it already is left alone, and none is made for a rating the photo carries itself
+    /// (none is 0), for no label or for no flag (`Written.isWritten`); called before anything is written, it may throw instead.
     @discardableResult
-    public static func write(_ edit: Edit, for image: URL) throws -> Written {
+    public static func write(_ edit: Edit, for image: URL, unlessSaid check: (() throws -> Void)? = nil) throws -> Written {
         let sidecar = url(for: image)
         let name = sidecar.lastPathComponent
         var metadata: CGMutableImageMetadata
@@ -196,11 +208,17 @@ public enum XMPSidecar {
             metadata = CGImageMetadataCreateMutable()
             created = true
         }
+        /// The rating the photo itself carries.
+        func ownRating() -> Int { max(0, min(CaptureMetadata.read(image)?.rating ?? 0, 5)) }
+        func written(_ isWritten: Bool, _ replaced: Edit) -> Written {
+            Written(sidecar: sidecar, isWritten: isWritten, created: created && isWritten, replaced: replaced,
+                    rating: string(metadata, "xmp:Rating").flatMap { Int($0) }.map { max(0, min($0, 5)) })
+        }
         var edit = edit
         var replaced = Edit()
         if created {
-            let own = CaptureMetadata.read(image)?.rating ?? 0
-            let seed = max(0, min(own, 5))
+            if check != nil, edit.isSaid(by: Edit()) { return written(false, Edit()) }
+            let seed = ownRating()
             if edit.rating == nil { edit.rating = .some(seed) }
             replaced = Edit(rating: .some(seed), label: edit.label.map { _ in nil },
                             pick: edit.pick.map { _ in nil })
@@ -208,6 +226,13 @@ public enum XMPSidecar {
             if edit.rating != nil { replaced.rating = .some(string(metadata, "xmp:Rating").flatMap { Int($0) }) }
             if edit.label != nil { replaced.label = .some(string(metadata, "xmp:Label")) }
             if edit.pick != nil { replaced.pick = .some(string(metadata, "xmpDM:pick").flatMap { Int($0) }) }
+        }
+        if let check {
+            var said = replaced
+            // A sidecar without a rating leaves the photo its own.
+            if edit.rating == .some(0), said.rating == .some(nil), ownRating() == 0 { said.rating = .some(0) }
+            guard !edit.isSaid(by: said) else { return written(false, Edit()) }
+            try check()
         }
         if let rating = edit.rating {
             if let rating {
@@ -252,8 +277,7 @@ public enum XMPSidecar {
             unlink(temporary.path)
             throw Failure(description: "Cannot write \(name): \(reason)")
         }
-        let rating = string(metadata, "xmp:Rating").flatMap { Int($0) }.map { max(0, min($0, 5)) }
-        return Written(sidecar: sidecar, created: created, replaced: replaced, rating: rating)
+        return written(true, replaced)
     }
 
     /// The string value of `path` in `metadata`.
