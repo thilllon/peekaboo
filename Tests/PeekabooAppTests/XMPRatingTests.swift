@@ -336,6 +336,10 @@ final class XMPRatingTests: ViewerTestCase {
         waitForSweep(viewer, files: 4)
         XCTAssertTrue(spin(20) { self.picks(viewer).count == 4 })
         XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 0, "on their way")
+        // Over photos it knows: one batch, with every rating.
+        viewer.pipeline.sweepMetadata(of: viewer.pipeline.files)
+        waitForSweep(viewer, files: 4)
+        XCTAssertEqual(viewer.pipeline.capturedRatings.count, 4)
         viewer.perform(.filter("picks"))
         XCTAssertEqual(viewer.pipeline.files.count, 4)
         let reads = DispatchQueue(label: "folder tag reads")
@@ -359,6 +363,7 @@ final class XMPRatingTests: ViewerTestCase {
             try emptyFolder()
             let viewer = try makeViewer(toml: Self.on, decoder: RAWFullTierTests.CameraRAWDecoder())
             let raws = try writeRAWs()
+            try Data("RAW".utf8).write(to: folder.appendingPathComponent("c.nef"))
             try requireTags(raws[0])
             openAndWait(viewer, [raws[0]])
             let what = filter ?? "no filter"
@@ -371,6 +376,7 @@ final class XMPRatingTests: ViewerTestCase {
             viewer.perform(.move("./_out"))
             XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 1, what)
             XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation }, what)
+            XCTAssertEqual(viewer.pipeline.files.map(\.name), filter == nil ? ["b.nef", "c.nef"] : ["c.nef"], what)
             XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 1, "\(what): the photo that left counts")
             viewer.close()
         }
