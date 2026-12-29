@@ -1,5 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
+import os
 import XCTest
 @testable import PeekabooApp
 @testable import PeekabooCore
@@ -333,6 +334,55 @@ final class PicksViewTests: ViewerTestCase {
         atomicallyReplace(urls[3], width: 1200, height: 800, gray: 0.7, type: .jpeg)
         XCTAssertFalse(FileOperations.isPicked(urls[3]))
         XCTAssertTrue(spin(30) { self.hudHas(viewer, "Picks 1") }, "the rewritten photo still counts: \(hudLine(viewer))")
+    }
+
+    /// The photo on screen and the next one are saved anew by an editor, which drops their tags: their lines say so too (#266).
+    /// The tags of a photo that nobody saved are read once.
+    func testTheLinesFollowPhotosSavedAgainWithoutTheirTags() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(4)
+        try pick([urls[0], urls[1], urls[2]])
+        let reads = OSAllocatedUnfairLock(initialState: [String: Int]())
+        viewer.readTags = { url in
+            reads.withLock { $0[url.lastPathComponent, default: 0] += 1 }
+            return FileOperations.tags(of: url)
+        }
+        openAndWait(viewer, [urls[1]])
+        waitForPicks(viewer, 3)
+        func lines() -> [String?] {
+            let known = (Mirror(reflecting: viewer).children.first { $0.label == "tagSummaries" }?.value as? [URL: String]) ?? [:]
+            return urls.prefix(3).map { known[$0] }
+        }
+        XCTAssertTrue(spin(30) { lines() == ["⚑ Pick", "⚑ Pick", "⚑ Pick"] }, "\(lines())")
+        XCTAssertTrue(hudLine(viewer).contains("⚑ Pick"), hudLine(viewer))
+        let before = reads.withLock { $0["img00.jpg"] }
+        for url in urls[1...2] { atomicallyReplace(url, width: 1200, height: 800, gray: 0.7, type: .jpeg) }
+        XCTAssertTrue(spin(30) { self.hudHas(viewer, "Picks 1") }, "the rewritten photos still count: \(hudLine(viewer))")
+        XCTAssertTrue(spin(30) { lines() == ["⚑ Pick", "", ""] }, "\(lines())")
+        XCTAssertFalse(hudLine(viewer).contains("⚑ Pick"), hudLine(viewer))
+        XCTAssertEqual(reads.withLock { $0["img00.jpg"] }, before, "nobody saved it")
+    }
+
+    /// A photo written in place without its tags raises no event of its folder: the step to it finds the new version, shows it,
+    /// and reads its tags again (#266).
+    func testTheLineFollowsAPhotoWrittenInPlaceWithoutItsTags() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(6)
+        try pick([urls[0], urls[1]])
+        openAndWait(viewer, [urls[1]])
+        waitForPicks(viewer, 2)
+        XCTAssertTrue(spin(30) { self.hudHas(viewer, "⚑ Pick") }, hudLine(viewer))
+        viewer.perform(.last)
+        XCTAssertTrue(spin(30) { self.hudHas(viewer, "img05.jpg") && viewer.shownTierForTests.map { $0 >= .screen } == true }, hudLine(viewer))
+        let other = writeImage(root.appendingPathComponent("other.jpg"), width: 640, height: 480, gray: 0.9)
+        let handle = try FileHandle(forWritingTo: urls[1])
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: try Data(contentsOf: other))
+        try handle.close()
+        try FileOperations.write(FileOperations.Tags(), to: urls[1])
+        viewer.perform(.jump(-4))
+        XCTAssertTrue(spin(30) { self.hudHas(viewer, "640×480") }, hudLine(viewer))
+        XCTAssertTrue(spin(30) { !self.hudLine(viewer).contains("⚑ Pick") && self.hudHas(viewer, "Picks 1") }, hudLine(viewer))
     }
 
     /// Copying every pick copies what the files say, though another app changed the tags since they were read; the

@@ -41,6 +41,12 @@ final class XMPRatingTests: ViewerTestCase {
         drainMainQueue()
     }
 
+    private func emptyFolder() throws {
+        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
+    }
+
     private func requireTags(_ url: URL) throws {
         try FileOperations().setTags(FileOperations.Tags(names: ["probe"]), of: url)
         guard !FileOperations.tags(of: url).names.isEmpty else { throw XCTSkip("volume does not store Finder tags") }
@@ -255,6 +261,125 @@ final class XMPRatingTests: ViewerTestCase {
         XCTAssertEqual(picks(viewer).ratedCount(atLeast: 3), 2, "the copy's read kept them")
         XCTAssertEqual(picks(viewer).marks(of: raw), CullMarks(fileRating: 5, fromSidecar: true))
         XCTAssertEqual(viewer.pipeline.files.map(\.name), ["a.jpg", "c.nef"])
+    }
+
+    /// With a filter on, photos rated in the file leave while the folder's tags are read, one alone or a batch: the read's end
+    /// has the sweep go over them once more, and no rating of theirs is counted again (#266).
+    func testPhotosThatLeaveUnderAFilterLeaveNoRating() throws {
+        for (what, action, left) in [("one", Action.move("./_out"), 1), ("a batch", .batch(.picks, .move("./_out")), 2)] {
+            try emptyFolder()
+            let viewer = try makeViewer(toml: Self.on)
+            let urls = (0..<5).map { writePhoto("shot0\($0).jpg", rating: 4) }
+            try requireTags(urls[0])
+            for url in urls[1...2] { try FileOperations().setTags(FileOperations.Tags(names: ["Pick"]), of: url) }
+            openAndWait(viewer, [urls[1]])
+            waitForSweep(viewer, files: 5)
+            XCTAssertTrue(spin(20) { self.picks(viewer).ratedCount(atLeast: 1) == 5 && self.picks(viewer).count == 2 }, what)
+            viewer.perform(.filter("rating:3"))
+            XCTAssertEqual(viewer.pipeline.files.count, 5, what)
+            let reads = DispatchQueue(label: "folder tag reads")
+            reads.suspend()
+            viewer.picksReadQueue = reads
+            writePhoto("shot09.jpg", rating: nil)
+            let isReading = spin(30) { self.picks(viewer).isReading }
+            viewer.perform(action)
+            XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation }, what)
+            reads.resume()
+            XCTAssertTrue(isReading, "\(what): the folder's tags were not read again")
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 5 - left, what)
+            XCTAssertTrue(spin(20) { !self.picks(viewer).isReading }, what)
+            waitForSweep(viewer, files: 6)
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 5 - left, "\(what): counted again after the read")
+            viewer.close()
+        }
+    }
+
+    /// A batch of the sweep's ratings can land after the photos it speaks of left under a filter, one alone or a batch: they
+    /// are not counted (#266), and those that come back are.
+    func testARatingThatLandsAfterItsPhotoLeftIsNotCounted() throws {
+        for (what, action, left) in [("one", Action.move("./_out"), 1), ("a batch", .batch(.picks, .move("./_out")), 2)] {
+            try emptyFolder()
+            let viewer = try makeViewer(toml: Self.on)
+            let urls = (0..<4).map { writePhoto("shot0\($0).jpg", rating: 4) }
+            try requireTags(urls[0])
+            for url in urls[1...2] { try FileOperations().setTags(FileOperations.Tags(names: ["Pick"]), of: url) }
+            openAndWait(viewer, [urls[1]])
+            waitForSweep(viewer, files: 4)
+            XCTAssertTrue(spin(20) { self.picks(viewer).ratedCount(atLeast: 1) == 4 && self.picks(viewer).count == 2 }, what)
+            viewer.perform(.filter("rating:3"))
+            // Over photos it knows: one batch, with every rating.
+            viewer.pipeline.sweepMetadata(of: viewer.pipeline.files)
+            waitForSweep(viewer, files: 4)
+            XCTAssertEqual(viewer.pipeline.capturedRatings.count, 4, what)
+            viewer.perform(action)
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 4 - left, what)
+            viewer.pipeline.onCaptureMetadata?()
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 4 - left, "\(what): counted again")
+            XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation }, what)
+            viewer.perform(.undo)
+            XCTAssertTrue(spin(20) { viewer.pipeline.files.count == 4 && self.picks(viewer).ratedCount(atLeast: 1) == 4 },
+                          "\(what): \(viewer.pipeline.files.count) photos, \(picks(viewer).ratedCount(atLeast: 1)) rated")
+            viewer.close()
+        }
+    }
+
+    /// Finder takes a photo away, and the sweep's ratings land while the folder's tags are read again: only those of the
+    /// photos still there are counted, once the read has ended (#266).
+    func testRatingsThatLandDuringAReadCountOnceItEnds() throws {
+        let viewer = try makeViewer(toml: Self.on)
+        let urls = (0..<4).map { writePhoto("shot0\($0).jpg", rating: 4) }
+        try requireTags(urls[0])
+        for url in urls { try FileOperations().setTags(FileOperations.Tags(names: ["Pick"]), of: url) }
+        let land = viewer.pipeline.onCaptureMetadata
+        viewer.pipeline.onCaptureMetadata = nil
+        openAndWait(viewer, [urls[0]])
+        waitForSweep(viewer, files: 4)
+        XCTAssertTrue(spin(20) { self.picks(viewer).count == 4 })
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 0, "on their way")
+        // Over photos it knows: one batch, with every rating.
+        viewer.pipeline.sweepMetadata(of: viewer.pipeline.files)
+        waitForSweep(viewer, files: 4)
+        XCTAssertEqual(viewer.pipeline.capturedRatings.count, 4)
+        viewer.perform(.filter("picks"))
+        XCTAssertEqual(viewer.pipeline.files.count, 4)
+        let reads = DispatchQueue(label: "folder tag reads")
+        reads.suspend()
+        viewer.picksReadQueue = reads
+        try FileManager.default.removeItem(at: urls[3])
+        let isReading = spin(30) { self.picks(viewer).isReading }
+        viewer.pipeline.onCaptureMetadata = land
+        land?()
+        reads.resume()
+        XCTAssertTrue(isReading, "the folder's tags were not read again")
+        XCTAssertTrue(spin(20) { !self.picks(viewer).isReading })
+        waitForSweep(viewer, files: 3)
+        XCTAssertTrue(spin(20) { self.picks(viewer).ratedCount(atLeast: 1) >= 3 })
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 3, "the photo taken away counts")
+    }
+
+    /// A RAW is rated and moved away before the viewer hears that its sidecar is written: that counts nothing for it (#266).
+    func testASidecarWrittenAfterItsPhotoLeftCountsNothing() throws {
+        for filter in [nil, "unrated"] {
+            try emptyFolder()
+            let viewer = try makeViewer(toml: Self.on, decoder: RAWFullTierTests.CameraRAWDecoder())
+            let raws = try writeRAWs()
+            try Data("RAW".utf8).write(to: folder.appendingPathComponent("c.nef"))
+            try requireTags(raws[0])
+            openAndWait(viewer, [raws[0]])
+            let what = filter ?? "no filter"
+            XCTAssertTrue(spin(20) { self.picks(viewer).ratedCount(atLeast: 1) == 1 && !self.picks(viewer).isReading }, what)
+            if let filter { viewer.perform(.filter(filter)) }
+            viewer.perform(.rate(3))
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 2, what)
+            FileActions.sidecarQueue.sync {}
+            XCTAssertEqual(value(raws[0], "xmp:Rating"), "3", what)
+            viewer.perform(.move("./_out"))
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 1, what)
+            XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation }, what)
+            XCTAssertEqual(viewer.pipeline.files.map(\.name), filter == nil ? ["b.nef", "c.nef"] : ["c.nef"], what)
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 1, "\(what): the photo that left counts")
+            viewer.close()
+        }
     }
 
     /// A batch larger than the main thread compares itself (a pass's first, after a rescan) is compared off it: the
