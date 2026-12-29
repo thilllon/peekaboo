@@ -56,7 +56,7 @@ final class ExportRecipeTests: XCTestCase {
     /// The name of the export: the photo's own by the template, with the extension of what is made, whatever the photo's is.
     func testTheNameOfTheExport() throws {
         let file = FileOperations.imageFile(at: URL(fileURLWithPath: "/shoot/IMG_0042.CR3"))
-        func name(_ recipe: String) throws -> String { try ExportRecipe(recipe).fileName(for: file, capture: nil) }
+        func name(_ recipe: String) throws -> String { try ExportRecipe(recipe).fileName(for: file, index: 0, count: 1, capture: nil) }
         XCTAssertEqual(try name("size=full"), "IMG_0042.jpg")
         XCTAssertEqual(try name("format=heic name={stem} small"), "IMG_0042 small.heic")
         XCTAssertEqual(try name("name={stem}_{ext}"), "IMG_0042_CR3.jpg", "the photo's own extension, where it is asked for")
