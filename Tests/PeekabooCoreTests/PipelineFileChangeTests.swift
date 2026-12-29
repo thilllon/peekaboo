@@ -252,8 +252,7 @@ final class PipelineFileChangeTests: PipelineTestCase {
         let files = try FolderScanner.scan(directory)
         let pipeline = makePipeline(FileContentDecoder()) { $0.tuning.fullMaxCostMs = 0 }
         pipeline.setFiles(files, index: 0)
-        // The previews too, which may land after the screen tiers.
-        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } && pipeline.isDecodingDone })
+        XCTAssertTrue(spin { files.allSatisfy { self.has(pipeline, $0, .screen) } })
         let image = try XCTUnwrap(pipeline.best(for: files[0])), decodes = pipeline.stats.decodes
         var isWriting = true
         pipeline.isBeingWritten = { isWriting && $0 == files[0] }
@@ -263,7 +262,9 @@ final class PipelineFileChangeTests: PipelineTestCase {
             pipeline.navigate(to: i, isRepeat: false)
             spin(for: 0.1)
         }
-        XCTAssertTrue(spin(timeout: 3) { self.decodedBytes(pipeline, files[1]) == 2000 }, "another app's photo is decoded")
+        // Every tier of it, before the decodes are counted: the larger one lands after its preview.
+        XCTAssertTrue(spin(timeout: 3) { self.decodedBytes(pipeline, files[1]) == 2000 && pipeline.isDecodingDone },
+                      "another app's photo is decoded")
         XCTAssertTrue(pipeline.best(for: files[0])?.pixels === image.pixels)
         XCTAssertEqual(FileStamp(pipeline.files[0]), FileStamp(files[0]))
 

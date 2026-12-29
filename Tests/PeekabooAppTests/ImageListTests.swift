@@ -1043,14 +1043,10 @@ final class ImageListTests: ViewerTestCase {
         let url = writeImage(folder.appendingPathComponent("photo.jpg"), width: 1600, height: 1000, gray: 0.4)
         openAndWait(viewer, [url])
         XCTAssertTrue(spin(10) { viewer.shownTierForTests.map { $0 >= .screen } ?? false })
-        // Until the pipeline has nothing left to decode (a preview of the photo may follow its screen tier).
-        var last = -1
-        for _ in 0..<30 {
-            spin(0.3)
-            let now = viewer.pipeline.stats.decodes
-            if now == last, viewer.pipeline.queuedDecodes == 0 { break }
-            last = now
-        }
+        // Until the pipeline has nothing left to decode (a preview of the photo may follow its screen tier), and what it
+        // decoded last is there.
+        XCTAssertTrue(spin(20) { viewer.pipeline.isDecodingDone })
+        spin(0.3)
         let renderer = renderer(viewer)
         let decodes = viewer.pipeline.stats.decodes
         let shown = try XCTUnwrap(renderer.image)

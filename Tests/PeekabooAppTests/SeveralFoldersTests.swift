@@ -67,26 +67,20 @@ final class SeveralFoldersTests: ViewerTestCase {
         XCTAssertFalse(viewer.isListingPendingForTests)
     }
 
-    /// First pixel first: the first folder's first image is on its way while a large folder after it is still listed.
+    /// First pixel first: the first folder's first image shows while the folder after it is still listed.
     func testTheFirstFolderShowsBeforeTheRestIsListed() throws {
         let viewer = try makeViewer()
         let first = writeSequence(2, in: directory("First"), prefix: "f")
-        let large = directory("Large")
-        try FileManager.default.createDirectory(at: large, withIntermediateDirectories: true)
-        for i in 0..<15_000 {
-            FileManager.default.createFile(atPath: large.appendingPathComponent(String(format: "x%05d.jpg", i)).path, contents: nil)
-        }
-        viewer.open([directory("First"), large])
-        var firstWhileListing = false
-        let done = spin(30) {
-            if viewer.isListingPendingForTests, viewer.pipeline.files.count == 2, viewer.pipeline.currentFile?.url == first[0] {
-                firstWhileListing = true
-            }
-            return !viewer.isListingPendingForTests && viewer.displayedFile?.url == first[0]
-        }
-        XCTAssertTrue(done, "\(viewer.displayedFile?.name ?? "nothing") on screen")
-        XCTAssertTrue(firstWhileListing, "the first image waited for the whole set")
-        XCTAssertEqual(viewer.pipeline.files.count, 15_002)
+        writeSequence(3, in: directory("Second"), prefix: "s")
+        let hold = ListingHold(viewer)
+        viewer.open([directory("First"), directory("Second")])
+        XCTAssertTrue(spin(30) { viewer.displayedFile?.url == first[0] }, "the first image waited for the whole set")
+        XCTAssertTrue(viewer.isListingPendingForTests)
+        XCTAssertEqual(viewer.pipeline.files.map(\.url), first)
+        hold.release()
+        XCTAssertTrue(spin(30) { !viewer.isListingPendingForTests }, "the rest was not listed")
+        XCTAssertEqual(viewer.displayedFile?.url, first[0])
+        XCTAssertEqual(viewer.pipeline.files.count, 5)
         XCTAssertEqual(viewer.pipeline.index, 0)
     }
 
@@ -137,18 +131,18 @@ final class SeveralFoldersTests: ViewerTestCase {
         let shown = writeSequence(1, in: desk, prefix: "a")[0]
         let notes = desk.appendingPathComponent("notes.txt")
         try Data("x".utf8).write(to: notes)
-        let others = (0..<8_000).map { desk.appendingPathComponent(String(format: "x%05d.jpg", $0)) }
+        let others = (0..<20).map { desk.appendingPathComponent(String(format: "x%05d.jpg", $0)) }
         for url in others { FileManager.default.createFile(atPath: url.path, contents: nil) }
+        let hold = ListingHold(viewer)
         viewer.open([notes, shown] + others)
         XCTAssertEqual(viewer.pipeline.currentFile?.url, shown, "the first image waits for the listing")
-        var browsedWhileListing = false
-        let done = spin(30) {
-            if viewer.isListingPendingForTests, viewer.pipeline.files.count == 8_001 { browsedWhileListing = true }
-            return !viewer.isListingPendingForTests && viewer.displayedFile?.url == shown
-        }
-        XCTAssertTrue(done, "\(viewer.displayedFile?.name ?? "nothing") on screen")
-        XCTAssertTrue(browsedWhileListing, "the files waited for the whole listing")
-        XCTAssertEqual(viewer.pipeline.files.count, 8_001)
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 21 && viewer.displayedFile?.url == shown },
+                      "the files waited for the whole listing")
+        XCTAssertTrue(viewer.isListingPendingForTests)
+        hold.release()
+        XCTAssertTrue(spin(30) { !viewer.isListingPendingForTests }, "the files were not listed")
+        XCTAssertEqual(viewer.displayedFile?.url, shown)
+        XCTAssertEqual(viewer.pipeline.files.count, 21)
         XCTAssertEqual(viewer.pipeline.index, 0)
         XCTAssertNotEqual(viewer.pipeline.files[0].fileID, 0, "the listing's sizes, dates and inodes")
     }

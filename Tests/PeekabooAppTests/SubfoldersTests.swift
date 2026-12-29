@@ -18,6 +18,14 @@ final class SubfoldersTests: ViewerTestCase {
         writeSequence(count, in: directory, prefix: prefix, width: 240, height: 160)
     }
 
+    /// A subfolder `name` with `count` photos comes whole into the folder browsed, by a move: written there photo by photo, the
+    /// watcher may list it half written, which fits a bound then and stays as it grows.
+    private func bringIn(_ count: Int, _ name: String, prefix: String) throws {
+        let made = root.appendingPathComponent("card", isDirectory: true).appendingPathComponent(name, isDirectory: true)
+        photos(count, in: made, prefix: prefix)
+        try FileManager.default.moveItem(at: made, to: sub(name))
+    }
+
     /// `count` empty files `prefix00000.jpg`, … in `directory`: listed, never shown (a large folder quick to make).
     private func emptyFiles(_ count: Int, in directory: URL, prefix: String = "x") throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -153,21 +161,16 @@ final class SubfoldersTests: ViewerTestCase {
         viewer.onFrameCommitted = { [unowned viewer] record in
             if record.file?.url == first[0], viewer.isListingTree { committedWhileListing = true }
         }
+        let hold = ListingHold(viewer)
         viewer.open([folder])
-        var rebuilds: Int?
-        var counted = false
-        let done = spin(60) {
-            if viewer.isListingTree, viewer.pipeline.currentFile?.url == first[0] {
-                if rebuilds == nil { rebuilds = viewer.pipeline.stats.positionRebuilds }
-                if self.hudLine(viewer).contains("/\(viewer.pipeline.files.count)…") { counted = true }
-            }
-            return !viewer.isListingTree && !viewer.isListingPendingForTests && viewer.displayedFile?.url == first[0]
-        }
+        XCTAssertTrue(spin(30) { committedWhileListing }, "the first image's frame waited for the subfolders")
+        XCTAssertEqual(viewer.pipeline.files.map(\.url), first)
+        XCTAssertTrue(hudLine(viewer).contains("1/2…"), "no count while listing: \(hudLine(viewer))")
+        let rebuilds = viewer.pipeline.stats.positionRebuilds
+        hold.release()
+        XCTAssertTrue(spin(60) { !viewer.isListingTree }, "the subfolders were not listed")
         viewer.onFrameCommitted = nil
-        XCTAssertTrue(done, "\(viewer.displayedFile?.name ?? "nothing") on screen")
-        XCTAssertNotNil(rebuilds, "the first image waited for the subfolders")
-        XCTAssertTrue(committedWhileListing, "the first image's frame waited for the subfolders")
-        XCTAssertTrue(counted, "no count while listing")
+        XCTAssertEqual(viewer.displayedFile?.url, first[0])
         XCTAssertEqual(viewer.pipeline.files.count, 18_002)
         XCTAssertEqual(viewer.pipeline.index, 0)
         XCTAssertGreaterThanOrEqual(viewer.treeStats.batches, 3, "a batch once \(ViewerWindowController.treeBatchImages) images wait")
@@ -211,13 +214,15 @@ final class SubfoldersTests: ViewerTestCase {
     func testAnotherOpenStopsTheListing() throws {
         let viewer = try makeViewer()
         photos(1, in: folder, prefix: "r")
-        for k in 0..<30 { try emptyFiles(1_000, in: sub(String(format: "Card %02d", k))) }
+        for k in 0..<3 { try emptyFiles(10, in: sub("Card \(k)")) }
         let other = root.appendingPathComponent("other", isDirectory: true)
         let others = photos(2, in: other, prefix: "o")
+        let hold = ListingHold(viewer)
         viewer.open([folder])
-        XCTAssertTrue(spin(10) { viewer.isListingTree }, "the tree was listed before another open")
+        XCTAssertTrue(spin(30) { viewer.isListingTree }, "the first image waited for the subfolders")
         viewer.open([other])
         XCTAssertFalse(viewer.isListingTree)
+        hold.release()
         XCTAssertTrue(spin(10) { !viewer.isListingPendingForTests && viewer.displayedFile?.url == others[0] })
         spin(1)  // the tree's listing, had it gone on, would have handed over its images by now
         XCTAssertEqual(viewer.pipeline.files.map(\.url), others)
@@ -341,13 +346,8 @@ final class SubfoldersTests: ViewerTestCase {
         photos(1, in: sub("A"), prefix: "a")
         openTree(viewer, at: "r00.jpg")
         XCTAssertFalse(viewer.treeStats.capped)
-        // Each folder comes whole: the watcher may list one that is still being written, which fits then and stays as it grows.
-        let card = root.appendingPathComponent("card", isDirectory: true)
-        photos(3, in: card.appendingPathComponent("B", isDirectory: true), prefix: "b")
-        photos(1, in: card.appendingPathComponent("C", isDirectory: true), prefix: "c")
-        for name in ["B", "C"] {
-            try FileManager.default.moveItem(at: card.appendingPathComponent(name, isDirectory: true), to: sub(name))
-        }
+        try bringIn(3, "B", prefix: "b")
+        try bringIn(1, "C", prefix: "c")
         viewer.rescanFolder()
         XCTAssertTrue(spin(10) { viewer.treeStats.capped })
         XCTAssertEqual(places(viewer), ["r00.jpg", "A/a00.jpg"])
@@ -357,6 +357,28 @@ final class SubfoldersTests: ViewerTestCase {
         viewer.rescanFolder()
         XCTAssertTrue(spin(10) { self.places(viewer) == ["r00.jpg", "A/a00.jpg", "C/c00.jpg"] }, "\(places(viewer))")
         XCTAssertFalse(viewer.treeStats.capped)
+    }
+
+    /// What a tree shows stays: a subfolder listed while an import still writes it grows with it, also past the bound. Nothing
+    /// is left out, so nothing is said, until a folder comes that does not fit any more.
+    func testASubfolderThatGrowsPastABoundShowsWhole() throws {
+        let viewer = try makeViewer()
+        viewer.treeBounds = (images: 4, folders: 100)
+        photos(1, in: folder, prefix: "r")
+        photos(1, in: sub("A"), prefix: "a")
+        openTree(viewer, at: "r00.jpg")
+        photos(5, in: sub("A"), prefix: "a")
+        viewer.rescanFolder()
+        let whole = ["r00.jpg"] + (0..<5).map { "A/a0\($0).jpg" }
+        XCTAssertTrue(spin(10) { self.places(viewer) == whole }, "\(places(viewer))")
+        XCTAssertFalse(viewer.treeStats.capped)
+        XCTAssertNil(toastText(viewer))
+        try bringIn(1, "B", prefix: "b")
+        viewer.rescanFolder()
+        XCTAssertTrue(spin(10) { viewer.treeStats.capped })
+        XCTAssertEqual(places(viewer), whole)
+        XCTAssertEqual(toastText(viewer),
+                       "“images” holds more than Peekaboo lists at once: showing its first 6 images\nOpen a subfolder for the rest")
     }
 
     /// The photos that a cull takes away make room for the folder that a bound left out.
@@ -396,7 +418,7 @@ final class SubfoldersTests: ViewerTestCase {
         try rescan { try FileManager.default.createDirectory(at: sub("Empty"), withIntermediateDirectories: true) }
         XCTAssertFalse(viewer.treeStats.capped)
         XCTAssertNil(toastText(viewer))
-        rescan { photos(2, in: sub("More"), prefix: "m") }
+        try rescan { try bringIn(2, "More", prefix: "m") }
         XCTAssertTrue(viewer.treeStats.capped)
         XCTAssertEqual(places(viewer).count, 6)
         try rescan { try FileManager.default.removeItem(at: sub("More")) }

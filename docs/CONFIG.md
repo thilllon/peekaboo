@@ -255,7 +255,8 @@ so the launch never waits for it). The other folders are listed in the backgroun
 batches; meanwhile the HUD counts the photos so far (`12/3400…`), and the [filters](#filters) (the picks-only view's
 included), the cull counter and copying the picks wait for the whole set (`Still listing the folders`, as `opt+down`
 says when the next folder is still to come). Opening something else stops the listing. A tree of more than 100,000
-photos or 10,000 folders shows the first ones and says so in a toast: open a subfolder for the rest. A folder Peekaboo
+photos or 10,000 folders shows the first ones and says so in a toast: open a subfolder for the rest. (What shows stays:
+a subfolder that grows past that while it is browsed shows whole.) A folder Peekaboo
 may not read says how to allow it, and once allowed opens with its subfolders. Of several folders opened together, one
 that cannot be read says why in a toast while the others show, and joins them once it can be.
 

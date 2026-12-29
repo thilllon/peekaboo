@@ -471,6 +471,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var madeFolders = FolderTree.Skips()
     /// The bounds of a tree's listing (internal for tests).
     var treeBounds = (images: FolderTree.maximumImages, folders: FolderTree.maximumFolders)
+    /// Called on the listing's thread as the rest of an open is about to be listed: a tree's subfolders after its first
+    /// images, or a set after its first folder (tests hold the listing there, and look at what shows meanwhile).
+    var beforeListingRest: (@Sendable () -> Void)?
     /// The subfolders of the folder opened are still listing (internal for tests).
     var isListingTree: Bool { treeListing != nil }
     /// How the listing of the tree opened last went (internal for tests and the trace): its batches and the longest
@@ -909,7 +912,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         /// On the listing's thread, once the first images are handed over (`first`), or what is still to list before
         /// them (`pending`: the folders up to the photo a tree was left on, which shows meanwhile; at launch, the rest of
         /// the search for the first images), applied as the listing: the tree's other folders, in batches.
-        let rest = { [weak self] (first: Listing?, pending: PendingStart?, lister: FolderTree.Lister?) in
+        let rest = { [weak self, beforeListingRest] (first: Listing?, pending: PendingStart?, lister: FolderTree.Lister?) in
             var lister = lister
             var listing = first
             // The event the tree's watcher starts from, taken before its subfolders are listed (`list`); at launch here,
@@ -925,6 +928,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 listing = prefix
             }
             guard var lister, let start = listing?.tree, start.continues, let cancellation else { return }
+            beforeListingRest?()
             Self.listTree(&lister, after: start, since: since, cancellation: cancellation) { message in
                 DispatchQueue.main.async { self?.treeListed(message, generation: generation) }
             }
@@ -6944,7 +6948,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 }
             }
         }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, beforeListingRest] in
             var lister = lister
             if firstImages, let images = lister.firstImages() {
                 DispatchQueue.main.async {
@@ -6952,6 +6956,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     self.showFirstImages(images, opened: opened)
                 }
             }
+            beforeListingRest?()
             let listing = lister.finish()
             // Built here, with the listing: naming a volume's switch asks the volume for its type.
             let refusal = listing.failures.first.map { Self.unreadableToast($0.error, folder: $0.folder) }

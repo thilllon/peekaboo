@@ -384,6 +384,24 @@ final class RenameHold: @unchecked Sendable {
     func release() { go.signal() }
 }
 
+/// Holds the listing of what `viewer` opens next once the first images are handed over (`beforeListingRest`), on the
+/// listing's thread, until `release`: what shows meanwhile shows for as long as a test looks. Polling for it without holding
+/// sees nothing when the main thread stops for the time the whole listing takes (#268).
+final class ListingHold {
+    private let go = DispatchSemaphore(value: 0)
+    private let viewer: ViewerWindowController
+
+    init(_ viewer: ViewerWindowController) {
+        self.viewer = viewer
+        viewer.beforeListingRest = { [go] in _ = go.wait(timeout: .now() + 60) }
+    }
+
+    func release() {
+        viewer.beforeListingRest = nil
+        go.signal()
+    }
+}
+
 extension ViewerWindowController {
     var shownTierForTests: Tier? {
         Mirror(reflecting: self).children.first { $0.label == "shownTier" }?.value as? Tier

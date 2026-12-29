@@ -46,10 +46,12 @@ final class HeadlessTests: ViewerTestCase {
     /// drop in the middle of a test what that test waits for (#268).
     func testAHeadlessViewerDoesNotHearOfMemoryPressure() throws {
         let viewer = try makeViewer()
-        XCTAssertNil(property(viewer, "memoryPressure") as DispatchSourceMemoryPressure?)
         let renderer = try XCTUnwrap(property(viewer, "mainRenderer") as Renderer?)
-        XCTAssertNil(property(renderer, "pressureSource") as DispatchSourceMemoryPressure?)
-        XCTAssertNil(property(viewer.pipeline, "pressureSource") as DispatchSourceMemoryPressure?)
+        for (object, name) in [(viewer, "memoryPressure"), (renderer, "pressureSource"),
+                               (viewer.pipeline, "pressureSource")] as [(Any, String)] {
+            let source = try XCTUnwrap(Mirror(reflecting: object).children.first { $0.label == name }, "no \(name)").value
+            XCTAssertNil(source as? DispatchSourceMemoryPressure, name)
+        }
         // Another configuration keeps it so.
         var config = AppConfig.default
         config.cacheBudgetMB = 512

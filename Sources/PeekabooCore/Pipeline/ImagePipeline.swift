@@ -1289,7 +1289,8 @@ public final class ImagePipeline {
 
     var schedulerState: String { scheduler.debugState }
 
-    /// Nothing is queued or decoding, and what was decoded has landed (tests).
+    /// Nothing is queued or decoding, and the plan that followed the last decode asked for no more (tests). What the
+    /// preview sweep decoded last may still be on its way to the main thread: no plan follows a sweep's decode.
     var isDecodingDone: Bool { scheduler.isIdle }
 
     /// Files whose cache entries are never evicted by budget: the current image, its A/B partner and the files compared
