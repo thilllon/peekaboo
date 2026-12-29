@@ -61,19 +61,29 @@ final class ReplacedFileTests: ViewerTestCase {
     /// which finds nothing new, has the photo decoded.
     func testAPhotoThatWasOutOfReachShowsWithTheNextListing() throws {
         let viewer = try makeViewer()
-        let urls = writeSequence(8)
+        // Nothing of the last photo is decoded before the folder goes: its preview would show in place of the error.
+        var config = viewer.pipeline.config
+        config.tuning.sweepEnabled = false
+        viewer.pipeline.updateConfig(config)
+        let urls = writeSequence(24)
+        let last = urls[23].lastPathComponent
         openAndWait(viewer, [urls[0]])
+        XCTAssertEqual(viewer.pipeline.files.last.map(viewer.pipeline.cachedTiers), [], "decoded ahead")
         chmod(folder.path, 0)
         defer { chmod(folder.path, 0o755) }
         viewer.perform(.last)
-        XCTAssertTrue(spin(10) { self.hudMessage(viewer)?.contains("Cannot open") == true })
+        func state() -> String {
+            "\(viewer.displayedFile?.name ?? "nothing") at \(viewer.shownTierForTests.map { "\($0)" } ?? "no tier"), \(hudMessage(viewer) ?? "no message")"
+        }
+        XCTAssertTrue(spin(10) { self.hudMessage(viewer)?.contains("Cannot open") == true }, state())
         spin(0.1)
         XCTAssertTrue(spin(30) { viewer.pipeline.pendingRechecks == 0 })
         spin(0.1)
         chmod(folder.path, 0o755)
         let changed = viewer.rescanStats.changed
         viewer.rescanFolder()
-        XCTAssertTrue(spin(10) { viewer.shownTierForTests == .screen && viewer.displayedFile?.name == urls[7].lastPathComponent })
+        // At rest the screen and the full tier are decoded side by side: when both land at once, only the full one is seen.
+        XCTAssertTrue(spin(10) { viewer.displayedFile?.name == last && viewer.shownTierForTests.map { $0 >= .screen } == true }, state())
         XCTAssertNil(hudMessage(viewer))
         XCTAssertEqual(viewer.rescanStats.changed, changed)
     }
