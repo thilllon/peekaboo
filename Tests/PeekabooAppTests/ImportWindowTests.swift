@@ -1,4 +1,5 @@
 import AppKit
+import os
 import XCTest
 @testable import PeekabooApp
 @testable import PeekabooCore
@@ -477,6 +478,29 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertEqual(toasts, ["1 file imported and checked"])
         controller.show()
         XCTAssertEqual(copied(controller), "1 file copied and checked")
+    }
+
+    /// The plan of an import may name ten thousands of files: the thread that copied them gives it back, never the main thread.
+    func testTheMainThreadFreesNoPlan() throws {
+        final class Last {
+            let end: (Bool) -> Void
+            init(_ end: @escaping (Bool) -> Void) { self.end = end }
+            deinit { end(Thread.isMainThread) }
+        }
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/0.JPG"]), controller = try open()
+        let ends = OSAllocatedUnfairLock(initialState: [Bool]())
+        var key = 0
+        mac.willCopy = { copier in
+            objc_setAssociatedObject(copier, &key, Last { isMain in ends.withLock { $0.append(isMain) } }, .OBJC_ASSOCIATION_RETAIN)
+        }
+        for n in 1...10 {
+            finish(controller)
+            try mac.write(1_000, to: card.appendingPathComponent("DCIM/\(n).JPG"))
+            becomeKey(controller)
+            ready(controller)
+        }
+        XCTAssertTrue(spin(30) { ends.withLock { $0.count } == 10 })
+        XCTAssertEqual(ends.withLock { $0 }, Array(repeating: false, count: 10))
     }
 
     func testTheQuestionOfAQuit() {

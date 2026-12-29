@@ -565,9 +565,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                 let request = ImportPlan.Request(sources: found.map(\.0), destinations: [to], folder: place)
                 let made = Result { try ImportPlan.make(request, files: found.map(\.1), compared: &compared.pairs, isStopped: { flag.isUp }) }
                 let offer = made.map { $0.map(Offer.init) }
-                // (Only an import needs the files.)
+                // (Only an import needs the files. Waits for it, as the end of the import does.)
                 let plan = starts ? try? made.get() : nil
-                DispatchQueue.main.async { self?.planned(offer, plan, flag) }
+                DispatchQueue.main.sync { self?.planned(offer, plan, flag) }
             }
             for source in others { _ = list(source) }
         }
@@ -815,7 +815,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                     : "These could not be read, and nothing of them was copied:") + "\n" + unread.joined(separator: "\n"))
             }
             let outcome = Outcome(report)
-            DispatchQueue.main.async { self?.ended(outcome, folders) }
+            // (Waits for it: so the plan, which may name ten thousands of files, is given back here and not on the main thread.)
+            DispatchQueue.main.sync { self?.ended(outcome, folders) }
         }
     }
 
@@ -837,9 +838,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func ended(_ outcome: Outcome, _ folders: [URL]) {
-        let over = copier
         copier = nil
-        queue.async { withExtendedLifetime(over) {} }  // its plan may name ten thousands of files
         isStopping = false
         timer?.invalidate()
         timer = nil
