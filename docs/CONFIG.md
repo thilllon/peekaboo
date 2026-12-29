@@ -1160,6 +1160,8 @@ copied under a number.
   less precisely, such as a FAT or exFAT card, an HFS+ disk or a network share, also the same first and last
   64 KB), so copying again after picking more adds only the new picks. Copies keep their tags. One ⌘Z puts every copy
   it made in the Trash (each only while it is the copy it made), and ⇧⌘Z copies them again.
+- **Marks for all of them** (`batch.picks:meta.rate:4`, `batch.picks:meta.label:red`, `batch.picks:meta.flag:none`; no key
+  is bound to them): every pick rated, labelled or unflagged at once, with one undo (see [batches](#batches)).
 - **Every reject at once** (`file.trash_rejects`, `cmd+shift+backspace`, File › Move All Rejects to Trash…; and
   `file.move_rejects:<target>`, File › Move All Rejects to…). The first asks, naming how many (`Move 4210 rejects to the
   Trash?`), then moves every photo of the folder flagged Reject to the Trash; the second moves them to a slot, a path,
@@ -1345,16 +1347,16 @@ action is one of these, written as on its own:
   left (`Ran sips … on 12 of 40 picks · stopped: 28 not run`). Until the batch has ended, Esc only stops it, however
   often it is pressed; once nothing runs, Esc is Esc again.
 - **Marks for many photos** (`meta.…`) are what the action sets on one: a rating replaces the rating, Reject replaces
-  Pick, and every other tag stays. The summary says how many got them, how many had them and what failed (`★★★★ on 35 picks ·
-  2 had it already · 1 failed: Cannot tag IMG_0042.jpg: Permission denied · ⌘Z`): a photo whose tags cannot be read or
-  written keeps those it has. They show all at once when the batch ends, on the photos, in the counter and in the
-  [filter](#filters), which photos may leave or join by then: a filter that keeps none any more ends. ⌘Z gives
-  every photo back the tags it had, your own among them, in their order. A mark you set on one of them meanwhile, or
-  after the batch, came later, so ⌘Z takes that back first; what another app changes in the tags between the batch and its
-  undo is replaced by what they were before the batch. Until a photo has its marks you can neither mark it, copy it nor
-  take it away (`Still setting ★★★★ on the picks: wait for it to finish`), and when another job has one of the photos (a
-  move to another disk, say) none is marked. With [`[rating] xmp`](#xmp-ratings) the sidecars of the RAWs among them are
-  written, undone and redone with their photos, and the folder is listed once at the end.
+  Pick, and every other tag stays. The summary says how many got them, how many had them and what failed (`★★★★ on 35 of
+  38 picks · 2 had it already · 1 failed: Cannot tag IMG_0042.jpg: Permission denied · ⌘Z`): a photo whose tags cannot be
+  read or written keeps those it has. They show all at once when the batch ends: on the photos, in the counter and in the
+  [filter](#filters), which ends when it keeps no photo any more. ⌘Z gives every photo back the tags it had, your own
+  among them, in their order. A mark you set on one of them meanwhile, or after the batch, came later, so ⌘Z takes that
+  back first; what another app changes in the tags between the batch and its undo is replaced by what they were before
+  the batch. Until a photo has its marks you can neither mark it, copy it nor take it away (`Still setting ★★★★ on the
+  picks: wait for it to finish`), and when another job has one of the photos (a move to another disk, say) none is
+  marked. With [`[rating] xmp`](#xmp-ratings) the sidecars of the RAWs among them are written, undone and redone with
+  their photos, and the folder is listed once at the end.
 - **Output into the folder you browse** (`exec:sips … --out {dir}/small-{name}`) is listed once, when the batch ends:
   the folder's rescans wait for it, as they do for every reject moved.
 - A command that fails names the photo in the summary (`1 failed: IMG_0042.jpg: <the end of its error output>`); the

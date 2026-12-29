@@ -399,7 +399,8 @@ final class FileOperationsBatchTests: XCTestCase {
         ]
         for (change, after) in sets {
             var progress: [Int] = []
-            let operations = FileOperations(), batch = FileOperations.tagAll(photos, progress: { progress.append($0) }, change: change)
+            let batch = FileOperations.tagAll(photos, progress: { progress.append($0) }, change: change)
+            let operations = FileOperations()
             XCTAssertEqual(batch.failures, [])
             XCTAssertEqual(batch.count, 3)
             XCTAssertEqual(progress, [1, 2, 3])
@@ -424,7 +425,10 @@ final class FileOperationsBatchTests: XCTestCase {
         let photos = try makeTagged()
         let batch = FileOperations.tagAll(photos, change: rated(2))
         XCTAssertEqual(batch.skipped, 1)
-        XCTAssertEqual(batch.changes.map { change -> URL? in if case .tagged(let url, _, _) = change { url } else { nil } }, photos[1...].map(\.url))
+        XCTAssertEqual(batch.changes.map { change -> URL? in
+            if case .tagged(let url, _, _) = change { return url }
+            return nil
+        }, photos[1...].map(\.url))
         XCTAssertEqual(stored(photos[0].url).entries, ["Kim\n0", "★★\n0", "Lee\n2"], "it was written")
         let operations = FileOperations()
         operations.record(batch)

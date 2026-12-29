@@ -395,7 +395,7 @@ final class BatchMarksTests: ViewerTestCase {
         }
         hold.release()
         settle(viewer)
-        XCTAssertTrue(spin(20) { self.names(viewer) == ["img00.jpg", "img01.jpg", "img04.jpg", "img05.jpg", "img06.jpg", "img07.jpg"] })
+        XCTAssertTrue(spin(20) { self.names(viewer) == [0, 1, 4, 5, 6, 7].map { "img0\($0).jpg" } })
         settle(viewer)
         XCTAssertEqual(tags([urls[5], out.appendingPathComponent("img02.jpg")]), [["★"], ["Kim", "Pick", "Lee", "★★★"]])
         XCTAssertEqual(picks(viewer).count, 4, "the marks of one that is gone")
