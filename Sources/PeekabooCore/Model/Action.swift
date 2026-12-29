@@ -111,8 +111,8 @@ public enum Action: Hashable, Sendable {
     case print
     /// Run a file action or an `exec:` template on every photo of the browsing set flagged Pick (`batch.picks:<id>`) or
     /// of the filter's result (`batch.filtered:<id>`), in its order, in the background (#124): `file.trash`,
-    /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.print` or `exec:<command>`
-    /// (`Action.isBatchable`).
+    /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.print`, `exec:<command>`, or a rating, a
+    /// label or a flag for all of them (#115; `Action.isBatchable`).
     indirect case batch(BatchScope, Action)
     // meta (stored as Finder tags)
     case rate(Int)
@@ -280,11 +280,11 @@ public enum Action: Hashable, Sendable {
     }
 
     /// What `batch.picks:` and `batch.filtered:` can run on many photos: a trash, a move, a copy, an open with, a rename, a
-    /// print or an `exec:`.
+    /// print, an `exec:`, a rating, a label or a flag.
     public var isBatchable: Bool {
         switch self {
         case .trash, .move, .copy, .openWith, .rename, .print, .exec: return true
-        default: return false
+        default: return marks
         }
     }
 

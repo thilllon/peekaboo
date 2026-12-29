@@ -116,6 +116,31 @@ final class XMPRatingTests: ViewerTestCase {
         sidecar(raw).flatMap { CGImageMetadataCopyStringValueWithPath($0, nil, path as CFString) as String? }
     }
 
+    /// A batch that takes the last pick out of the picks-only view says that with the rest of its summary: what failed of it too.
+    func testTheSummaryOfABatchKeepsItsFailuresAsTheFilterEnds() throws {
+        guard getuid() != 0 else { throw XCTSkip("root ignores permissions") }
+        let viewer = try makeViewer(toml: Self.on, decoder: RAWFullTierTests.CameraRAWDecoder())
+        let raws = try writeRAWs()
+        try requireTags(raws[0])
+        try XMPSidecar.write(XMPSidecar.Edit(pick: .some(1)), for: raws[1])
+        for raw in raws { try FileOperations.write(FileOperations.Tags(names: ["Pick"]), to: raw) }
+        let locked = XMPSidecar.url(for: raws[1]).path
+        XCTAssertEqual(chflags(locked, UInt32(UF_IMMUTABLE)), 0)
+        defer { chflags(locked, 0) }
+        openAndWait(viewer, [raws[0]])
+        XCTAssertTrue(spin(20) { (self.property(viewer, "picksListing") as [ImageFile]?)?.isEmpty == false
+                && !self.picks(viewer).isReading })
+        viewer.perform(.picksOnly)
+        var seconds: TimeInterval = 0
+        hud(viewer).onToast = { seconds = $1 }
+        viewer.perform(.batch(.filtered, .flag("none")))
+        XCTAssertTrue(spin(20) { !viewer.isPicksOnly })
+        XCTAssertEqual(toastText(viewer), "Flag cleared on 2 picks · 1 failed: Cannot write b.xmp: Operation not permitted · ⌘Z"
+                       + " · no picks left")
+        XCTAssertEqual(seconds, 6)
+        XCTAssertEqual(raws.map(FileOperations.isPicked), [false, false])
+    }
+
     /// A sidecar's rating is read; a RAW's rating, label and flag are written to its sidecar, undo too, and the folder is
     /// not listed again for it.
     func testARAWsSidecarIsReadAndWrittenWithoutARescan() throws {
@@ -151,6 +176,92 @@ final class XMPRatingTests: ViewerTestCase {
         XCTAssertEqual(viewer.rescanStats.compared, compared, "a sidecar write listed the folder again")
         XCTAssertEqual(try String(contentsOf: raws[0], encoding: .utf8), "RAW", "the RAW itself is never written")
         XCTAssertFalse(viewer.isRunningFileOperation)
+    }
+
+    /// Marks for every pick (#115) go to the RAWs' sidecars in line with those of the photo on screen, and one undo gives each
+    /// what it held. The folder is listed at the end: its RAWs have the new sidecars then. Until it is, none of them is taken
+    /// away without its own, though one that has its marks can be marked again. The camera's rating of a JPEG stays known.
+    func testMarksForThePicksGoToTheirSidecars() throws {
+        let viewer = try makeViewer(toml: Self.on)  // (nothing here is about what the RAWs show)
+        let raws = try writeRAWs(), jpeg = writePhoto("c.jpg", rating: 5)
+        try requireTags(raws[0])
+        for url in raws + [jpeg] { try FileOperations.write(FileOperations.Tags(names: ["Pick"]), to: url) }
+        openAndWait(viewer, [jpeg])
+        viewer.perform(.first)
+        waitForSweep(viewer, files: 3)
+        XCTAssertTrue(spin(20) { self.picks(viewer).ratedCount(atLeast: 5) == 1 && self.picks(viewer).ratedCount(atLeast: 1) == 2 })
+        func settle(line: UInt = #line) {
+            XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation && !viewer.isListingAgainForTests
+                    && !self.picks(viewer).isReading }, line: line)
+            FileActions.sidecarQueue.sync {}
+            waitForSweep(viewer, files: 3, line: line)
+        }
+        settle()
+        // The mark on one photo, whose sidecar waits behind another, then the batch.
+        let first = DispatchSemaphore(value: 0), at = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+        FileActions.sidecarQueue.async { _ = first.wait(timeout: .now() + 30) }
+        viewer.perform(.rate(2))
+        FileOperations.beforeTagging = { url in
+            guard url.lastPathComponent == "b.nef", !Thread.isMainThread else { return }
+            FileOperations.beforeTagging = nil
+            at.signal()
+            _ = go.wait(timeout: .now() + 30)
+        }
+        defer { FileOperations.beforeTagging = nil }
+        let compared = viewer.rescanStats.compared
+        viewer.perform(.batch(.picks, .rate(3)))
+        first.signal()
+        XCTAssertTrue(spin(20) { at.wait(timeout: .now()) == .success })
+        XCTAssertEqual(value(raws[0], "xmp:Rating"), "3", "the last one asked for")
+        for action: Action in [.trash, .move("./_out"), .rename("W")] {
+            viewer.perform(action)
+            XCTAssertEqual(toastText(viewer), "Still setting ★★★ on the picks: wait for it to finish", action.id)
+        }
+        viewer.perform(.rate(1))
+        XCTAssertEqual(toastText(viewer), "★")
+        viewer.rescanFolder()
+        XCTAssertEqual(property(viewer, "rescanInFlight"), false, "it would list a part of the sidecars")
+        go.signal()
+        // Nor is one taken away once it has ended, until its new sidecar is listed.
+        asSoonAs({ !viewer.isRunningFileOperation }) { [self] in
+            XCTAssertEqual(toastText(viewer), "★★★ on 3 picks · ⌘Z")
+            for action: Action in [.trash, .move("./_out")] {
+                viewer.perform(action)
+                XCTAssertEqual(toastText(viewer), "Still reading the folder: try again in a moment", action.id)
+            }
+        }
+        waitForListing(after: "the batch", in: viewer, since: compared)
+        settle()
+        XCTAssertLessThanOrEqual(viewer.rescanStats.compared, compared + 2, "at most once more, for late folder events")
+        XCTAssertEqual(raws.map { value($0, "xmp:Rating") }, ["1", "3"])
+        XCTAssertEqual(viewer.pipeline.files.map(\.companions), [["a.xmp"], ["b.xmp"], []])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: XMPSidecar.url(for: jpeg).path))
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 1), 3)
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 3), 2)
+
+        viewer.perform(.undo)
+        settle()
+        XCTAssertEqual(value(raws[0], "xmp:Rating"), "3")
+        viewer.perform(.undo)
+        settle()
+        XCTAssertEqual(toastText(viewer), "Undo: Tags of 3 photos")
+        XCTAssertEqual(raws.map { value($0, "xmp:Rating") }, ["2", "4"])
+        XCTAssertEqual(value(raws[1], "crs:Exposure2012"), "+0.35")
+        XCTAssertEqual((raws + [jpeg]).map { FileOperations.tags(of: $0).names }, [["Pick", "★★"], ["Pick"], ["Pick"]])
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 5), 1, "the camera's")
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 4), 2)
+        viewer.perform(.redo)
+        settle()
+        XCTAssertEqual(raws.map { value($0, "xmp:Rating") }, ["3", "3"])
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 4), 0)
+
+        // A sidecar that cannot be read is named, and stays; its photo has its marks.
+        try Data("no xmp".utf8).write(to: XMPSidecar.url(for: raws[1]))
+        viewer.perform(.batch(.picks, .label("red")))
+        settle()
+        XCTAssertEqual(toastText(viewer), "Label Red on 3 picks · 1 failed: Cannot read b.xmp: left as it is · ⌘Z")
+        XCTAssertEqual(value(raws[0], "xmp:Label"), "Red")
+        XCTAssertEqual(FileOperations.tags(of: raws[1]).names, ["Pick", "★★★", "Red"])
     }
 
     /// Off: no sidecar is written.
