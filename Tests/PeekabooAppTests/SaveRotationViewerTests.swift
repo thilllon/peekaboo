@@ -73,7 +73,7 @@ final class SaveRotationViewerTests: ViewerTestCase {
     private func settle(_ viewer: ViewerWindowController, line: UInt = #line) {
         XCTAssertTrue(spin(20) {
             viewer.pipeline.files.prefix(4).allSatisfy { viewer.pipeline.best(for: $0)?.tier ?? .preview >= .screen }
-                && viewer.pipeline.queuedDecodes == 0
+                && viewer.pipeline.isDecodingDone
                 && (viewer.comparePanesForTests?.renderers ?? [self.renderer(viewer)]).allSatisfy { renderer in
                     renderer.image.map { renderer.isPyramidComplete(for: $0) } == true
                 }
@@ -157,23 +157,34 @@ final class SaveRotationViewerTests: ViewerTestCase {
         }
     }
 
-    /// A file that grows is another file in the folder: it is listed once at most, and the listing finds what the viewer knows.
-    func testAPhotoWithoutAnOrientationIsListedOnceAtMost() throws {
-        let viewer = try makeViewer(), urls = try write(3, bare: true), url = urls[0]
-        try FileOperations().setTags(FileOperations.Tags(names: ["Red", "★★★"], label: 6), of: url)
-        openAndWait(viewer, [url])
-        settle(viewer)
-        viewer.perform(.rotateCounterClockwise)
-        let picture = try picture(viewer), decodes = viewer.pipeline.stats.decodes, compared = viewer.rescanStats.compared
-        viewer.perform(.saveRotation)
-        done(viewer)
-        spin(2)
-        XCTAssertEqual(orientation(url), 8)
-        XCTAssertEqual(try self.picture(viewer), picture)
-        XCTAssertTrue(isUpToDate(viewer, url))
-        XCTAssertLessThanOrEqual(viewer.rescanStats.compared, compared + 1)
-        XCTAssertEqual(viewer.pipeline.stats.decodes, decodes)
-        XCTAssertEqual(FileOperations.tags(of: url).names, ["Red", "★★★"])
+    /// A file that grows is another file in the folder, which is listed for the write alone, and the listing finds what the viewer
+    /// knows. The write changes the folder twice (a hidden file, which then takes the photo's name): one listing, or two when more
+    /// than 50 ms lie between them, as on a slow disk.
+    func testAPhotoWithoutAnOrientationIsListedForTheWriteAlone() throws {
+        defer { FileOperations.beforeRewriting = nil }
+        for isSlow in [false, true] {
+            let viewer = try makeViewer(), urls = try write(3, bare: true), url = urls[0]
+            try FileOperations().setTags(FileOperations.Tags(names: ["Red", "★★★"], label: 6), of: url)
+            openAndWait(viewer, [url])
+            settle(viewer)
+            viewer.perform(.rotateCounterClockwise)
+            let picture = try picture(viewer), decodes = viewer.pipeline.stats.decodes, compared = viewer.rescanStats.compared
+            FileOperations.beforeRewriting = {
+                if isSlow, $0 == "rename" { usleep(200_000) }
+                return nil
+            }
+            viewer.perform(.saveRotation)
+            done(viewer)
+            spin(2)
+            XCTAssertEqual(orientation(url), 8)
+            XCTAssertEqual(try self.picture(viewer), picture)
+            XCTAssertTrue(isUpToDate(viewer, url))
+            XCTAssertLessThanOrEqual(viewer.rescanStats.compared, compared + 2, "slow \(isSlow)")
+            XCTAssertEqual(viewer.pipeline.stats.decodes, decodes)
+            XCTAssertEqual(FileOperations.tags(of: url).names, ["Red", "★★★"])
+            viewer.window?.close()
+            spin(0.05)
+        }
     }
 
     /// In a folder with subfolders (one stream of events, #120) and in a set of several, the photo's folder is listed for the
@@ -792,10 +803,10 @@ final class SaveRotationViewerTests: ViewerTestCase {
     }
 
     /// `[general] sort = "captured"`: the photo keeps its capture time and its place; what is listed again is what any order has
-    /// listed: nothing in place, the folder of a new file once, and that of a photo in a tree for the events of the write (one
-    /// listing, as a rule: they may come in two parts).
+    /// listed: nothing in place, the folder of a new file, and that of a photo in a tree, for the events of the write (one listing, as
+    /// a rule: they may come in two parts).
     func testACaptureTimeOrderIsNotMadeAgain() throws {
-        for (orientation, isTree, listings) in [(1, false, 0), (nil, false, 1), (1, true, 2)] as [(Int?, Bool, Int)] {
+        for (orientation, isTree, listings) in [(1, false, 0), (nil, false, 2), (1, true, 2)] as [(Int?, Bool, Int)] {
             let state = "\(orientation.map { "\($0)" } ?? "none"), tree \(isTree)"
             let names = ["a", "b", "c", "d"].map { $0 + ".jpg" }
             let urls = try names.enumerated().map { try write($1, second: 50 - $0, orientation: orientation) }  // against the names
