@@ -111,21 +111,34 @@ final class PhotoExporterTests: XCTestCase {
         }
     }
 
-    /// Fine lines next to each other become an even grey when they get too small for the picture, with no pattern in it.
-    func testFineLinesGetNoFalsePattern() throws {
-        let width = 1800, height = 300
-        var pixels = [UInt8](repeating: 0, count: width * height)
-        for i in pixels.indices where i % width % 2 == 0 { pixels[i] = 255 }
-        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
-        let lines = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
-                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [], provider: provider, decode: nil,
-                                          shouldInterpolate: false, intent: .defaultIntent))
-        let image = try PhotoExporter(ExportRecipe("size=700"), device: device)
-            .image(for: ExportPhoto(file: FileOperations.imageFile(at: write(lines, "lines.png", .png))))
-        let data = try XCTUnwrap(image.dataProvider?.data) as Data
-        let row = (50..<650).map { Int(data[image.bytesPerRow * 50 + $0 * 4]) }
-        let low = try XCTUnwrap(row.min()), high = try XCTUnwrap(row.max())
-        XCTAssertLessThan(high - low, 24, "from \(low) to \(high)")
+    /// What is too fine for the smaller picture becomes an even grey, and not a pattern that the photo has not: in a JPEG of rings
+    /// that get finer with every pixel from its middle, where the export cannot hold them. (Decoded for the size alone, half of
+    /// their contrast stays.)
+    func testFineRingsGetNoFalsePattern() throws {
+        let width = 1200, height = 800
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+        let rings = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        for y in 0..<height {
+            for x in 0..<width {
+                let (dx, dy) = (x - width / 2, y - height / 2)
+                rings[y * width + x] = UInt8(127.5 + 120 * cos(Double.pi * Double(dx * dx + dy * dy) / Double(width)))
+            }
+        }
+        let url = try write(XCTUnwrap(context.makeImage()), "rings.jpg", .jpeg, [kCGImageDestinationLossyCompressionQuality: 0.98])
+        for size in [300, 550] {
+            let image = try PhotoExporter(ExportRecipe("size=\(size)"), device: device)
+                .image(for: ExportPhoto(file: FileOperations.imageFile(at: url)))
+            let data = try XCTUnwrap(image.dataProvider?.data) as Data
+            // A pixel at `x` of the photo is in a ring `width / x` wide; the export holds none under two of its own pixels.
+            let from = Int(1.2 * Double(size * size) / Double(2 * width)) + size / 2
+            var values: [UInt8] = []
+            for y in 4..<image.height - 4 {
+                for x in from..<size - 4 { values.append(data[y * image.bytesPerRow + x * 4 + 1]) }
+            }
+            let low = try XCTUnwrap(values.min()), high = try XCTUnwrap(values.max())
+            XCTAssertLessThan(high - low, 70, "\(size) pixels: from \(low) to \(high) of 7 to 247")
+        }
     }
 
     /// Of a photo with an orientation of its own, in each of the eight turns it can have on screen: as ImageIO shows a file with
@@ -195,6 +208,22 @@ final class PhotoExporterTests: XCTestCase {
             XCTAssertEqual(try export(url, recipe), try export(url, recipe), recipe)
         }
         XCTAssertLessThan(try export(url, "quality=30").count, try export(url, "quality=95").count)
+    }
+
+    /// Core Graphics keeps its converted copies of the last 32 images that it drew: 24 MB for each of these, if drawn whole.
+    func testExportsInARowKeepNoPictures() throws {
+        func inUse() -> Int {
+            var statistics = malloc_statistics_t()
+            malloc_zone_statistics(nil, &statistics)
+            return statistics.size_in_use
+        }
+        let small = try write(quarters(60, 40, CGColorSpace.displayP3), "small.png", .png)
+        let large = try write(quarters(3000, 2000, CGColorSpace.displayP3), "large.png", .png)
+        // One to load what an export needs, then small ones, so that the copies of the tests before this are gone.
+        for url in [large] + Array(repeating: small, count: 32) { _ = try export(url) }
+        let before = inUse()
+        for _ in 0..<6 { _ = try export(large) }
+        XCTAssertLessThan(inUse() - before, 24 << 20, "bytes more after six exports")
     }
 
     func testAFileThatIsNoPhotoIsNotExported() throws {

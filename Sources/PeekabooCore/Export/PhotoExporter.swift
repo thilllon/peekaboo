@@ -35,7 +35,10 @@ public struct PhotoExporter: Sendable {
     /// The bytes of the file. The same photo and recipe always give the same ones.
     public func data(for photo: ExportPhoto) throws -> Data {
         try autoreleasepool {
-            let image = try image(for: photo), type = recipe.format.type, data = NSMutableData()
+            let image = try image(for: photo), type = recipe.format.type
+            // Room for all of it from the start (pages without a byte cost nothing): the allocator keeps the blocks that data
+            // which grows leaves behind, 10 MB more after each export of 24 MP.
+            guard let data = NSMutableData(capacity: image.bytesPerRow * image.height) else { throw DecodeError.outOfMemory }
             var properties = Self.metadata(of: source(of: photo), recipe.metadata)
             properties[kCGImageDestinationLossyCompressionQuality] = Double(recipe.quality) / 100
             let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
@@ -100,11 +103,12 @@ public struct PhotoExporter: Sendable {
         return scale(&from, &to, nil, vImage_Flags(kvImageDoNotTile)) == kvImageNoError ? small : nil
     }
 
-    /// `pixels` turned by `orientation`, on white, in 8 bits: in sRGB, or in their own space, but for one that has no bitmap.
+    /// `pixels` turned by `orientation`, on white, in 8 bits: in sRGB, or in their own space, but for one that has no bitmap. Drawn
+    /// 16 rows at a time: Core Graphics keeps its converted copies of the last 32 images that it drew, 94 MB each for whole ones of
+    /// 24 MP.
     private func drawn(_ pixels: PixelBuffer, _ orientation: CGImagePropertyOrientation) -> PixelBuffer? {
         let stored = Thumbnail.bitmapInfo(pixels.layout, pixels.alpha) ?? pixels.layout.cgBitmapInfo
-        guard let image = Thumbnail.image(over: pixels, bitmapInfo: stored),
-              let info = Thumbnail.bitmapInfo(.bgra8, .opaque) else { return nil }
+        guard let info = Thumbnail.bitmapInfo(.bgra8, .opaque) else { return nil }
         let (width, height) = Thumbnail.swapsAxes(orientation) ? (pixels.height, pixels.width) : (pixels.width, pixels.height)
         for space in recipe.keepsColor ? [pixels.colorSpace, TurboJPEG.sRGB] : [TurboJPEG.sRGB] {
             guard let made = pool.make(width: width, height: height, layout: .bgra8, alpha: .opaque, colorSpace: space) else {
@@ -113,7 +117,13 @@ public struct PhotoExporter: Sendable {
             guard let context = CGContext(data: made.baseAddress, width: width, height: height, bitsPerComponent: 8,
                                           bytesPerRow: made.bytesPerRow, space: space, bitmapInfo: info) else { continue }
             memset(made.baseAddress, 0xFF, made.byteCount)
-            Thumbnail.draw(image, over: context, orientation: orientation)
+            context.interpolationQuality = .none
+            Thumbnail.turn(context, by: orientation)
+            for top in stride(from: 0, to: pixels.height, by: 16) {
+                let rows = top..<min(top + 16, pixels.height)
+                guard let image = Thumbnail.image(over: pixels, bitmapInfo: stored, rows: rows) else { return nil }
+                context.draw(image, in: CGRect(x: 0, y: pixels.height - rows.upperBound, width: pixels.width, height: rows.count))
+            }
             return made
         }
         return nil

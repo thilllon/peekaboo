@@ -19,6 +19,8 @@ final class ExportViewerTests: ViewerTestCase {
     override func tearDown() {
         FileOperations.trashFolder = nil
         FileOperations.beforeRewriting = nil
+        FileOperations.whileCopying = nil
+        FileOperations.movesByCopying = false
         super.tearDown()
     }
 
@@ -174,12 +176,36 @@ final class ExportViewerTests: ViewerTestCase {
         }
         viewer.perform(.saveRotation)
         viewer.perform(.export("size=200 to=./Web"))
-        let toast = toastText(viewer)
+        let saving = toastText(viewer)
         FileOperations.beforeRewriting = nil
         go.signal()
         done(viewer)
-        XCTAssertEqual(toast, "Still saving the rotation of img00.jpg: wait for it to finish")
+        XCTAssertEqual(saving, "Still saving the rotation of img00.jpg: wait for it to finish")
         XCTAssertEqual(names(web), ["img00.jpg"])
+    }
+
+    /// On its way to another disk with its RAW a photo can still be opened: one of the two may be gone.
+    func testAPhotoThatIsTakenAwayWithItsRAWIsNotExported() throws {
+        let viewer = try makeViewer(), url = writeSequence(2)[0]
+        try Data("raw".utf8).write(to: folder.appendingPathComponent("img00.CR3"))
+        func open() {
+            openAndWait(viewer, [url])
+            XCTAssertTrue(spin(10) { viewer.pipeline.currentFile?.companions == ["img00.CR3"] }, "not listed as a pair")
+        }
+        open()
+        let out = root.appendingPathComponent("out", isDirectory: true), go = DispatchSemaphore(value: 0)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        FileOperations.movesByCopying = true
+        FileOperations.whileCopying = { _ in _ = go.wait(timeout: .now() + 30) }
+        viewer.perform(.move(out.path))
+        open()
+        viewer.perform(.export("size=200 to=./Web"))
+        let toast = toastText(viewer)
+        FileOperations.whileCopying = nil
+        go.signal()
+        done(viewer)
+        XCTAssertEqual(toast, "Still moving img00.jpg to out: wait for it to finish")
+        XCTAssertEqual(names(web), [])
     }
 
     /// A photo that cannot be decoded, and a recipe's folder that cannot be made: the reason, and nothing left there.
