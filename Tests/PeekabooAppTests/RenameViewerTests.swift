@@ -17,6 +17,7 @@ private let waits = "Still reading the folder: try again in a moment"
 final class RenameViewerTests: ViewerTestCase {
     override func tearDown() {
         FileOperations.beforeRenaming = nil
+        FileOperations.afterRenaming = nil
         FileOperations.beforeTagging = nil
         FileOperations.afterCopyingForMove = nil
         FileOperations.movesByCopying = false
@@ -1694,6 +1695,114 @@ final class RenameViewerTests: ViewerTestCase {
         hold.release()
         settle(viewer, since: compared)
         XCTAssertEqual(pairs(viewer), (1...3).map { "W\($0).JPG + W\($0).CR3 + W\($0).xmp" })
+    }
+
+    /// A tag read that looks for a photo by the name a rename has just taken away, before the viewer knows of it, finds no file:
+    /// that is no photo without tags (#264). Its marks stay, for the pick counter and for a batch right after the undo, and its
+    /// tags are read by the name it has then.
+    func testTagsLookedForAsAPhotoGetsItsNameAreNotNone() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(8)
+        try pick(urls)
+        openAndWait(viewer, [urls[0]])
+        waitForTags(viewer)
+        func picked() -> [String] { (self.property(viewer, "picks") as PickSet?)?.urls.map(\.lastPathComponent).sorted() ?? [] }
+        /// Nobody has read the last photo's own tags when a step shows it as its file just got another name.
+        func show(_ name: String, as rename: () -> Void) {
+            let hold = RenameHold(after: name)
+            defer { hold.release() }
+            rename()
+            XCTAssertTrue(spin(20) { hold.isReached }, "\(name) was not renamed")
+            viewer.perform(.last)
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, name)
+            XCTAssertTrue(spin(20) { (self.property(viewer, "tagReadSerials") as [URL: Int]?)?.isEmpty == true }, "no tags read")
+            XCTAssertEqual(picked(), names(viewer), "no longer a pick")
+        }
+        var compared = viewer.rescanStats.compared
+        show("img07.jpg") { viewer.perform(.batch(.picks, .rename("W{index}"))) }
+        settle(viewer, since: compared)
+        XCTAssertEqual(names(viewer), (1...8).map { "W\($0).jpg" })
+        XCTAssertEqual(picked(), names(viewer))
+        let last = try XCTUnwrap(viewer.pipeline.currentFile?.url)
+        XCTAssertTrue(spin(20) { (self.property(viewer, "tags") as [URL: FileTags]?)?[last]?.names == [FileOperations.pickTag] },
+                      "the tags of W8.jpg were not read")
+        compared = viewer.rescanStats.compared
+        viewer.perform(.undo)
+        settle(viewer, since: compared)
+        XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent))
+        XCTAssertEqual(picked(), names(viewer))
+    }
+
+    /// A rename undone before the folder's tags are read again: the photo is as the read before knew it, so that nothing reads
+    /// it once more. What its own tag read made of the moment it got its name back (#264) would stay.
+    func testMarksStayWhenARenameIsUndoneBeforeTheFoldersTagsAreRead() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(8)
+        try pick(urls)
+        openAndWait(viewer, [urls[0]])
+        waitForTags(viewer)
+        func picked() -> [String] { (self.property(viewer, "picks") as PickSet?)?.urls.map(\.lastPathComponent).sorted() ?? [] }
+        let reads = DispatchQueue(label: "folder tag reads")
+        viewer.picksReadQueue = reads
+        reads.suspend()
+        var isSuspended = true
+        defer { if isSuspended { reads.resume() } }
+        var compared = viewer.rescanStats.compared
+        viewer.perform(.batch(.picks, .rename("W{index}")))
+        settle(viewer, since: compared)
+        XCTAssertEqual(names(viewer), (1...8).map { "W\($0).jpg" })
+        let hold = RenameHold(after: "W8.jpg")
+        defer { hold.release() }
+        compared = viewer.rescanStats.compared
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(20) { hold.isReached }, "W8.jpg did not get its name back")
+        viewer.perform(.last)
+        XCTAssertTrue(spin(20) { (self.property(viewer, "tagReadSerials") as [URL: Int]?)?.isEmpty == true }, "no tags read")
+        hold.release()
+        settle(viewer, since: compared)
+        XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent))
+        XCTAssertEqual(picked(), names(viewer))
+        reads.resume()
+        isSuspended = false
+        waitForTags(viewer)
+        XCTAssertEqual(picked(), names(viewer), "after the folder's read")
+    }
+
+    /// A mark set on the photo on screen while a batch comes to it, whose tags are then looked for by the name it has just lost
+    /// (#264): those known from before the mark are not taken along, and its line says the mark once it is listed.
+    func testAMarkSetAsAPhotoGetsItsNameIsInItsLine() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3)
+        try pick(urls)
+        openAndWait(viewer, [urls[2]])
+        waitForTags(viewer)
+        func line(_ name: String) -> String? {
+            (self.property(viewer, "tagSummaries") as [URL: String]?)?.first { $0.key.lastPathComponent == name }?.value
+        }
+        XCTAssertTrue(spin(20) { line("img02.jpg") == "⚑ Pick" }, line("img02.jpg") ?? "no tags")
+        let read = DispatchSemaphore(value: 0)
+        viewer.readTags = { url in
+            if url.lastPathComponent == "img02.jpg" { _ = read.wait(timeout: .now() + 30) }
+            return FileOperations.tags(of: url)
+        }
+        let before = RenameHold(before: "img02.jpg"), after = RenameHold(after: "img02.jpg")
+        defer {
+            before.release()
+            after.release()
+            read.signal()
+        }
+        let compared = viewer.rescanStats.compared
+        viewer.perform(.batch(.picks, .rename("W{index}")))
+        XCTAssertTrue(spin(20) { before.isReached }, "the batch did not come to it")
+        viewer.perform(.rate(3))
+        before.release()
+        XCTAssertTrue(spin(20) { after.isReached }, "it was not renamed")
+        read.signal()
+        XCTAssertTrue(spin(20) { (self.property(viewer, "tagReadSerials") as [URL: Int]?)?.isEmpty == true }, "no tags read")
+        after.release()
+        settle(viewer, since: compared)
+        XCTAssertEqual(names(viewer), ["W1.jpg", "W2.jpg", "W3.jpg"])
+        XCTAssertTrue(spin(20) { line("W3.jpg") == "★★★ ⚑ Pick" }, line("W3.jpg") ?? "no tags")
     }
 
     /// What is read by the name of a photo that a batch has renamed is read from the file: the image list's thumbnails, the

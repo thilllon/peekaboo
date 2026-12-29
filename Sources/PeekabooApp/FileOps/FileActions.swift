@@ -1936,7 +1936,8 @@ final class FileActions {
         }, halfway: changed, photos: job.copied, holdsListings: false, progress: job))
         DispatchQueue.global(qos: .utility).async {
             changed.lookUp()
-            var read = FileOperations.readPicks(of: listing, star: star, sidecars: sidecars)
+            // One that another app has just renamed or taken away stays among them, and the summary names it.
+            var read = FileOperations.readPicks(of: listing, known: known, star: star, sidecars: sidecars)
             if sidecars { read.marks.takeFileRatings(from: known) }
             let chosen = read.marks.filter(listing, by: filter)
             job.setTotal(chosen.count)
