@@ -68,10 +68,11 @@ final class SaveRotationViewerTests: ViewerTestCase {
         return Picture(width: texture.width, bytes: bytes)
     }
 
-    /// The photo on screen and those near it are decoded, and its pyramid is built.
+    /// The photo on screen (one of the first) and those near it are decoded, the third one ahead too, which waits until the user
+    /// rests (#262), and its pyramid is built.
     private func settle(_ viewer: ViewerWindowController, line: UInt = #line) {
         XCTAssertTrue(spin(20) {
-            viewer.pipeline.files.prefix(3).allSatisfy { viewer.pipeline.best(for: $0)?.tier ?? .preview >= .screen }
+            viewer.pipeline.files.prefix(4).allSatisfy { viewer.pipeline.best(for: $0)?.tier ?? .preview >= .screen }
                 && viewer.pipeline.queuedDecodes == 0
                 && (viewer.comparePanesForTests?.renderers ?? [self.renderer(viewer)]).allSatisfy { renderer in
                     renderer.image.map { renderer.isPyramidComplete(for: $0) } == true

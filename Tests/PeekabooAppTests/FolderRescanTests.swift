@@ -120,13 +120,12 @@ final class FolderRescanTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.currentFile?.url, shown.url)
     }
 
-    /// A photo that comes in soon after a key press is planned with the listing: the look at the photo on screen goes on
-    /// as if nothing had come.
-    func testAPhotoThatComesInSoonAfterAKeyPressLeavesTheClockAlone() throws {
+    /// The look at the photo on screen goes on as if nothing had come when another photo comes in, and once the folder is
+    /// quiet after it.
+    func testAPhotoThatComesInLeavesTheClockAlone() throws {
         let viewer = try makeViewer()
         var config = viewer.pipeline.config
         config.tuning.quietMs = 100
-        config.tuning.fullDwellMaxMs = 60_000  // still soon on a busy machine
         viewer.pipeline.updateConfig(config)
         let urls = writeSequence(4)
         openAndWait(viewer, [urls[0]])

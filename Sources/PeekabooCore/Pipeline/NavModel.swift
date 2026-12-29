@@ -19,6 +19,10 @@ public struct PrefetchTuning: Sendable, Equatable {
     /// Prefetch horizons: candidates with a larger ETA are not scheduled.
     public var screenHorizonMs = 2500.0
     public var previewHorizonMs = 1500.0
+    /// A look longer than `screenHorizonMs` is a rest: longer than any rhythm (the EMA holds 2 s at most), it says nothing
+    /// of when the next step comes. The windows are then those of a user at this pace, however long the look takes: within
+    /// the horizons at it are the screen tiers 3 ahead and 2 behind, and the previews of the images next to this one.
+    public var restIntervalMs = 800.0
     /// Extra ETA of images behind the direction of travel (reversal cost); behind images use I ≥ 300 ms.
     public var reversalMs = 600.0
     public var behindMinIntervalMs = 300.0
@@ -77,7 +81,8 @@ public struct PrefetchTuning: Sendable, Equatable {
 
 /// Navigation model: cursor, direction, EMA of the inter-navigation interval and A/B toggle detection.
 ///
-/// `I_eff = max(EMA, now − lastNav)`: the longer the user dwells, the slower they are assumed to move.
+/// `I_eff = max(EMA, now − neighboursSince)`: the longer the user dwells, the slower they are assumed to move, until they
+/// rest (`PrefetchTuning.restIntervalMs`).
 public struct NavModel: Sendable, Equatable {
     public private(set) var cursor = 0
     /// +1 forward, −1 backward.
@@ -85,6 +90,9 @@ public struct NavModel: Sendable, Equatable {
     public private(set) var emaIntervalMs = 1000.0
     /// `Trace.now()` of the last navigation (0 = never navigated).
     public private(set) var lastNav: UInt64 = 0
+    /// Since when the user could go on to the photos next to the cursor: `lastNav`, or later, as other ones came there
+    /// (`takeNeighbours`). A look says how soon they will only as far as they had these to go to.
+    public private(set) var neighboursSince: UInt64 = 0
     /// Last unit steps (±1), newest last, at most 6.
     public private(set) var history: [Int8] = []
     /// The last navigation came from key auto-repeat.
@@ -156,6 +164,7 @@ public struct NavModel: Sendable, Equatable {
         }
         cursor = j
         lastNav = now
+        neighboursSince = now
         lastWasRepeat = isRepeat
         epoch &+= 1
     }
@@ -173,13 +182,25 @@ public struct NavModel: Sendable, Equatable {
     public mutating func reposition(to j: Int, now: UInt64) {
         cursor = j
         lastNav = now
+        neighboursSince = now
         lastWasRepeat = false
         epoch &+= 1
     }
 
+    /// The set changed around the image on screen, which stays, and brought others next to it: they are planned as after a
+    /// step here, while the look at the image goes on (its full tier does not wait again).
+    public mutating func takeNeighbours(now: UInt64) { neighboursSince = now }
+
     public func msSinceNav(now: UInt64) -> Double { lastNav == 0 ? .infinity : Double(now &- lastNav) / 1e6 }
 
-    public func iEff(now: UInt64) -> Double { max(emaIntervalMs, msSinceNav(now: now)) }
+    func msSinceNeighbours(now: UInt64) -> Double { lastNav == 0 ? .infinity : Double(now &- neighboursSince) / 1e6 }
+
+    /// The user rests on the image (`PrefetchTuning.restIntervalMs`).
+    public func rests(now: UInt64, tuning: PrefetchTuning) -> Bool { msSinceNeighbours(now: now) > tuning.screenHorizonMs }
+
+    public func iEff(now: UInt64, tuning: PrefetchTuning) -> Double {
+        rests(now: now, tuning: tuning) ? tuning.restIntervalMs : max(emaIntervalMs, msSinceNeighbours(now: now))
+    }
 
     /// Skimming: fast navigation (or key auto-repeat that has not paused).
     public func isSkimming(now: UInt64, tuning: PrefetchTuning) -> Bool {
@@ -202,17 +223,26 @@ public struct NavModel: Sendable, Equatable {
 
     /// Predicted milliseconds until the user arrives at image `j`.
     public func eta(_ j: Int, now: UInt64, tuning: PrefetchTuning) -> Double {
+        eta(j, pace: iEff(now: now, tuning: tuning), tuning: tuning)
+    }
+
+    /// The same at a pace (`iEff`) known already.
+    func eta(_ j: Int, pace: Double, tuning: PrefetchTuning) -> Double {
         let offset = offset(j)
-        if offset != 0, let partner = abPartner, j == partner { return iEff(now: now) }
-        return eta(steps: offset, now: now, tuning: tuning)
+        if offset != 0, let partner = abPartner, j == partner { return pace }
+        return eta(steps: offset, pace: pace, tuning: tuning)
     }
 
     /// Predicted milliseconds until the user arrives at the image `steps` away (+ forwards, − backwards).
     public func eta(steps: Int, now: UInt64, tuning: PrefetchTuning) -> Double {
+        eta(steps: steps, pace: iEff(now: now, tuning: tuning), tuning: tuning)
+    }
+
+    func eta(steps: Int, pace: Double, tuning: PrefetchTuning) -> Double {
         guard steps != 0 else { return 0 }
-        let distance = Double(abs(steps)), ie = iEff(now: now)
-        if steps.signum() == direction { return distance * ie }
-        return distance * max(ie, tuning.behindMinIntervalMs) + tuning.reversalMs
+        let distance = Double(abs(steps))
+        if steps.signum() == direction { return distance * pace }
+        return distance * max(pace, tuning.behindMinIntervalMs) + tuning.reversalMs
     }
 }
 
@@ -228,7 +258,7 @@ public enum BrowsingOrder: Sendable {
     /// (`ImagePipeline.prefetchHintsChanged()` ends it).
     case unknown
 
-    fileprivate var bursts: Bursts? {
+    var bursts: Bursts? {
         if case .bursts(let bursts) = self { return bursts }
         return nil
     }
@@ -268,7 +298,7 @@ struct Plan: Sendable {
     var jobs: [PlannedJob] = []
     /// Milliseconds from now at which the plan changes by itself (dwell end, skim end, full-res dwell).
     var wakeAfterMs: Double?
-    /// Indices that entered the preview / screen windows (read-ahead hints).
+    /// Indices that entered the preview / screen windows (read-ahead hints); at rest those whose screen tier is planned.
     var previewWindow: [Int] = []
     var screenWindow: [Int] = []
     /// The sweep was left out of this pass, which answers a navigation; the pass that has it follows (`wakeAfterMs`).
@@ -286,8 +316,10 @@ struct PlanContext {
     var listingReady: Bool
     /// Tier is in the cache (a cached `.full` also satisfies `.screen`).
     var cached: (Int, Tier) -> Bool
-    /// Tier is running, awaiting delivery, or failed before: do not plan it again.
+    /// Tier is running, awaiting delivery, failed before, or `letGo`: do not plan it again.
     var busy: (Int, Tier) -> Bool
+    /// The budgets let go of the tier while the user rested, and would again (`ImagePipeline.Grounds`); nil: of none.
+    var letGo: ((Int, Tier) -> Bool)?
     var estimate: (Int, Tier) -> Double
     var cheapPreview: (Int) -> Bool
     /// QuickLook may serve this file's preview (its own preview is not cheap): the sweep and the visible image ask it.
@@ -309,6 +341,8 @@ struct PlanContext {
     /// Where a key may jump next (`ImagePipeline.prefetchHints`): screen tiers planned once nothing else is.
     var hints: [Int] = []
     var order = BrowsingOrder.positions
+    /// The windows of a user who rests wait: a plan follows once they do not (`ImagePipeline.neighboursDue`).
+    var restHeld = false
 }
 
 /// The pure body of the P4 scheduler's replan (research a2 §4): what should be queued right now.
@@ -318,7 +352,8 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
     guard c.count > 0 else { return plan }
     let i = min(max(nav.cursor, 0), c.count - 1)
     let since = nav.msSinceNav(now: now)
-    let ie = max(nav.iEff(now: now), 1)
+    let pace = nav.iEff(now: now, tuning: t), ie = max(pace, 1)
+    let rests = nav.rests(now: now, tuning: t)
     let skim = nav.isSkimming(now: now, tuning: t)
     let inRange = { (j: Int) in j >= 0 && j < c.count }
     // A set that wraps (`nav.ring`, #118): the windows and the sweep reach across its ends, each file once; the windows
@@ -407,18 +442,37 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
     // Velocity-scaled windows, deadline ordered.
     let k1 = min(max(2 + Int((t.screenLookMs / ie).rounded(.up)), 2), t.screenMaxAhead)
     let k0 = min(max(4 + Int((t.previewLookMs / ie).rounded(.up)), 4), t.previewMaxAhead)
+    // The nearest screen tier of them that the budgets let go of at rest: they would let go of any farther one too.
+    var noRoomFrom = Double.infinity
     var candidates: [(eta: Double, j: Int, tier: Tier, behind: Bool)] = []
     candidates.reserveCapacity(2 * (k0 + k1))
-    let reach = c.order.isUnknown ? 0 : min(max(k0, k1, t.previewBehind, t.screenBehind), max(aheadReach, behindReach))
+    let reach = c.order.isUnknown || (rests && c.restHeld)
+        ? 0 : min(max(k0, k1, t.previewBehind, t.screenBehind), max(aheadReach, behindReach))
     if reach >= 1 {
         for k in 1...reach {
             for (offset, behind) in [(nav.direction * k, false), (-nav.direction * k, true)] {
                 guard k <= (behind ? behindReach : aheadReach), let j = place(offset) else { continue }
-                let e = byBursts ? nav.eta(steps: offset, now: now, tuning: t) : nav.eta(j, now: now, tuning: t)
-                let inScreen = k <= (behind ? t.screenBehind : k1) && e <= t.screenHorizonMs
+                let e = byBursts ? nav.eta(steps: offset, pace: pace, tuning: t) : nav.eta(j, pace: pace, tuning: t)
+                let isNear = k <= (behind ? t.screenBehind : k1)
+                let inScreen = isNear && e <= t.screenHorizonMs
                 let inPreview = k <= (behind ? t.previewBehind : k0) && e <= t.previewHorizonMs
-                if inScreen { plan.screenWindow.append(j) } else if inPreview { plan.previewWindow.append(j) }
-                if inScreen && !sharp(j) && !c.busy(j, .screen) { candidates.append((e, j, .screen, behind)) }
+                if inScreen {
+                    if !rests { plan.screenWindow.append(j) }  // at rest: those planned (below)
+                } else if inPreview {
+                    plan.previewWindow.append(j)
+                }
+                if isNear && !sharp(j) {
+                    if !c.busy(j, .screen) {
+                        if inScreen {
+                            candidates.append((e, j, .screen, behind))
+                        } else if !rests {
+                            // Too far off at this pace: planned once the user rests.
+                            plan.wake(after: t.screenHorizonMs - nav.msSinceNeighbours(now: now))
+                        }
+                    } else if rests && inScreen && c.letGo?(j, .screen) == true {
+                        noRoomFrom = min(noRoomFrom, e)
+                    }
+                }
                 // Inside the screen window a preview only helps when it is cheap (embedded thumbnail): an expensive
                 // one (a reduced hardware decode) costs as much as the screen tier, lands after it and takes the
                 // engine slot another neighbour's screen tier needed. While skimming the preview is what is shown.
@@ -431,6 +485,9 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
     }
     candidates.sort { $0.eta < $1.eta || ($0.eta == $1.eta && $0.j < $1.j) }
     var work = c.runningWorkMs
+    // A user who rests is in no hurry: the screen tiers past the next photo's come one after another, each once no decode runs
+    // (a plan follows each). All at once would share a slow card or volume with the step that ends the rest.
+    var restIsFree = work == 0
     let lanes = Double(max(1, c.decodeLanes - c.reservedLanes))
     let slow = 1 + t.alpha * Double(max(0, c.decodeLanes - 1))
     for candidate in candidates {
@@ -441,13 +498,19 @@ func planPrefetch(_ nav: NavModel, now: UInt64, tuning t: PrefetchTuning, contex
             // An image already passed: only a short decode (`skimBehindMaxMs`).
             if candidate.behind && cost * slow > t.skimBehindMaxMs { continue }
         }
+        if candidate.tier == .screen && rests {
+            if candidate.eta > noRoomFrom || (!restIsFree && candidate.eta > ie) { continue }
+            restIsFree = false
+            if sharp(i) { plan.screenWindow.append(candidate.j) }  // read ahead in the same order, after the photo on screen
+        }
         work += cost
         plan.jobs.append(PlannedJob(index: candidate.j, tier: candidate.tier, prio: candidate.eta, kind: .prefetch))
     }
 
     // Where a key may jump next (the next and previous burst's first photo, #106): their screen tiers, only once the
-    // image on screen is sharp, the windows have nothing left to plan and no decode runs, so they never delay a step.
-    if !skim && candidates.isEmpty && c.runningWorkMs == 0 && sharp(i) {
+    // image on screen is sharp, the windows have nothing left to plan, all of it kept, and no decode runs, so they never
+    // delay a step.
+    if !skim && candidates.isEmpty && noRoomFrom == .infinity && c.runningWorkMs == 0 && sharp(i) {
         for (n, j) in c.hints.enumerated() where inRange(j) && j != i && !sharp(j) && !c.busy(j, .screen) {
             plan.jobs.append(PlannedJob(index: j, tier: .screen, prio: 1e5 + Double(n), kind: .prefetch))
         }

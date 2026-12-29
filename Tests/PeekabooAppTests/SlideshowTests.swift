@@ -156,6 +156,28 @@ final class SlideshowTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.currentFile?.name, order[1])
     }
 
+    /// Stopped on a photo looked at for longer than the prefetch horizon (2.5 s), a shuffled show leaves the photos next to it
+    /// in the folder's order decoded for the next key press.
+    func testStoppingAShuffledShowAfterALongLookPrefetchesTheNextPhoto() throws {
+        let viewer = try makeViewer(toml: "[slideshow]\ninterval = 60\nshuffle = true\n")
+        let urls = writeSequence(40)
+        openAndWait(viewer, [urls[0]])
+        viewer.perform(.slideshow)
+        // On to a photo whose next one in the folder's order the show has not decoded, nor decodes for itself.
+        let next = { urls.firstIndex(of: viewer.pipeline.currentFile!.url)! + 1 }
+        let isSharp = { (i: Int) in
+            viewer.pipeline.files.contains { $0.url == urls[i] && viewer.pipeline.cachedTiers(for: $0).contains(.screen) }
+        }
+        repeat {
+            step(viewer, to: names(viewer)[viewer.pipeline.index + 1])
+            if next() < urls.count, !isSharp(next()) { spin(3) }
+        } while next() == urls.count || isSharp(next())
+        viewer.perform(.slideshow)
+        XCTAssertFalse(viewer.isSlideshowPlaying)
+        XCTAssertEqual(viewer.pipeline.files.map(\.name), urls.map(\.lastPathComponent))
+        XCTAssertTrue(spin(10) { isSharp(next()) }, "the next photo was not prefetched")
+    }
+
     /// The filtered set plays, the picks-only view's included; the burst view keeps it within the burst on screen, in
     /// its order (never shuffled).
     func testItPlaysThePicksOnlyViewAndTheBurstViewInOrder() throws {

@@ -560,7 +560,7 @@ final class FilterTests: ViewerTestCase {
     }
 
     /// Rule #1: on 5,000 photos, starting and ending a filter costs the main thread what the picks-only view does (the
-    /// whole action: the set, the pipeline's `setFiles`, the prefetch restart, the HUD and the toast). A set change
+    /// whole action: the set, the pipeline's `setFiles`, the HUD and the toast). A set change
     /// costs for the set it leaves and for the one it takes (the pipeline looks up in the new set every file that has
     /// state, and builds the new set's lookup): starting the picks-only view leaves the folder for its 100 photos, and
     /// ending it takes the folder back. So starting a filter that keeps k of the photos may cost what starting the

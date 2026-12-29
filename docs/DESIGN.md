@@ -200,10 +200,21 @@ random jumps), stale frames 0–1% (87% without prefetch, 14% with fixed ahead-2
 time-to-sharp equal to no-prefetch.
 
 - **Navigation model**: cursor, direction, EMA of inter-navigation interval (weight 0.5, clamp 2 s; jumps reset to 1 s),
-  `I_eff = max(EMA, now − lastNav)`, A/B toggle detection.
+  `I_eff = max(EMA, now − neighboursSince)`, A/B toggle detection. `neighboursSince` is the last navigation, or the later
+  change of the set (a filter, a batch, an import, another order) that brought other photos next to the one on screen, which
+  stayed: they are planned as after a step there. A look longer than the 2.5 s screen horizon is a **rest** (#262): longer
+  than any rhythm the EMA holds, it says nothing of when the next step comes, so `I_eff` is then 800 ms
+  (`PrefetchTuning.restIntervalMs`) for as long as it takes.
 - **ETA** of image *j*: ahead `dist·I_eff`; behind `dist·max(I_eff, 300 ms) + 600 ms`; A/B partner `I_eff` (pinned).
 - **Windows**: `.screen` ahead `clamp(2 + ⌈250/I_eff⌉, 2, 12)`, behind 2; `.preview` ahead `clamp(4 + ⌈1000/I_eff⌉, 4, 48)`, behind 4.
-  Earliest deadline first; a preview runs just before the screen tier of the same image.
+  Earliest deadline first; a preview runs just before the screen tier of the same image. Candidates past the horizons
+  (ETA 2.5 s for `.screen`, 1.5 s for `.preview`) are not planned: a look thins the windows out until, at its rest, they
+  are the screen tiers 3 ahead and 2 behind and the previews beside the image. So what a look left undecoded (a slow card,
+  a neighbour copied in meanwhile, a memory-pressure trim) is there for the step that ends it. At rest the screen tiers
+  past the next image's come one after another, each once no decode runs, and so does their read-ahead, which waits for the
+  image on screen to be sharp: all at once, they shared a volume of 10 MB/s (simulated, no read-ahead) with a step to the
+  one after the next, which was sharp after 3.6 s instead of 1.7. A plan follows as the rest begins only when something is
+  missing, and once the windows are decoded nothing plans, wakes or decodes.
 - **Skimming** (`I_eff < 120 ms`): show previews only; the screen tier of the visible image waits for a dwell of
   `clamp(1.5·EMA, 40, 120) ms`. Skip a screen-tier prefetch that cannot finish before the user passes the image, and
   one of an image already passed unless it is short (≤ 150 ms with every lane busy: hardware JPEG and HEIC decodes):
@@ -222,8 +233,13 @@ time-to-sharp equal to no-prefetch.
   Generation counters cancel queued work instantly; running decodes cannot be aborted.
 - **Retention by ETA, not LRU**. Budgets for 48 GB: screen tier 2 GB (keep ETA ≤ 5 s or ±3), preview 256 MB
   (±64), full 1 GB (current + A/B partner, and in compare mode the other panes' as far as it holds them). Memory pressure: `.warning` drops far tiers and halves budgets for 60 s
-  (the sweeps pause; its end plans again, without a step); `.critical` keeps only the current image and nearby
-  previews. `PixelBufferPool` recycles buffers.
+  (the sweeps pause; its end plans again, without a step); `.critical` keeps only the current image and nearby previews.
+  What the budgets or a trim let go of while the user rests is not planned again on the same grounds
+  (`ImagePipeline.Grounds`: the image, the photos next to it, the budgets), nor is anything farther: budgets that hold less
+  than the windows would else decode, evict and decode the same images in turns for as long as the look takes, as they do in
+  its first 2.5 s (3 screen tiers of budget, 15 ms a decode: about 60 decodes in them, then one more however long it is).
+  The same marks while the user moves cost hits (3 tiers, looks of 0.2 to 2 s: 79 of 84 instead of 83). `PixelBufferPool`
+  recycles buffers.
 - **The cache follows the files, not the browsing set** (#149). A file that leaves the set with pixels (a filter or the
   picks-only view begins, changes or ends, a photo leaves a filtered set, a removal) keeps its slot set aside: when it
   comes back (`setFiles`: the same URL and file ID, the same size and date) it has its tiers, metadata and lanes again.
@@ -758,13 +774,12 @@ viewers score 21–26 dB and alias 10–25× more.
   undo's own, which takes 24.5 M.
   The picks-only view is a browsing set of its own handed to the pipeline (`setFiles`), so
   navigation, prefetch and the HUD work on it unchanged; the full set waits beside it. Entering it finds the picks
-  through the pipeline's lookup by name (O(picks), not a hash of every file), and every toggle restarts the
-  pipeline's navigation clock, so the new neighbours are prefetched however long the photo was looked at; the photos
-  it leaves out keep their tiers set aside in the pipeline (§3), so when it ends on the photo it began on, the ones
-  decoded around that photo are there again (their GPU resources are prepared in the turn after the toggle's frame,
-  which keeps that turn as short as before). It is the filter `Picks` (#98): the filter, an AND of a flag, a rating
-  and colours (`BrowseFilter`), is evaluated from the same read, which keeps each marked file's colours with its flags
-  and rating (16 bytes a file), and works the same way.
+  through the pipeline's lookup by name (O(picks), not a hash of every file), and the new neighbours are prefetched
+  as after a step, however long the photo was looked at (§3); the photos it leaves out keep their tiers set aside in the pipeline
+  (§3), so when it ends on the photo it began on, the ones decoded around that photo are there again (their GPU resources
+  are prepared in the turn after the toggle's frame, which keeps that turn as short as before). It is the filter `Picks`
+  (#98): the filter, an AND of a flag, a rating and colours (`BrowseFilter`), is evaluated from the same read, which keeps
+  each marked file's colours with its flags and rating (16 bytes a file), and works the same way.
   A file's colours are those of its tags and of its Finder label number, the colour bits of its Finder info, which is
   all a label set through `NSURLLabelNumberKey` (another app's, or an older system's) carries; the HUD shows it, and
   both reads count it.
@@ -789,18 +804,14 @@ viewers score 21–26 dB and alias 10–25× more.
   brings back what stayed (an unflagged or locked photo), and an undo's brings back every photo it put back, in one new
   set (its key's turn 0.4–0.6 ms). A set of files opened together (#91) has no folder listing for them: the batch hands
   over the files it left in place or put back, and the listing looks at each (one `stat`, on its queue). A redo names
-  its files on its own queue and takes them out in one turn too (2.3 ms). When the photo on screen stays, the batch's
-  turn restarts the prefetch, as a filter change does, and so does the listing that ends it when that brings other photos
-  next to the one on screen: `setFiles` keeps the navigation clock, so after a look past the 2.5 s horizon the new
-  neighbours waited for the next key (24 MP, → sharp 35–59 ms after a batch and 32–45 ms after its undo; now 0.3–0.7 ms,
-  the turn's 3.1 ms unchanged).
-  Any other listing that does (an import, folders merged by capture time) may be one of many: it restarts the prefetch
-  once none has for 0.5 s (`quietMs`), and only when the last navigation is more than 1.5 s ago (`fullDwellMaxMs`; before
-  that the listing's own plan has the new neighbours, which are within the horizon). Meanwhile the photo on screen keeps
-  its clock: a restart at every listing held back its full tier as long as an import went on (a photo of 70 MP, another
-  neighbour every 250 ms for 3 s: decoded after 3.3 s, now 0.44 s; 1:1 two seconds into it: 82–85 ms, now at once) and
-  decoded each photo as it came (ten of 5 MB, 0.4 s apart: ten screen tiers, now the last one's alone). Photos that come
-  more than 0.5 s apart are still decoded one by one.
+  its files on its own queue and takes them out in one turn too (2.3 ms). When the photo on screen stays, `setFiles` plans
+  its new neighbours as after a step there, however long the photo was looked at (`neighboursSince`, §3), after the batch as
+  after the listing that ends it (24 MP: → sharp in its own turn, 0.3–1.1 ms after a batch or its undo).
+  Any other listing that brings photos next to the one on screen (an import, folders merged by capture time) may be one of
+  many (`setFiles(oneOfMany:)`): a user who rests has them decoded once none has come for 0.5 s (`quietMs`), so that not
+  each is decoded as it comes (ten of 7 MB, 0.4 s apart: none while they come, then the three next to the photo). The look
+  at the photo on screen goes on in both cases, and with it the wait for its full tier (60 MP, another neighbour every
+  250 ms for 3 s: decoded after 0.5 s). Photos that come more than 0.5 s apart are still decoded one by one.
   The batch runner (#124, `batch.picks:` / `batch.filtered:`) is the same machinery for any photos: a trash or a move
   goes through the rejects' batch (`FileActions.removeAll`, none skipped), a copy through the picks' copy, an open with
   is one request with every file, and an `exec:` runs its command once per photo at utility QoS
