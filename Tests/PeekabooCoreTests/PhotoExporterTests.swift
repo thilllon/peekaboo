@@ -132,10 +132,10 @@ final class PhotoExporterTests: XCTestCase {
 
     func testTheLongSideIsTheSizeAndNothingIsEnlarged() throws {
         let wide = try write(quarters(2400, 1600), "wide.jpg"), tall = try write(quarters(1000, 1500), "tall.png", .png)
-        // Decoded at half of its size, 1500 × 751: half of that would be 376 (375.5).
-        let odd = try write(quarters(3000, 1501), "odd.jpg")
+        // Its short side is 199.4 then. It is decoded at half of its size, 687 × 401, of which it would be 199.6.
+        let odd = try write(quarters(1374, 801), "odd.jpg")
         let sizes: [(URL, String, [Int])] = [
-            (odd, "size=750", [750, 375]),
+            (odd, "size=342", [342, 199]),
             (wide, "size=full", [2400, 1600]), (wide, "size=1200", [1200, 800]), (wide, "size=1001", [1001, 667]),
             (wide, "size=300", [300, 200]), (wide, "size=2399", [2399, 1599]), (wide, "size=2400", [2400, 1600]),
             (wide, "size=5000", [2400, 1600]), (tall, "size=600", [400, 600]), (tall, "size=5000", [1000, 1500]),

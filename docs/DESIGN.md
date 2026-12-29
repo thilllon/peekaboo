@@ -126,8 +126,12 @@ used: ImageIO makes a picture of it that is gray from there on. What ImageIO han
 sample (CMYK, grayscale, 32-bit floats) is drawn into 8-bit BGRA (`NativeImage.convert`), in Display P3 where its RGB
 space has an extended range, which has no 8-bit bitmap; half floats stay as they are. A pooled buffer is cleared before a
 draw (24 MP: 0.5 ms, 0.8 of 650 ms in HDR): ImageIO draws nothing where a file is cut short, and the photo decoded before
-would show there. A grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing reads (24 MP:
-screen tier 33 instead of 52 ms).
+would show there. Of a HEIC, an AVIF or a JPEG XL cut short it draws nothing at all, and Core Graphics does not say so: the
+draw looks whether the buffer's first bytes are still those it put there (`NativeImage.fill`), and then that photo cannot be
+decoded, instead of being black. A grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing
+reads (24 MP: screen tier 33 instead of 52 ms). So does every gray image whose profile has another curve than sRGB's (gamma
+1.8, linear: `DecodeProbe.hasGrayCurve`): the surface of a HEIC and libjpeg-turbo hand over its samples unconverted. And the
+surface of an 8-bit TIFF with premultiplied alpha holds it straight, whatever the lazy image says (`traits`).
 
 HDR (gain-map HEIC/JPEG, PQ / HLG HEIF and PNG) with `[decode] hdr` on (Settings › Performance; `PEEKABOO_HDR=1` forces it;
 off by default, 10–15× the SDR decode): `kCGImageSourceDecodeRequest = DecodeToHDR` (half-float, extended-linear Display P3),
@@ -875,14 +879,17 @@ viewers score 21–26 dB and alias 10–25× more.
   each at 24 MP, and the allocator the blocks that growing data leaves behind (660 MB after 70 exports of 24 MP; now none).
   What the file says of itself is a list of what goes in, not of what stays out: the EXIF, TIFF and IPTC fields named in
   `PhotoExporter`, so a place that a camera writes where nobody looked for it is not in the export. HDR photos are decoded in SDR
-  whatever `[decode] hdr` says.
+  whatever `[decode] hdr` says. A RAW of which only zeros come is decoded once more (Apple's decoder did that to a healthy CR3),
+  and is not exported when they come again.
   The bytes go to a hidden file in the folder, which gets its name by an exclusive rename once they are all there
   (`FileOperations.export`). A name counts as taken too when a RAW or an `.xmp` there has its stem, since the listing would
   pair the two, hide the RAW and trash them together. One recipe always gives one photo the same bytes, so the same export
   again is found by comparing them. Undo trashes the file, by the rules of a copy's undo. While it is made the photo is held as
-  a copy's is (`InFlight`), and one that is being written to or is on its way with its RAW is refused (`stillParts`); the folder's
-  listings go on. Release build at utility QoS, median of 9 in a row, 2,048 px and full size: JPEG of 24 MP 94 and 207 ms, HEIC
-  of 50 MP 56 and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP,
+  a copy's is (`InFlight`), and one that is being written to or is on its way with its RAW is refused (`stillParts`), as is one in
+  a folder where a rename runs; the folder's listings go on. Another app may rename it while its export waits: the file read
+  must have the file ID that the photo had at the key press. A quit waits as long as exports go on ending, each within 30 s
+  (`FileWork.watch`). Release build at utility QoS, median of 9 in a row, 2,048 px and full size: JPEG of 24 MP 94 and
+  207 ms, HEIC of 50 MP 56 and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP,
   which has no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them
   back; Apple's RAW decoder takes 3.5 GB for that ARW (3.3 GB to show it).
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread

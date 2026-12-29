@@ -1473,27 +1473,31 @@ size you say, turned and flipped as you see it, without the place where it was t
 | `to` | a slot, a path, `ask` or `last`, as for a [copy](#move-and-copy) | `./Export`, next to the photo |
 | `name` | a template as for a [rename](#rename), without the extension | `{stem}`, the photo's own |
 
-The settings are separated by spaces, in any order, each once. The value of `to` and of `name` may have spaces in it, but every
-`word=` begins a setting: a typo is an error of the config file (`size must be full or a number of pixels from 16 to 65535,
-got big`), not a part of a folder's name. A folder with such a name needs a slot.
+The settings are separated by spaces, in any order, each once, with no space around the `=`. The value of `to` and of `name`
+may have spaces in it, without quotes around it, but every `word=` begins a setting: a typo is an error of the config file
+(`size must be full or a number of pixels from 16 to 65535, got big`), not a part of a folder's name. A folder with such a name
+needs a slot.
 
 - **Metadata**: `no-location` keeps the camera, the lens, the exposure, the dates, the author, the copyright, the title, the
   caption and the keywords (a place written in a caption or a keyword stays), and nothing else: no GPS, no city or country, no
-  place in an XMP or a maker note, no preview and no gain map. `all` adds the GPS position, the comment and every IPTC field:
-  places, people, contact data. `none` leaves the size and the colour profile. What other apps keep in an `.xmp` beside a RAW
-  is never in it.
+  place in an XMP or a maker note, no preview and no gain map. `all` adds the GPS position, the comment and the IPTC fields:
+  places, people, contact data (not IPTC's lists with details, as of the locations created and shown, which macOS does not
+  write). `none` leaves the size and the colour profile. What other apps keep in an `.xmp` beside a RAW is never in it.
 - **The picture**: 8 bits, always with its colour profile, and in SDR as it looks with HDR off. What is transparent is white. An
   animation gives its first image. A RAW gives the picture its camera embedded when that is as large as the export, else its RAW
   data, and always these when they are on screen (`j`, or `embedded_jpeg = false`); so does the RAW of a
-  [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars), which otherwise gives its JPEG.
+  [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars), which otherwise gives its JPEG. A photo that macOS cannot decode, a HEIC cut
+  short say, gives no file: `Cannot export IMG_0042.HEIC: Damaged file or not an image`.
 - **Nothing is ever replaced**: a name that is taken gets a number (`IMG_0042 2.jpg`). So does one that would make the
   export the JPEG of a RAW, or the photo of an `.xmp`, that is in that folder. When the folder has exactly the same export
   already, nothing is made, and the toast says so (`IMG_0042.jpg is in Web already`).
 - **In the background**, one after another: you can go on browsing at once (`Exporting IMG_0042.CR3…`, then `Exported
   IMG_0042.jpg to Web · 1.4 MB · ⌘Z`). What you turn after the key is not in it. Until it is done the photo is not trashed,
   moved, renamed or saved with its rotation (`Still exporting IMG_0042.CR3 to Web: wait for it to finish`), but rated and
-  labelled as ever. A photo whose rotation is being saved, or that is on its way somewhere with its RAW, is not exported until
-  that is done, and the toast says so. A quit waits for the exports. A file is there under its name once it is whole.
+  labelled as ever. A photo whose rotation is being saved, that is on its way somewhere with its RAW, or in whose folder photos
+  are being renamed is not exported until that is done, and the toast says so. (A key that renames the photo and then exports
+  it only renames it: give the export its name with `name=`.) A quit waits for the exports, and gives up when one takes
+  more than 30 s. A file is there under its name once it is whole.
 - **⌘Z** puts the export in the Trash, unless you edited it meanwhile, and ⇧⌘Z takes it back from there. The photo itself is
   only ever read.
 

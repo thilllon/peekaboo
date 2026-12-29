@@ -142,6 +142,7 @@ final class AppDelegateTests: ViewerTestCase {
         }
         // Lets one export after another go by.
         let next = DispatchSemaphore(value: 0), begun = DispatchSemaphore(value: 0)
+        defer { for _ in 0..<4 { next.signal() } }
         func hold() {
             FileActions.exports.async {
                 begun.signal()

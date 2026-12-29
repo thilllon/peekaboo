@@ -258,6 +258,24 @@ final class ExportViewerTests: ViewerTestCase {
         }
     }
 
+    /// Of a pair whose RAW is on screen it is the RAW's name that counts.
+    func testAnotherRAWWithItsNameIsNotExportedForIt() throws {
+        let viewer = try makeViewer(), url = writeSequence(2)[0]
+        let raw = folder.appendingPathComponent("img00.CR3"), other = root.appendingPathComponent("other.CR3")
+        for file in [raw, other] { try Data("raw".utf8).write(to: file) }
+        openAndWait(viewer, [url])
+        XCTAssertTrue(spin(10) { viewer.pipeline.currentFile?.companions == ["img00.CR3"] }, "not listed as a pair")
+        viewer.perform(.raw)
+        FileActions.exports.suspend()
+        viewer.perform(.export("size=300 to=./Web"))
+        let toast = toastText(viewer)
+        _ = Result { try FileManager.default.replaceItemAt(raw, withItemAt: other) }
+        FileActions.exports.resume()
+        done(viewer)
+        XCTAssertEqual(toast, "Exporting img00.jpg…")
+        XCTAssertEqual(toastText(viewer), "Cannot export img00.jpg: another file has the name img00.CR3 now")
+    }
+
     /// A photo that cannot be decoded, and a recipe's folder that cannot be made: the reason, and nothing left there.
     func testWhatFailsSaysWhy() throws {
         let viewer = try makeViewer()
