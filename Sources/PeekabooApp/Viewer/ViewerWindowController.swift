@@ -607,12 +607,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if imageListOpen { rootView.sidebarWidth = ImageListPanel.width }
         viewerView = rootView.viewerView
         window.contentView = rootView
-        mainRenderer = Renderer(layer: viewerView.metalLayer)
+        let hearsPressure = presentation != .headless
+        mainRenderer = Renderer(layer: viewerView.metalLayer, monitorsMemoryPressure: hearsPressure)
         hud = HUD(parent: viewerView.overlayLayer)
         animationClock = AnimationClock(view: viewerView)
         let pool = PixelBufferPool(device: RenderContext.shared.device)
-        let pipelineConfig = Self.pipelineConfig(
+        var pipelineConfig = Self.pipelineConfig(
             configStore.config, base: PipelineConfig(screenLongSide: Self.largestScreenLongSide()))
+        pipelineConfig.monitorsMemoryPressure = hearsPressure
         pipeline = ImagePipeline(decoder: decoder, pool: pool, config: pipelineConfig)
         super.init(window: window)
         window.setFrameAutosaveName(Self.frameAutosaveName(for: presentation))
@@ -8048,7 +8050,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         observers.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
             self?.visibilityChanged()
         })
-        if presentation == .headless, let window { observers.append(window.keepOffScreen()) }
+        if presentation == .headless {
+            if let window { observers.append(window.keepOffScreen()) }
+            return
+        }
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         source.setEventHandler { [weak self, weak source] in
             guard let self, let source else { return }

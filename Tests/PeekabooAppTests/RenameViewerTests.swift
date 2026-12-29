@@ -310,7 +310,6 @@ final class RenameViewerTests: ViewerTestCase {
         let decoder = HeldDecoder(first: "img00.jpg", second: "img01.jpg")
         decoder.release()
         let viewer = try makeViewer(decoder: decoder)
-        let pressure = MemoryPressureEvents()
         let urls = writeSequence(3)
         for i in 0..<1500 { try Data().write(to: folder.appendingPathComponent("x\(i).png")) }
         openAndWait(viewer, [urls[0]])
@@ -323,7 +322,6 @@ final class RenameViewerTests: ViewerTestCase {
             XCTAssertNotNil(viewer.pipeline.best(for: viewer.pipeline.currentFile!), "no pixels in round \(round)")
             XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation })
         }
-        try pressure.skipIfAny(dropping: "the photo's pixels")
         XCTAssertEqual(decoder.screenDecodes.filter { $0.hasPrefix("a") }, [], "decoded again")
     }
 

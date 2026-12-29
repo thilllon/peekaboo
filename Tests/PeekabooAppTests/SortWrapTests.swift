@@ -158,6 +158,7 @@ final class SortWrapTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: first).contains(.screen) },
                       "the first photo was not prefetched on the last")
         // A memory warning keeps the screen tiers of the photos near the one on screen: the first is one of them.
+        viewer.pipeline.pressureHold = 0
         viewer.pipeline.handleMemoryPressure(critical: false)
         XCTAssertTrue(viewer.pipeline.cachedTiers(for: first).contains(.screen), "the first photo's tier was evicted")
         XCTAssertFalse(viewer.pipeline.cachedTiers(for: viewer.pipeline.files[4]).contains(.screen))

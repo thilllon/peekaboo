@@ -1137,15 +1137,13 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertTrue(lastScreen.isSubset(of: Set(thumbnails.made.map(\.name))))
         XCTAssertLessThan(thumbnails.made.count, firstScreen.count * 4, "thumbnails for rows passed over")
         // Back to the first screen by jumping far and back before the list followed (End, Home): only the first screen's
-        // rows come into view, from the cache (unless memory pressure let some go).
-        let pressure = MemoryPressureEvents()
+        // rows come into view, from the cache.
         let before = thumbnails.made.count
         viewer.perform(.last)
         viewer.perform(.first)
         XCTAssertTrue(spin(5) { self.isOnScreen(list, 0) }, "the list did not follow Home")
         display(viewer)
         spin(0.2)
-        try pressure.skipIfAny(dropping: "cached thumbnails")
         XCTAssertEqual(thumbnails.made.count, before, "cached thumbnails were made again")
         for name in firstScreen { XCTAssertEqual(thumbnails.count(name), 1, name) }
     }
