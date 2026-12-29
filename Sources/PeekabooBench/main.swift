@@ -7,6 +7,7 @@ let suites: [String: (ArraySlice<String>) throws -> Void] = [
     "config": runConfigBench,
     "decode": runDecodeBench,
     "faces": runFacesBench,
+    "import": runImportBench,
     "metadata": runMetadataBench,
     "picks": runPicksBench,
     "pipeline": runPipelineBench,
