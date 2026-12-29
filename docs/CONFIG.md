@@ -1728,7 +1728,8 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
 - **From**: every card that is in, and folders you add (**Add Folder…**: a copied card, a folder of a drive; not remembered).
   A card put in meanwhile appears, one taken out goes. A card is a volume with a `DCIM` folder whose medium comes out, or that
   is formatted as cameras do (exFAT, FAT); disk images, network volumes and other accounts' disks are never looked at. Each
-  says what it holds and how much of it is new: `2,310 files, 96.4 GB · 1,204 new`. The card that **To** is on is not ticked.
+  says what it holds and how much of it is new (`2,310 files, 96.4 GB · 1,204 new`), and how many of its files and folders
+  cannot be read (`1 cannot be read`: a damaged card). The card that **To** is on is not ticked.
   Two folders of one name show where they are too (`Canon/DCIM`, `Nikon/DCIM`).
 - **Import** copies what is there when you press it: everything ticked is listed again then, and so it is whenever the window
   comes to the front, something is ticked or added, and at the end of an import. Pressed while a card that was just put in is
@@ -1740,7 +1741,8 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   **To** that is not there (its disk is not connected) is never made.
 - **What is copied**: from a card every visible file in `DCIM`, and the clips that some cameras keep elsewhere
   (`PRIVATE/M4ROOT/CLIP`, `PRIVATE/AVCHD/BDMV/STREAM`); from a folder you add every visible file in it and its subfolders,
-  also when it is a copied card with more than its `DCIM`, but for packages (a Photos library) and links. RAW, JPEG, video,
+  also when it is a copied card with more than its `DCIM`, but for packages (a Photos library) and links. (Adding a card that is
+  in the list only ticks it: add the folder beside its `DCIM` that you want too.) RAW, JPEG, video,
   sound, sidecars and what Peekaboo does not know: it may belong to the shoot. Only two lists that cameras keep for themselves
   in `DCIM` stay behind (`NC_FLLST.DAT`, `*.CTG`).
 - **Names stay**, with the time a file was last changed (and made, where the disk takes it) and its Finder tags. Another photo
@@ -1760,7 +1762,8 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   went. The Mac does not go to sleep meanwhile, unless its lid is closed.
 - **At the end** the window says how many files were copied and checked, and names every file that was not, with the reason
   (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card or a disk that was taken out and a disk that is full.
-  A bad file does not stop the others. **Show Photos** opens the folders they went to.
+  A file or folder of a damaged card that macOS cannot even look up is named too. A bad file does not stop the others. **Show
+  Photos** opens the folders they went to.
 - 1 GB stays free on the startup disk: an import that would take it does not begin.
 - Only you import: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 

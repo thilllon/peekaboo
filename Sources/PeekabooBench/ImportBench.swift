@@ -8,7 +8,7 @@ import PeekabooCore
 /// end: what #169 measures cards, readers and disks with. First a plain read of the same files past the page cache, one after
 /// another in pieces of `--chunk` MB (default 8), which is as fast as an import can be; then the import, checked, with where its
 /// time went; then a second import into the same folder, which finds everything there. `--files`: only the first N. Nothing is
-/// written to the source: a `<to>` in it is refused.
+/// written to the source, not even an access time: a `<to>` in it is refused.
 func runImportBench(_ args: ArraySlice<String>) throws {
     var paths: [URL] = [], count = Int.max, piece = 8 << 20
     var it = args.makeIterator()
@@ -49,7 +49,7 @@ func runImportBench(_ args: ArraySlice<String>) throws {
     let (files, listed) = try list()
     let bytes = files.reduce(Int64(0)) { $0 + $1.byteSize }
     print(String(format: "%@: %d files, %.1f MB; listed in %.1f ms", source.name, files.count, Double(bytes) / 1e6, listed))
-    let read = try onUtility { try plainRead(files, piece: piece) }
+    let read = try onUtility { try ImportSource.withoutAccessTimes { try plainRead(files, piece: piece) } }
     print("plain read     \(String(format: "%7.2f s", read))  \(perSecond(bytes, read))")
 
     let first = try onUtility { try plan(files) }

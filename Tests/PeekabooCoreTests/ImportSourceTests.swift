@@ -130,6 +130,7 @@ final class ImportSourceTests: ImportTestCase {
         XCTAssertEqual(cards([image, share, other, system]), ["System"], "one that no person mounted is this user's too")
         XCTAssertEqual(asked, ["Image", "System"], "a share and another account's volume are not even described")
         XCTAssertEqual(cards([system], under: "/Volumes/"), [])
+        XCTAssertEqual(cards([system, system]), ["System"], "of two that are mounted at one place only one can be seen")
     }
 
     func testACardThatMacOSKeepsFromPeekabooIsStillThere() throws {
@@ -151,6 +152,33 @@ final class ImportSourceTests: ImportTestCase {
         let listing = try XCTUnwrap(source("CARD").list())
         XCTAssertEqual(listing.files.map(\.name), ["IMG_0001.JPG"])
         XCTAssertEqual(listing.unread, ["CARD/DCIM/101CANON: Permission denied"])
+    }
+
+    /// On a damaged card a name may be there of which nothing can be looked up: macOS leaves it out of a listing without a word, so
+    /// it is said. What is left out and can be looked up (it came meanwhile) is a file like the others.
+    func testWhatAListingLeavesOutIsSaidOrFound() throws {
+        for path in ["100CANON/IMG_0001.JPG", "101CANON/IMG_0004.JPG"] { try write("CARD/DCIM/" + path) }
+        let card = try source("CARD"), folder = root.appendingPathComponent("CARD/DCIM/100CANON")
+        defer { ImportSource.names = nil }
+        var looks = 0
+        ImportSource.names = { url, names in
+            guard url.lastPathComponent == "100CANON" else { return names }
+            looks += 1
+            guard looks == 1 else { return names + ["IMG_0002.JPG"] }
+            // (The listing has been made.)
+            try? Data([1, 2, 3]).write(to: folder.appendingPathComponent("IMG_0003.JPG"))
+            _ = try? self.write("CARD/DCIM/100CANON/more/IMG_0005.JPG")
+            try? FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link.JPG"), withDestinationURL: folder)
+            try? Data().write(to: folder.appendingPathComponent("hidden.JPG"))
+            chflags(folder.appendingPathComponent("hidden.JPG").path, UInt32(UF_HIDDEN))
+            return names + ["IMG_0002.JPG", "IMG_0003.JPG", "deleted.JPG", "hidden.JPG", "link.JPG", "more", ".Trashes"]
+        }
+        let listing = try XCTUnwrap(card.list())
+        XCTAssertEqual(listing.files.map(\.name), ["IMG_0001.JPG", "IMG_0003.JPG", "IMG_0005.JPG", "IMG_0004.JPG"])
+        XCTAssertEqual(listing.files[1].byteSize, 3)
+        XCTAssertEqual(listing.files[1], try FolderScanner.listBulk(folder)?.first { $0.name == "IMG_0003.JPG" }, "as any listing has it")
+        XCTAssertEqual(listing.unread, ["CARD/DCIM/100CANON/IMG_0002.JPG: No such file or directory"], "not the one deleted meanwhile")
+        XCTAssertEqual(looks, 2)
     }
 
     func testASourceKnowsWhatIsInItAndWhenItIsGone() throws {

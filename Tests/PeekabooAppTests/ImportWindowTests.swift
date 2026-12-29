@@ -444,21 +444,82 @@ final class ImportWindowTests: ViewerTestCase {
     func testADoubleClickImports() throws {
         try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
         let controller = try open(), hold = try holdLook()
-        func click(_ count: Int) throws {
+        /// From now on the current event is a click, the first or the second of two, `ago` seconds old.
+        func event(_ count: Int, ago: Double = 0) throws {
             NSApp.postEvent(try XCTUnwrap(NSEvent.mouseEvent(
-                with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime - ago,
                 windowNumber: controller.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: count, pressure: 1)), atStart: false)
             let event = NSApp.nextEvent(matching: .leftMouseUp, until: Date(timeIntervalSinceNow: 10), inMode: .eventTracking, dequeue: true)
             XCTAssertEqual(event?.clickCount, count)
+        }
+        func click(_ count: Int) throws {
+            try event(count)
             controller.importButton.performClick(nil)
         }
+        defer { try? event(1) }  // (it stays the current one for the tests after this)
         try click(1)
         XCTAssertTrue(controller.isBusy)
         try click(2)
         XCTAssertTrue(controller.isBusy)
         try click(1)
         XCTAssertFalse(controller.isBusy, "a click of its own")
+        // The button says Import again already.
+        try click(2)
+        XCTAssertFalse(controller.isBusy, "the second click of a double click on Stop")
+        try event(2, ago: 10)
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(controller.isBusy, "a press without an event of its own")
         hold.release()
+    }
+
+    /// Import waits for a folder that was added just before, as for a card; one that is added after it takes the press back.
+    func testAPressWaitsForAFolderJustAdded() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        for name in ["Drone", "Phone"] { try mac.write(2_000, to: root.appendingPathComponent("\(name)/\(name).JPG")) }
+        let controller = try open()
+        var hold = try holdLook()
+        controller.add(root.appendingPathComponent("Drone").path)
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(controller.isBusy)
+        hold.release()
+        ended(controller)
+        XCTAssertEqual(there(), ["A.JPG", "Drone.JPG"].map { "2026-12-26/" + $0 })
+        try mac.write(2_000, to: root.appendingPathComponent("Drone/B.JPG"))
+        ready(controller)
+        hold = try holdLook()
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(controller.isBusy)
+        controller.add(root.appendingPathComponent("Phone").path)
+        XCTAssertFalse(controller.isBusy)
+        XCTAssertEqual(controller.importButton.title, "Import")
+        hold.release()
+        XCTAssertTrue(spin(30) { controller.boxes.count == 3 && controller.status.stringValue.hasPrefix("2 files to copy") },
+                      controller.status.stringValue)
+        XCTAssertFalse(controller.isBusy)
+    }
+
+    /// Between a new listing and its comparison the window has nothing to say of what is new: not what it said of the files before.
+    func testNothingOldIsSaidOfNewFiles() throws {
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        try mac.put("NIKON", ["DCIM/B.JPG"])
+        let controller = try open()
+        finish(controller)
+        for _ in 0..<2 { controller.boxes[0].performClick(nil) }
+        wait(controller, "Everything is there already.")
+        let hold = Hold()
+        defer { ImportSource.identity = nil }
+        ImportSource.identity = { url in
+            if url.path.contains("/NIKON/") { hold.pass() }
+            return (1, UInt64(bitPattern: Int64(url.path.hashValue)))
+        }
+        try mac.write(2_000, to: card.appendingPathComponent("DCIM/C.JPG"))
+        becomeKey(controller)
+        XCTAssertTrue(spin(30) { hold.isReached && self.rows(controller)[0].contains("2 files") }, "\(rows(controller))")
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   2 files, 4 KB", "[x] NIKON   1 file, 2 KB · nothing new"])
+        XCTAssertTrue([" ", "Comparing with what is there…"].contains(controller.status.stringValue), controller.status.stringValue)
+        hold.release()
+        ready(controller)
+        XCTAssertEqual(rows(controller)[0], "[x] EOS_DIGITAL   2 files, 4 KB · 1 new")
     }
 
     /// Closed, the window is not drawn: it shows what happened when it is opened again.
@@ -691,7 +752,7 @@ final class ImportWindowTests: ViewerTestCase {
         for folder in folders { XCTAssertEqual(chmod(folder.path, 0), 0) }
         defer { for folder in folders { chmod(folder.path, 0o755) } }
         let controller = try open()
-        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   1 file, 2 KB · all new · 1 folder cannot be read", "[x] LOCKED   "])
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   1 file, 2 KB · all new · 1 cannot be read", "[x] LOCKED   "])
         let reason = "Peekaboo cannot read this card. Its permissions do not let you read it: Finder › Get Info › Sharing & Permissions"
         XCTAssertTrue(labels(controller).contains(reason), "\(labels(controller))")
         XCTAssertEqual(controller.boxes[1].accessibilityLabel(), "LOCKED, " + reason)

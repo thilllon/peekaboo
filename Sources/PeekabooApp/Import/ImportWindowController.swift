@@ -132,7 +132,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     private let compared = Compared()
 
     private var rows: [Row] = []
-    /// The cards were looked for since the window opened.
+    /// The cards were looked for at least once.
     private var hasLooked = false
     /// What the window says of To and Folder. What it could not save (config.toml has an error) counts all the same.
     private var to: String
@@ -300,8 +300,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
         importButton = form.button(Self.importTitle) { [weak self] in
             guard let self else { return }
-            // What is pressed is what the button says. (The second click of a double click on Import stops nothing.)
-            if importButton.title == Self.importTitle { startImport() } else if !Self.isSecondClick(NSApp.currentEvent) { stop() }
+            // What is pressed is what the button says, which the first click of a double click changes: the second does nothing.
+            guard !Self.isSecondClick(NSApp.currentEvent) else { return }
+            if importButton.title == Self.importTitle { startImport() } else { stop() }
         }
         let buttons = NSStackView(views: [NSView(), showButton, importButton])
         for view in [status, bar, buttons] { bottom.addArrangedSubview(view) }
@@ -322,7 +323,12 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         return content
     }
 
-    static func isSecondClick(_ event: NSEvent?) -> Bool { event.map { $0.type == .leftMouseUp && $0.clickCount > 1 } ?? false }
+    /// The press comes from the second click of a double click. (A press by VoiceOver has no event: the last one, of whatever time,
+    /// is still the current one then.)
+    static func isSecondClick(_ event: NSEvent?) -> Bool {
+        guard let event, event.type == .leftMouseUp else { return false }
+        return event.clickCount > 1 && ProcessInfo.processInfo.systemUptime - event.timestamp < 2
+    }
 
     /// Bring the window to the front, and look for cards when it was closed; headless: order it in out of sight.
     func show() {
@@ -449,8 +455,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Add Folder…: photos are taken from it too, all that is in it, until Peekaboo quits.
+    /// Add Folder…: photos are taken from it too, all that is in it, until Peekaboo quits. It takes back a press on Import from
+    /// before; one that comes while the folder is looked up waits for it.
     func add(_ path: String) {
+        if isStarting { stop() }
         let url = Self.url(path)
         queue.async { [weak self] in
             let source = ImportSource(folder: url)
@@ -462,7 +470,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                     self.rows.append(Row(source: source, isAdded: true, isTicked: true))
                 }
                 self.forgetComparisons()
-                self.changed()
+                self.outcome = nil
+                self.replan()
+                self.draw()
             }
         }
     }
@@ -613,6 +623,19 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    /// `count` is of other files than `listing`: a card or folder was listed again since the offer was made, and is still compared.
+    private static func isOld(_ count: ImportPlan.Count, _ listing: Listed) -> Bool {
+        (count.files, count.bytes) != (listing.files, listing.bytes)
+    }
+
+    /// The offer is not of what the rows say.
+    private var isOfferOld: Bool {
+        rows.contains { row in
+            guard row.isTicked, case .listed(let listing) = row.state, let count = offer?.counts[row.source.root.path] else { return false }
+            return Self.isOld(count, listing)
+        }
+    }
+
     /// A card or folder that counts is not listed yet.
     private var isLooking: Bool { rows.contains { $0.isTicked && $0.isLooking } }
 
@@ -625,7 +648,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private var offerText: String {
-        guard let offer, !isLooking else { return " " }
+        guard let offer, !isLooking, !isOfferOld else { return " " }
         guard offer.files > 0 else {
             guard offer.counts.values.contains(where: { $0.files > 0 }) else { return " " }
             return unlisted.isEmpty ? "Everything is there already." : "Everything that could be read is there already."
@@ -672,13 +695,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     private func text(of row: Row) -> String {
         guard case .listed(let listing) = row.state else { return row.isLooking ? "Looking…" : "" }
         var parts = [listing.files == 0 ? "No photos" : "\(ImportReport.files(listing.files)), \(Self.size(listing.bytes))"]
-        if listing.files > 0, row.isTicked, let count = offer?.counts[row.source.root.path] {
+        if listing.files > 0, row.isTicked, let count = offer?.counts[row.source.root.path], !Self.isOld(count, listing) {
             parts.append(count.new == 0 ? "nothing new" : count.new == count.files ? "all new" : "\(count.new.formatted()) new")
         }
-        if !listing.unread.isEmpty {
-            let count = listing.unread.count
-            parts.append(count == 1 ? "1 folder cannot be read" : "\(count.formatted()) folders cannot be read")
-        }
+        if !listing.unread.isEmpty { parts.append("\(listing.unread.count.formatted()) cannot be read") }  // files and folders
         return parts.joined(separator: " · ")
     }
 

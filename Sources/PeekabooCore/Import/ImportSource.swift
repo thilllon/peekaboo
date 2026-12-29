@@ -13,7 +13,7 @@ public struct ImportSource: Equatable, Sendable {
     public let isCard: Bool
     /// What `{card}` stands for: the volume's own name, else the folder's.
     let label: String
-    /// Of `root`, when it was found: a card taken out leaves another there, or nothing.
+    /// Of `root`, when it was found or last listed (`refreshed`): a card taken out leaves another there, or nothing.
     var device: dev_t
 
     private init(_ root: URL, isCard: Bool, label: String? = nil, device: dev_t) {
@@ -59,9 +59,11 @@ public struct ImportSource: Equatable, Sendable {
     /// wants to import. A card that macOS keeps from Peekaboo is one too: its listing says so.
     public static func cards(in volumes: [AppInstall.Volume], under root: String = "/Volumes/", user: uid_t = getuid(),
                              disk: (URL) -> DiskDescription?) -> [ImportSource] {
-        volumes.compactMap { volume in
-            // (Accounts of people are 501 and up: macOS mounts some volumes itself.)
+        var places: Set<String> = []
+        return volumes.compactMap { volume in
+            // (Accounts of people are 501 and up: macOS mounts some volumes itself. Of two at one place only one can be seen.)
             guard volume.isLocal, volume.url.path.hasPrefix(root), volume.owner < 501 || volume.owner == user,
+                  places.insert(volume.url.path).inserted,
                   let disk = disk(volume.url), !disk.isDiskImage, disk.isRemovable || ["exfat", "msdos"].contains(disk.fileSystem),
                   let device = look(volume.url.path).device else { return nil }
             let photos = look(volume.url.path + "/DCIM")
@@ -98,8 +100,9 @@ public struct ImportSource: Equatable, Sendable {
 
     // MARK: Files
 
-    /// What a source holds: its files by folder and name, so that a shot's are neighbours, and the folders that could not be
-    /// listed, each with the reason (`EOS_DIGITAL/DCIM/101CANON: Input/output error`): what they hold is not imported.
+    /// What a source holds: its files by folder and name, so that a shot's are neighbours, and what could not be read, each with
+    /// the reason (`EOS_DIGITAL/DCIM/101CANON: Input/output error`): a folder, and all that it holds, or a file of which not even
+    /// the size is known. None of it is imported.
     public struct Listing: Equatable, Sendable {
         public let files: [ImageFile]
         public let unread: [String]
@@ -113,8 +116,9 @@ public struct ImportSource: Equatable, Sendable {
         }
     }
 
-    /// For tests: what the disk says of a folder, instead of what it does.
+    /// For tests: what the disk says of a folder, and which names `readdir` gives of it, instead of what it does.
     nonisolated(unsafe) static var identity: ((URL) -> (device: Int64, inode: UInt64))?
+    nonisolated(unsafe) static var names: ((URL, [String]) -> [String])?
 
     /// Where cameras write: photos, and the clips of Sony's and of the AVCHD ones.
     private static let cameraFolders = ["DCIM", "PRIVATE/M4ROOT/CLIP", "PRIVATE/AVCHD/BDMV/STREAM"]
@@ -142,10 +146,11 @@ public struct ImportSource: Equatable, Sendable {
             while let folder = pending.popLast() {
                 if isStopped() { return nil }
                 var found: FolderScanner.FolderEntries? = .init()
-                let files: [ImageFile]
+                var files: [ImageFile]
                 do {
                     files = try FolderScanner.listBulk(folder, entries: &found, links: false)
                         ?? FolderScanner.listWithFileManager(folder, entries: &found, links: false)
+                    unread += try leftOut(of: folder, &files, &found)
                 } catch {
                     guard folder != first, isThere else { throw error }
                     unread.append("\(title(of: folder)): \(FileOperations.reason(error))")
@@ -171,6 +176,46 @@ public struct ImportSource: Equatable, Sendable {
         }
     }
 
+    /// A listing takes the files with their sizes and times from macOS in one go. On exFAT and FAT, macOS then leaves out what it
+    /// cannot look up, as on a damaged card, without a word. So everything that has a name there and is not in the listing is looked
+    /// up by itself: files and folders that can be are added to it, and those that cannot are returned, with the reason.
+    private func leftOut(of folder: URL, _ files: inout [ImageFile], _ found: inout FolderScanner.FolderEntries?) throws -> [String] {
+        let known = Set(files.map(\.name)).union(found?.subfolders ?? [])
+        var unread: [String] = [], isGone: [String] = []
+        for name in try Self.names(in: folder) where !name.hasPrefix(".") && !known.contains(name) {
+            var st = stat()
+            let url = folder.appendingPathComponent(name, isDirectory: false)
+            if lstat(url.path, &st) != 0 {
+                if errno == ENOENT { isGone.append(name) } else { unread.append("\(title(of: url)): \(String(cString: strerror(errno)))") }
+            } else if st.st_flags & UInt32(UF_HIDDEN) == 0 {
+                if st.st_mode & S_IFMT == S_IFREG {
+                    files.append(ImageFile(url: url, name: name, byteSize: Int64(st.st_size), modified: FolderScanner.seconds(st.st_mtimespec),
+                                           fileID: UInt64(st.st_ino)))
+                } else if st.st_mode & S_IFMT == S_IFDIR { found?.subfolders.append(name) }
+            }
+        }
+        // What was just deleted has no name any more. What still has one is there, whatever its lookup says.
+        guard !isGone.isEmpty else { return unread }
+        let left = Set(try Self.names(in: folder))
+        return unread + isGone.filter(left.contains).map { "\(title(of: folder))/\($0): \(String(cString: strerror(ENOENT)))" }
+    }
+
+    /// The name of everything in `folder`, as it is written there: nothing is looked up.
+    private static func names(in folder: URL) throws -> [String] {
+        func failure() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard let directory = opendir(folder.path) else { throw failure() }
+        defer { closedir(directory) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                guard errno == 0 else { throw failure() }
+                return Self.names?(folder, names) ?? names
+            }
+            names.append(withUnsafePointer(to: &entry.pointee.d_name) { String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self)) })
+        }
+    }
+
     /// Nikon's and Canon's lists of what is on the card.
     private static func isCameraList(_ name: String) -> Bool {
         let name = name.lowercased()
@@ -184,7 +229,7 @@ public struct ImportSource: Equatable, Sendable {
     }
 
     /// Runs `body`, all of it on this thread, with the reads of the thread leaving the access times of files and folders alone.
-    static func withoutAccessTimes<T>(_ body: () throws -> T) rethrows -> T {
+    public static func withoutAccessTimes<T>(_ body: () throws -> T) rethrows -> T {
         let before = getiopolicy_np(IOPOL_TYPE_VFS_ATIME_UPDATES, IOPOL_SCOPE_THREAD)
         setiopolicy_np(IOPOL_TYPE_VFS_ATIME_UPDATES, IOPOL_SCOPE_THREAD, IOPOL_ATIME_UPDATES_OFF)
         defer { setiopolicy_np(IOPOL_TYPE_VFS_ATIME_UPDATES, IOPOL_SCOPE_THREAD, max(before, IOPOL_ATIME_UPDATES_DEFAULT)) }

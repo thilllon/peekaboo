@@ -237,6 +237,14 @@ final class ImportCopierTests: ImportTestCase {
         }
         XCTAssertTrue(stopped.isStopped)
         XCTAssertEqual(stopped.missing, 1)
+        // But where nothing took files any more when Stop came, all is.
+        let late = copy(try plan(["CARD"])) { copier in
+            copier.writes = { _, _ in
+                copier.stop()
+                return ENOSPC
+            }
+        }
+        XCTAssertEqual(late.missing, 2, "both that the last one left")
         // One whose copies on two disks are both bad.
         let second = root.appendingPathComponent("Backup", isDirectory: true)
         try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
