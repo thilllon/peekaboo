@@ -129,9 +129,10 @@ draw (24 MP: 0.5 ms, 0.8 of 650 ms in HDR): ImageIO draws nothing where a file i
 would show there. Of a HEIC, an AVIF or a JPEG XL cut short it draws nothing at all, and Core Graphics does not say so: the
 draw looks whether the buffer's first bytes are still those it put there (`NativeImage.fill`), and then that photo cannot be
 decoded, instead of being black. A grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing
-reads (24 MP: screen tier 33 instead of 52 ms). So does every gray image whose profile has another curve than sRGB's (gamma
-1.8, linear: `DecodeProbe.hasGrayCurve`): the surface of a HEIC and libjpeg-turbo hand over its samples unconverted. And the
-surface of an 8-bit TIFF with premultiplied alpha holds it straight, whatever the lazy image says (`traits`).
+reads (24 MP: screen tier 33 instead of 52 ms). The other fast paths (a HEIC's surface, libjpeg-turbo) hand over the samples of
+a gray image unconverted, also of one whose profile has another curve than sRGB's (gamma 1.8, linear): a table converts these
+(`GrayTones`, 2 ms at 24 MP). The surface of an 8-bit TIFF with premultiplied alpha holds it straight, whatever the lazy image
+says (`traits`).
 
 HDR (gain-map HEIC/JPEG, PQ / HLG HEIF and PNG) with `[decode] hdr` on (Settings › Performance; `PEEKABOO_HDR=1` forces it;
 off by default, 10–15× the SDR decode): `kCGImageSourceDecodeRequest = DecodeToHDR` (half-float, extended-linear Display P3),

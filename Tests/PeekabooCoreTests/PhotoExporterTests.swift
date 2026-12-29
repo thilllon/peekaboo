@@ -216,6 +216,7 @@ final class PhotoExporterTests: XCTestCase {
 
     /// Those with a curve of their own too, which the fast decoders do not convert.
     func testGrayPhotosHaveTheirTones() throws {
+        let pool = PixelBufferPool(device: device)
         for (name, space) in [("1.8", "kCGColorSpaceGenericGray" as CFString), ("2.2", CGColorSpace.genericGrayGamma2_2),
                               ("linear", CGColorSpace.linearGray)] {
             let photo = try grays(1200, 800, space), expected = try colors(photo)
@@ -227,8 +228,27 @@ final class PhotoExporterTests: XCTestCase {
                 for recipe in ["size=full", "size=full color=original", "size=700", "size=200"] {
                     assertSame(try colors(read(export(url, recipe)).image), expected, "\(url.lastPathComponent) \(recipe)")
                 }
+                // As the viewer shows them.
+                for tier in [Tier.preview, .screen, .full] {
+                    let decoded = try ImageIODecoder().decode(url, tier: tier, targetLongSide: 700, pool: pool)
+                    assertSame(try colors(picture(decoded.pixels)), expected, "\(url.lastPathComponent) \(tier)")
+                }
             }
+            // The first picture of a progressive JPEG, while the others are made.
+            let delivered = expectation(description: "the first passes"), url = urls[0], bytes = try Data(contentsOf: url)
+            var first: DecodedImage?
+            let sink = PartialSink(wanted: { true }, deliver: { first = $0; delivered.fulfill() })
+            let probe = try DecodeProbe(url: url)
+            EarlyRendition(sink: sink, url: url, tier: .screen, start: Trace.now())
+                .start(bytes, target: 1200, info: probe.info, tones: probe.hasGrayCurve ? try GrayTones(probe) : nil, pool: pool)
+            wait(for: [delivered], timeout: 60)
+            assertSame(try colors(picture(XCTUnwrap(first).pixels)), expected, "\(name), the first passes")
         }
+    }
+
+    private func picture(_ pixels: PixelBuffer) throws -> CGImage {
+        let info = try XCTUnwrap(Thumbnail.bitmapInfo(pixels.layout, pixels.alpha))
+        return try XCTUnwrap(Thumbnail.image(over: pixels, bitmapInfo: info))
     }
 
     /// What half covers the paper takes half of its white: whatever way a file keeps such pixels.

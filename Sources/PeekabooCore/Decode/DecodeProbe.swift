@@ -42,8 +42,8 @@ struct DecodeProbe {
     let bitDepth: Int
     /// HEIF / AVIF: the YCbCr matrix the file declares (`HEIFColour`), nil when it declares none.
     let nclxMatrix: Int?
-    /// Gray with a profile of another curve than sRGB's (gamma 1.8, a dot gain): the fast paths hand over its samples as they are
-    /// stored, so it takes ImageIO's public one, which converts them. (Core Graphics gives the gamma of 2.2 sRGB's curve.)
+    /// Gray with a profile of another curve than sRGB's (gamma 1.8, a dot gain): the fast paths hand over its samples as they
+    /// are stored, and `GrayTones` converts them. (Core Graphics gives the gamma of 2.2 sRGB's curve.)
     let hasGrayCurve: Bool
 
     var facts: Facts {

@@ -323,10 +323,6 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
                 let factor = scan.coding == .progressive ? 8 : baselineFactor
                 if let output = try? surfaceOrPublic(probe, subsample: factor, pool: pool) { return output }
             }
-            // libjpeg-turbo converts no gray.
-            if probe.hasGrayCurve {
-                return try surfaceOrPublic(probe, subsample: Self.coveringSubsample(long: long, target: target), pool: pool)
-            }
             // `.screen` of a progressive JPEG is a covering libjpeg-turbo decode unless `progressiveScreenCoverage`
             // relaxes it (DCT scales are 1/2, 1/4, 1/8 only; see `TurboJPEG.coveringScale`). Measured alternatives
             // (24 MP 5947×3964, 3456 px screen, M4 Pro, macOS 26.6): ImageIO /2 305.6 ms (IOSurface SPI) /
@@ -341,10 +337,12 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
                 let coverage = tier == .screen && scan.coding == .progressive ? Self.progressiveScreenCoverage : 1
                 let covering = Int((Double(target) * coverage).rounded(.up))
                 let bytes = try data ?? Data(contentsOf: url, options: [.alwaysMapped])
+                let tones = probe.hasGrayCurve ? try GrayTones(probe) : nil
                 if let early, scan.coding == .progressive, Self.earlyRenditionFits(scan, target: covering) {
-                    early.start(bytes, target: covering, info: probe.info, pool: pool)
+                    early.start(bytes, target: covering, info: probe.info, tones: tones, pool: pool)
                 }
                 let pixels = try bytes.withUnsafeBytes { try TurboJPEG.decode($0, targetLongSide: covering, pool: pool) }
+                if let tones, !tones.convert(pixels) { throw DecodeError.outOfMemory }
                 return Output(pixels: pixels, orientation: probe.info.orientation, path: "libjpeg-turbo")
             } catch TurboJPEG.Failure.memory {
                 throw DecodeError.outOfMemory
@@ -645,7 +643,8 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
     /// with alpha (no alpha plane), beyond the texture limit, or when the SPI declines.
     private func nativeYCbCr(_ probe: DecodeProbe, scale: Int, pool: PixelBufferPool) -> Output? {
         let deep = probe.bitDepth > 8, sdr = probe.hdrTransfer
-        guard IOSurfaceSPI.isAvailable, !probe.info.hasAlpha, !probe.hasGrayCurve, deep || sdr || IOSurfaceSPI.canRequestFormat,
+        guard IOSurfaceSPI.isAvailable, !probe.info.hasAlpha, deep || sdr || IOSurfaceSPI.canRequestFormat,
+              !(probe.hasGrayCurve && deep),  // more than `GrayTones` converts
               max(probe.info.pixelWidth, probe.info.pixelHeight) <= YCbCrConverter.maxSide,
               let matrix = ycbcrMatrix(probe) else { return nil }
         guard let surface = IOSurfaceSPI.surface(probe.source, index: probe.index, subsample: 1,
@@ -654,6 +653,7 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
               YCbCrConverter.format(of: surface) != nil,
               let pixels = YCbCrConverter.convert(surface, matrix: matrix, scale: scale, pool: pool,
                                                   colorSpace: sdr ? Self.displayP3 : traits(probe).0) else { return nil }
+        if probe.hasGrayCurve, (try? GrayTones(probe))?.convert(pixels) != true { return nil }
         return Output(pixels: pixels, orientation: probe.info.orientation,
                       path: "iosurface ycbcr → gpu /\(scale) \(pixels.layout)\(sdr ? " (sdr)" : "")")
     }
@@ -763,7 +763,7 @@ final class EarlyRendition: @unchecked Sendable {
 
     /// Decode the first-pass scans of `bytes` at the scale covering `target`, at the caller's QoS, if the sink still
     /// wants a rendition.
-    func start(_ bytes: Data, target: Int, info: ImageInfo, pool: PixelBufferPool) {
+    func start(_ bytes: Data, target: Int, info: ImageInfo, tones: GrayTones? = nil, pool: PixelBufferPool) {
         guard sink.wanted() else { return }
         let qos = DispatchQoS.QoSClass(rawValue: qos_class_self()) ?? .userInitiated
         DispatchQueue.global(qos: qos).async { [self] in
@@ -773,7 +773,7 @@ final class EarlyRendition: @unchecked Sendable {
             let decoded = autoreleasepool {
                 try? bytes.withUnsafeBytes { try TurboJPEG.decodeFirstPasses($0, targetLongSide: target, pool: pool) }
             }
-            guard let pixels = decoded, !isFinished, sink.wanted() else { return }
+            guard let pixels = decoded, !isFinished, sink.wanted(), tones?.convert(pixels) != false else { return }
             Trace.log("decode \(url.lastPathComponent) \(tier) early first-pass scans: \(pixels.width)x\(pixels.height) "
                       + String(format: "%.2f ms (%.2f ms after the decode began)", Trace.ms(since: t0), Trace.ms(since: start)))
             sink.deliver(DecodedImage(pixels: pixels, tier: tier, fullWidth: info.orientedWidth, fullHeight: info.orientedHeight,
