@@ -485,6 +485,7 @@ final class ImportWindowTests: ViewerTestCase {
         ended(controller)
         XCTAssertEqual(there(), ["A.JPG", "Drone.JPG"].map { "2026-12-26/" + $0 })
         try mac.write(2_000, to: root.appendingPathComponent("Drone/B.JPG"))
+        becomeKey(controller)
         ready(controller)
         hold = try holdLook()
         controller.importButton.performClick(nil)
@@ -881,15 +882,15 @@ final class ImportWindowTests: ViewerTestCase {
 
 /// Holds the threads of the app that come to a place, until the test lets them go on.
 final class Hold: @unchecked Sendable {
-    private let reached = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+    private let reached = OSAllocatedUnfairLock(initialState: false), go = DispatchSemaphore(value: 0)
 
     func pass() {
-        reached.signal()
+        reached.withLock { $0 = true }
         if go.wait(timeout: .now() + 60) == .success { go.signal() }
     }
 
-    /// (True once for each that came.)
-    var isReached: Bool { reached.wait(timeout: .now()) == .success }
+    /// Somebody came here, and stays that way.
+    var isReached: Bool { reached.withLock { $0 } }
     func release() { go.signal() }
 }
 
