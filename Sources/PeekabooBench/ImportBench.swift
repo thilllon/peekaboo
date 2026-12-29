@@ -78,18 +78,16 @@ private enum ImportBenchError: Error, CustomStringConvertible {
 }
 
 /// `body` on a utility queue, as the app imports.
-private func onUtility<T>(_ body: () throws -> T) throws -> T {
-    try withoutActuallyEscaping(body) { body in
-        nonisolated(unsafe) let body = body
-        nonisolated(unsafe) var result: Result<T, Error>?
-        let done = DispatchSemaphore(value: 0)
-        DispatchQueue(label: "peekaboo.bench.import", qos: .utility).async {
-            result = Result { try body() }
-            done.signal()
-        }
-        done.wait()
-        return try result!.get()
+private func onUtility<T>(_ body: @escaping () throws -> T) throws -> T {
+    nonisolated(unsafe) let body = body
+    nonisolated(unsafe) var result: Result<T, Error>?
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue(label: "peekaboo.bench.import", qos: .utility).async {
+        result = Result { try body() }
+        done.signal()
     }
+    done.wait()
+    return try result!.get()
 }
 
 /// Reads `files` one after another past the page cache; the seconds it took.
