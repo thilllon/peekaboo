@@ -4664,8 +4664,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Why `action` runs for no other app: `exec:`; a print and an import, where a Return typed for the viewer prints in
     /// macOS's panel or imports in Peekaboo's window (every other question a command raises has no key: `FileActions.question`);
     /// and a folder or an app that the config does not name, where Peekaboo would bring photos that only it may read. What the
-    /// config names is the user's choice, and so is `ask`; but the folder of a slot with a relative path is next to a photo, on the path the other app
-    /// opened that by, and `last` may be such a one. Never whether a name looks like a path or an app is there.
+    /// config names is the user's choice, and so is `ask`; but the folder of a slot with a relative path is next to a photo,
+    /// on the path the other app opened that by, and `last` may be such a one. Never whether a name looks like a path or an app
+    /// is there.
     private func refusal(of action: Action) -> String? {
         var each = action
         if case .batch(_, let batched) = action { each = batched }

@@ -4,7 +4,8 @@ import Carbon.HIToolbox
 /// What Peekaboo asks before it installs a copy from a disk image (#139): the copy started from one (`Installation`) and
 /// the running copy that staged one (`DiskImageUpdate`); and before it quits while it imports photos (#131). One alert with
 /// the app's icon; those of an install name the versions. AppKit reads it to VoiceOver. Built only when it is asked; the
-/// hooks that ask it are faked in tests, which never show one (`makeAlert` and `choice(for:)` are tested on an alert that is never run).
+/// hooks that ask it are faked in tests, which never show one (`makeAlert` and `choice(for:)` are tested on an alert that is
+/// never run).
 struct InstallAlert<Choice: Equatable>: Equatable {
     struct Button: Equatable {
         var title: String

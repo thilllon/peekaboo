@@ -469,26 +469,39 @@ final class ImportWindowTests: ViewerTestCase {
 
     // MARK: Folders and the config
 
-    /// Return in the Folder field imports into the folder just typed, not into the one before, and config.toml keeps it.
+    /// Return in the Folder field, or a click on Import while it is edited, imports into the folder just typed, not into the one
+    /// before, and config.toml keeps it.
     func testReturnInTheFolderFieldImportsIntoTheNewFolder() throws {
         try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
         let controller = try open()
         let window = try XCTUnwrap(controller.window)
-        // (Twice: once from a plan that can be imported, once from one with nothing to import.)
-        for (folder, files) in [("Kim and Lee/{card}", ["Kim and Lee/EOS_DIGITAL/A.JPG"]), ("", ["A.JPG", "Kim and Lee/EOS_DIGITAL/A.JPG"])] {
+        var files: [String] = []
+        // Return with something to import and with nothing new, then a click with something to import again.
+        for (folder, file, isClick) in [("Kim and Lee/{card}", "Kim and Lee/EOS_DIGITAL/A.JPG", false), ("", "A.JPG", false),
+                                        ("Selects", "Selects/A.JPG", true)] {
+            if isClick {
+                try mac.put("NIKON", ["DCIM/B.JPG"])
+                XCTAssertTrue(spin(30) { controller.importButton.isEnabled })
+                files.append("Selects/B.JPG")
+            }
+            files = (files + [file]).sorted()
             XCTAssertTrue(window.makeFirstResponder(controller.folderField))
             let editor = try XCTUnwrap(controller.folderField.currentEditor() as? NSTextView)
             editor.selectAll(nil)
             editor.insertText(folder, replacementRange: editor.selectedRange())
-            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false,
-                keyCode: 36)))
+            if isClick {
+                controller.importButton.performClick(nil)
+            } else {
+                window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                    isARepeat: false, keyCode: 36)))
+            }
             XCTAssertTrue(spin(30) { self.there() == files && controller.report != nil && !controller.isImporting },
                           "\(there()), \(controller.status.stringValue)")
             XCTAssertTrue(spin(30) { controller.model.config.importFolder == folder })
             XCTAssertEqual(controller.folderField.stringValue, folder)
-            XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_DIGITAL   1 file, 2 KB · nothing new"] })
+            XCTAssertTrue(spin(30) { self.rows(controller).allSatisfy { $0.hasSuffix("1 file, 2 KB · nothing new") } })
         }
     }
 
