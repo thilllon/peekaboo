@@ -1043,14 +1043,10 @@ final class ImageListTests: ViewerTestCase {
         let url = writeImage(folder.appendingPathComponent("photo.jpg"), width: 1600, height: 1000, gray: 0.4)
         openAndWait(viewer, [url])
         XCTAssertTrue(spin(10) { viewer.shownTierForTests.map { $0 >= .screen } ?? false })
-        // Until the pipeline has nothing left to decode (a preview of the photo may follow its screen tier).
-        var last = -1
-        for _ in 0..<30 {
-            spin(0.3)
-            let now = viewer.pipeline.stats.decodes
-            if now == last, viewer.pipeline.queuedDecodes == 0 { break }
-            last = now
-        }
+        // Until the pipeline has nothing left to decode (a preview of the photo may follow its screen tier), and what it
+        // decoded last is there.
+        XCTAssertTrue(spin(20) { viewer.pipeline.isDecodingDone })
+        spin(0.3)
         let renderer = renderer(viewer)
         let decodes = viewer.pipeline.stats.decodes
         let shown = try XCTUnwrap(renderer.image)
@@ -1137,15 +1133,13 @@ final class ImageListTests: ViewerTestCase {
         XCTAssertTrue(lastScreen.isSubset(of: Set(thumbnails.made.map(\.name))))
         XCTAssertLessThan(thumbnails.made.count, firstScreen.count * 4, "thumbnails for rows passed over")
         // Back to the first screen by jumping far and back before the list followed (End, Home): only the first screen's
-        // rows come into view, from the cache (unless memory pressure let some go).
-        let pressure = MemoryPressureEvents()
+        // rows come into view, from the cache.
         let before = thumbnails.made.count
         viewer.perform(.last)
         viewer.perform(.first)
         XCTAssertTrue(spin(5) { self.isOnScreen(list, 0) }, "the list did not follow Home")
         display(viewer)
         spin(0.2)
-        try pressure.skipIfAny(dropping: "cached thumbnails")
         XCTAssertEqual(thumbnails.made.count, before, "cached thumbnails were made again")
         for name in firstScreen { XCTAssertEqual(thumbnails.count(name), 1, name) }
     }

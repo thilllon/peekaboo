@@ -42,6 +42,23 @@ final class HeadlessTests: ViewerTestCase {
         assertWindowServerShowsNothing()
     }
 
+    /// The system's memory pressure reaches neither the viewer, nor its pipeline, nor its renderer: on a busy Mac it would
+    /// drop in the middle of a test what that test waits for (#268).
+    func testAHeadlessViewerDoesNotHearOfMemoryPressure() throws {
+        let viewer = try makeViewer()
+        let renderer = try XCTUnwrap(property(viewer, "mainRenderer") as Renderer?)
+        for (object, name) in [(viewer, "memoryPressure"), (renderer, "pressureSource"),
+                               (viewer.pipeline, "pressureSource")] as [(Any, String)] {
+            let source = try XCTUnwrap(Mirror(reflecting: object).children.first { $0.label == name }, "no \(name)").value
+            XCTAssertNil(source as? DispatchSourceMemoryPressure, name)
+        }
+        // Another configuration keeps it so.
+        var config = AppConfig.default
+        config.cacheBudgetMB = 512
+        viewer.apply(config)
+        XCTAssertFalse(viewer.pipeline.config.monitorsMemoryPressure)
+    }
+
     /// Instant full screen changes the app's presentation options (menu bar and Dock hidden, then shown): another
     /// headless window that is ordered in meanwhile stays where it is, off every screen.
     func testFullScreenLeavesOtherHeadlessWindowsOffScreen() throws {

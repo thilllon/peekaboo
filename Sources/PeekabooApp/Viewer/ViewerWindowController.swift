@@ -471,10 +471,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var madeFolders = FolderTree.Skips()
     /// The bounds of a tree's listing (internal for tests).
     var treeBounds = (images: FolderTree.maximumImages, folders: FolderTree.maximumFolders)
+    /// Called on the listing's thread as the rest of an open is about to be listed: a tree's subfolders after its first
+    /// images, or a set after its first folder (tests hold the listing there, and look at what shows meanwhile).
+    var beforeListingRest: (@Sendable () -> Void)?
     /// The subfolders of the folder opened are still listing (internal for tests).
     var isListingTree: Bool { treeListing != nil }
-    /// How the listing of the tree opened last went (internal for tests and the trace): its batches and the longest
-    /// main-thread turn one took, and once it ended, what it listed.
+    /// How the listing of the tree opened last went (internal for tests and the trace): its batches and the most
+    /// CPU time of the main thread one took, and once it ended, what it listed.
     private(set) var treeStats = TreeStats()
     struct TreeStats {
         var batches = 0
@@ -607,12 +610,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if imageListOpen { rootView.sidebarWidth = ImageListPanel.width }
         viewerView = rootView.viewerView
         window.contentView = rootView
-        mainRenderer = Renderer(layer: viewerView.metalLayer)
+        let hearsPressure = presentation != .headless
+        mainRenderer = Renderer(layer: viewerView.metalLayer, monitorsMemoryPressure: hearsPressure)
         hud = HUD(parent: viewerView.overlayLayer)
         animationClock = AnimationClock(view: viewerView)
         let pool = PixelBufferPool(device: RenderContext.shared.device)
-        let pipelineConfig = Self.pipelineConfig(
+        var pipelineConfig = Self.pipelineConfig(
             configStore.config, base: PipelineConfig(screenLongSide: Self.largestScreenLongSide()))
+        pipelineConfig.monitorsMemoryPressure = hearsPressure
         pipeline = ImagePipeline(decoder: decoder, pool: pool, config: pipelineConfig)
         super.init(window: window)
         window.setFrameAutosaveName(Self.frameAutosaveName(for: presentation))
@@ -907,7 +912,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         /// On the listing's thread, once the first images are handed over (`first`), or what is still to list before
         /// them (`pending`: the folders up to the photo a tree was left on, which shows meanwhile; at launch, the rest of
         /// the search for the first images), applied as the listing: the tree's other folders, in batches.
-        let rest = { [weak self] (first: Listing?, pending: PendingStart?, lister: FolderTree.Lister?) in
+        let rest = { [weak self, beforeListingRest] (first: Listing?, pending: PendingStart?, lister: FolderTree.Lister?) in
             var lister = lister
             var listing = first
             // The event the tree's watcher starts from, taken before its subfolders are listed (`list`); at launch here,
@@ -923,6 +928,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 listing = prefix
             }
             guard var lister, let start = listing?.tree, start.continues, let cancellation else { return }
+            beforeListingRest?()
             Self.listTree(&lister, after: start, since: since, cancellation: cancellation) { message in
                 DispatchQueue.main.async { self?.treeListed(message, generation: generation) }
             }
@@ -6942,7 +6948,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 }
             }
         }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, beforeListingRest] in
             var lister = lister
             if firstImages, let images = lister.firstImages() {
                 DispatchQueue.main.async {
@@ -6950,6 +6956,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     self.showFirstImages(images, opened: opened)
                 }
             }
+            beforeListingRest?()
             let listing = lister.finish()
             // Built here, with the listing: naming a volume's switch asks the volume for its type.
             let refusal = listing.failures.first.map { Self.unreadableToast($0.error, folder: $0.folder) }
@@ -7391,7 +7398,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// O(batch): the photo on screen and its decodes stay), the set of the folders listed so far in its place (O(1), the one
     /// it replaces freed off the main thread), the image list's rows below the others, and the HUD's count.
     private func appendTreeBatch(_ set: BrowseSet, _ files: [ImageFile]) {
-        let started = Trace.now()
+        let started = Trace.now(), startedCPU = CPUClusters.threadNanos()
         let named = spansFolders
         let listed = if case .set(let before) = browseSource { before.items.count } else { 1 }
         let files = takenWhileListing.isEmpty ? files : withoutTaken(files[...])
@@ -7411,12 +7418,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         updateHUD()
         landed(from: listed)
-        let ms = Trace.ms(since: started)
         treeStats.batches += 1
-        treeStats.longestBatchMs = max(treeStats.longestBatchMs, ms)
+        treeStats.longestBatchMs = max(treeStats.longestBatchMs, Double(CPUClusters.threadNanos() - startedCPU) / 1e6)
         if Trace.enabled {
             Trace.log(String(format: "tree: %d more images, %d in %d folders, main thread %.3f ms", files.count,
-                             pipeline.files.count, set.items.count, ms))
+                             pipeline.files.count, set.items.count, Trace.ms(since: started)))
         }
     }
 
@@ -8048,7 +8054,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         observers.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
             self?.visibilityChanged()
         })
-        if presentation == .headless, let window { observers.append(window.keepOffScreen()) }
+        if presentation == .headless {
+            if let window { observers.append(window.keepOffScreen()) }
+            return
+        }
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         source.setEventHandler { [weak self, weak source] in
             guard let self, let source else { return }

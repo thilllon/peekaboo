@@ -158,6 +158,7 @@ final class SortWrapTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { viewer.pipeline.cachedTiers(for: first).contains(.screen) },
                       "the first photo was not prefetched on the last")
         // A memory warning keeps the screen tiers of the photos near the one on screen: the first is one of them.
+        viewer.pipeline.pressureHold = 0
         viewer.pipeline.handleMemoryPressure(critical: false)
         XCTAssertTrue(viewer.pipeline.cachedTiers(for: first).contains(.screen), "the first photo's tier was evicted")
         XCTAssertFalse(viewer.pipeline.cachedTiers(for: viewer.pipeline.files[4]).contains(.screen))
@@ -228,30 +229,19 @@ final class SortWrapTests: ViewerTestCase {
     func testWrapWaitsForATreeStillListing() throws {
         let viewer = try makeViewer(toml: "[general]\nwrap = true\n")
         writeSequence(2, in: folder, prefix: "r", width: 240, height: 160)
-        for k in 0..<30 {
-            let card = folder.appendingPathComponent(String(format: "Card %02d", k), isDirectory: true)
-            try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
-            for i in 0..<600 {
-                FileManager.default.createFile(atPath: card.appendingPathComponent(String(format: "x%05d.jpg", i)).path,
-                                               contents: nil)
-            }
-        }
+        writeSequence(2, in: folder.appendingPathComponent("Card", isDirectory: true), prefix: "c", width: 240, height: 160)
+        let hold = ListingHold(viewer)
         viewer.open([folder])
-        var checked = false
-        let done = spin(60) {
-            if !checked, viewer.isListingTree, viewer.pipeline.currentFile != nil, viewer.pipeline.files.count > 1 {
-                checked = true
-                viewer.perform(.last)
-                let last = viewer.pipeline.index
-                viewer.perform(.next)
-                XCTAssertEqual(viewer.pipeline.index, last, "went round a tree still listing")
-                XCTAssertEqual(self.toastText(viewer), "Still listing the folders")
-            }
-            return !viewer.isListingTree && !viewer.isListingPendingForTests
-        }
-        XCTAssertTrue(done, "the tree was not listed")
-        XCTAssertTrue(checked, "the tree was listed before the test could step")
+        XCTAssertTrue(spin(30) { viewer.isListingTree }, "the first images waited for the subfolder")
         viewer.perform(.last)
+        XCTAssertEqual(viewer.pipeline.index, 1)
+        viewer.perform(.next)
+        XCTAssertEqual(viewer.pipeline.index, 1, "went round a tree still listing")
+        XCTAssertEqual(toastText(viewer), "Still listing the folders")
+        hold.release()
+        XCTAssertTrue(spin(30) { !viewer.isListingTree }, "the tree was not listed")
+        viewer.perform(.last)
+        XCTAssertEqual(viewer.pipeline.index, 3)
         viewer.perform(.next)
         XCTAssertEqual(viewer.pipeline.index, 0, "once listed it goes round")
     }

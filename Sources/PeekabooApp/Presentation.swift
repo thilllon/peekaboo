@@ -10,7 +10,8 @@ import AppKit
 /// keyboard focus (tests also set the `.prohibited` activation policy). The window is never visible
 /// (`occlusionState`), so it behaves as a hidden one: an animation does not start playing on its own. Instant full
 /// screen keeps the window off screen at the screen's size; native full screen, which takes a Space on a screen, is
-/// skipped.
+/// skipped. Nor does a viewer hear of the system's memory pressure, which drops what is cached: what a test finds does not
+/// depend on how busy the Mac is (#268).
 ///
 /// A stored value, not an environment lookup: the launch path pays one comparison per order-in.
 enum Presentation {
