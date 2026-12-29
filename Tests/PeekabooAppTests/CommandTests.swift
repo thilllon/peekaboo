@@ -2136,8 +2136,8 @@ final class CommandTests: ViewerTestCase {
             onLate?($0)
         }
         let rename = send(viewer, "file.rename:W")
-        XCTAssertTrue(spin(20) { viewer.isRunningFileOperation })
-        viewer.perform(.undo)
+        // In the turn that began it: a Mac that stops for a moment begins and ends it before `spin` looks again.
+        asSoonAs({ viewer.isRunningFileOperation }) { viewer.perform(.undo) }
         guard case .failed(let why)? = wait(rename) else { return XCTFail("the photo is split") }
         XCTAssertTrue(why.contains("img00.jpg is split"), why)
         XCTAssertTrue(spin(20) { self.listing(self.folder) == ["img00.CR3", "img00.jpg", "img01.jpg"] }, "\(listing(folder))")
