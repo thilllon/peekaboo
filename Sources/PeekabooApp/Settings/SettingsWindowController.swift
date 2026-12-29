@@ -203,14 +203,6 @@ final class ConfigProblemBanner: NSStackView {
     init(_ openConfigFile: @escaping () -> Void) {
         open = ControlAction { _ in openConfigFile() }
         super.init(frame: .zero)
-        text.textColor = .systemRed
-        text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        text.preferredMaxLayoutWidth = 470
-        let warning = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Error")!)
-        warning.contentTintColor = .systemRed
-        let button = NSButton(title: "Open config.toml", target: open, action: #selector(ControlAction.fire(_:)))
-        button.controlSize = .small
-        for view in [warning, text, NSView(), button] { addArrangedSubview(view) }
         orientation = .horizontal
         alignment = .centerY
         edgeInsets = NSEdgeInsets(top: 10, left: 20, bottom: 0, right: 20)
@@ -219,8 +211,21 @@ final class ConfigProblemBanner: NSStackView {
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
+    /// At the first problem: the symbol costs 4 ms.
+    private func fill() {
+        text.textColor = .systemRed
+        text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        text.preferredMaxLayoutWidth = 470
+        let warning = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Error")!)
+        warning.contentTintColor = .systemRed
+        let button = NSButton(title: "Open config.toml", target: open, action: #selector(ControlAction.fire(_:)))
+        button.controlSize = .small
+        for view in [warning, text, NSView(), button] { addArrangedSubview(view) }
+    }
+
     /// True when it came or went: the window's height changes.
     func show(_ problem: String?) -> Bool {
+        if problem != nil, arrangedSubviews.isEmpty { fill() }
         text.stringValue = problem ?? ""
         guard isHidden != (problem == nil) else { return false }
         isHidden = problem == nil

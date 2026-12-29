@@ -146,8 +146,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     private(set) var example = SettingsForm.noteLabel(" ")
     private(set) var status = NSTextField(wrappingLabelWithString: " ")
     private(set) var bar = NSProgressIndicator()
-    private let details = NSTextView.scrollableTextView()
-    private var detailsHeight: NSLayoutConstraint!
+    /// The rest of a report: made at the first one that has more to say (its layout costs the first opening 6 ms).
+    private var details: (view: NSScrollView, height: NSLayoutConstraint)?
+    private let bottom = NSStackView()
     private(set) var showButton: NSButton!
     private(set) var importButton: NSButton!
     private static let width: CGFloat = 620
@@ -237,14 +238,6 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         status.preferredMaxLayoutWidth = Self.width - 60
         bar.isIndeterminate = false
         bar.isHidden = true
-        let text = details.documentView as! NSTextView
-        text.isEditable = false
-        text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        text.textColor = .labelColor
-        text.setAccessibilityLabel("Files that were not copied")
-        details.borderType = .bezelBorder
-        details.isHidden = true
-        detailsHeight = details.heightAnchor.constraint(equalToConstant: 0)
         showButton = form.button("Show Photos") { [weak self] in
             guard let self else { return }
             app.open(folders)
@@ -254,7 +247,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             if isImporting { stop() } else { startImport() }
         }
         let buttons = NSStackView(views: [NSView(), showButton, importButton])
-        let bottom = NSStackView(views: [status, bar, details, buttons])
+        for view in [status, bar, buttons] { bottom.addArrangedSubview(view) }
         bottom.orientation = .vertical
         bottom.alignment = .leading
         bottom.edgeInsets = NSEdgeInsets(top: 0, left: 30, bottom: 20, right: 30)
@@ -267,8 +260,6 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             banner.widthAnchor.constraint(equalTo: content.widthAnchor),
             bottom.widthAnchor.constraint(equalTo: content.widthAnchor),
             bar.widthAnchor.constraint(equalToConstant: Self.width - 60),
-            details.widthAnchor.constraint(equalToConstant: Self.width - 60),
-            detailsHeight,
             buttons.widthAnchor.constraint(equalToConstant: Self.width - 60),
         ])
         return content
@@ -682,11 +673,27 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     /// The rest of a report, which may name thousands of files: text that scrolls and can be copied.
     private func showDetails(_ text: String) {
-        let view = details.documentView as! NSTextView
-        if view.string != text { view.string = text }
-        details.isHidden = text.isEmpty
-        let lines = text.utf8.reduce(text.isEmpty ? 0 : 1) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
-        detailsHeight.constant = CGFloat(min(max(lines, 3), 10)) * 15 + 6
+        details?.view.isHidden = text.isEmpty
+        guard !text.isEmpty else { return }
+        let (view, height) = details ?? makeDetails()
+        let textView = view.documentView as! NSTextView
+        if textView.string != text { textView.string = text }
+        let lines = text.utf8.reduce(1) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
+        height.constant = CGFloat(min(max(lines, 3), 10)) * 15 + 6
+    }
+
+    private func makeDetails() -> (view: NSScrollView, height: NSLayoutConstraint) {
+        let view = NSTextView.scrollableTextView(), text = view.documentView as! NSTextView
+        text.isEditable = false
+        text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        text.textColor = .labelColor
+        text.setAccessibilityLabel("Files that were not copied")
+        view.borderType = .bezelBorder
+        let made = (view, view.heightAnchor.constraint(equalToConstant: 0))
+        bottom.insertArrangedSubview(view, at: 2)  // under the status and the progress
+        NSLayoutConstraint.activate([view.widthAnchor.constraint(equalToConstant: Self.width - 60), made.1])
+        details = made
+        return made
     }
 
     // MARK: Importing
