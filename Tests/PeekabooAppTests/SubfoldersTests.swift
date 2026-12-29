@@ -341,8 +341,13 @@ final class SubfoldersTests: ViewerTestCase {
         photos(1, in: sub("A"), prefix: "a")
         openTree(viewer, at: "r00.jpg")
         XCTAssertFalse(viewer.treeStats.capped)
-        photos(3, in: sub("B"), prefix: "b")
-        photos(1, in: sub("C"), prefix: "c")
+        // Each folder comes whole: the watcher may list one that is still being written, which fits then and stays as it grows.
+        let card = root.appendingPathComponent("card", isDirectory: true)
+        photos(3, in: card.appendingPathComponent("B", isDirectory: true), prefix: "b")
+        photos(1, in: card.appendingPathComponent("C", isDirectory: true), prefix: "c")
+        for name in ["B", "C"] {
+            try FileManager.default.moveItem(at: card.appendingPathComponent(name, isDirectory: true), to: sub(name))
+        }
         viewer.rescanFolder()
         XCTAssertTrue(spin(10) { viewer.treeStats.capped })
         XCTAssertEqual(places(viewer), ["r00.jpg", "A/a00.jpg"])
