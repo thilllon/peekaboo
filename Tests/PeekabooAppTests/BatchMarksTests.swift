@@ -60,6 +60,27 @@ final class BatchMarksTests: ViewerTestCase {
         return hold
     }
 
+    /// The folder's tags are not read before `release`.
+    private final class HeldReads {
+        private let queue = DispatchQueue(label: "held")
+        private var isHeld = true
+
+        init(_ viewer: ViewerWindowController) {
+            queue.suspend()
+            viewer.picksReadQueue = queue
+        }
+
+        deinit { release() }
+
+        func release() {
+            if isHeld { queue.resume() }
+            isHeld = false
+        }
+
+        /// Until what was held has run.
+        func wait() { queue.sync {} }
+    }
+
     private func reach(_ hold: Hold, line: UInt = #line) {
         XCTAssertTrue(spin(20) { hold.isReached }, "it did not begin", line: line)
     }
@@ -67,6 +88,9 @@ final class BatchMarksTests: ViewerTestCase {
     private func picks(_ viewer: ViewerWindowController) -> PickSet { property(viewer, "picks") ?? PickSet() }
     private func revision(_ viewer: ViewerWindowController) -> Int { property(viewer, "marksRevision") ?? -1 }
     private func names(_ viewer: ViewerWindowController) -> [String] { viewer.pipeline.files.map(\.name) }
+    private func parts(_ viewer: ViewerWindowController) -> [String] {
+        ((property(hud(viewer), "content") as HUDContent?)?.line ?? "").components(separatedBy: "  ·  ")
+    }
     private func tags(_ urls: [URL]) -> [[String]] { urls.map { FileOperations.tags(of: $0).names } }
 
     /// Until the folder's tags are read, and those a batch wrote.
@@ -188,18 +212,24 @@ final class BatchMarksTests: ViewerTestCase {
         XCTAssertEqual(toastAfter(viewer, .batch(.picks, .flag("none"))), "No picks: P picks the photo on screen")
     }
 
-    /// The picks unflagged in the picks-only view: it ends, on the photo on screen, and says so. The undo brings the picks back,
-    /// not the view.
+    /// The picks unflagged in the picks-only view: it ends, on the photo on screen, and the summary says so, for as long as it
+    /// shows. The undo brings the picks back, not the view.
     func testThePicksUnflaggedEndThePicksOnlyView() throws {
         let (viewer, urls, picked) = try openPicks()
         viewer.perform(.next)
         viewer.perform(.picksOnly)
         XCTAssertEqual(viewer.pipeline.files.count, 5)
         let revision = viewer.pipeline.filesRevision
+        var said: [String] = [], seconds: TimeInterval = 0
+        hud(viewer).onToast = {
+            said.append($0)
+            seconds = $1
+        }
         viewer.perform(.batch(.filtered, .flag("none")))
-        XCTAssertEqual(toastText(viewer), "Clearing the flag of 5 picks…")
         settle(viewer)
-        XCTAssertEqual(toastText(viewer), "No picks in this folder")
+        XCTAssertEqual(said, ["Clearing the flag of 5 picks…", "Flag cleared on 5 picks · ⌘Z",
+                              "Flag cleared on 5 picks · ⌘Z · no picks left"])
+        XCTAssertEqual(seconds, 2.5)
         XCTAssertFalse(viewer.isPicksOnly)
         XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent))
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "img01.jpg")
@@ -243,7 +273,7 @@ final class BatchMarksTests: ViewerTestCase {
         revision = viewer.pipeline.filesRevision
         viewer.perform(.batch(.filtered, .label("none")))
         settle(viewer)
-        XCTAssertEqual(toastText(viewer), "No photos in this folder match Red")
+        XCTAssertEqual(toastText(viewer), "Label cleared on 2 photos · ⌘Z · nothing left in Red")
         XCTAssertEqual(viewer.pipeline.files.count, 8)
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "img03.jpg")
         XCTAssertEqual(viewer.pipeline.filesRevision, revision + 1)
@@ -258,7 +288,7 @@ final class BatchMarksTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.filesRevision, revision, "of photos it hides")
         viewer.perform(.undo)
         settle(viewer)
-        XCTAssertEqual(toastText(viewer), "No photos in this folder match Blue")
+        XCTAssertEqual(toastText(viewer), "Undo: Tags of 5 photos · nothing left in Blue")
         XCTAssertEqual(viewer.pipeline.filesRevision, revision + 1)
         viewer.perform(.filter("label:red"))
         XCTAssertEqual(viewer.pipeline.files.count, 6)
@@ -491,11 +521,7 @@ final class BatchMarksTests: ViewerTestCase {
     /// user does to one of them meanwhile holds: a mark, another name, the Trash.
     func testNothingIsLostWhileTheMarksAreRead() throws {
         let (viewer, urls, _) = try openPicks()
-        let queue = DispatchQueue(label: "held")
-        viewer.picksReadQueue = queue
-        queue.suspend()
-        var isHeld = true
-        defer { if isHeld { queue.resume() } }
+        let reads = HeldReads(viewer)
         viewer.perform(.next)
         viewer.perform(.batch(.picks, .rate(3)))
         XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation })
@@ -514,8 +540,7 @@ final class BatchMarksTests: ViewerTestCase {
         show(viewer, "img04.jpg")
         viewer.perform(.trash)
         XCTAssertEqual(viewer.pipeline.files.count, 7)
-        queue.resume()
-        isHeld = false
+        reads.release()
         settle(viewer)
         XCTAssertTrue(spin(20) { !viewer.isListingAgainForTests && !self.picks(viewer).isReading })
         XCTAssertEqual(picks(viewer).count, 4)
@@ -539,11 +564,7 @@ final class BatchMarksTests: ViewerTestCase {
     /// the folder that began before them lands in between.
     func testATagSeenWhileItRunsShowsAtItsEnd() throws {
         let (viewer, urls, _) = try openPicks(at: 1)
-        let hold = holdMarks(of: "img04.jpg"), queue = DispatchQueue(label: "held")
-        viewer.picksReadQueue = queue
-        queue.suspend()
-        var isHeld = true
-        defer { if isHeld { queue.resume() } }
+        let hold = holdMarks(of: "img04.jpg"), reads = HeldReads(viewer)
         writeImage(folder.appendingPathComponent("img08.jpg"), width: 300, height: 200, gray: 0.5)
         XCTAssertTrue(spin(20) { viewer.rescanFolder(); return viewer.pipeline.files.count == 9 && self.picks(viewer).isReading })
         viewer.perform(.batch(.picks, .rate(3)))
@@ -555,12 +576,135 @@ final class BatchMarksTests: ViewerTestCase {
             XCTAssertTrue(spin(20) { (self.property(viewer, "tagReadSerials") as [URL: Int]?)?.isEmpty == true })
         }
         XCTAssertEqual(picks(viewer).rejectCount, 0)
-        queue.resume()
-        isHeld = false
+        reads.release()
         XCTAssertTrue(spin(20) { !self.picks(viewer).isReading })
         hold.release()
         settle(viewer)
         XCTAssertEqual(picks(viewer).rejectCount, 1)
         XCTAssertEqual(picks(viewer).ratedCount(atLeast: 3), 5)
+    }
+
+    /// A filter, or the picks-only view, begun before the marks a batch wrote are read goes by them once they are: until then it
+    /// does not say that no photo has them, nor how many it keeps, and a step does not end it.
+    func testAFilterBegunWhileTheMarksAreReadWaitsForThem() throws {
+        let (viewer, urls, picked) = try openPicks(at: 1, red: [3, 5])
+        /// Runs `batch`, whose marks are not read yet as it ends.
+        func run(_ batch: Action, _ text: String, line: UInt = #line) -> HeldReads {
+            let reads = HeldReads(viewer)
+            viewer.perform(batch)
+            XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation }, line: line)
+            XCTAssertEqual(toastText(viewer), text, line: line)
+            return reads
+        }
+        func value() -> String? { (property(viewer, "viewerView") as ViewerView?)?.accessibilityValue() as? String }
+        let picks = picked.map(\.lastPathComponent)
+        var reads = run(.batch(.picks, .label("blue")), "Label Blue on 5 picks · ⌘Z")
+        XCTAssertEqual(toastAfter(viewer, .filter("same")), "Still reading the folder's tags: try again in a moment")
+        XCTAssertEqual(toastAfter(viewer, .filter("label:blue")), "Filter: Blue (reading the tags…)")
+        XCTAssertEqual(names(viewer), ["img01.jpg"])
+        XCTAssertTrue(parts(viewer).contains("Blue …"), "\(parts(viewer))")
+        viewer.perform(.next)
+        XCTAssertEqual(names(viewer), ["img01.jpg"], "the step ended the filter")
+        reads.release()
+        settle(viewer)
+        XCTAssertEqual(names(viewer), picks)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img01.jpg")
+        XCTAssertTrue(parts(viewer).contains("Blue 1/5"), "\(parts(viewer))")
+        viewer.perform(.filter("none"))
+
+        // Picks by the marks before, and no picks by the new ones; then the other way round.
+        reads = run(.batch(.picks, .flag("reject")), "Reject on 5 picks · ⌘Z")
+        XCTAssertEqual(toastAfter(viewer, .picksOnly), "Picks only (reading the tags…)")
+        XCTAssertTrue(parts(viewer).contains("Picks 1/…"), "\(parts(viewer))")
+        XCTAssertEqual(value()?.hasPrefix("1 of an unknown number of picks"), true, value() ?? "-")
+        reads.release()
+        settle(viewer)
+        XCTAssertEqual(toastText(viewer), "No picks in this folder")
+        XCTAssertEqual(names(viewer), urls.map(\.lastPathComponent))
+        reads = run(.undo, "Undo: Tags of 5 photos")
+        XCTAssertEqual(toastAfter(viewer, .picksOnly), "Picks only (reading the tags…)")
+        XCTAssertEqual(names(viewer), ["img01.jpg"])
+        reads.release()
+        settle(viewer)
+        XCTAssertEqual(names(viewer), picks)
+        XCTAssertTrue(parts(viewer).contains("Picks 1/5"), "\(parts(viewer))")
+    }
+
+    /// An undo pressed before the marks of a batch are read takes them back in one change too: a read that finds some of them
+    /// undone and some not is left out, that of the batch's end and that of a photo that came meanwhile.
+    func testAnUndoPressedWhileTheMarksAreReadShowsNothingHalfway() throws {
+        let (viewer, _, _) = try openPicks(at: 1, red: Set(1..<8))
+        viewer.perform(.filter("label:red"))
+        let red = names(viewer)
+        XCTAssertEqual(red.count, 7)
+        let reads = HeldReads(viewer)
+        viewer.perform(.batch(.filtered, .label("blue")))
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation })
+        drainMainQueue()  // the read waits in its queue
+        let hold = holdMarks(of: "img04.jpg")
+        viewer.perform(.undo)
+        reach(hold)
+        reads.release()
+        reads.wait()
+        drainMainQueue()
+        XCTAssertEqual(names(viewer), red)
+        writeImage(folder.appendingPathComponent("img08.jpg"), width: 300, height: 200, gray: 0.5)
+        XCTAssertTrue(spin(20) {
+            viewer.rescanFolder()
+            return (self.property(viewer, "picksListing") as [ImageFile]?)?.count == 9 && !self.picks(viewer).isReading
+        })
+        XCTAssertEqual(names(viewer), red)
+        let revision = viewer.pipeline.filesRevision
+        hold.release()
+        settle(viewer)
+        XCTAssertEqual(names(viewer), red)
+        XCTAssertEqual(viewer.pipeline.filesRevision, revision)
+        XCTAssertEqual(toastAfter(viewer, .batch(.filtered, .label("red"))), "Setting Label Red on 7 photos…")
+        settle(viewer)
+        XCTAssertEqual(toastText(viewer), "7 photos had Label Red already")
+    }
+
+    /// A photo that comes into the folder while a batch, or its undo, runs has the folder read: the marks set so far are not in
+    /// it, nor are those of the photos stepped to meanwhile.
+    func testAReadOfTheFolderMeanwhileLeavesTheMarksToTheEnd() throws {
+        let (viewer, _, _) = try openPicks()
+        for (step, action) in [Action.batch(.picks, .rate(3)), .undo].enumerated() {
+            let before = picks(viewer).ratedCount(atLeast: 3), hold = holdMarks(of: "img04.jpg")
+            viewer.perform(action)
+            reach(hold)
+            show(viewer, "img02.jpg")
+            readTags(viewer)
+            writeImage(folder.appendingPathComponent("img1\(step).jpg"), width: 300, height: 200, gray: 0.5)
+            XCTAssertTrue(spin(20) {
+                viewer.rescanFolder()
+                return (self.property(viewer, "picksListing") as [ImageFile]?)?.count == 9 + step && !self.picks(viewer).isReading
+            })
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 3), before, action.id)
+            hold.release()
+            settle(viewer)
+            XCTAssertEqual(picks(viewer).ratedCount(atLeast: 3), 5 - before, action.id)
+        }
+    }
+
+    /// The lines of the photos passed before the batch, which are kept for a step back, are not shown again: a label moves no
+    /// count of theirs. Nor are those of its undo.
+    func testAStepBackShowsTheNewMarksAtOnce() throws {
+        let (viewer, _, picked) = try openPicks()
+        let red = FileTags.labelNames[6]
+        /// Steps by `action` to photo `name`, whose line is drawn ahead; whether it says Red in the step's own turn.
+        func steps(_ action: Action, to name: String, line: UInt = #line) -> Bool {
+            XCTAssertTrue(spin(30) { viewer.neighbourLinesDrawnForTests }, "no lines", line: line)
+            viewer.perform(action)
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, name, line: line)
+            return parts(viewer).contains { $0.contains(red) }
+        }
+        let names = names(viewer), isPicked = names.map { picked.map(\.lastPathComponent).contains($0) }
+        for k in 1..<8 { XCTAssertFalse(steps(.next, to: names[k])) }
+        viewer.perform(.batch(.picks, .label("red")))
+        settle(viewer)
+        for k in (0..<7).reversed() { XCTAssertEqual(steps(.previous, to: names[k]), isPicked[k], names[k]) }
+        viewer.perform(.undo)
+        settle(viewer)
+        for k in 1..<8 { XCTAssertFalse(steps(.next, to: names[k]), names[k]) }
     }
 }

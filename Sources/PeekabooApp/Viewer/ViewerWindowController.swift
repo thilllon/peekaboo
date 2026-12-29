@@ -305,10 +305,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// and inode are as they were, so the next folder-wide read, which is due, is told. Until it lands, a photo's own tag read
     /// leaves its marks to it: they show together, and a filtered set is made once.
     private var picksToRead: Set<String> = []
+    /// They wait for that read since a batch, its undo or its redo ended: the marks known are those of before it (`marksKnown`).
+    private var marksDue = false
+    /// The toast of what set them, while it waits: when the filter keeps no photo by the new marks, that joins it.
+    private var marksToast: (shown: Int, text: String, seconds: TimeInterval)?
     /// The filter (#98; nil: every photo): `pipeline.files` holds the photos of `allFiles` it keeps, in their order, plus
     /// the photo on screen when it does not match (its marks changed there, or the filter began on it) until the user
     /// moves on. The picks-only view (`view.picks_only`) is the filter `.picks`.
     private var filter: BrowseFilter?
+    /// The filter began before the marks it goes by were known (`marksKnown`): how many photos it keeps, their read says.
+    private var filterAwaitsMarks = false
     /// What the HUD and the toasts call the filter (`BrowseFilter.name`), made when it changes, never per navigation.
     private var filterName = ""
     /// The whole browsing set while a filter is on (otherwise that is `pipeline.files`).
@@ -2046,7 +2052,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             position = "…/…"
         } else if let filter {
             // Until the folder's first tag read lands, the filtered set's size is not known yet.
-            let known = picksKnown
+            let known = filterKnown
             if matches(file) {
                 // The position counts the filtered set (`Picks 12/37`, `Yellow 12/120`); in the picks-only view, the
                 // target shows on its own.
@@ -2124,7 +2130,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var listing = false, tree = false, refused = false
         /// The photos are named after their folders (`spansFolders`).
         var folders = false
-        var filter = "", picksKnown = false, picks = 0, rated = 0, rejects = 0, target = 0, minRating = 0
+        var filter = "", filterKnown = false, picksKnown = false, picks = 0, rated = 0, rejects = 0, target = 0, minRating = 0
         var autoAdvance = false, mode = AppConfig.HUDMode.minimal
         /// The burst view's bursts (`burstsChanges`; -1 with the view off, whose lines name no burst).
         var bursts = -1
@@ -2152,8 +2158,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return HUDState(open: openGeneration, files: pipeline.files.count, filesRevision: pipeline.filesRevision,
                         listing: listingPending, tree: treeListing != nil, refused: refusedListing != nil,
                         folders: spansFolders,
-                        filter: filter == nil ? "" : filterName, picksKnown: picksKnown, picks: picks.count,
-                        rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
+                        filter: filter == nil ? "" : filterName, filterKnown: filterKnown, picksKnown: picksKnown,
+                        picks: picks.count, rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
                         target: configStore.config.cullTarget, minRating: minRating, autoAdvance: autoAdvance, mode: hud.mode,
                         bursts: burstView ? burstsChanges : -1, pane: hud.paneSize, style: hud.style,
                         drawable: viewerView.metalLayer.drawableSize, keepZoom: renderer.keepZoom,
@@ -2365,7 +2371,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// marks while its own are.
     private var awaitedWords: VoiceOver.Awaited {
         var awaited: VoiceOver.Awaited = []
-        if listingPending || treeListing != nil || filter != nil && !picksKnown { awaited.insert(.count) }
+        if listingPending || treeListing != nil || filter != nil && !filterKnown { awaited.insert(.count) }
         if let file = pipeline.currentFile, tagReadSerials[file.url] != nil || picksToRead.contains(file.name) {
             awaited.insert(.marks)
         }
@@ -2405,7 +2411,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         func number(_ n: Int) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
         if listingPending { return "still listing the folder" }
         if filter != nil, !matches(file) { return filter == .picks ? "not a pick" : "filtered out" }
-        let count = refusedListing == nil && (filter == nil || picksKnown) ? pipeline.files.count : nil
+        let count = refusedListing == nil && (filter == nil || filterKnown) ? pipeline.files.count : nil
         let position = "\(number(index + 1)) of \(count.map(number) ?? "an unknown number")"
         if filter == .picks { return position + (count.map { $0 == 1 ? " pick" : " picks" } ?? " of picks") }
         if filter != nil { return position + " in " + inWords(filterName) }
@@ -2715,7 +2721,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// The marks known are those of now: not while the tags a batch has just written are read (`picksToRead`), when what is done
     /// with every photo of a mark would be done with those that had it before.
-    private var marksKnown: Bool { picksKnown && (picksToRead.isEmpty || !picks.isReading) }
+    private var marksKnown: Bool { picksKnown && !marksDue }
+
+    /// How many photos the filter keeps is known. One that was on when a batch wrote the marks keeps its photos, and their count,
+    /// until these are read.
+    private var filterKnown: Bool { picksKnown && !filterAwaitsMarks }
 
     /// Which files of the browsing set are picks, rejects, rated and coloured (the same tag read): read off the main thread
     /// (utility QoS) after this run-loop turn, so at launch after the first frame. Files of the listing read last keep
@@ -2733,7 +2743,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let known = picks
         let forgotten = picksForgotten
         let forgottenBatches = picksForgottenBatches
-        let marked = picksToRead
+        // While a batch marks its photos, or an undo puts their marks back, a read would find some of each: they wait for the one
+        // at its end.
+        let marked = fileActionsMade?.isMarking == true ? [] : picksToRead
         let star = config.starCharacter
         let sidecars = config.ratingXMP
         picks.beginRead()
@@ -2757,7 +2769,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                         Retired.release(read)
                         return
                     }
-                    self.finishReadingPicks(read, ms: ms)
+                    self.finishReadingPicks(read, marked: marked.count, ms: ms)
                 }
             }
         }
@@ -2909,7 +2921,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The metadata sweep starts over the set in the next turn: until then the pipeline speaks of the set before.
     private var sweepIsDue = false
 
-    private func finishReadingPicks(_ read: PicksRead, ms: Double) {
+    /// `marked`: how many of the photos of `picksToRead` it read. All of them, or none.
+    private func finishReadingPicks(_ read: PicksRead, marked: Int, ms: Double) {
         let before = picks.urls
         let wasKnown = picksKnown
         // The marks the read replaces (a folder's rejects, say) are freed off the main thread.
@@ -2919,15 +2932,22 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         marksRevision &+= 1
         Retired.release(picksListing)
         picksListing = read.listing
-        // While a batch marks its photos they wait for the read at its end: this one may have been before the marks.
-        let isMarked = !picksToRead.isEmpty && fileActionsMade?.isMarking != true
+        let isMarked = marked > 0 && marked == picksToRead.count
+        let summary = isMarked ? marksToast.flatMap { hud.isShowingToast($0.shown) ? $0 : nil } : nil
         if isMarked {
             Retired.release(picksToRead)
-            picksToRead = []
+            (picksToRead, marksDue, marksToast) = ([], false, nil)
+            // Every line drawn ahead, those of the photos passed too, shows the marks before, and no count may say so.
+            neighbourInfo.removeAll(keepingCapacity: true)
         }
+        let beganBefore = filterAwaitsMarks
+        filterAwaitsMarks = beganBefore && marksDue
         // The lines of the photo on screen and its neighbours show their tags too.
         defer {
-            if isMarked { for case let file? in [pipeline.currentFile] + nearPhotos() { loadTags(for: file) } }
+            if isMarked {
+                for case let file? in [pipeline.currentFile] + nearPhotos() { loadTags(for: file) }
+                if !pipeline.isSkimming { prepareNeighbourInfo() }
+            }
         }
         // The tags are read: the metadata sweep goes on over the same listing (the array `picksListing` keeps, so the
         // sweep adds no reference to the pipeline's set).
@@ -2935,18 +2955,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         pipeline.sweepMetadata(of: read.listing)
         Trace.log(String(format: "picks: %d of %d files, %d rejects, %d rated (%d read in %.1f ms)", picks.count,
                          read.listing.count, picks.rejectCount, picks.ratedCount(atLeast: 1), read.read, ms))
-        if let filter {
+        if let filter, !filterAwaitsMarks {
             let place = spansFolders ? "these folders" : "this folder"
-            if filter == .picks, picks.isEmpty {
-                clearFilter(toast: "No picks in \(place)")
-                return
+            /// No photo has the marks the filter goes by. The summary of what took them, the last thing said, goes on with that.
+            func endFilter(_ alone: String) {
+                let left = nothingLeft
+                clearFilter(toast: nil)
+                hud.showToast(summary.map { "\($0.text) · \(left)" } ?? alone, seconds: summary?.seconds ?? 1.2)
             }
+            if filter == .picks, picks.isEmpty { return endFilter("No picks in \(place)") }
             // The picks-only view follows the picks; another filter any file's marks, which the read may have changed.
             if filter == .picks {
-                if picks.urls != before || !wasKnown { refreshFilteredSet() }
+                if picks.urls != before || !wasKnown || beganBefore { refreshFilteredSet() }
             } else if !refreshFilteredSet(unlessEmpty: true) {
-                clearFilter(toast: "No photos in \(place) match \(filterName)")
-                return
+                return endFilter("No photos in \(place) match \(filterName)")
             }
         }
         // The cull counter's counts may have changed without the picks.
@@ -2987,6 +3009,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             next = nil
         case "same":
             guard let file = pipeline.currentFile else { return }
+            if marksDue, picksToRead.contains(file.name) {
+                return refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+            }
             let same = BrowseFilter.same(as: picks.marks(of: file))
             next = same == filter ? nil : same
         default:
@@ -3010,7 +3035,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             refuse(spansFolders || treeListing != nil ? "Still listing the folders" : "Still listing the folder")
             return
         }
-        if picksOnly, picks.isEmpty, picksKnown {
+        if picksOnly, picks.isEmpty, marksKnown {
             refuse("No picks yet: P picks the photo on screen")
             return
         }
@@ -3028,11 +3053,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             set = picks.subset(of: all, by: next, keeping: current)
         }
         let count = picks.matches(current, next) ? set.files.count : set.files.count - 1
-        if !picksOnly, picksKnown, count == 0 {
+        if !picksOnly, marksKnown, count == 0 {
             refuse("No photos match \(next.name)")
             return
         }
         filter = next
+        filterAwaitsMarks = !marksKnown
         filterName = next.name
         allFiles = all
         pipeline.setFiles(set.files, index: set.kept ?? 0)
@@ -3040,9 +3066,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         presentCurrent()
         updateHUD()
         if picksOnly {
-            hud.showToast(picksKnown ? "Picks only: \(picks.count)" : "Picks only (reading the tags…)")
+            hud.showToast(marksKnown ? "Picks only: \(picks.count)" : "Picks only (reading the tags…)")
         } else {
-            hud.showToast(picksKnown ? "Filter: \(filterName) · \(count)" : "Filter: \(filterName) (reading the tags…)")
+            hud.showToast(marksKnown ? "Filter: \(filterName) · \(count)" : "Filter: \(filterName) (reading the tags…)")
         }
         Trace.log(String(format: "filter %@: %d of %d files, %.2f ms", filterName, set.files.count, all.count,
                          Trace.ms(since: started)))
@@ -3141,7 +3167,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         picksListing = []
         picksForgotten = []
         picksForgottenBatches = []
-        picksToRead = []
+        (picksToRead, marksDue, marksToast, filterAwaitsMarks) = ([], false, nil, false)
         picksReadGeneration &+= 1
         holdSweep()  // no tag read is in flight any more
         if replacingFiles {
@@ -3726,6 +3752,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .undo, .redo:
             if result.failed { dropWaitingUndos(Self.undoBeforeFailed) }
             tellMarks(result)
+            // It changes marks that are being read since the batch that set them: that read is dropped, as it would find some
+            // before and some after. The one at the end of this has them all.
+            if marksDue, fileActions.isMarking { picksReadGeneration &+= 1 }
         case .configFile, .reloadConfig, .makeDefault: break
         default:
             if !result.failed, let dropped = dropWaitingUndos() {
@@ -3923,7 +3952,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // The copy's read is the folder's newest: it replaces a read in flight, and what changes while it runs keeps
         // its newer state.
         picksReadGeneration &+= 1
-        let generation = picksReadGeneration
+        let generation = picksReadGeneration, marked = picksToRead.count
         picks.beginRead()
         let started = Trace.now()
         handle(fileActions.copy(photos, of: browsingSet, count: count, to: folder, known: picks,
@@ -3932,7 +3961,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 Retired.release(read)
                 return
             }
-            self.finishReadingPicks(read, ms: Trace.ms(since: started))
+            self.finishReadingPicks(read, marked: marked, ms: Trace.ms(since: started))
         })
     }
 
@@ -4353,7 +4382,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             default: return
             }
         }
-        if let filter, pipeline.files.count == 1, picksKnown, let current = pipeline.currentFile, !matches(current) {
+        if let filter, pipeline.files.count == 1, filterKnown, let current = pipeline.currentFile, !matches(current) {
             // The filtered set holds no photo it keeps any more (its one photo, on screen, was un-picked in the picks-only
             // view): a move goes on among every photo instead of finding nothing to go to.
             switch action {
@@ -4927,11 +4956,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let picksBefore = picks.count
         switch result.outcome {
         case .removed(let file):
-            let left = filter == .picks ? "no picks left" : "nothing left in \(filterName)"
+            let left = nothingLeft
             if isListing { takenWhileListing.append(file) }
             if remove(file), let text = toast { toast = text + " · " + left }
         case .removedAll(let files):
-            let left = filter == .picks ? "no picks left" : "nothing left in \(filterName)"
+            let left = nothingLeft
             if isListing { takenWhileListing += files }
             if removeAll(files), let text = toast { toast = text + " · " + left }
         case .batchEnded(let inPlace):
@@ -4948,6 +4977,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             rescanFolder()
         case .marked(let names):
             if picksToRead.isEmpty { picksToRead = names } else { picksToRead.formUnion(names) }
+            marksDue = true
             // The tags read before are not theirs any more; the lines on screen stay as they are until they are read again.
             trimTagCache()
             tags = [:]
@@ -5009,9 +5039,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard let shown = progressToast, hud.isShowingToast(shown) else { return }
             progressToast = hud.showToast(toast, isProgress: true)
         case nil:
-            hud.showToast(toast, seconds: result.toastSeconds ?? 1.2)
+            let seconds = result.toastSeconds ?? 1.2, shown = hud.showToast(toast, seconds: seconds)
+            if case .marked = result.outcome { marksToast = (shown, toast, seconds) }
         }
     }
+
+    /// How a summary ends that took the last photo the filter kept.
+    private var nothingLeft: String { filter == .picks ? "no picks left" : "nothing left in \(filterName)" }
 
     /// The rescans a photo moving with its companions held (#107: `FileActions.isChangingFolders`), once it is done: the
     /// folder, or the folders of the set its changes named. A batch's end lists them all instead (`.batchEnded`).

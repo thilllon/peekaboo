@@ -116,6 +116,30 @@ final class XMPRatingTests: ViewerTestCase {
         sidecar(raw).flatMap { CGImageMetadataCopyStringValueWithPath($0, nil, path as CFString) as String? }
     }
 
+    /// A batch that takes the last pick out of the picks-only view says that with the rest of its summary: what failed of it too.
+    func testTheSummaryOfABatchKeepsItsFailuresAsTheFilterEnds() throws {
+        guard getuid() != 0 else { throw XCTSkip("root ignores permissions") }
+        let viewer = try makeViewer(toml: Self.on, decoder: RAWFullTierTests.CameraRAWDecoder())
+        let raws = try writeRAWs()
+        try requireTags(raws[0])
+        try XMPSidecar.write(XMPSidecar.Edit(pick: .some(1)), for: raws[1])
+        for raw in raws { try FileOperations.write(FileOperations.Tags(names: ["Pick"]), to: raw) }
+        let locked = XMPSidecar.url(for: raws[1]).path
+        XCTAssertEqual(chflags(locked, UInt32(UF_IMMUTABLE)), 0)
+        defer { chflags(locked, 0) }
+        openAndWait(viewer, [raws[0]])
+        XCTAssertTrue(spin(20) { self.picks(viewer).count == 2 })
+        viewer.perform(.picksOnly)
+        var seconds: TimeInterval = 0
+        hud(viewer).onToast = { seconds = $1 }
+        viewer.perform(.batch(.filtered, .flag("none")))
+        XCTAssertTrue(spin(20) { !viewer.isPicksOnly })
+        XCTAssertEqual(toastText(viewer), "Flag cleared on 2 picks · 1 failed: Cannot write b.xmp: Operation not permitted · ⌘Z"
+                       + " · no picks left")
+        XCTAssertEqual(seconds, 6)
+        XCTAssertEqual(raws.map(FileOperations.isPicked), [false, false])
+    }
+
     /// A sidecar's rating is read; a RAW's rating, label and flag are written to its sidecar, undo too, and the folder is
     /// not listed again for it.
     func testARAWsSidecarIsReadAndWrittenWithoutARescan() throws {
