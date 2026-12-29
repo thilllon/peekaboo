@@ -1748,8 +1748,9 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   hidden file has there; nothing is ever overwritten. A RAW on one card and its JPEG on another come together as a pair, and
   two cards that hold the same photos are copied once.
 - **What is there already** is skipped: a file in that folder with the same name (or the numbered one), size and time. When
-  the time differs, or the size proves nothing since many files have it, the first and last 64 KB decide. A photo that was
-  moved, renamed or trashed since the last import is new again, and so is every photo once **Folder** is changed.
+  the time differs, or the size proves nothing since many files have it, the first and last 64 KB decide. The sidecar of a
+  photo that is there stays as it is. A photo that was moved, renamed or trashed since the last import is new again, and so is
+  every photo once **Folder** is changed.
 - **Each file is checked**: it is read once from the card, written, flushed to the disk, read back from the disk and compared,
   and only then gets its name. Until then it is in the hidden folder `.peekaboo-import` in **To**, which goes at the end; so a
   file with its name is whole, whatever happened. Each card is read at its own pace, all at once.
