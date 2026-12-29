@@ -787,7 +787,7 @@ public final class FileOperations {
 
     /// The undo, or the redo, of the marks of the photo at `url`: `tags`, then its sidecar (`tagAll`). Marks that changed the
     /// sidecar alone (`isChange` false) write no tags: it may have others by now, or be locked. A sidecar that cannot be written
-    /// (locked, or another app is at it) is told, and is all that is left of the change, for another try.
+    /// (locked, or in a folder that is) is told, and is all that is left of the change, for another try.
     private static func marked(_ entry: Entry, _ url: URL, _ tags: Tags, isChange: Bool, _ work: inout Work) throws -> Entry {
         _ = try requireItem(url)
         if isChange { try write(tags, to: url) }
@@ -796,8 +796,9 @@ public final class FileOperations {
             do {
                 done.companions.append(work.isUndo ? try undone(sidecar, &work) : try redone(sidecar, &work))
             } catch {
-                // No other try brings back a RAW that is gone, but for one whose disk is out.
+                // No other try brings back a RAW that is gone, but for one whose disk is out, nor what another app wrote over.
                 let isGone = !sidecar.places(undo: work.isUndo).allSatisfy(itemExists)
+                    || (error as? XMPSidecar.Failure)?.isNoSidecar == true
                 let failure = work.away(sidecar) ?? Failure("\(error)", permanent: isGone)
                 guard isChange else { throw failure }
                 work.failures.append("\(failure)")

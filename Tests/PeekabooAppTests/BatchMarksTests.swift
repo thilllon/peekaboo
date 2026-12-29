@@ -781,4 +781,57 @@ final class BatchMarksTests: ViewerTestCase {
         settle(viewer)
         XCTAssertEqual(toastText(viewer), "Label Red on 5 picks · ⌘Z")
     }
+
+    /// Before the marks are read a copy does not go by those before them: nothing says that there are no picks, or that no photo
+    /// has the label, when a batch has just set them.
+    func testACopyDoesNotSayThatThereIsNothingBeforeTheMarksAreRead() throws {
+        let urls = writeSequence(3, width: 300, height: 200), wait = "Still reading the folder's tags: try again in a moment"
+        for url in urls { try FileOperations.write(FileOperations.Tags(names: ["★"]), to: url) }
+        guard !FileOperations.tags(of: urls[0]).names.isEmpty else { throw XCTSkip("volume does not store Finder tags") }
+        let viewer = try makeViewer()
+        openAndWait(viewer, [urls[0]])
+        readTags(viewer)
+        /// Marks all three; the marks are not read yet as it ends.
+        func run(_ action: Action, line: UInt = #line) -> HeldReads {
+            let reads = HeldReads(viewer)
+            viewer.perform(action)
+            XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation }, line: line)
+            return reads
+        }
+        viewer.perform(.filter("rating:1"))
+        XCTAssertEqual(names(viewer).count, 3)
+
+        var reads = run(.batch(.filtered, .flag("pick")))
+        XCTAssertEqual(toastAfter(viewer, .copyPicks(out.path)), wait)
+        reads.release()
+        settle(viewer)
+        viewer.perform(.copyPicks(out.path))
+        settle(viewer)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path).count, 3)
+
+        reads = run(.batch(.picks, .label("blue")))
+        viewer.perform(.filter("label:blue"))
+        XCTAssertEqual(toastAfter(viewer, .copyFiltered(out.path)), wait)
+        reads.release()
+        settle(viewer)
+        XCTAssertEqual(names(viewer).count, 3)
+    }
+
+    /// The photo on screen goes while a filter waits for the marks: it waits on with the photo that takes its place, and keeps
+    /// those that have them.
+    func testAFilterThatWaitsForTheMarksOutlivesItsPhoto() throws {
+        let (viewer, _, picked) = try openPicks(at: 1), reads = HeldReads(viewer)
+        viewer.perform(.batch(.picks, .label("blue")))
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation })
+        viewer.perform(.filter("label:blue"))
+        XCTAssertEqual(names(viewer), ["img01.jpg"])
+        XCTAssertEqual(toastAfter(viewer, .trash), "Moved to Trash · ⌘Z")
+        XCTAssertEqual(names(viewer), ["img02.jpg"])
+        XCTAssertTrue(parts(viewer).contains("Blue …"), "\(parts(viewer))")
+        reads.release()
+        settle(viewer)
+        XCTAssertEqual(names(viewer), picked.dropFirst().map(\.lastPathComponent))
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img02.jpg")
+        XCTAssertTrue(parts(viewer).contains("Blue 1/4"), "\(parts(viewer))")
+    }
 }

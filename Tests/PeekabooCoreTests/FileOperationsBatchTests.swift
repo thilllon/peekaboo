@@ -748,6 +748,63 @@ final class FileOperationsBatchTests: XCTestCase {
         XCTAssertEqual(stored(jpeg).entries, ["x\n0"])
     }
 
+    /// Another app left something in the sidecar's place that is none, after a batch or its undo: what to write back into is gone
+    /// for good. It is told once, and neither the undo nor the redo of what was done before waits for it. One that may be read
+    /// again is not given up.
+    func testASidecarThatIsNoneAnyMoreHoldsNothingUp() throws {
+        guard getuid() != 0 else { throw XCTSkip("root ignores permissions") }
+        let (photos, raws) = try makeRAWs(), xmp = XMPSidecar.url(for: raws[1]), bytes = try Data(contentsOf: xmp)
+        let jpeg = photos[1].url, other = try make("shoot/other.jpg"), told = ["Cannot read b.xmp: left as it is"]
+        let damages: [(String, () throws -> Void)] = [
+            ("cut off", { try bytes.prefix(200).write(to: xmp) }),
+            ("empty", { try Data().write(to: xmp) }),
+            ("too large", { try (bytes + Data(repeating: 32, count: XMPSidecar.maxSize)).write(to: xmp) }),
+            ("a folder", { try self.fm.createDirectory(at: xmp, withIntermediateDirectories: false) })]
+        for (name, damage) in damages {
+            // The tags of the pair change with its sidecar, or that alone.
+            for tags in [["x"], ["x", "★"]] {
+                func start() throws -> FileOperations {
+                    for url in [xmp, XMPSidecar.url(for: raws[0])] { try? fm.removeItem(at: url) }
+                    try bytes.write(to: xmp)
+                    for url in [raws[0], other] { try FileOperations.write(FileOperations.Tags(), to: url) }
+                    try FileOperations.write(FileOperations.Tags(names: tags), to: jpeg)
+                    let operations = FileOperations()
+                    try operations.setTags(FileOperations.Tags(names: ["Earlier"]), of: other)
+                    operations.record(FileOperations.tagAll(photos, sidecar: .rating, change: rated(1)))
+                    return operations
+                }
+                var operations = try start()
+                try fm.removeItem(at: xmp)
+                try damage()
+                XCTAssertEqual(try step(operations, undo: true), told, name)
+                XCTAssertEqual(stored(jpeg).entries, tags.map { $0 + "\n0" }, name)
+                XCTAssertEqual(operations.undoStack.count, 1, "\(name): the change before is out of reach")
+                _ = try operations.undo()
+                XCTAssertEqual(stored(other).entries, [], name)
+
+                operations = try start()
+                XCTAssertEqual(try step(operations, undo: true), [], name)
+                try fm.removeItem(at: xmp)
+                try damage()
+                XCTAssertEqual(try step(operations, undo: false), told, name)
+                XCTAssertEqual(operations.redoStack, [], name)
+            }
+        }
+        // Not to be read just now.
+        try fm.removeItem(at: xmp)
+        try bytes.write(to: xmp)
+        try FileOperations.write(FileOperations.Tags(names: ["x"]), to: jpeg)
+        let operations = FileOperations()
+        operations.record(FileOperations.tagAll(photos, sidecar: .rating, change: rated(1)))
+        defer { chmod(xmp.path, 0o644) }
+        chmod(xmp.path, 0)
+        for _ in 0..<2 { XCTAssertEqual(try step(operations, undo: true), told) }
+        chmod(xmp.path, 0o644)
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(sidecar(raws[1]), ["4", "Blue", "+0.35"])
+        XCTAssertEqual(operations.undoStack, [])
+    }
+
     /// A sidecar that says it already is not written, and none is made to say that a RAW has no flag, no label or no rating: such
     /// a photo had it, unless its tags say otherwise. The rating a RAW carries itself is one to clear.
     func testNoSidecarIsWrittenThatHasNothingNewToSay() throws {

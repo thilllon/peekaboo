@@ -1361,7 +1361,7 @@ action is one of these, written as on its own:
   written, undone and redone with their photos, and the folder is listed once at the end. A sidecar that says it already
   is not written, and none is made just to say that a RAW has no rating, label or flag. When only the sidecar of a photo
   would change and the photo is locked, it is named and its sidecar left. A sidecar that cannot be put back is named, and
-  the next ⌘Z tries it again.
+  the next ⌘Z tries it again, unless another app has left something there that is no sidecar.
 - **Output into the folder you browse** (`exec:sips … --out {dir}/small-{name}`) is listed once, when the batch ends:
   the folder's rescans wait for it, as they do for every reject moved.
 - A command that fails names the photo in the summary (`1 failed: IMG_0042.jpg: <the end of its error output>`); the

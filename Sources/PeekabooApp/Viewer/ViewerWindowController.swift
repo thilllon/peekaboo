@@ -3923,7 +3923,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// first (another app may have changed them) and hands that read back: the counter and the filter follow it.
     private func copy(_ photos: FileActions.CopiedPhotos, count: Int, to target: String) {
         guard let file = pipeline.currentFile else { return }
-        guard !listingPending, picksKnown else {
+        // Not none of them by the marks before those a batch has just written.
+        guard !listingPending, picksKnown, marksKnown || count > 0 else {
             refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
@@ -5063,7 +5064,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// A file action took `file` out of the browsing set (trash, a move, delete). Returns true when that emptied the
-    /// filtered set, which then ends on the photo that took the last one's place.
+    /// filtered set, which then ends on the photo that took the last one's place. One that waits for the marks waits on, with that
+    /// photo: which ones it keeps is not known yet.
     private func remove(_ file: ImageFile) -> Bool {
         var indexInAll: Int?
         if filter != nil, let k = allFiles.firstIndex(of: file) {
@@ -5090,16 +5092,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         files.remove(at: i)
         if files.isEmpty {
             if filter != nil, !allFiles.isEmpty {
-                let all = allFiles
-                filter = nil
-                filterName = ""
-                allFiles = []
+                let all = allFiles, next = indexAfterRemoving(at: indexInAll ?? 0, count: all.count), ends = !filterAwaitsMarks
+                if ends { (filter, filterName, allFiles) = (nil, "", []) }
                 beginNavigation()
-                pipeline.setFiles(all, index: indexAfterRemoving(at: indexInAll ?? 0, count: all.count),
-                                  keepingDirection: true)
+                pipeline.setFiles(ends ? all : [all[next]], index: ends ? next : 0, keepingDirection: true)
                 presentCurrent()
                 updateHUD()
-                return true
+                return ends
             }
             showEmpty(currentFolder)
             return false

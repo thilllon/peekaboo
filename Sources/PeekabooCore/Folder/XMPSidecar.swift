@@ -71,6 +71,8 @@ public enum XMPSidecar {
 
     public struct Failure: Error, CustomStringConvertible {
         public let description: String
+        /// What is in the sidecar's place is none, or no longer one: another try finds the same.
+        var isNoSidecar = false
     }
 
     /// Camera RAW formats whose metadata goes into a sidecar: every RAW but DNG (Adobe's own, edited in place).
@@ -193,10 +195,10 @@ public enum XMPSidecar {
         var st = stat()
         let created: Bool
         if lstat(sidecar.path, &st) == 0 {
-            guard st.st_mode & S_IFMT == S_IFREG, let data = contents(of: sidecar),
-                  let parsed = CGImageMetadataCreateFromXMPData(data as CFData),
+            let isFile = st.st_mode & S_IFMT == S_IFREG && st.st_size <= maxSize, data = isFile ? contents(of: sidecar) : nil
+            guard let data, let parsed = CGImageMetadataCreateFromXMPData(data as CFData),
                   let copy = CGImageMetadataCreateMutableCopy(parsed) else {
-                throw Failure(description: "Cannot read \(name): left as it is")
+                throw Failure(description: "Cannot read \(name): left as it is", isNoSidecar: !isFile || data != nil)
             }
             metadata = copy
             created = false
