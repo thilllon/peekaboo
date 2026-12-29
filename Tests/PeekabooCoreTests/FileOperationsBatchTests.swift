@@ -1,3 +1,4 @@
+import ImageIO
 import XCTest
 @testable import PeekabooCore
 
@@ -338,5 +339,300 @@ final class FileOperationsBatchTests: XCTestCase {
         XCTAssertEqual(stopped.succeeded, 0)
         XCTAssertEqual(stopped.failures, [])
         XCTAssertEqual(stopped.stopped, 3)
+    }
+
+    // MARK: Marks (#115)
+
+    /// The entries of the tag attribute as they are stored, in their order, and Finder's label number.
+    private struct Stored: Equatable, CustomStringConvertible {
+        var entries: [String] = []
+        var label = 0
+        var description: String { "\(entries) \(label)" }
+    }
+
+    private func stored(_ url: URL) -> Stored {
+        Stored(entries: FileOperations.tagEntries(atPath: url.path) ?? [], label: FileOperations.finderLabel(atPath: url.path))
+    }
+
+    /// Photos of the user's own tags, a rating between two of them, a colour with its label, and one without any.
+    private func makeTagged() throws -> [ImageFile] {
+        let tags = [FileOperations.Tags(names: ["Kim", "★★", "Lee"], colors: ["Lee": 2]),
+                    FileOperations.Tags(names: ["Blue", "Reject", "zu drucken"], label: 4, colors: ["Blue": 4]),
+                    FileOperations.Tags()]
+        let photos = try tags.enumerated().map { i, tags in
+            let url = try make("shoot/t\(i).jpg")
+            try FileOperations.write(tags, to: url)
+            return FileOperations.imageFile(at: url)
+        }
+        guard stored(photos[0].url).entries.count == 3 else { throw XCTSkip("volume does not store Finder tags") }
+        return photos
+    }
+
+    private func rated(_ stars: Int) -> (FileOperations.Tags) -> FileOperations.Tags {
+        { FileOperations.rating(stars, star: "★", in: $0) }
+    }
+
+    /// Undoes, or redoes, what is on top of its stack, elsewhere; why each file failed.
+    private func step(_ operations: FileOperations, undo: Bool, line: UInt = #line) throws -> [String] {
+        let slow = try XCTUnwrap(undo ? operations.takeSlowUndo() : operations.takeSlowRedo(), line: line)
+        XCTAssertTrue(slow.isMarks, line: line)
+        let result = performOffTheMainThread(slow)
+        _ = try operations.finish(slow, with: result)
+        return result.failures
+    }
+
+    /// Many photos marked are one change (#115). Its undo gives each photo the tags it had, all of them, the user's own too, in
+    /// their order, with their colours and its label; its redo marks them again; a photo that is not among them keeps its own.
+    func testTagAllWritesUndoesAndRedoesEveryPhoto() throws {
+        let photos = try makeTagged(), other = try make("shoot/other.jpg")
+        try FileOperations.write(FileOperations.Tags(names: ["★", "Kim"]), to: other)
+        let before = photos.map { stored($0.url) }, others = stored(other)
+        let label = { FileOperations.label("red", in: $0) }, flag = { FileOperations.flag("pick", in: $0) }
+        let sets: [((FileOperations.Tags) -> FileOperations.Tags, [Stored])] = [
+            (rated(3), [Stored(entries: ["Kim\n0", "Lee\n2", "★★★\n0"]),
+                        Stored(entries: ["Blue\n4", "Reject\n0", "zu drucken\n0", "★★★\n0"], label: 4),
+                        Stored(entries: ["★★★\n0"])]),
+            (label, [Stored(entries: ["Kim\n0", "★★\n0", "Lee\n2", "Red\n6"], label: 6),
+                     Stored(entries: ["Reject\n0", "zu drucken\n0", "Red\n6"], label: 6), Stored(entries: ["Red\n6"], label: 6)]),
+            (flag, [Stored(entries: ["Kim\n0", "★★\n0", "Lee\n2", "Pick\n0"]),
+                    Stored(entries: ["Blue\n4", "zu drucken\n0", "Pick\n0"], label: 4), Stored(entries: ["Pick\n0"])]),
+        ]
+        for (change, after) in sets {
+            var progress: [Int] = []
+            let operations = FileOperations(), batch = FileOperations.tagAll(photos, progress: { progress.append($0) }, change: change)
+            XCTAssertEqual(batch.failures, [])
+            XCTAssertEqual(batch.count, 3)
+            XCTAssertEqual(progress, [1, 2, 3])
+            XCTAssertEqual(photos.map { stored($0.url) }, after)
+            operations.record(batch)
+            XCTAssertEqual(operations.undoStack.count, 1)
+            for _ in 0..<2 {
+                XCTAssertEqual(try step(operations, undo: true), [])
+                XCTAssertEqual(photos.map { stored($0.url) }, before)
+                XCTAssertEqual(try step(operations, undo: false), [])
+                XCTAssertEqual(photos.map { stored($0.url) }, after)
+            }
+            XCTAssertNotNil(try operations.undo(), "here too")
+            XCTAssertEqual(photos.map { stored($0.url) }, before)
+            XCTAssertEqual(stored(other), others)
+        }
+    }
+
+    /// A photo that has the marks already is left alone, whatever the order of its tags, and is no part of the undo: marks set
+    /// on it by hand since stay.
+    func testTagAllSkipsPhotosThatHaveTheTags() throws {
+        let photos = try makeTagged()
+        let batch = FileOperations.tagAll(photos, change: rated(2))
+        XCTAssertEqual(batch.skipped, 1)
+        XCTAssertEqual(batch.changes.map { change -> URL? in if case .tagged(let url, _, _) = change { url } else { nil } }, photos[1...].map(\.url))
+        XCTAssertEqual(stored(photos[0].url).entries, ["Kim\n0", "★★\n0", "Lee\n2"], "it was written")
+        let operations = FileOperations()
+        operations.record(batch)
+        try FileOperations.write(FileOperations.Tags(names: ["★★★★★"]), to: photos[0].url)
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(stored(photos[0].url).entries, ["★★★★★\n0"])
+        // Colours and the label count: a tag called Blue is not yet the label Blue.
+        try FileOperations.write(FileOperations.Tags(names: ["Blue"]), to: photos[2].url)
+        let blue = FileOperations.tagAll(photos, change: { FileOperations.label("blue", in: $0) })
+        XCTAssertEqual([blue.count, blue.skipped], [2, 1])
+        XCTAssertEqual(stored(photos[2].url), Stored(entries: ["Blue\n4"], label: 4))
+        // Nothing to change: nothing to undo.
+        let none = FileOperations.tagAll(photos, change: { FileOperations.label("blue", in: $0) })
+        XCTAssertEqual([none.count, none.skipped], [0, 3])
+        operations.record(none)
+        XCTAssertEqual(operations.undoStack, [])
+    }
+
+    /// `stop` ends it between two photos: the first keeps its marks and is the change to undo, the others have the tags they had.
+    func testTagAllStopsBetweenPhotosAndRecordsWhatItDid() throws {
+        let photos = try makeTagged(), before = photos.map { stored($0.url) }
+        var done = 0
+        let batch = FileOperations.tagAll(photos, stop: { done == 1 }, progress: { done = $0 }, change: rated(4))
+        XCTAssertEqual([batch.count, batch.stopped], [1, 2])
+        XCTAssertEqual(stored(photos[0].url).entries, ["Kim\n0", "Lee\n2", "★★★★\n0"])
+        XCTAssertEqual(photos[1...].map { stored($0.url) }, Array(before[1...]))
+        let operations = FileOperations()
+        operations.record(batch)
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(photos.map { stored($0.url) }, before)
+    }
+
+    /// Tags that cannot be read would be lost if they were written over, and a photo is never half marked: it is named and has
+    /// the tags it had, and the others are marked.
+    func testTagAllLeavesAPhotoItCannotReadOrWriteAsItIs() throws {
+        guard getuid() != 0 else { throw XCTSkip("root ignores permissions") }
+        let tagged = try makeTagged()
+        /// The photo at `i` of new ones, changed by `spoil`, keeps its tags; the reason it is named with.
+        func failure(_ i: Int, change: @escaping (FileOperations.Tags) -> FileOperations.Tags, _ spoil: (String) throws -> Void,
+                     line: UInt = #line) throws -> String {
+            for (photo, tags) in zip(tagged, [["Kim", "★★"], ["Lee"], ["Pick"]]) {
+                try FileOperations.write(FileOperations.Tags(names: tags), to: photo.url)
+            }
+            let path = tagged[i].url.path
+            try spoil(path)
+            let bytes = attribute(path)
+            let batch = FileOperations.tagAll(tagged, change: change)
+            FileOperations.beforeTagging = nil
+            chmod(path, 0o644)
+            XCTAssertEqual(batch.count, 2, line: line)
+            XCTAssertEqual(batch.failures.count, 1, line: line)
+            if let bytes { XCTAssertEqual(attribute(path), bytes, line: line) }
+            for (k, photo) in tagged.enumerated() where k != i {
+                XCTAssertNotEqual(stored(photo.url).entries.count, 1, "it was not marked", line: line)
+            }
+            return batch.failures.first ?? ""
+        }
+        defer { FileOperations.beforeTagging = nil }
+        let red = { FileOperations.label("red", in: $0) }
+        XCTAssertEqual(try failure(1, change: red) { chmod($0, 0o444) }, "Cannot tag t1.jpg: Permission denied")
+        XCTAssertEqual(try failure(1, change: red) { chmod($0, 0o200) }, "Cannot read the tags of t1.jpg: Permission denied")
+        XCTAssertEqual(FileOperations.tags(of: tagged[1].url).names, ["Lee"])
+        // What another app wrote there is no list of tags.
+        let broken = try failure(1, change: red) { XCTAssertEqual(setxattr($0, FileOperations.tagAttribute, "tags?", 5, 0, 0), 0) }
+        XCTAssertTrue(broken.hasPrefix("Cannot read the tags of t1.jpg: "), broken)
+        // Its label fails once its names are written.
+        var turns = 0
+        let half = try failure(0, change: red) { path in
+            FileOperations.beforeTagging = { url in
+                guard url.path == path else { return }
+                turns += 1
+                chmod(path, turns == 2 ? 0o444 : 0o644)
+            }
+        }
+        XCTAssertTrue(half.hasPrefix("Cannot label t0.jpg: "), half)
+        XCTAssertEqual(turns, 3)
+        XCTAssertEqual(stored(tagged[0].url), Stored(entries: ["Kim\n0", "★★\n0"]))
+        // One that is gone.
+        try fm.removeItem(at: tagged[2].url)
+        XCTAssertEqual(FileOperations.tagAll(tagged, change: rated(1)).failures, ["t2.jpg is no longer there"])
+        XCTAssertFalse(exists(tagged[2].url))
+    }
+
+    private func attribute(_ path: String) -> Data? {
+        var bytes = [UInt8](repeating: 0, count: 1024)
+        let size = getxattr(path, FileOperations.tagAttribute, &bytes, bytes.count, 0, 0)
+        return size < 0 ? nil : Data(bytes[..<size])
+    }
+
+    /// A RAW alone, and a RAW+JPEG pair whose sidecar Lightroom wrote.
+    private func makeRAWs() throws -> (photos: [ImageFile], raws: [URL]) {
+        let raws = [try make("shoot/a.CR3"), try make("shoot/b.CR3")], jpeg = try make("shoot/b.JPG")
+        try make("shoot/b.xmp", """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description \
+            rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" \
+            xmp:Rating="4" xmp:Label="Blue" crs:Exposure2012="+0.35"/></rdf:RDF></x:xmpmeta>
+            """)
+        try FileOperations.write(FileOperations.Tags(names: ["x"]), to: jpeg)
+        guard stored(jpeg).entries == ["x\n0"] else { throw XCTSkip("volume does not store Finder tags") }
+        return ([FileOperations.imageFile(at: raws[0]),
+                 FileOperations.imageFile(at: jpeg).with(companions: ["b.CR3", "b.xmp"])], raws)
+    }
+
+    /// `xmp:Rating`, `xmp:Label` and Lightroom's exposure in the sidecar of `raw`; nil without one.
+    private func sidecar(_ raw: URL) -> [String?]? {
+        guard let data = try? Data(contentsOf: XMPSidecar.url(for: raw)),
+              let metadata = CGImageMetadataCreateFromXMPData(data as CFData) else { return nil }
+        return ["xmp:Rating", "xmp:Label", "crs:Exposure2012"].map {
+            CGImageMetadataCopyStringValueWithPath(metadata, nil, $0 as CFString) as String?
+        }
+    }
+
+    /// With a `sidecar` property the RAW's sidecar, a pair's too, is written, undone and redone with its photo, each in one turn
+    /// of `guarding`. It is written also for a photo whose tags are right already, unless it says the same.
+    func testTagAllWritesAndUndoesTheSidecarWithItsPhoto() throws {
+        let (photos, raws) = try makeRAWs()
+        let operations = FileOperations()
+        var turns = 0
+        let guarding: FileOperations.RenameGuard = { work in
+            turns += 1
+            work { _, _ in XCTFail("nothing is renamed") }
+        }
+        operations.record(FileOperations.tagAll(photos, sidecar: .rating, guarding: guarding, change: rated(2)))
+        XCTAssertEqual(turns, 2)
+        XCTAssertEqual(sidecar(raws[0]), ["2", nil, nil])
+        XCTAssertEqual(sidecar(raws[1]), ["2", "Blue", "+0.35"])
+        XCTAssertEqual(stored(photos[1].url).entries, ["x\n0", "★★\n0"])
+        for _ in 0..<2 {
+            let undo = try XCTUnwrap(operations.takeSlowUndo())
+            XCTAssertTrue(undo.changesFolder, "a listing would see the sidecars halfway")
+            turns = 0
+            try operations.finish(undo, with: FileOperations.perform(undo, guarding: guarding))
+            XCTAssertEqual(turns, 2)
+            XCTAssertEqual(sidecar(raws[0]), ["0", nil, nil])
+            XCTAssertEqual(sidecar(raws[1]), ["4", "Blue", "+0.35"])
+            XCTAssertEqual(stored(photos[1].url).entries, ["x\n0"])
+            let redo = try XCTUnwrap(operations.takeSlowRedo())
+            try operations.finish(redo, with: FileOperations.perform(redo, guarding: guarding))
+            XCTAssertEqual(turns, 4)
+            XCTAssertEqual(sidecar(raws[0]), ["2", nil, nil])
+            XCTAssertEqual(sidecar(raws[1]), ["2", "Blue", "+0.35"])
+            XCTAssertEqual(stored(photos[1].url).entries, ["x\n0", "★★\n0"])
+        }
+        // Lightroom rates one 5: its tags are right, its sidecar is not. The redo's undo gives back what it said by then.
+        try XMPSidecar.write(XMPSidecar.Edit(rating: .some(5)), for: raws[1])
+        let again = FileOperations.tagAll(photos, sidecar: .rating, change: rated(2))
+        XCTAssertEqual([again.count, again.skipped], [1, 1])
+        XCTAssertEqual(sidecar(raws[1]), ["2", "Blue", "+0.35"])
+        operations.record(again)
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(sidecar(raws[1]), ["5", "Blue", "+0.35"])
+        try XMPSidecar.write(XMPSidecar.Edit(rating: .some(1)), for: raws[1])
+        XCTAssertEqual(try step(operations, undo: false), [])
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(sidecar(raws[1]), ["1", "Blue", "+0.35"])
+        // Marks alone change nothing that a listing shows.
+        operations.record(FileOperations.tagAll(photos, change: rated(3)))
+        XCTAssertEqual(try XCTUnwrap(operations.takeSlowUndo()).changesFolder, false)
+    }
+
+    /// The sidecar of a photo that could not be marked is not written, by the batch, its undo or its redo. One that cannot be
+    /// read is left as it is and named, and its photo keeps its marks, as with a mark on one photo.
+    func testTagAllLeavesTheSidecarOfAFailedPhotoAlone() throws {
+        guard getuid() != 0 else { throw XCTSkip("root ignores permissions") }
+        let (photos, raws) = try makeRAWs()
+        chmod(photos[1].url.path, 0o444)
+        var batch = FileOperations.tagAll(photos, sidecar: .rating, change: rated(2))
+        XCTAssertEqual(batch.failures, ["Cannot tag b.JPG: Permission denied"])
+        XCTAssertEqual(sidecar(raws[1]), ["4", "Blue", "+0.35"])
+        chmod(photos[1].url.path, 0o644)
+
+        batch = FileOperations.tagAll(photos, sidecar: .rating, change: rated(3))
+        let operations = FileOperations()
+        operations.record(batch)
+        chmod(photos[1].url.path, 0o444)
+        XCTAssertEqual(try step(operations, undo: true), ["Cannot tag b.JPG: Permission denied"])
+        XCTAssertEqual(sidecar(raws[1]), ["3", "Blue", "+0.35"], "undone without its photo")
+        XCTAssertEqual(sidecar(raws[0]), ["2", nil, nil])
+        chmod(photos[1].url.path, 0o644)
+        XCTAssertEqual(try step(operations, undo: true), [], "it stayed, for another try")
+        XCTAssertEqual(sidecar(raws[1]), ["4", "Blue", "+0.35"])
+
+        let garbage = Data("no xmp".utf8)
+        try garbage.write(to: XMPSidecar.url(for: raws[1]))
+        batch = FileOperations.tagAll(photos, sidecar: .rating, change: rated(5))
+        XCTAssertEqual(batch.failures, ["Cannot read b.xmp: left as it is"])
+        XCTAssertEqual(batch.count, 2)
+        operations.record(batch)
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(stored(photos[1].url).entries, ["x\n0"])
+        XCTAssertEqual(try Data(contentsOf: XMPSidecar.url(for: raws[1])), garbage)
+    }
+
+    /// The photos of a batch of marks, and their RAWs, get other names while a batch of names that began before it still runs: its
+    /// undo finds them, tags and sidecars.
+    func testABatchOfTagsFollowsARename() throws {
+        let (photos, _) = try makeRAWs()
+        let operations = FileOperations(), place = operations.begin()
+        operations.record(FileOperations.tagAll(photos, sidecar: .rating, change: rated(2)))
+        let renamed = FileOperations.renameAll([
+            FileOperations.Rename(url: photos[1].url, name: "W-1.JPG", companions: photos[1].companionURLs),
+        ])
+        XCTAssertEqual(renamed.failures, [])
+        operations.record(renamed, at: place)
+        let jpeg = root.appendingPathComponent("shoot/W-1.JPG"), raw = root.appendingPathComponent("shoot/W-1.CR3")
+        XCTAssertEqual(stored(jpeg).entries, ["x\n0", "★★\n0"])
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(stored(jpeg).entries, ["x\n0"])
+        XCTAssertEqual(sidecar(raw), ["4", "Blue", "+0.35"])
     }
 }

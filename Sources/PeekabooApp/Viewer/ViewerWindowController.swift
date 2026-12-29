@@ -298,6 +298,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// read, the picks forgotten), not at a tag read that finds what was known nor when a file leaves the set: the image
     /// list looks up its rows' flags anew only when it moved.
     private var picksRevision = 0
+    /// Moves whenever a mark known of a photo browsed may have changed: a flag, a rating or a colour set or read, a folder-wide
+    /// read, the marks forgotten.
+    private var marksRevision = 0 { didSet { if gridOpen { grid?.tiles.marksChanged() } } }
+    /// The names of photos whose tags the app wrote many at a time (`batch.*:meta.*`, #115, its undo and redo): their size, date
+    /// and inode are as they were, so the next folder-wide read, which is due, is told. Until it lands, a photo's own tag read
+    /// leaves its marks to it: they show together, and a filtered set is made once.
+    private var picksToRead: Set<String> = []
     /// The filter (#98; nil: every photo): `pipeline.files` holds the photos of `allFiles` it keeps, in their order, plus
     /// the photo on screen when it does not match (its marks changed there, or the filter began on it) until the user
     /// moves on. The picks-only view (`view.picks_only`) is the filter `.picks`.
@@ -2359,7 +2366,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var awaitedWords: VoiceOver.Awaited {
         var awaited: VoiceOver.Awaited = []
         if listingPending || treeListing != nil || filter != nil && !picksKnown { awaited.insert(.count) }
-        if let file = pipeline.currentFile, tagReadSerials[file.url] != nil { awaited.insert(.marks) }
+        if let file = pipeline.currentFile, tagReadSerials[file.url] != nil || picksToRead.contains(file.name) {
+            awaited.insert(.marks)
+        }
         return awaited
     }
 
@@ -2626,8 +2635,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 self.tags[url] = result
                 self.tagSummaries[url] = summary
                 // The read also says whether the file is a pick or a reject and how it is rated (e.g. one an undo
-                // brought back).
-                let marksChanged = self.configStore.config.ratingStorage == .finderTags
+                // brought back). Of one that may be of a batch of marks, the read at its end does.
+                if self.fileActionsMade?.isMarking == true { self.picksToRead.insert(file.name) }
+                let marksChanged = self.configStore.config.ratingStorage == .finderTags && !self.picksToRead.contains(file.name)
                     && (marks == CullMarks() || self.isOfThisOpen(file)) && self.setMarks(file, marks)
                 if changed || marksChanged, self.pipeline.currentFile?.url == url {
                     // Its line drawn ahead when it was a neighbour (a label or the stars changed on screen, which no
@@ -2719,6 +2729,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let known = picks
         let forgotten = picksForgotten
         let forgottenBatches = picksForgottenBatches
+        let marked = picksToRead
         let star = config.starCharacter
         let sidecars = config.ratingXMP
         picks.beginRead()
@@ -2732,6 +2743,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 let started = Trace.now()
                 var unknown = forgotten
                 for batch in forgottenBatches { unknown.formUnion(batch.urls) }
+                if !marked.isEmpty { unknown.formUnion(listing.lazy.filter { marked.contains($0.name) }.map(\.url)) }
                 // A photo renamed meanwhile (#125: the listing that has its new name is read again) is read where it is.
                 let read = FileOperations.readPicks(of: listing, previous: previous, known: known, unknown: unknown,
                                                     star: star, sidecars: sidecars, place: { FileActions.current($0) })
@@ -2900,9 +2912,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Retired.release(picks)
         picks.finishRead(read)
         picksRevision &+= 1
-        if gridOpen { grid?.tiles.marksChanged() }
-        Retired.release(picksListing)
+        marksRevision &+= 1
+        Retired.release(picksListing, picksToRead)
         picksListing = read.listing
+        let isMarked = !picksToRead.isEmpty
+        picksToRead = []
+        // The lines of the photo on screen and its neighbours show their tags too.
+        defer {
+            if isMarked { for case let file? in [pipeline.currentFile] + nearPhotos() { loadTags(for: file) } }
+        }
         // The tags are read: the metadata sweep goes on over the same listing (the array `picksListing` keeps, so the
         // sweep adds no reference to the pipeline's set).
         holdSweep()
@@ -2943,7 +2961,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let before = picks.set(url, marks: marks)
         guard before != marks else { return nil }
         if before.pick != marks.pick { picksRevision &+= 1 }
-        if gridOpen { grid?.tiles.marksChanged() }
+        marksRevision &+= 1
         guard let filter, filter.matches(before) != filter.matches(marks), url != pipeline.currentFile?.url else {
             return false
         }
@@ -3100,16 +3118,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if filter != nil, !replacingFiles { clearFilter(toast: nil) }
         // Often the last references to the previous folder's lists: freed off the main thread, since an open's first
         // decode is submitted next.
-        Retired.release(allFiles, picksListing, picks, picksForgotten, picksForgottenBatches)
+        Retired.release(allFiles, picksListing, picks, picksForgotten, picksForgottenBatches, picksToRead)
         filter = nil
         filterName = ""
         allFiles = []
         picks = PickSet()
         picksRevision &+= 1
-        if gridOpen { grid?.tiles.marksChanged() }
+        marksRevision &+= 1
         picksListing = []
         picksForgotten = []
         picksForgottenBatches = []
+        picksToRead = []
         picksReadGeneration &+= 1
         holdSweep()  // no tag read is in flight any more
         if replacingFiles {
@@ -3215,8 +3234,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// summary; Esc stops it before its next photo. A copy is the picks' copy (`file.copy_picks`); a trash (after a
     /// confirmation that says how many) or a move takes the photos out of the browsing set at once and is one undo, as
     /// the rejects' are; an open with hands every photo to the app at once; an `exec:` runs once per photo, each waited
-    /// for, `{index}` and `{count}` counting among them. The folder's rescans wait for a trash, a move or an `exec:` to
-    /// end, which lists the folder once. The photos are those the viewer knows (the folder's tag read and every mark since).
+    /// for, `{index}` and `{count}` counting among them; a rating, a label or a flag (#115) asks nothing, is one undo, and shows
+    /// on all of them at once when it ends. The folder's rescans wait for a trash, a move or an `exec:` to end, which lists the
+    /// folder once. The photos are those the viewer knows (the folder's tag read and every mark since).
     private func runBatch(_ scope: Action.BatchScope, _ action: Action) {
         guard config.ratingStorage == .finderTags else {
             refuse("Picks and filters are off ([rating] storage = \"none\")")
@@ -3255,6 +3275,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         switch action {
         case .move, .trash, .rename:
             if let still = stillHeld(files) { return refuse(still) }  // before it asks
+        case .rate, .label, .flag:
+            // As a mark on one of them is (`waitsForCompanions`): then none of them is marked.
+            if let still = fileActions.stillParts(files) ?? (awaitsListing(files) ? stillReading : nil) { return refuse(still) }
         default: break
         }
         switch action {
@@ -3279,6 +3302,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             handle(fileActions.execAll(template, on: files, photos: photos))
         case .print:
             printPhotos(files)
+        case .rate, .label, .flag:
+            handle(fileActions.markAll(action, files, photos: photos))
         case .rename(let template?):
             handle(fileActions.renameAll(files, as: template, captures: pipeline.captureIndex, photos: photos))
         case .rename(nil):
@@ -3700,7 +3725,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `result` is of an undo or a redo: when it is a mark's, its toast says no more than that tags are undone.
     private func tellMarks(_ result: FileActionResult) {
-        if case .changed(let file, _) = result.outcome, file.url == pipeline.currentFile?.url { voiceOver?.marksChanged() }
+        guard let voiceOver, let shown = pipeline.currentFile else { return }
+        switch result.outcome {
+        case .changed(let file, _) where file.url == shown.url: voiceOver.marksChanged()
+        case .marked(let names) where names.contains(shown.name): voiceOver.marksChanged()
+        default: break
+        }
     }
 
     /// The browsing set's photos flagged Reject, in its order.
@@ -4903,6 +4933,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             listingEndsBatch = true
             rescanQueued = false
             rescanFolder()
+        case .marked(let names):
+            if picksToRead.isEmpty { picksToRead = names } else { picksToRead.formUnion(names) }
+            // The tags read before are not theirs any more; the lines on screen stay as they are until they are read again.
+            trimTagCache()
+            tags = [:]
+            if !isListing { readPicks() }  // else the open's listing does
         case .renamed(let renames):
             // The folder is listed again: the photos show under their new names, the photo on screen stays.
             followRenames(renames)

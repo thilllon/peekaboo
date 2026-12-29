@@ -16,8 +16,8 @@ import os
 /// Not thread-safe: use it from one thread (the main thread in the app). Every operation is a
 /// rename, a copy or one `setxattr`, so it returns quickly on the same volume; what copies across
 /// volumes, or waits for the disk (`turn`), runs elsewhere through `transfer` + `record`, and `takeSlowUndo`/`takeSlowRedo` +
-/// `perform` + `finish`. So do the operations on many files (`trashAll`, `moveAll`, `copyAll`), which are one change on the
-/// stack: one undo puts every file back, off the owning thread too.
+/// `perform` + `finish`. So do the operations on many files (`trashAll`, `moveAll`, `copyAll`, `tagAll`), which are one change on
+/// the stack: one undo puts every file back, off the owning thread too.
 public final class FileOperations {
     /// One undoable change.
     public enum Change: Equatable, Sendable {
@@ -25,13 +25,16 @@ public final class FileOperations {
         case moved(from: URL, to: URL)
         case copied(from: URL, to: URL)
         case tagged(URL, before: Tags, after: Tags)
+        /// What the marks of its photo set in an XMP sidecar (`[rating] xmp`), and what they replaced there. Only ever with the
+        /// photo's own change, as one of its companions (`tagAll`).
+        case sidecar(raw: URL, wrote: XMPSidecar.Edit, replaced: XMPSidecar.Edit)
         /// Renamed in its folder (#125): never over another item, so undo and redo refuse a name taken meanwhile. A photo
         /// and its companions go together or not at all, either way.
         case renamed(from: URL, to: URL)
         /// A JPEG turned as it is shown by what its header says, and nothing else of it (#126).
         case turned(URL, by: CGImagePropertyOrientation, edits: [ByteEdit])
-        /// Many files trashed, moved or copied by one action (every reject, every pick), in order: one undo puts them all
-        /// back and one redo does it again, each file with the checks of its own change.
+        /// Many files trashed, moved, copied or marked by one action (every reject, every pick), in order: one undo puts them
+        /// all back and one redo does it again, each file with the checks of its own change.
         case batch([Change])
 
         public var isBatch: Bool {
@@ -51,6 +54,11 @@ public final class FileOperations {
             self.names = names
             self.label = label
             self.colors = colors
+        }
+
+        /// The same tags, in whatever order: setting a mark puts it last.
+        func isSame(as other: Tags) -> Bool {
+            label == other.label && names.count == other.names.count && Set(names) == Set(other.names) && colors == other.colors
         }
     }
 
@@ -147,6 +155,8 @@ public final class FileOperations {
         /// A rename's that failed halfway and could not be taken back whole (`Split`): these files kept the new name. Its
         /// undo puts them back with the rest of their photo, and there is nothing to redo then. A batch's: all of its parts'.
         var rejoins = false
+        /// A batch's: all of its parts are marks, and none has a sidecar, so that no listing shows a trace of them.
+        private(set) var isTagsAlone = false
         /// A rest's (`Work.rest`), and its undo's: where the photo that it goes with is back.
         var photo: URL?
         /// The disks it was made on and the letters of its folders, when there is anything to note: one for the whole change, on
@@ -177,16 +187,21 @@ public final class FileOperations {
             name = nil
             self.parts = parts
             rejoins = !parts.isEmpty && parts.allSatisfy(\.rejoins)
+            isTagsAlone = !parts.isEmpty && parts.allSatisfy { $0.isTagged && $0.companions.isEmpty }
         }
 
         var isBatch: Bool { change.isBatch }
+        var isTagged: Bool {
+            if case .tagged = change { return true }
+            return false
+        }
         var isRename: Bool { renamed(back: false) != nil }
 
         /// The URL that the file of a trash, a move, a copy or a rename had.
         var origin: URL? {
             switch change {
             case .trashed(let url, _), .moved(let url, _), .copied(let url, _), .renamed(let url, _): return url
-            case .tagged, .turned, .batch: return nil
+            case .tagged, .sidecar, .turned, .batch: return nil
             }
         }
 
@@ -194,14 +209,14 @@ public final class FileOperations {
         var destination: URL? {
             switch change {
             case .moved(_, let url), .copied(_, let url): return url
-            case .trashed, .tagged, .renamed, .turned, .batch: return nil
+            case .trashed, .tagged, .sidecar, .renamed, .turned, .batch: return nil
             }
         }
 
         /// What its undo, or its redo, looks up and where it puts it. None for a batch: its parts have them.
         func places(undo: Bool) -> [URL] {
             switch change {
-            case .trashed(let url, _), .tagged(let url, _, _), .turned(let url, _, _): return [url]
+            case .trashed(let url, _), .tagged(let url, _, _), .sidecar(let url, _, _), .turned(let url, _, _): return [url]
             case .moved(let from, let to), .renamed(let from, let to): return undo ? [to, from] : [from, to]
             case .copied(let from, let to): return undo ? [to] : [from, to]
             case .batch: return []
@@ -211,7 +226,7 @@ public final class FileOperations {
         /// One of its files is, or was before it, where `isAbout` says. Asked of thousands (a batch): it makes nothing.
         func concerns(_ isAbout: (URL) -> Bool) -> Bool {
             switch change {
-            case .trashed(let url, _), .tagged(let url, _, _), .turned(let url, _, _):
+            case .trashed(let url, _), .tagged(let url, _, _), .sidecar(let url, _, _), .turned(let url, _, _):
                 if isAbout(url) { return true }
             case .moved(let from, let to), .copied(let from, let to), .renamed(let from, let to):
                 if isAbout(from) || isAbout(to) { return true }
@@ -257,6 +272,8 @@ public final class FileOperations {
             switch change {
             case .tagged(let url, let before, let after):
                 entry.change = .tagged(renames[url] ?? url, before: before, after: after)
+            case .sidecar(let raw, let wrote, let replaced):
+                entry.change = .sidecar(raw: renames[raw] ?? raw, wrote: wrote, replaced: replaced)
             case .turned(let url, let turn, let edits): entry.change = .turned(renames[url] ?? url, by: turn, edits: edits)
             case .copied(let from, let to): entry.change = .copied(from: renames[from] ?? from, to: to)
             case .trashed, .moved, .renamed, .batch: break
@@ -605,6 +622,9 @@ public final class FileOperations {
             _ = try requireItem(url)
             try write(before, to: url)
             done = Entry(change: entry.change, stamp: nil)
+        case .sidecar(let raw, _, let replaced):
+            try XMPSidecar.write(replaced, for: raw)
+            return entry
         case .turned(let url, _, let edits):
             return try turned(entry, url, edits.reversed, back: true, &work)
         case .renamed, .batch:
@@ -752,7 +772,19 @@ public final class FileOperations {
         case .tagged(let url, _, let after):
             _ = try requireItem(url)
             try write(after, to: url)
-            return Entry(change: entry.change, stamp: nil)
+            var marked = Entry(change: entry.change, stamp: nil)
+            for sidecar in entry.companions {
+                do {
+                    marked.companions.append(try redone(sidecar, &work))
+                } catch {
+                    work.failures.append("\(error)")
+                }
+            }
+            return marked
+        case .sidecar(let raw, let wrote, _):
+            // Another app may have written it since: that is what the next undo puts back.
+            let replaced = try XMPSidecar.write(wrote, for: raw).replaced
+            return Entry(change: .sidecar(raw: raw, wrote: wrote, replaced: replaced), stamp: nil)
         case .turned(let url, _, let edits):
             return try turned(entry, url, edits, back: false, &work)
         case .renamed, .batch:
@@ -958,7 +990,7 @@ public final class FileOperations {
         DispatchQueue.global(qos: .utility).async { withExtendedLifetime(dropped) {} }
     }
 
-    /// Push a batch made elsewhere (`trashAll`, `moveAll`, `copyAll`) onto the undo stack as one change, so that one undo
+    /// Push a batch made elsewhere (`trashAll`, `moveAll`, `copyAll`, `tagAll`) onto the undo stack as one change, so that one undo
     /// puts every file back; nothing when it changed no file. `place`: the one it took as it began. The changes recorded since
     /// (a photo trashed or flagged while it ran) came after it, and stay above it: the next undo reaches them first. O(1)
     /// here: the identity of each file its undo touches was noted as the batch ran. Those above a batch that renamed its files
@@ -1082,6 +1114,8 @@ public final class FileOperations {
         /// It changes files of a folder one after another (a photo's companions too, #107, or a rename's, #125): no
         /// listing should see it halfway.
         public let changesFolder: Bool
+        /// It takes back, or sets again, the marks of many photos (`tagAll`).
+        public var isMarks: Bool { entry.parts.first?.isTagged == true }
 
         /// The photos it changes, in the order it does them: the files of each, the photo's first and its companions' too, by
         /// the names they have before and after it (of a redone copy, only the originals); whether these go from where they are
@@ -1093,7 +1127,7 @@ public final class FileOperations {
                 let leaves = switch photo.change {
                 case .trashed, .moved: true
                 case .copied: isUndo
-                case .tagged, .renamed, .turned, .batch: false
+                case .tagged, .sidecar, .renamed, .turned, .batch: false
                 }
                 let files = ([photo] + photo.companions).flatMap { file in
                     // A redone copy may get another name than it had: that is no file of this photo (`to` says where it comes).
@@ -1111,7 +1145,7 @@ public final class FileOperations {
             case .trashed(let original, _): isUndo ? original : nil
             case .moved(let from, let to): isUndo ? from : again(from, to)
             case .copied(let from, let to): isUndo ? nil : again(from, to)
-            case .tagged, .renamed, .turned, .batch: nil
+            case .tagged, .sidecar, .renamed, .turned, .batch: nil
             }
         }
 
@@ -1153,11 +1187,11 @@ public final class FileOperations {
                 several = Self.hasSidecar(to)
                 copies = !several && Self.crossesVolumes(to, from.deletingLastPathComponent())
             case .turned: copies = true
-            case .trashed, .copied, .tagged, .renamed, .batch: break
+            case .trashed, .copied, .tagged, .sidecar, .renamed, .batch: break
             }
         }
         guard several || copies else { return nil }
-        let slow = slow(entry, undo: true, elsewhere: true, changesFolder: several)
+        let slow = slow(entry, undo: true, elsewhere: true, changesFolder: several && !entry.isTagsAlone)
         undoEntries[i] = Entry(holding: slow.place)
         return slow
     }
@@ -1175,12 +1209,12 @@ public final class FileOperations {
                 several = Self.hasSidecar(from)
                 copies = !several && Self.crossesVolumes(from, to.deletingLastPathComponent())
             case .copied, .turned: copies = true
-            case .tagged, .renamed, .batch: break
+            case .tagged, .sidecar, .renamed, .batch: break
             }
         }
         guard several || copies else { return nil }
         redoEntries.removeLast()
-        let slow = slow(entry, undo: false, elsewhere: true, changesFolder: several)
+        let slow = slow(entry, undo: false, elsewhere: true, changesFolder: several && !entry.isTagsAlone)
         undoEntries.append(Entry(holding: slow.place))
         return slow
     }
@@ -1246,7 +1280,7 @@ public final class FileOperations {
     /// The file work of a taken undo or redo. Thread-safe: it touches no stack. A batch's files go one after another (in
     /// reverse for an undo), each with the checks of its own change; `progress` gets the number done after each one. `stop`
     /// is asked before each file of a batch: true ends it there, and the rest stays on its stack. Each photo's renames go
-    /// through `guarding`.
+    /// through `guarding`, and so do its marks when they have a sidecar.
     public static func perform(_ slow: SlowChange, stop: () -> Bool = { false }, guarding: RenameGuard = { $0 { _, _ in } },
                                progress: (Int) -> Void = { _ in }) -> SlowResult {
         var work = Work(slow)
@@ -1266,6 +1300,8 @@ public final class FileOperations {
                         try renamedAgain(entry, back: slow.isUndo, in: work.folders, failures: &work.failures, report)
                     }
                 }
+            } else if entry.isTagged, !entry.companions.isEmpty {
+                guarding { _ in result = Result { slow.isUndo ? try undone(entry, &work) : try redone(entry, &work) } }
             } else {
                 result = Result { slow.isUndo ? try undone(entry, &work) : try redone(entry, &work) }
             }
@@ -1330,7 +1366,7 @@ public final class FileOperations {
         switch change {
         case .trashed(let original, _): return original
         case .moved(let from, _), .renamed(let from, _): return from
-        case .copied, .tagged, .turned, .batch: return nil
+        case .copied, .tagged, .sidecar, .turned, .batch: return nil
         }
     }
 
@@ -2253,14 +2289,15 @@ public final class FileOperations {
 
     // MARK: Many files at once
 
-    /// What `trashAll`, `moveAll` or `copyAll` did to its files: a change for each file it trashed, moved or copied, in
-    /// their order, to record as one change (`record(_:)`), whose undo puts every file back.
+    /// What `trashAll`, `moveAll`, `copyAll` or `tagAll` did to its files: a change for each file it trashed, moved, copied or
+    /// marked, in their order, to record as one change (`record(_:)`), whose undo puts every file back.
     public struct Batch: Equatable, Sendable {
         /// Each change with the identity of the item its undo acts on, read right after it.
         fileprivate var parts: [Entry] = []
         /// The entry of the undo stack, made where the batch ran (`finish()`), so that recording it is O(1).
         fileprivate var entry: Entry?
-        /// Files left as they are because `skipping` said so when their turn came (no longer flagged Reject, say).
+        /// Files left as they are because `skipping` said so when their turn came (no longer flagged Reject, say), or because
+        /// they have the marks that `tagAll` was to set.
         public internal(set) var skipped = 0
         /// Why each file that was not skipped and not done failed, e.g. `Cannot move IMG_0042.jpg to the Trash:
         /// Operation not permitted (it is locked)`.
@@ -2274,7 +2311,7 @@ public final class FileOperations {
         /// `stopped`: a batch that was stopped before it reached any of that many files.
         public init(stopped: Int = 0) { self.stopped = stopped }
 
-        /// The files trashed, moved or copied.
+        /// The files trashed, moved, copied or marked.
         public var count: Int { parts.count }
         /// What was done to each, in order.
         public var changes: [Change] { parts.map(\.change) }
@@ -2424,6 +2461,49 @@ public final class FileOperations {
         }
         result.batch.finish()
         return result
+    }
+
+    /// Give each of `files` the tags that `change` makes of its own, one after another, and return what it did as one batch, as
+    /// `trashAll` does. A photo that has them already is left alone (`Batch.skipped`), whatever their order, and so is one whose
+    /// tags cannot be read or written (`Batch.failures`): they would be lost. `sidecar`: what the marks set (`[rating] xmp`),
+    /// written to the XMP sidecar of each camera RAW, or pair's RAW, among them too, in the same step, through `guarding`, and
+    /// undone and redone with its photo. One that cannot be written is told, and its photo stays marked.
+    public static func tagAll(_ files: [ImageFile], sidecar property: XMPSidecar.Edit.Property? = nil, star: String = "★",
+                              stop: () -> Bool = { false }, guarding: RenameGuard = { $0 { _, _ in } },
+                              progress: (Int) -> Void = { _ in }, change: (Tags) -> Tags) -> Batch {
+        var batch = Batch()
+        batch.parts.reserveCapacity(files.count)
+        for (i, file) in files.enumerated() {
+            if stop() {
+                batch.stopped = files.count - i
+                break
+            }
+            defer { progress(i + 1) }
+            do {
+                _ = try requireItem(file.url)
+                let before = try readTags(of: file.url), after = change(before), isChange = !before.isSame(as: after)
+                if isChange { try replace(before, with: after, of: file.url) }
+                var entry = Entry(change: .tagged(file.url, before: before, after: after), stamp: nil)
+                if let property, let raw = XMPSidecar.subject(of: file) {
+                    let edit = XMPSidecar.Edit(from: before, to: after, star: star, setting: property)
+                    var written: Result<XMPSidecar.Written, Error>?
+                    guarding { _ in written = Result { try XMPSidecar.write(edit, for: raw) } }
+                    switch written {
+                    case .success(let done) where isChange || done.created || done.replaced != edit:
+                        entry.companions = [Entry(change: .sidecar(raw: raw, wrote: edit, replaced: done.replaced), stamp: nil)]
+                    case .failure(let error):
+                        batch.failures.append("\(error)")
+                        guard isChange else { continue }
+                    default: break
+                    }
+                }
+                if isChange || !entry.companions.isEmpty { batch.append(entry) } else { batch.skipped += 1 }
+            } catch {
+                batch.failures.append("\(error)")
+            }
+        }
+        batch.finish()
+        return batch
     }
 
     /// `folder` already holds a copy of `item`, under its name or a numbered one ("name 2.ext", what a copy is called
@@ -3040,7 +3120,7 @@ public final class FileOperations {
         switch change {
         case .trashed(_, let trashed): return Stamp(trashed.path)
         case .moved(_, let to), .copied(_, let to), .renamed(_, let to): return Stamp(to.path)
-        case .tagged, .turned, .batch: return nil
+        case .tagged, .sidecar, .turned, .batch: return nil
         }
     }
 
@@ -3161,9 +3241,20 @@ public final class FileOperations {
 
     /// Tags with their colours (read from the attribute: `URLResourceValues.tagNames` drops colours)
     /// plus the legacy Finder label number.
-    public static func tags(of url: URL) -> Tags {
+    public static func tags(of url: URL) -> Tags { tags(tagEntries(atPath: url.path) ?? [], of: url) }
+
+    /// `tags(of:)` to change them: throws when they are there and cannot be read.
+    private static func readTags(of url: URL) throws -> Tags {
+        do {
+            return tags(try readTagEntries(atPath: url.path) ?? [], of: url)
+        } catch {
+            throw Failure("Cannot read the tags of \(url.lastPathComponent): \(reason(error))")
+        }
+    }
+
+    private static func tags(_ entries: [String], of url: URL) -> Tags {
         var tags = Tags()
-        for entry in tagEntries(atPath: url.path) ?? [] {
+        for entry in entries {
             let parts = entry.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             let name = String(parts[0])
             guard !name.isEmpty, !tags.names.contains(name) else { continue }
@@ -3179,7 +3270,26 @@ public final class FileOperations {
     /// The raw entries of the tag attribute (`"name\n<colour>"`, or a bare name); nil when the file has none. One
     /// `getxattr` into a stack buffer: an untagged file costs a single failed call.
     static func tagEntries(atPath path: String) -> [String]? {
-        let data: Data? = withUnsafeTemporaryAllocation(byteCount: 1024, alignment: 8) { buffer in
+        guard let data = tagData(atPath: path), !data.isEmpty else { return nil }
+        return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String]
+    }
+
+    /// `tagEntries(atPath:)`, nil only for a file that has none: throws when it has some that cannot be read.
+    private static func readTagEntries(atPath path: String) throws -> [String]? {
+        guard let data = tagData(atPath: path) else {
+            let code = errno
+            guard code == ENOATTR else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+            return nil
+        }
+        guard !data.isEmpty else { return nil }
+        let entries = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String]
+        guard let entries else { throw CocoaError(.propertyListReadCorrupt) }
+        return entries
+    }
+
+    /// The bytes of the tag attribute; nil, with `errno`, when it cannot be read or there is none.
+    private static func tagData(atPath path: String) -> Data? {
+        withUnsafeTemporaryAllocation(byteCount: 1024, alignment: 8) { buffer in
             let size = getxattr(path, tagAttribute, buffer.baseAddress, buffer.count, 0, 0)
             if size >= 0 { return Data(bytes: buffer.baseAddress!, count: size) }
             guard errno == ERANGE else { return nil }
@@ -3190,8 +3300,6 @@ public final class FileOperations {
             guard getxattr(path, tagAttribute, &bytes, needed, 0, 0) == needed else { return nil }
             return Data(bytes)
         }
-        guard let data, !data.isEmpty else { return nil }
-        return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String]
     }
 
     /// Finder's label number of the item at `path` (1–7; 0: none), from its Finder info: what `NSURLLabelNumberKey`
@@ -3439,6 +3547,16 @@ public final class FileOperations {
             try (url as NSURL).setResourceValue(tags.label, forKey: .labelNumberKey)
         } catch {
             throw Failure("Cannot label \(url.lastPathComponent): \(reason(error))")
+        }
+    }
+
+    /// `write` in place of the tags `before`, which stay whole when the label cannot be written: its names go first.
+    private static func replace(_ before: Tags, with after: Tags, of url: URL) throws {
+        do {
+            try write(after, to: url, label: before.label != after.label)
+        } catch {
+            try? write(before, to: url, label: false)
+            throw error
         }
     }
 

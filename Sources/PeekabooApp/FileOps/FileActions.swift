@@ -21,6 +21,10 @@ enum FileActionOutcome: Equatable {
     /// left in place or put back, and the rescans it held go on. Those files, as named now: a set of several looks at
     /// the ones it opened on their own (#91), which no folder listing shows.
     case batchEnded([URL])
+    /// The photos of these names were rated, labelled or flagged by one action (#115; its undo and redo included), or have the
+    /// marks already: their tags are read again, all in one go. By name, so that the main thread hashes none of their URLs;
+    /// another photo of one of the names is only read again too.
+    case marked(Set<String>)
     /// Files were renamed (#125; their undo and redo included): the photos keep their marks and what is decoded of them
     /// under the new names, and the folder is listed again (the photo on screen stays on screen).
     case renamed(Renames)
@@ -722,6 +726,8 @@ final class FileActions {
         let writes: URL?
         /// How far it is, when it is of many photos (a batch, its undo or its redo).
         let progress: ProgressJob?
+        /// It sets, or takes back, the marks of many photos (`isMarking`).
+        let marks: Bool
         private let began = Date()
         /// It does not get on, and an undo has given it up: the undos go past it.
         var isPassedOver = false
@@ -732,7 +738,7 @@ final class FileActions {
         init(_ doing: String, at place: FileOperations.Place, isAwaited: Bool = false, to folder: URL? = nil,
              holds: ((ImageFile, Bool) -> Bool)? = nil, changes: ChangedFolders? = nil, halfway: ChangedFolders? = nil,
              photos: @escaping @autoclosure () -> PhotosOnTheWay? = nil, holdsListings: Bool, writes: URL? = nil,
-             progress: ProgressJob? = nil) {
+             progress: ProgressJob? = nil, marks: Bool = false) {
             self.place = place
             self.doing = doing
             self.isAwaited = isAwaited
@@ -744,6 +750,7 @@ final class FileActions {
             self.holdsListings = holdsListings
             self.writes = writes
             self.progress = progress
+            self.marks = marks
         }
 
         /// Whether it holds one of `files`, by any path to the folders that it has photos halfway in.
@@ -759,6 +766,9 @@ final class FileActions {
     }
     /// In the order they began.
     private var inFlight: [InFlight] = []
+
+    /// Many photos get their marks, or get them back (#115): what is read of one meanwhile is told with all of them at the end.
+    var isMarking: Bool { inFlight.contains { $0.marks && !$0.isPassedOver } }
 
     /// Photos are on their way to `folder`, which may stand still (a share that went away): nothing asks for it again on the
     /// main thread.
@@ -1042,7 +1052,7 @@ final class FileActions {
         case .copied(_, let to) where !slow.isUndo:
             leaving = nil
             started = FileActionResult(toast: "\(verb): copying to \(to.deletingLastPathComponent().lastPathComponent)…")
-        case .trashed, .copied, .tagged, .renamed, .turned, .batch:
+        case .trashed, .copied, .tagged, .sidecar, .renamed, .turned, .batch:
             leaving = nil
             started = FileActionResult()
         }
@@ -1100,9 +1110,10 @@ final class FileActions {
     /// The undo or redo of a batch: its files one after another on a utility queue (on a slow disk the work yields to
     /// the viewer's decodes), with progress toasts, then one late result that ends the batch (`.batchEnded`: the folder
     /// is listed again, which shows what came back and what stayed). A redo takes its files out of the browsing set as
-    /// it begins, as the batch did.
+    /// it begins, as the batch did. One of marks ends as `markAll` does.
     private func runInBackground(_ slow: FileOperations.SlowChange, batch changes: [FileOperations.Change]) -> FileActionResult {
-        let changed = Self.folders(of: slow.change, elsewhere: true, isRedo: !slow.isUndo)
+        let isMarks = slow.isMarks, changesFolder = slow.changesFolder
+        let changed = changesFolder ? Self.folders(of: slow.change, elsewhere: true, isRedo: !slow.isUndo) : nil
         let followed = began()
         let verb = slow.isUndo ? "Undo" : "Redo"
         let total = changes.count
@@ -1113,8 +1124,10 @@ final class FileActions {
         startToasts(progress)
         let photos = Self.photos(of: slow)
         let operation = begins(InFlight(progress.busy, at: slow.place, to: slow.folder,
-                                        holds: { progress.isYetToDo(photos.photo(of: $0, parted: $1)) }, changes: changed,
-                                        halfway: changed, photos: photos, holdsListings: true, progress: progress))
+                                        holds: isMarks ? Self.holds(photos, progress, sidecars: changesFolder)
+                                            : { progress.isYetToDo(photos.photo(of: $0, parted: $1)) },
+                                        changes: changed, halfway: changed, photos: photos, holdsListings: changesFolder,
+                                        progress: progress, marks: isMarks))
         let isRenames = Self.isRenames(changes)
         if isRenames { isRenaming = true }
         let since = operations.recordedChanges
@@ -1144,6 +1157,9 @@ final class FileActions {
             work.end()
             // A rename's (#125): the photos follow their names, made here (thousands of names).
             let renames = Renames(result.photos)
+            let marked: Set<String> = isMarks ? Set(changes.compactMap {
+                if case .tagged(let url, _, _) = $0 { Self.placeholder(url).name } else { nil }
+            }) : []
             DispatchQueue.main.async {
                 progress.timer?.invalidate()
                 guard let actions = owner.value else { return }
@@ -1162,11 +1178,13 @@ final class FileActions {
                     if result.failures.count > 1 { text += " (+\(result.failures.count - 1) more)" }
                 }
                 if let note = Self.first(of: result.notes) { text += " · " + note }
-                actions.report(FileActionResult(outcome: renames.isEmpty ? .batchEnded(result.inPlace) : .renamed(renames),
+                actions.report(FileActionResult(outcome: isMarks ? .marked(marked)
+                                                    : renames.isEmpty ? .batchEnded(result.inPlace) : .renamed(renames),
                                                 toast: text,
                                                 toastSeconds: result.failures.isEmpty && result.notes.isEmpty ? 2.5 : 6,
                                                 ending: Self.ending(done.count, whole: result.failures.isEmpty),
-                                                changed: changed), followed, of: operation)
+                                                changed: changed, listedHalfway: isMarks && changesFolder ? photos : nil),
+                               followed, of: operation)
             }
         }
         return FileActionResult(toast: "\(verb): " + Self.batchText(running: changes, undo: isUndo), progress: .start)
@@ -1193,6 +1211,7 @@ final class FileActions {
     static func batchText(_ changes: [FileOperations.Change], done: Int? = nil) -> String {
         let count = done.map { $0 == changes.count ? "\($0)" : "\($0) of \(changes.count)" } ?? "\(changes.count)"
         if isRenames(changes) { return "Rename \(count) \(count == "1" ? "photo" : "photos")" }
+        if isMarks(changes) { return "Tags of \(count) \(count == "1" ? "photo" : "photos")" }
         return "\(isCopies(changes) ? "Copy" : "Move") \(count) \(count == "1" ? "photo" : "photos") to \(place(of: changes))"
     }
 
@@ -1202,6 +1221,7 @@ final class FileActions {
     static func batchText(running changes: [FileOperations.Change], undo: Bool) -> String {
         let count = changes.count
         if isRenames(changes) { return "renaming \(count) \(count == 1 ? "photo" : "photos")\(undo ? " back" : "")…" }
+        if isMarks(changes) { return "\(undo ? "putting back" : "setting") the tags of \(count) \(count == 1 ? "photo" : "photos")…" }
         let copies = isCopies(changes)
         guard undo else {
             return "\(copies ? "copying" : "moving") \(count) \(count == 1 ? "photo" : "photos") to \(place(of: changes))…"
@@ -1233,6 +1253,12 @@ final class FileActions {
     /// The batch renamed its files (#125): its first change says so (a batch is of one action).
     private static func isRenames(_ changes: [FileOperations.Change]) -> Bool {
         if case .renamed? = changes.first { return true }
+        return false
+    }
+
+    /// The batch rated, labelled or flagged its photos (#115): its first change says so.
+    private static func isMarks(_ changes: [FileOperations.Change]) -> Bool {
+        if case .tagged? = changes.first { return true }
         return false
     }
 
@@ -1283,22 +1309,11 @@ final class FileActions {
             return FileActionResult(toast: "Copied image")
         case .openWith(let app): return openWith(app, [url])
         case .openWithChooser: return chooseApp(for: place, in: context.window)
-        case .rate(let stars):
-            return tag(context, sets: .rating, done: stars > 0 ? String(repeating: config().starCharacter, count: stars) : "Rating cleared") {
-                FileOperations.rating(stars, star: self.config().starCharacter, in: $0)
-            }
-        case .label(let color):
-            return tag(context, sets: .label, done: color == "none" ? "Label cleared" : "Label: \(color.capitalized)") {
-                FileOperations.label(color, in: $0, labelNames: NSWorkspace.shared.fileLabels)
-            }
-        case .flag(let flag):
-            let done = ["pick": "Pick", "reject": "Reject"][flag] ?? "Flag cleared"
-            return tag(context, sets: .pick, done: done) { FileOperations.flag(flag, in: $0) }
         case .exec(let template): return exec(template, on: place, context: context)
         case .configFile: return openConfigFile()
         case .reloadConfig: return reloadConfig()
         case .makeDefault: return makeDefault()
-        default: return FileActionResult()
+        default: return marking(action).map { tag(context, $0) } ?? FileActionResult()
         }
     }
 
@@ -1325,6 +1340,7 @@ final class FileActions {
         case .renamed(let from, let to):
             return FileActionResult(outcome: .renamed(Renames([undo ? (from: to, to: from) : (from: from, to: to)])),
                                     toast: "\(verb): Rename to \(to.lastPathComponent)")
+        case .sidecar: return FileActionResult()  // never but with the marks of its photo
         case .turned:
             return FileActionResult(toast: "\(verb): Save Rotation")  // the photo's new version is its caller's (`SlowResult.turned`)
         case .batch(let changes):
@@ -1817,13 +1833,14 @@ final class FileActions {
         func isCopying(_ find: (PhotosOnTheWay) -> Int?) -> Bool? { copied.map { isYetToDo(find($0)) } }
     }
 
-    /// The job running in the background (copying the picks, trashing or moving the rejects, a print), which Esc stops: one at a
-    /// time.
+    /// The job running in the background (copying the picks, trashing or moving the rejects, marking many photos, a print), which
+    /// Esc stops: one at a time.
     private var job: ProgressJob?
     /// Seconds between progress toasts while a batch runs (they also keep the toast on screen).
     private static let progressInterval = 0.5
 
-    /// The folders the undo or the redo of `change` changes, off the main thread or not; nil for a mark, which changes none.
+    /// The folders the undo or the redo of `change` changes, off the main thread or not; nil for a mark, which changes none (of
+    /// a batch of marks, those of its photos: their sidecars).
     /// `isRedo`: with those that it copies from again. An undo leaves these alone: their disk may not answer any more.
     private static func folders(of change: FileOperations.Change, elsewhere: Bool = false,
                                 isRedo: Bool = false) -> ChangedFolders? {
@@ -1833,10 +1850,10 @@ final class FileActions {
             var folders: Set<URL> = []
             for change in changes() {
                 switch change {
-                case .trashed(let url, _), .renamed(let url, _), .copied(_, let url), .turned(let url, _, _):
+                case .trashed(let url, _), .tagged(let url, _, _), .renamed(let url, _), .copied(_, let url), .turned(let url, _, _):
                     folders.insert(url.deletingLastPathComponent())
                 case .moved(let from, let to): folders.formUnion([from.deletingLastPathComponent(), to.deletingLastPathComponent()])
-                case .tagged, .batch: break
+                case .sidecar, .batch: break
                 }
             }
             return folders
@@ -2282,15 +2299,141 @@ final class FileActions {
 
     // MARK: Tags
 
-    /// `sets`: the property of the XMP sidecar the action sets (#108).
-    private func tag(_ context: FileActionContext, sets property: XMPSidecar.Edit.Property, done: String,
-                     _ change: (FileOperations.Tags) -> FileOperations.Tags) -> FileActionResult {
+    /// A rating, a label or a flag as it is set on one photo (`tag`) or on many (`markAll`).
+    private struct Marking: Sendable {
+        /// What a toast says of one photo: `★★★`, `Label: Red`, `Rating cleared`; of many: `★★★`, `Label Red`, `Rating cleared`.
+        let done: String, title: String
+        /// What it clears: `rating`; nil when it sets one.
+        let clears: String?
+        /// The property of the XMP sidecar it sets (#108).
+        let property: XMPSidecar.Edit.Property
+        let change: @Sendable (FileOperations.Tags) -> FileOperations.Tags
+
+        /// `setting ★★★ on`, `clearing the rating of`: some photos follow.
+        var doing: String { clears.map { "clearing the \($0) of" } ?? "setting \(title) on" }
+    }
+
+    /// nil: `action` is none of these.
+    private func marking(_ action: Action) -> Marking? {
+        func clears(_ what: String, _ property: XMPSidecar.Edit.Property,
+                    _ change: @escaping @Sendable (FileOperations.Tags) -> FileOperations.Tags) -> Marking {
+            let done = what.capitalized + " cleared"
+            return Marking(done: done, title: done, clears: what, property: property, change: change)
+        }
+        switch action {
+        case .rate(let stars):
+            let star = config().starCharacter, change = { @Sendable in FileOperations.rating(stars, star: star, in: $0) }
+            guard stars > 0 else { return clears("rating", .rating, change) }
+            let title = String(repeating: star, count: stars)
+            return Marking(done: title, title: title, clears: nil, property: .rating, change: change)
+        case .label(let color):
+            let names = NSWorkspace.shared.fileLabels
+            let change = { @Sendable in FileOperations.label(color, in: $0, labelNames: names) }
+            guard color != "none" else { return clears("label", .label, change) }
+            return Marking(done: "Label: \(color.capitalized)", title: "Label \(color.capitalized)", clears: nil, property: .label,
+                           change: change)
+        case .flag(let flag):
+            let change = { @Sendable in FileOperations.flag(flag, in: $0) }
+            guard flag != "none" else { return clears("flag", .pick, change) }
+            return Marking(done: flag.capitalized, title: flag.capitalized, clears: nil, property: .pick, change: change)
+        default: return nil
+        }
+    }
+
+    /// `batch.*:meta.rate:<n>`, `meta.label:<colour>` and `meta.flag:<flag>` (#115): each of `files`, in their order, gets what
+    /// the action gives the photo on screen, one after another on a utility queue, with progress toasts and a summary. One that
+    /// has it already is left alone, and so is one whose tags cannot be read or written, which the summary names. The change
+    /// joins the undo stack as one: ⌘Z gives each photo back the tags it had. With `[rating] xmp` (#108) the sidecars of the
+    /// camera RAWs among them are written, undone and redone with their photos, in line with those of the marks set on one
+    /// photo (`sidecarQueue`), and the folder is listed once at the end, as they may be new. Esc stops it before its next photo.
+    /// Until a photo has its marks nothing else marks it, copies it or takes it away: an undo would go by the tags of between.
+    func markAll(_ action: Action, _ files: [ImageFile], photos: Noun) -> FileActionResult {
+        guard let marking = marking(action) else { return FileActionResult() }
+        let total = files.count
+        let job = ProgressJob(busy: "\(marking.doing) the \(photos.many)") { done, total in
+            "\(Self.sentence(marking.doing)) \(photos.many): \(done) of \(total)…"
+        }
+        job.setTotal(total)
+        self.job = job
+        let star = config().starCharacter, sidecars = config().ratingXMP
+        let changed = sidecars ? ChangedFolders(elsewhere: true) { Set(files.map { $0.url.deletingLastPathComponent() }) } : nil
+        let followed = began()
+        startToasts(job)
+        let owner = WeakFileActions(self)
+        let started = Trace.now()
+        let onTheWay = PhotosOnTheWay { files.map { PhotosOnTheWay.Photo($0, to: nil) } }
+        // A mark set on one of them meanwhile, once it is done, came after its own: the next undo reaches that first.
+        let operation = begins(InFlight(job.busy, at: operations.begin { onTheWay.photo(at: $0) != nil },
+                                        holds: Self.holds(onTheWay, job, sidecars: sidecars), halfway: changed, photos: onTheWay,
+                                        holdsListings: sidecars, progress: job, marks: true))
+        let work = work
+        work.begin()
+        DispatchQueue.global(qos: .utility).async {
+            onTheWay.find()
+            changed?.lookUp()
+            let batch = FileOperations.tagAll(files, sidecar: sidecars ? marking.property : nil, star: star,
+                                              stop: { job.isCancelled || work.isStopping }, guarding: Self.guarding,
+                                              progress: { job.setDone($0) }, change: marking.change)
+            work.end()
+            let names = Set(files.map(\.name))
+            DispatchQueue.main.async {
+                job.timer?.invalidate()
+                guard let actions = owner.value else { return }
+                actions.job = nil
+                actions.ends(operation)
+                defer { actions.ended(followed) }
+                actions.operations.record(batch, at: operation.place)
+                Trace.log(String(format: "%@ %@: %d of %d in %.1f ms, %d had it, %d stopped, %d failed", marking.doing, photos.many,
+                                 batch.count, total, Trace.ms(since: started), batch.skipped, batch.stopped, batch.failures.count))
+                for failure in batch.failures { Trace.log("\(marking.doing) \(photos.many): \(failure)") }
+                var summary = Self.summary(of: batch, total: total, marking, photos: photos)
+                summary.outcome = .marked(names)
+                if sidecars { (summary.changed, summary.listedHalfway) = (changed, onTheWay) }
+                actions.report(summary, followed, of: operation)
+            }
+        }
+        return FileActionResult(toast: "\(Self.sentence(marking.doing)) \(photos.counted(total))…", progress: .start)
+    }
+
+    /// What a batch of marks holds of `photos` (`InFlight.holds`): those that `job` has yet to do. When it writes `sidecars`, no
+    /// photo is taken away before it ends: a new sidecar is not known to be its photo's until the folder is listed.
+    private static func holds(_ photos: PhotosOnTheWay, _ job: ProgressJob,
+                              sidecars: Bool) -> (_ file: ImageFile, _ parted: Bool) -> Bool {
+        { file, parted in
+            let photo = photos.photo(of: file)
+            return sidecars && !parted ? photo != nil : job.isYetToDo(photo)
+        }
+    }
+
+    private static func sentence(_ text: String) -> String { text.prefix(1).uppercased() + text.dropFirst() }
+
+    /// The toast after marking many photos, e.g. `★★★ on 37 picks · ⌘Z`, `Label Red on 12 photos · 3 had it already · ⌘Z`,
+    /// `Rating cleared on 35 of 37 picks · 2 failed: Cannot tag IMG_0042.jpg: Permission denied (+1 more) · ⌘Z`, `37 picks had
+    /// ★★★ already`.
+    private static func summary(of batch: FileOperations.Batch, total: Int, _ marking: Marking, photos: Noun) -> FileActionResult {
+        let count = batch.count, had = batch.skipped
+        var text: String
+        if had == total {
+            text = photos.counted(total) + (marking.clears.map { " had no \($0)" } ?? " had \(marking.title) already")
+        } else {
+            text = marking.title + " on " + (count == 0 ? "no \(photos.one)"
+                                             : count + had < total ? "\(count) of \(total) \(photos.many)" : photos.counted(count))
+            if had > 0 { text += " · \(had) had " + (marking.clears == nil ? "it already" : "none") }
+        }
+        if batch.stopped > 0 { text += " · stopped: \(batch.stopped) left as \(batch.stopped == 1 ? "it is" : "they are")" }
+        if let first = Self.first(of: batch.failures) { text += " · \(batch.failures.count) failed: \(first)" }
+        if count > 0 { text += " · ⌘Z" }
+        let isWhole = batch.stopped == 0 && batch.failures.isEmpty
+        return FileActionResult(toast: text, toastSeconds: isWhole ? 2.5 : 6, ending: ending(count + had, whole: isWhole))
+    }
+
+    private func tag(_ context: FileActionContext, _ marking: Marking) -> FileActionResult {
         guard config().ratingStorage == .finderTags else {
             return .failed("Ratings are off ([rating] storage = \"none\")")
         }
         var url = Self.current(context.file.url)  // a rename the viewer does not list yet may have been past it (#125)
         var before = FileOperations.tags(of: url)
-        var tags = change(before)
+        var tags = marking.change(before)
         while true {
             do {
                 try operations.setTags(tags, of: url, before: before)
@@ -2304,14 +2447,14 @@ final class FileActions {
                 url = place
                 let there = FileOperations.tags(of: url)
                 if there.names != tags.names || there.label == tags.label { before = there }
-                tags = change(before)
+                tags = marking.change(before)
             }
         }
         var marks = marks(of: tags)
-        if let edit = writeSidecar(of: context.file, at: url, before: before, after: tags, setting: property) {
+        if let edit = writeSidecar(of: context.file, at: url, before: before, after: tags, setting: marking.property) {
             marks = marks.sidecarSays(edit)
         }
-        return FileActionResult(outcome: .changed(context.file, marks: marks), toast: done)
+        return FileActionResult(outcome: .changed(context.file, marks: marks), toast: marking.done)
     }
 
     /// With `[rating] xmp` (#108): the marks set on `file`, which is at `url` now (Finder tags `before` → `after`), also go to

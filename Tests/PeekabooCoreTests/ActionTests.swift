@@ -127,7 +127,7 @@ final class ActionTests: XCTestCase {
         for actions in others { XCTAssertEqual(Action.inDirectionOfTravel(actions, direction: -1), actions, "\(actions)") }
     }
 
-    /// A batch (#124): a file action or an `exec:` on every pick (`batch.picks:`) or every photo the filter keeps
+    /// A batch (#124): a file action, an `exec:` or a mark (#115) on every pick (`batch.picks:`) or every photo the filter keeps
     /// (`batch.filtered:`). Only the actions that make sense on many photos; the inner id parses as on its own.
     func testBatchIDs() {
         XCTAssertEqual(Action(id: "batch.picks:file.trash"), .batch(.picks, .trash))
@@ -136,15 +136,19 @@ final class ActionTests: XCTestCase {
                        .batch(.picks, .exec("sips -Z 2048 {path} --out ~/Desktop/{name}")))
         XCTAssertEqual(Action(id: "batch.picks:file.open_with:preview"), .batch(.picks, .openWith("preview")))
         for action in [Action.batch(.picks, .copy("ask")), .batch(.filtered, .exec("a {index}:{count}")),
-                       .batch(.filtered, .trash), .batch(.picks, .move("last")), .batch(.picks, .print)] {
+                       .batch(.filtered, .trash), .batch(.picks, .move("last")), .batch(.picks, .print), .batch(.picks, .rate(4)),
+                       .batch(.filtered, .rate(0)), .batch(.filtered, .label("red")), .batch(.picks, .label("none")),
+                       .batch(.filtered, .flag("pick")), .batch(.picks, .flag("none"))] {
             XCTAssertEqual(Action(id: action.id), action, action.id)
             XCTAssertEqual(action.namespace, "batch")
         }
+        XCTAssertEqual(Action(id: "batch.picks:meta.rate:3"), .batch(.picks, .rate(3)))
         XCTAssertEqual(Action.batch(.picks, .move("keep")).target, "keep")
         XCTAssertEqual(Action.batch(.picks, .exec("x")).target, nil)
         for bad in ["batch.picks", "batch.picks:", "batch.all:file.trash", "batch.picks:file.reveal", "batch.picks:nav.next",
                     "batch.picks:file.delete", "batch.filtered:batch.picks:file.trash", "batch.picks:exec:",
-                    "batch.picks:file.move:"] {
+                    "batch.picks:file.move:", "batch.picks:meta.rate:6", "batch.picks:meta.rate:", "batch.filtered:meta.label:pink",
+                    "batch.picks:meta.flag:maybe", "batch.picks:meta.auto_advance"] {
             XCTAssertNil(Action(id: bad), bad)
         }
     }
