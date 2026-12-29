@@ -126,6 +126,8 @@ public enum Action: Hashable, Sendable {
     case autoAdvance
     // app (`config` opens the Settings window, `configFile` the file in an editor)
     case undo, redo, config, configFile, reloadConfig, escape, close, quit, open, makeDefault
+    /// Open the window that copies photos from cards into a folder (#131).
+    case importPhotos
     /// Shell template with `{path} {dir} {name} {stem} {ext} {index} {count}` placeholders; each becomes a quoted
     /// `${PEEKABOO_*}` reference and the values travel through the environment, never through the shell string.
     case exec(String)
@@ -166,7 +168,7 @@ public enum Action: Hashable, Sendable {
         "app.undo": .undo, "app.redo": .redo, "app.config": .config, "app.config_file": .configFile,
         "app.reload_config": .reloadConfig,
         "app.escape": .escape, "app.close": .close, "app.quit": .quit, "app.open": .open,
-        "app.make_default": .makeDefault,
+        "app.import": .importPhotos, "app.make_default": .makeDefault,
         "none": .none,
     ]
 

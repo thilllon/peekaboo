@@ -118,6 +118,90 @@ final class AppDelegateTests: ViewerTestCase {
         XCTAssertEqual(replies, 1)
     }
 
+    /// A delegate whose import (#131) is at its second file of three, which waits for `hold`, and its viewer's window is open.
+    private func importing(_ mac: ImportMac, _ hold: Hold, work: URL) throws -> (AppDelegate, ImportWindowController) {
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let delegate = try makeDelegate(toml: "[import]\nto = \"\(work.path)\"\n")
+        self.delegate = delegate
+        delegate.importHooks = mac.hooks
+        delegate.application(NSApp, open: [writeImage(folder.appendingPathComponent("a.jpg"), width: 90, height: 60, gray: 0.4)])
+        try mac.put("EOS_DIGITAL", (1...3).map { "DCIM/100CANON/IMG_000\($0).CR3" })
+        mac.willCopy = { $0.afterWriting = { _, source in if source.lastPathComponent == "IMG_0002.CR3" { hold.pass() } } }
+        delegate.showImport()
+        let importer = try XCTUnwrap(delegate.importer)
+        XCTAssertTrue(spin(30) { importer.importButton.isEnabled })
+        importer.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        return (delegate, importer)
+    }
+
+    /// A quit during an import (#131) asks. Stop and Quit ends the import at whole files, and the quit waits for that.
+    func testAQuitAsksDuringAnImport() throws {
+        let mac = ImportMac(root), hold = Hold(), to = root.appendingPathComponent("Pictures", isDirectory: true)
+        let (delegate, importer) = try importing(mac, hold, work: to)
+        defer { hold.release() }
+        var replies = 0
+        delegate.replyToTerminate = { replies += 1 }
+        mac.answer = .stop
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        XCTAssertEqual(mac.questions.map(\.message), ["Photos are still being imported."])
+        XCTAssertEqual(mac.questions.map(\.information), ["2 of 3 files are not copied yet. The next import goes on where this one stopped."])
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateCancel, "a second quit")
+        spin(0.1)
+        XCTAssertEqual(replies, 0, "the half copy is there still")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: to.path + "/.peekaboo-import"))
+        hold.release()
+        XCTAssertTrue(spin(30) { replies == 1 })
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: to.path).sorted(), ["2026-12-26", "2026-12-26/IMG_0001.CR3"])
+        XCTAssertTrue(spin(30) { !importer.isImporting })
+        XCTAssertEqual(mac.questions.count, 1, "asked once")
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow, "nothing runs any more")
+        XCTAssertEqual(mac.questions.count, 1)
+        // One that was only pressed counts as well: here the volumes are looked at once more first.
+        XCTAssertTrue(spin(30) { importer.importButton.isEnabled && importer.importButton.title == "Import" })
+        let look = Hold()
+        defer { look.release() }
+        mac.willDescribe = { _ in look.pass() }
+        mac.center.post(name: NSWorkspace.didMountNotification, object: nil)
+        XCTAssertTrue(spin(30) { look.isReached })
+        XCTAssertFalse(delegate.isRunningFileOperation)
+        importer.importButton.performClick(nil)
+        XCTAssertTrue(delegate.isRunningFileOperation)
+        mac.answer = .keep
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateCancel)
+        mac.answer = .stop
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow, "nothing was begun")
+        XCTAssertEqual(mac.questions.count, 3)
+        XCTAssertFalse(delegate.isRunningFileOperation)
+    }
+
+    /// Keep Importing cancels the quit, and the restart into an update before its installer starts, which waits for a quit and is
+    /// never started twice.
+    func testKeepImportingCancelsTheQuitAndTheUpdate() throws {
+        let mac = ImportMac(root), hold = Hold(), to = root.appendingPathComponent("Pictures", isDirectory: true)
+        let (delegate, importer) = try importing(mac, hold, work: to)
+        defer { hold.release() }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateCancel)
+        XCTAssertEqual(mac.questions.count, 1)
+        XCTAssertTrue(importer.isImporting)
+        let updater = try XCTUnwrap(Updater(settings: AppConfig.Updates(check: false),
+                                            bundle: try fakePeekabooApp(in: root, version: releaseVersion(25)),
+                                            cache: root.appendingPathComponent("caches", isDirectory: true)))
+        let updates = delegate.connect(UpdateController(updater: updater) { nil })
+        XCTAssertFalse(updates.mayRestart())
+        XCTAssertEqual(mac.questions.count, 2)
+        // A disk image's newer copy waits for it as for a file operation.
+        XCTAssertTrue(delegate.isRunningFileOperation)
+        hold.release()
+        XCTAssertTrue(spin(30) { !importer.isBusy })
+        XCTAssertEqual(importer.report?.copied, 3)
+        XCTAssertEqual(importer.report?.isAllWell, true)
+        XCTAssertFalse(delegate.isRunningFileOperation)
+        XCTAssertTrue(updates.mayRestart(), "nothing to ask")
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow)
+        XCTAssertEqual(mac.questions.count, 2)
+    }
+
     /// Exports in line (#127) end one after another: a quit waits for all of them, each as long as for one photo's files, and
     /// goes on without them once none ended in that time.
     func testAQuitWaitsForTheExportsWhileTheyGoOn() throws {

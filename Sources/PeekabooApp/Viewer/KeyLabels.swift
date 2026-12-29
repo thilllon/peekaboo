@@ -200,6 +200,7 @@ enum KeyLabels {
         case .close: return "Close Window"
         case .quit: return "Quit"
         case .open: return "Open…"
+        case .importPhotos: return "Import…"
         case .makeDefault: return "Make Default Image Viewer"
         case .exec(let cmd): return "Run: \(cmd)"
         case .none: return "Unbound"

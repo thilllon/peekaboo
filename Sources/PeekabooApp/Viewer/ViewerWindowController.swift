@@ -149,6 +149,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// volumes, copying the picks, trashing or moving every reject, and the undo or redo of such a batch.
     var isRunningFileOperation: Bool { fileActions.isBusy }
 
+    /// What a quit waits for (`stopFileOperationsForQuit`): an import (#131) is in it too.
+    var fileWork: FileActions.FileWork { fileActions.work }
+
     /// The app quits: see `FileActions.stopForQuit`. When it waits, no undo that waits begins after what it waits for: the app
     /// would end in the middle of it.
     func stopFileOperationsForQuit(_ done: @escaping @Sendable () -> Void) -> Bool {
@@ -191,6 +194,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     var isOpenPanelUp: () -> Bool = { false }
     /// `app.config` (⌘,): the app's Settings window. Without it, the config file opens in an editor.
     var onOpenSettings: (() -> Void)?
+    /// `app.import` (⇧⌘I): the app's import window (#131).
+    var onImport: (() -> Void)?
 
     private var pendingChords: [KeyChord] = []
     /// The swipes, clicks and mouse buttons the keymap has (#129): none by default, so that such an event costs one
@@ -4318,8 +4323,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if frontWindow?.attachedSheet != nil, !Self.appMenuActions.contains(action) { return false }
         switch action {
         case .print where frontWindow?.isVisible != true, .batch(_, .print) where frontWindow?.isVisible != true: return false
-        case .open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo, .background,
-             .autoAdvance, .pixelGrid, .bursts, .histogram, .clipping, .focusPeaking, .exposureBoost:
+        case .open, .importPhotos, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo,
+             .background, .autoAdvance, .pixelGrid, .bursts, .histogram, .clipping, .focusPeaking, .exposureBoost:
             return true
         case .fullscreen, .fullscreenNative, .close, .escape, .imageList, .metadata, .grid:
             return frontWindow?.isVisible == true  // (the viewer, if it is minimized, comes back for what is its own)
@@ -4363,7 +4368,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Menu items about the app, not the image: enabled whichever window is in front.
-    private static let appMenuActions: Set<Action> = [.open, .quit, .config, .configFile, .reloadConfig, .makeDefault, .close]
+    private static let appMenuActions: Set<Action> = [.open, .importPhotos, .quit, .config, .configFile, .reloadConfig,
+                                                      .makeDefault, .close]
 
     func perform(_ action: Action, isRepeat: Bool = false) {
         // A menu item, a script's action: the slideshow stops, then the action runs (on the set in its own order).
@@ -4538,6 +4544,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 if !chose { work?.notes(.dismissed) }
                 work?.ends()
             }
+        case .importPhotos: onImport?()
         case .undo: handle(fileActions.undo())
         case .redo: handle(fileActions.redo())
         case .config:
@@ -4654,11 +4661,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         add(action, nil, done)
     }
 
-    /// Why `action` runs for no other app: `exec:`; a print, whose panel is macOS's own, where a Return typed for the viewer
-    /// prints (every other question a command raises has no key: `FileActions.question`); and a folder or an app that the
-    /// config does not name, where Peekaboo would bring photos that only it may read. What the config names is the user's
-    /// choice, and so is `ask`; but the folder of a slot with a relative path is next to a photo, on the path the other app
-    /// opened that by, and `last` may be such a one. Never whether a name looks like a path or an app is there.
+    /// Why `action` runs for no other app: `exec:`; a print and an import, where a Return typed for the viewer prints in
+    /// macOS's panel or imports in Peekaboo's window (every other question a command raises has no key: `FileActions.question`);
+    /// and a folder or an app that the config does not name, where Peekaboo would bring photos that only it may read. What the
+    /// config names is the user's choice, and so is `ask`; but the folder of a slot with a relative path is next to a photo,
+    /// on the path the other app opened that by, and `last` may be such a one. Never whether a name looks like a path or an app
+    /// is there.
     private func refusal(of action: Action) -> String? {
         var each = action
         if case .batch(_, let batched) = action { each = batched }
@@ -4666,6 +4674,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         switch each {
         case .exec: return "exec: does not run for another app: run the command yourself"
         case .print: return "\(action.id) does not run for another app: press its key, as Return prints in the panel it opens"
+        case .importPhotos: return "\(action.id) does not run for another app: press its key, as Return imports in the window it opens"
         case .openWith(let app):
             guard config.apps[app] == nil else { return nil }
             named = "an app under [apps]"
@@ -6423,6 +6432,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         ProcessInfo.processInfo.disableSuddenTermination()
         DispatchQueue.main.asyncAfter(deadline: .now() + pauseDelay) { [weak self] in self?.pauseCheck() }
     }
+
+    /// Nobody steps through photos just now: the last step is `quietTime` ago.
+    var isQuiet: Bool { pipeline.navigation.msSinceNav(now: Trace.now()) >= quietTime * 1000 }
 
     /// The pause, unless the user navigated within `quietTime`: then a little later.
     private func pauseCheck() {

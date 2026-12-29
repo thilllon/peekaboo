@@ -2449,26 +2449,16 @@ public final class FileOperations {
     static func renameItem(_ url: URL, as name: String, _ folders: StemIndex = StemIndex()) throws -> URL {
         let file = try requireItem(url), target = folders.item(name, in: url.deletingLastPathComponent())
         beforeRenaming?(url, name)
-        var code = ENOTSUP
-        if renamesExclusively {
-            if renamex_np(file.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target.url }
-            code = errno
-        }
-        if code == EEXIST ? isOwnName(file, target) : (code == ENOTSUP || code == EINVAL) {
+        var code = renameExclusively(file.path, to: target.path)
+        if code == EEXIST {
             code = takingAName(onVolumeOf: file.path) {
-                guard isOwnName(file, target) || isFree(target) else { return EEXIST }
+                guard isOwnName(file, target) else { return EEXIST }
                 return Darwin.rename(file.path, target.path) == 0 ? 0 : errno
             }
-            if code == 0 { return target.url }
         }
+        if code == 0 { return target.url }
         if code == EEXIST { throw Failure("Cannot rename \(url.lastPathComponent): \(name) is taken") }
         throw Failure("Cannot rename \(url.lastPathComponent): \(renameFailure(code, file.path).reason)")
-    }
-
-    /// Nothing has the name of `item` for certain: the lookup found none, rather than failed.
-    private static func isFree(_ item: Item) -> Bool {
-        var st = stat()
-        return lstat(item.path, &st) != 0 && errno == ENOENT
     }
 
     /// `target` is `file`'s own name in another letter case, on a volume that ignores case: the same item (volume and
@@ -2756,7 +2746,7 @@ public final class FileOperations {
 
     /// The first and the last 64 KB of two files of `size` bytes are the same: what tells a copy from another photo of
     /// the same name and size, without reading both whole.
-    private static func sameSamples(_ a: Item, _ b: Item, size: Int) -> Bool {
+    static func sameSamples(_ a: Item, _ b: Item, size: Int) -> Bool {
         let fa = open(a.path, O_RDONLY | O_NOFOLLOW), fb = open(b.path, O_RDONLY | O_NOFOLLOW)
         defer {
             if fa >= 0 { close(fa) }
@@ -2844,7 +2834,7 @@ public final class FileOperations {
         return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOTSUP)
     }
 
-    private static func reason(_ error: Error) -> String {
+    static func reason(_ error: Error) -> String {
         if let code = code(of: error) { return String(cString: strerror(code)) }
         let ns = error as NSError
         return ns.localizedFailureReason ?? ns.localizedDescription
@@ -2978,17 +2968,28 @@ public final class FileOperations {
             n += 1
             if target.name.utf8.count > 765 || reachable && isOutOfReach(target) { throw PlaceFailure(ENAMETOOLONG) }
             if itemExists(target.path) { continue }
-            if renamex_np(path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
-            var code = errno
-            if code == ENOTSUP || code == EINVAL {
-                // A file system without exclusive renames (exFAT, some network volumes): check, then rename.
-                code = takingAName(onVolumeOf: path) {
-                    itemExists(target.path) ? EEXIST : Darwin.rename(path, target.path) == 0 ? 0 : errno
-                }
-                if code == 0 { return target }
-            }
+            let code = renameExclusively(path, to: target.path)
+            if code == 0 { return target }
             if code == EEXIST { continue }
             throw PlaceFailure(code)
+        }
+    }
+
+    /// Rename the item at `path` to `target`, which nothing may have, not even something that appears while this runs: 0, or
+    /// why not (`EEXIST`: it is taken). A file system without exclusive renames (exFAT, some network volumes) is asked first,
+    /// and takes only a name that is free for certain; when the lookup fails, this gives that error.
+    static func renameExclusively(_ path: String, to target: String) -> Int32 {
+        var code = ENOTSUP
+        if renamesExclusively {
+            if renamex_np(path, target, UInt32(RENAME_EXCL)) == 0 { return 0 }
+            code = errno
+        }
+        guard code == ENOTSUP || code == EINVAL else { return code }
+        return takingAName(onVolumeOf: path) {
+            var st = stat()
+            guard lstat(target, &st) != 0 else { return EEXIST }
+            guard errno == ENOENT else { return errno }
+            return Darwin.rename(path, target) == 0 ? 0 : errno
         }
     }
 

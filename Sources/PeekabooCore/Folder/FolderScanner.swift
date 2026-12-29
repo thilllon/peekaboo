@@ -275,8 +275,9 @@ public enum FolderScanner {
         return try listBulk(directory, entries: &entries)
     }
 
-    /// `listBulk`, and with `entries` the folder's subfolders and identity too (one `fstat` more).
-    static func listBulk(_ directory: URL, entries: inout FolderEntries?) throws -> [ImageFile]? {
+    /// `listBulk`, and with `entries` the folder's subfolders and identity too (one `fstat` more). `links` false: without the
+    /// symbolic links to files.
+    static func listBulk(_ directory: URL, entries: inout FolderEntries?, links: Bool = true) throws -> [ImageFile]? {
         let path = directory.path
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else {
@@ -353,7 +354,7 @@ public enum FolderScanner {
                     out.append(ImageFile(url: URL(fileURLWithPath: base + name, isDirectory: false), name: name,
                                          byteSize: size, modified: seconds(modified), fileID: fileID))
                 case UInt32(VLNK.rawValue):
-                    if let file = resolvedLink(base, name) { out.append(file) }
+                    if links, let file = resolvedLink(base, name) { out.append(file) }
                 case UInt32(VDIR.rawValue):
                     entries?.subfolders.append(name)
                 default:
@@ -370,7 +371,7 @@ public enum FolderScanner {
         return try listWithFileManager(directory, entries: &entries)
     }
 
-    static func listWithFileManager(_ directory: URL, entries: inout FolderEntries?) throws -> [ImageFile] {
+    static func listWithFileManager(_ directory: URL, entries: inout FolderEntries?, links: Bool = true) throws -> [ImageFile] {
         let urls = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles])
@@ -392,7 +393,7 @@ public enum FolderScanner {
                 out.append(ImageFile(url: URL(fileURLWithPath: base + name, isDirectory: false), name: name,
                                      byteSize: Int64(info.st_size), modified: seconds(info.st_mtimespec),
                                      fileID: UInt64(info.st_ino)))
-            } else if info.st_mode & S_IFMT == S_IFLNK, let file = resolvedLink(base, name) {
+            } else if info.st_mode & S_IFMT == S_IFLNK, links, let file = resolvedLink(base, name) {
                 out.append(file)
             } else if info.st_mode & S_IFMT == S_IFDIR {
                 entries?.subfolders.append(name)

@@ -82,12 +82,14 @@ mise run deps      # static libjpeg-turbo and libwebp for the deployment target 
 | `peekaboo-bench metadata [file\|folder …] [--copies N] [--files N]` | the metadata sweep (#168): `CaptureMetadata.read` per file on one utility thread, cold (fresh APFS clones, not in the page cache) and warm, with the disk bytes each read brings in (and, for RAW files, the read through the primary image, which brings in the embedded previews), then folders of N clones per family (default 5,000): the time to the whole index, cold and warm, and the main thread's share (default: the corpus's RAW, HEIC and JPEG samples; cold-card numbers belong to #169) |
 | `peekaboo-bench faces [file\|folder …] [--iters N] [--screen PX]` | the face zoom's search (#105): Vision's face rectangles on each file's screen tier on a utility thread, the process's first search (Vision and its model loaded) apart, then the median per file and the faces found (default: the corpus's `faces/`, `nav/`, `jpeg/` and `formats/`) |
 | `peekaboo-bench picks [folder] [--files N]` | picks: reading a folder's Pick, Reject, rating and colour tags (utility QoS: first, warm, after a rescan), the main-thread cost of entering and leaving the picks-only view and other filters (#98), of taking a selection of every photo along to a new set (#115) and of dropping a listing, and on a folder of photos how soon the next photo is sharp after the view or a filter is toggled (at once when it was kept set aside, #149; a folder is only read; default 5,000 synthetic files) |
+| `peekaboo-bench import <source> <to> [<backup>] [--files N] [--chunk MB]` | an import (#131) from a card or any folder into a new folder in `<to>` (and one in `<backup>`), deleted at the end: the listing and the plan, a plain read of the same files past the page cache (as fast as an import can be), the import with where its time went, and a second one that finds everything there. Nothing is written to the source |
 
 ## Layout
 
 - `Sources/PeekabooCore` — decoding, tiered cache, prefetch scheduler, folder model,
   config/keymap, update verification and install (`Update/`), the thumbnail grid's layout and painter (`Grid/`: rows of
-  cells drawn into IOSurfaces on any thread), the layout and the pictures of a print's pages (`Print/`). No AppKit. Shared
+  cells drawn into IOSurfaces on any thread), the layout and the pictures of a print's pages (`Print/`), imports from cards
+  (`Import/`: what a source holds, the plan, the copier and its report). No AppKit. Shared
   contract types live in `Sources/PeekabooCore/Model`.
 - `Sources/CPeekabooDecode` — own C decoders where ImageIO is slow: PNG (system zlib) and the
   first-pass rendition of progressive JPEGs (libjpeg-turbo's libjpeg API, headers from `.deps/`). They parse
@@ -98,7 +100,8 @@ mise run deps      # static libjpeg-turbo and libwebp for the deployment target 
 - `Sources/PeekabooApp` — programmatic AppKit shell (no storyboards, nibs or SwiftUI); `Settings/` is the Settings
   window, which writes config.toml through `ConfigEditor` (minimal text edits) and is built on first use only; `Print/`
   is the pages of a print, which AppKit asks for on a thread of its own, and Peekaboo's section of the print panel;
-  `Grid/` is the thumbnail grid's window (`PhotoTiles`: a layer per row of photos, painted off the main thread).
+  `Grid/` is the thumbnail grid's window (`PhotoTiles`: a layer per row of photos, painted off the main thread);
+  `Import/` is the import window, built on first use only.
 - `Sources/PeekabooBench` — `peekaboo-bench` performance regression CLI.
 - `Resources/Info.plist` — bundle metadata and document types; `Resources/peekaboo` — CLI launcher shipped in the bundle; `Resources/Peekaboo.sdef` — the commands of AppleScript and Shortcuts (`Sources/PeekabooApp/Commands.swift`); `.mise/tasks/` — dependency, app bundle, DMG, install and release tasks (`.mise/lib/signing.sh`: signing and notarization helpers; `.mise/lib/version.sh`: version and build number of `HEAD`); `.deps/` (gitignored) — what `mise run deps` builds.
 
@@ -242,7 +245,8 @@ never show one (`InstallAlertTests` builds each alert without running it). To tr
   key; frames still render). They never install, open, eject or quit anything either, nor show an alert: only
   main.swift (which tests never run) starts an installation, a headless app delegate never ejects, and tests of that
   flow fake the `Installation`, `DiskImageUpdate` and `DiskImageEjector` hooks, answering the install questions
-  themselves. They never print, nor show the print panel: `FileActions.runPrint` stops a test's process, and
+  themselves. They never look for cards: `AppDelegate.importHooks` asks nothing headless, and a test
+  of an import (`ImportMac`) makes its cards from folders. They never print, nor show the print panel: `FileActions.runPrint` stops a test's process, and
   `PrintTests.savePDF` alone runs a print, to a file in the test's folder.
 - Prefer Apple frameworks (ImageIO, Metal, Accelerate) and static C libraries over new
   dependencies.

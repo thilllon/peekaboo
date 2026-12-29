@@ -151,6 +151,12 @@ public enum ConfigFile {
         Setting("slideshow", "shuffle", "play the photos browsed in a random order", generation: 19) {
             .bool($0.slideshowShuffle)
         },
+        // Generation 32 (#131): full files written before get them appended once, in an [import] table of their own.
+        Setting("import", "to", "where the import window (cmd+shift+i) copies photos to", generation: 32) { .string($0.importTo) },
+        Setting("import", "folder",
+                "the folder it makes there: {date} {year} {month} {day} {card}; / for one inside another (\"\": none)", generation: 32) {
+            .string($0.importFolder)
+        },
         Setting("decode", "hdr", "gain-map and PQ / HLG photos in HDR (10-15x the SDR decode time; PEEKABOO_HDR=1 forces it)") {
             .bool($0.decodeHDR)
         },
@@ -204,7 +210,8 @@ public enum ConfigFile {
     /// 29: printing's `cmd+p` (`file.print`) and `cmd+shift+p` (`batch.picks:file.print`, #133).
     /// 30: the thumbnail grid's `shift+t` (`view.grid`, #115).
     /// 31: saving the rotation on screen into the JPEG, `cmd+s` (#126).
-    public static let generation = 31
+    /// 32: the import window's `[import] to` and `folder` and its `cmd+shift+i` (`app.import`, #131).
+    public static let generation = 32
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).
@@ -259,7 +266,7 @@ public enum ConfigFile {
 
     /// The tables of settings, in file order (`[keymap]` comes with the keys).
     private static let settingTables = ["general", "view", "fullscreen", "hud", "cache", "rating", "cull", "slideshow",
-                                        "decode", "debug", "updates"]
+                                        "import", "decode", "debug", "updates"]
 
     private static let header = [
         "# Peekaboo configuration: every setting at its built-in default, and the whole keymap.",

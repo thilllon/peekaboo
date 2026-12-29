@@ -40,8 +40,7 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
     private var panes: [Pane: SettingsPane] = [:]
     private(set) var current: Pane = .general
     private let container = NSView()
-    private let bannerText = NSTextField(wrappingLabelWithString: "")
-    private var banner: NSStackView!
+    private let banner: ConfigProblemBanner
     private var observer: NSObjectProtocol?
 
     /// In front and key, or out of sight for tests (`.headless`).
@@ -56,6 +55,7 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
         self.updateStatus = updateStatus
         self.presentation = presentation
         self.openConfigFile = openConfigFile
+        banner = ConfigProblemBanner(openConfigFile)
         let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
                                     styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
         window.staysOffScreen = presentation == .headless
@@ -69,17 +69,6 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
         toolbar.allowsUserCustomization = false
         window.toolbar = toolbar
 
-        bannerText.textColor = .systemRed
-        bannerText.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        bannerText.preferredMaxLayoutWidth = 470
-        let warning = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Error")!)
-        warning.contentTintColor = .systemRed
-        let open = NSButton(title: "Open config.toml", target: self, action: #selector(openFile))
-        open.controlSize = .small
-        banner = NSStackView(views: [warning, bannerText, NSView(), open])
-        banner.orientation = .horizontal
-        banner.alignment = .centerY
-        banner.edgeInsets = NSEdgeInsets(top: 10, left: 20, bottom: 0, right: 20)
         let content = NSStackView(views: [banner, container])
         content.orientation = .vertical
         content.alignment = .leading
@@ -152,18 +141,7 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
             view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
         updateBanner()
-        fitWindow()
-    }
-
-    /// The window's content size follows the pane (top edge fixed), at once: an animated resize would hold the main
-    /// thread for its 0.1–0.2 s.
-    private func fitWindow() {
-        guard let window, let content = window.contentView else { return }
-        content.layoutSubtreeIfNeeded()
-        let size = content.fittingSize
-        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
-        frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
-        window.setFrame(frame, display: window.isVisible, animate: false)
+        window?.fitContent()
     }
 
     private func configLoaded() {
@@ -173,14 +151,8 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
     }
 
     private func updateBanner() {
-        let problem = model.problem
-        bannerText.stringValue = problem ?? ""
-        guard banner.isHidden != (problem == nil) else { return }
-        banner.isHidden = problem == nil
-        fitWindow()
+        if banner.show(model.problem) { window?.fitContent() }
     }
-
-    @objc private func openFile() { openConfigFile() }
 
     // MARK: NSToolbarDelegate
 
@@ -219,6 +191,57 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
 
     func windowDidResignKey(_ notification: Notification) {
         (panes[current] as? ShortcutsPane)?.cancelRecording()
+    }
+}
+
+/// The top of a window that writes config.toml (Settings, the import window): what is wrong with the file, and a button that
+/// opens it. Hidden while nothing is.
+final class ConfigProblemBanner: NSStackView {
+    private let text = NSTextField(wrappingLabelWithString: "")
+    private let open: ControlAction
+
+    init(_ openConfigFile: @escaping () -> Void) {
+        open = ControlAction { _ in openConfigFile() }
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        edgeInsets = NSEdgeInsets(top: 10, left: 20, bottom: 0, right: 20)
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    /// At the first problem: the symbol costs 4 ms.
+    private func fill() {
+        text.textColor = .systemRed
+        text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        text.preferredMaxLayoutWidth = 470
+        let warning = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Error")!)
+        warning.contentTintColor = .systemRed
+        let button = NSButton(title: "Open config.toml", target: open, action: #selector(ControlAction.fire(_:)))
+        button.controlSize = .small
+        for view in [warning, text, NSView(), button] { addArrangedSubview(view) }
+    }
+
+    /// True when it came or went: the window's height changes.
+    func show(_ problem: String?) -> Bool {
+        if problem != nil, arrangedSubviews.isEmpty { fill() }
+        text.stringValue = problem ?? ""
+        guard isHidden != (problem == nil) else { return false }
+        isHidden = problem == nil
+        return true
+    }
+}
+
+extension NSWindow {
+    /// The window's content size follows what is in it (top edge fixed), at once: an animated resize would hold the main
+    /// thread for its 0.1–0.2 s.
+    func fitContent() {
+        guard let content = contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        var frame = frameRect(forContentRect: NSRect(origin: .zero, size: content.fittingSize))
+        frame.origin = NSPoint(x: self.frame.minX, y: self.frame.maxY - frame.height)
+        setFrame(frame, display: isVisible, animate: false)
     }
 }
 

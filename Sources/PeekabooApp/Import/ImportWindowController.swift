@@ -1,0 +1,944 @@
+import AppKit
+import PeekabooCore
+import os
+
+/// The import window (`app.import`, ⇧⌘I, #131): the cards that are in and folders the user adds, the folder their photos go to
+/// (`[import]` of config.toml), what is to be copied, the progress of it and what happened.
+///
+/// Nothing of it exists, and no volume is asked for, until it is first opened. The main thread has the labels and buttons: cards
+/// are found, listed and compared with what is there on one utility queue, and copied by `ImportCopier` on threads of its own.
+/// What the window says of a card or folder, and what Import copies, always comes from a listing made for it (`replan`).
+/// The window can be closed while photos are copied; the viewer then says how it went.
+final class ImportWindowController: NSWindowController, NSWindowDelegate {
+    /// What the import asks of the system. As made here nothing is asked: `live` is the app's, and tests set what they need.
+    struct Hooks {
+        /// The mounted volumes, and what DiskArbitration says of one. Asked on the utility queue.
+        var volumes: () -> [AppInstall.Volume] = { [] }
+        var disk: (URL) -> DiskDescription? = { _ in nil }
+        /// Where volumes are mounted.
+        var mounts = "/Volumes/"
+        /// Where the mount and unmount notifications come from; asked on the utility queue.
+        var notifications: () -> NotificationCenter = { .default }
+        /// Ask for a folder; its path, `~/…` in the home folder.
+        var chooseFolder: (NSWindow?, @escaping (String) -> Void) -> Void = { _, _ in }
+        /// Ask whether a quit may stop the import, at once.
+        var askQuit: (InstallAlert<QuitChoice>) -> QuitChoice = { _ in .keep }
+        /// Peekaboo is not in front: have its Dock icon bounce once.
+        var bounce: () -> Void = {}
+        /// An import is about to begin.
+        var willCopy: (ImportCopier) -> Void = { _ in }
+
+        static let live = Hooks(
+            volumes: { AppInstall.mountedVolumes() }, disk: { DiskDescription($0) },
+            notifications: { NSWorkspace.shared.notificationCenter }, chooseFolder: FilesPane.chooseFolder,
+            askQuit: { $0.run() }, bounce: { if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) } })
+    }
+
+    /// What the import asks of the app.
+    struct App {
+        /// Open folders in the viewer.
+        var open: ([URL]) -> Void = { _ in }
+        var toast: (String) -> Void = { _ in }
+        var openConfigFile: () -> Void = {}
+        /// Nobody steps through photos just now: the progress may be drawn.
+        var isQuiet: () -> Bool = { true }
+        /// What a quit waits for: the import is in it.
+        var work: () -> FileActions.FileWork? = { nil }
+        /// The import has ended, or a press on Import led to none.
+        var ended: () -> Void = {}
+    }
+
+    enum QuitChoice { case keep, stop }
+
+    /// A card or folder in the window.
+    private struct Row {
+        enum State {
+            /// It was not listed yet, or another card may be at its place now.
+            case looking
+            case listed(Listed)
+            /// Why it cannot be listed.
+            case failed(String)
+        }
+
+        let source: ImportSource
+        /// The user added it: it is no card that was found.
+        let isAdded: Bool
+        var isTicked: Bool
+        var state = State.looking
+
+        var isLooking: Bool { if case .looking = state { true } else { false } }
+    }
+
+    // What the main thread knows of a listing, a plan and a report. The files, maybe ten thousands, stay on the threads that
+    // work on them: adding them up, or giving their memory back, takes longer the more they are.
+
+    private struct Listed {
+        let files: Int
+        let bytes: Int64
+        let unread: [String]
+
+        init(_ listing: ImportSource.Listing) { (files, bytes, unread) = (listing.files.count, listing.bytes, listing.unread) }
+    }
+
+    /// What Import would copy.
+    private struct Offer {
+        let files: Int
+        let bytes: Int64
+        let example: String?
+        let spaces: [ImportPlan.Space]
+        /// By the path of each card and folder.
+        let counts: [String: ImportPlan.Count]
+
+        init(_ plan: ImportPlan) {
+            (files, bytes, example, spaces) = (plan.items.count, plan.bytes, plan.example, plan.spaces)
+            counts = Dictionary(uniqueKeysWithValues: zip(plan.request.sources.map(\.root.path), plan.counts))
+        }
+
+        var canStart: Bool { files > 0 && spaces.allSatisfy(\.isEnough) }
+    }
+
+    /// How an import went: the report, its first line, the others and how many those are.
+    private struct Outcome {
+        let report: ImportReport
+        let first: String
+        let rest: String
+        let lines: Int
+
+        init(_ report: ImportReport) {
+            self.report = report
+            let lines = report.text.split(separator: "\n", maxSplits: 1).map(String.init)
+            (first, rest) = (lines[0], lines.count > 1 ? lines[1] : "")
+            self.lines = rest.utf8.reduce(1) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
+        }
+    }
+
+    /// Ends what runs on the queue: its result is not wanted any more.
+    private final class Flag: Sendable {
+        private let lock = OSAllocatedUnfairLock(initialState: false)
+        var isUp: Bool { lock.withLock { $0 } }
+        func raise() { lock.withLock { $0 = true } }
+    }
+
+    /// What was compared by content; on the queue only.
+    private final class Compared: @unchecked Sendable { var pairs: [ImportPlan.Pair: Bool] = [:] }
+
+    let model: SettingsModel
+    private let form: SettingsForm
+    private let app: App
+    private let hooks: Hooks
+    private let presentation: Presentation
+    /// Finds cards, lists them and plans, one after another.
+    private let queue = DispatchQueue(label: "peekaboo.import", qos: .utility)
+    private let compared = Compared()
+
+    private var rows: [Row] = []
+    /// The cards were looked for at least once.
+    private var hasLooked = false
+    /// What the window says of To and Folder. What it could not save (config.toml has an error) counts all the same.
+    private var to: String
+    private var folder: String
+    /// What config.toml said of them when it was last loaded.
+    private var saved: (to: String, folder: String)
+
+    /// What the window as it is would copy, or would have a moment ago, from the same cards and folders; nil while that is not
+    /// known, and when nothing can be imported, for the reason in `problem`.
+    private var offer: Offer?
+    private var problem: String?
+    /// The listing and comparing for the window as it is; `isComparing` until the offer is there, `isSlow` from 0.3 s on.
+    private var planning: Flag?
+    private var isComparing = false, isSlow = false
+    /// Import was pressed: the first offer for all that is ticked begins, also when a card came in meanwhile, unless the user
+    /// changes something before.
+    private var isStarting = false {
+        didSet {
+            guard oldValue, !isStarting, !isImporting else { return }
+            app.ended()
+            if !isOpen { rest() }
+        }
+    }
+    /// The import that runs.
+    private var copier: ImportCopier?
+    private var isStopping = false
+    /// How the last import went, until something in the window is changed.
+    private var outcome: Outcome?
+    /// The folders its photos went to.
+    private var folders: [URL] = []
+    /// Between the window's opening and its closing; also while it is in the Dock.
+    private var isOpen = false
+    /// The window shows what is known; false: `redraw` is to show it.
+    private(set) var isDrawn = false
+    private var isDrawing = false
+    private var timer: Timer?
+    /// Of the mounts; on the queue only.
+    private let observers = Observers()
+    private var configObserver: NSObjectProtocol?
+    private var offScreenObserver: NSObjectProtocol?
+
+    private final class Observers: @unchecked Sendable {
+        var center: NotificationCenter?
+        var tokens: [NSObjectProtocol] = []
+
+        func remove() {
+            for token in tokens { center?.removeObserver(token) }
+            tokens = []
+        }
+
+        deinit { remove() }
+    }
+
+    // (Internal for tests, but for the containers.)
+    private let banner: ConfigProblemBanner
+    private let sourceList = NSStackView()
+    private(set) var boxes: [NSButton] = []
+    private var notes: [NSTextField] = []
+    private let toLabel = NSTextField(labelWithString: "")
+    private var chooseButton: NSButton!
+    private var addButton: NSButton!
+    private(set) var folderField: NSTextField!
+    private(set) var example = SettingsForm.noteLabel(" ")
+    private(set) var status = NSTextField(wrappingLabelWithString: " ")
+    private(set) var bar = NSProgressIndicator()
+    /// The rest of a report: made at the first one that has more to say (its layout costs the first opening 6 ms). `hasDetails`:
+    /// it has that of `outcome`.
+    private var details: (view: NSScrollView, height: NSLayoutConstraint)?
+    private var hasDetails = false
+    private let bottom = NSStackView()
+    private(set) var showButton: NSButton!
+    private(set) var importButton: NSButton!
+    private static let width: CGFloat = 620
+    private static let importTitle = "Import"
+
+    var isImporting: Bool { copier != nil }
+    /// Photos are copied, or are about to be: Import was pressed.
+    var isBusy: Bool { isImporting || isStarting }
+    var report: ImportReport? { outcome?.report }
+
+    init(store: ConfigStore, app: App, hooks: Hooks, presentation: Presentation = .interactive) {
+        model = SettingsModel(store: store)
+        form = SettingsForm(model: model)
+        self.app = app
+        self.hooks = hooks
+        self.presentation = presentation
+        banner = ConfigProblemBanner(app.openConfigFile)
+        saved = (store.config.importTo, store.config.importFolder)
+        (to, folder) = saved
+        let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 300),
+                                    styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
+        window.title = "Import"
+        window.staysOffScreen = presentation == .headless
+        window.isReleasedWhenClosed = false
+        super.init(window: window)
+        window.delegate = self
+        // (Filled before the window has it: one layout.)
+        let content = makeContent()
+        form.refresh()
+        showTo()
+        window.contentView = content
+        configObserver = NotificationCenter.default.addObserver(forName: ConfigStore.didLoadNotification, object: store,
+                                                                queue: .main) { [weak self] _ in self?.configLoaded() }
+        model.onProblemChanged = { [weak self] in self?.showProblem() }
+        showProblem()
+        draw()
+        window.center()
+        if presentation == .headless { offScreenObserver = window.keepOffScreen() }
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    deinit {
+        for observer in [configObserver, offScreenObserver].compactMap({ $0 }) { NotificationCenter.default.removeObserver(observer) }
+        timer?.invalidate()
+    }
+
+    // MARK: The window
+
+    private func makeContent() -> NSView {
+        sourceList.orientation = .vertical
+        sourceList.alignment = .leading
+        sourceList.spacing = 4
+        addButton = form.button("Add Folder…") { [weak self] in
+            guard let self else { return }
+            hooks.chooseFolder(self.window) { [weak self] path in self?.add(path) }
+        }
+        let sources = NSStackView(views: [sourceList, addButton])
+        sources.orientation = .vertical
+        sources.alignment = .leading
+        form.row("From:", sources)
+        chooseButton = form.button("Choose…") { [weak self] in
+            guard let self else { return }
+            hooks.chooseFolder(self.window) { [weak self] path in self?.choose(path) }
+        }
+        toLabel.lineBreakMode = .byTruncatingMiddle
+        toLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 380).isActive = true
+        form.row("To:", toLabel, chooseButton)
+        // The field says what is typed 0.6 s after the last keystroke, and when its editing ends.
+        folderField = form.text("import", "folder", default: AppConfig().importFolder, width: 380) { [weak self] text in
+            self?.typed(text)
+            return (try? ImportFolder(text)) != nil
+        }
+        // Return imports into the folder just typed, as in a save panel, also when there was nothing to import before. No other
+        // end of the editing does.
+        let returned = ControlAction { [weak self] _ in self?.startImport() }
+        form.retain(returned)
+        folderField.target = returned
+        folderField.action = #selector(ControlAction.fire(_:))
+        (folderField.cell as! NSTextFieldCell).sendsActionOnEndEditing = false
+        form.row("Folder:", folderField)
+        example = form.note(" ")
+        example.lineBreakMode = .byTruncatingMiddle
+        example.maximumNumberOfLines = 1
+        form.note("\(ImportFolder.placeholderList); / makes a folder inside a folder")
+        let settings = form.makeView(width: Self.width)
+
+        status.isSelectable = true
+        status.preferredMaxLayoutWidth = Self.width - 60
+        bar.isIndeterminate = false
+        bar.isHidden = true
+        showButton = form.button("Show Photos") { [weak self] in
+            guard let self else { return }
+            app.open(folders)
+        }
+        importButton = form.button(Self.importTitle) { [weak self] in
+            guard let self else { return }
+            // What is pressed is what the button says, which the first click of a double click changes: the second does nothing.
+            guard !Self.isSecondClick(NSApp.currentEvent) else { return }
+            if importButton.title == Self.importTitle { startImport() } else { stop() }
+        }
+        let buttons = NSStackView(views: [NSView(), showButton, importButton])
+        for view in [status, bar, buttons] { bottom.addArrangedSubview(view) }
+        bottom.orientation = .vertical
+        bottom.alignment = .leading
+        bottom.edgeInsets = NSEdgeInsets(top: 0, left: 30, bottom: 20, right: 30)
+
+        let content = NSStackView(views: [banner, settings, bottom])
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 0
+        NSLayoutConstraint.activate([
+            banner.widthAnchor.constraint(equalTo: content.widthAnchor),
+            bottom.widthAnchor.constraint(equalTo: content.widthAnchor),
+            bar.widthAnchor.constraint(equalToConstant: Self.width - 60),
+            buttons.widthAnchor.constraint(equalToConstant: Self.width - 60),
+        ])
+        return content
+    }
+
+    /// The press comes from the second click of a double click. (A press by VoiceOver has no event: the last one, of whatever time,
+    /// is still the current one then.)
+    static func isSecondClick(_ event: NSEvent?) -> Bool {
+        guard let event, event.type == .leftMouseUp else { return false }
+        return event.clickCount > 1 && ProcessInfo.processInfo.systemUptime - event.timestamp < 2
+    }
+
+    /// Bring the window to the front, and look for cards when it was closed; headless: order it in out of sight.
+    func show() {
+        if !isOpen {
+            isOpen = true
+            // Before the first look, so that no card comes in between.
+            watchVolumes()
+            if isImporting { startTimer() } else {
+                forgetListings()
+                offer = nil
+                look()
+            }
+            draw()
+        }
+        let wasVisible = window?.isVisible == true
+        if presentation == .headless { window?.orderInOutOfSight() } else {
+            showWindow(nil)
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+        }
+        // No field has the focus: Return is the button's.
+        if !wasVisible { window?.makeFirstResponder(nil) }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window?.makeFirstResponder(nil)  // (a folder just typed is saved)
+        isOpen = false
+        timer?.invalidate()
+        timer = nil
+        // An import that was just begun goes on, also while it still compares.
+        if !isBusy { rest() }
+    }
+
+    /// Closed, and nothing is copied: nothing is asked, listed or heard of any more.
+    private func rest() {
+        planning?.raise()
+        isComparing = false
+        queue.async { [observers] in observers.remove() }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        // Something may have come into a folder, or To may have changed, in Finder meanwhile. (What a press on Import waits for is
+        // listed anew already.)
+        if !isStarting { replan() }
+    }
+
+    private func showProblem() {
+        if banner.show(model.problem) { window?.fitContent() }
+    }
+
+    // MARK: Cards and folders
+
+    /// Look for the cards on the queue. While photos are copied the window stays as it is: it looks again at the end.
+    private func look() {
+        guard isOpen, !isImporting else { return }
+        let hooks = hooks, to = toURL
+        queue.async { [weak self] in
+            let cards = ImportSource.cards(in: hooks.volumes(), under: hooks.mounts, disk: hooks.disk).map { ($0, $0.holds(to)) }
+            DispatchQueue.main.async { self?.found(cards) }
+        }
+    }
+
+    private func found(_ cards: [(card: ImportSource, holdsTo: Bool)]) {
+        guard isOpen || isStarting, !isImporting else { return }
+        let before = rows
+        rows = cards.map { card, holdsTo in
+            before.first { $0.source == card && !$0.isAdded } ?? Row(source: card, isAdded: false, isTicked: !holdsTo)
+        } + before.filter { row in row.isAdded && !cards.contains { $0.card.root.path == row.source.root.path } }
+        hasLooked = true
+        let isOther = rows.map(\.source) != before.map(\.source)
+        if isOther { offer = nil }
+        if isOther || rows.contains(where: \.isLooking) { forgetComparisons() }
+        // (Always: To's disk may be what came.)
+        replan()
+        redraw()
+    }
+
+    /// Another card of the same name may come to the same place, with other photos under the same paths.
+    private func forgetComparisons() { queue.async { [compared] in compared.pairs = [:] } }
+
+    /// The rows' cards and folders, with names that tell them apart.
+    private var named: [ImportSource] { ImportSource.apart(rows.map(\.source)) }
+
+    private func listed(_ path: String, _ state: Row.State, _ flag: Flag) {
+        guard !flag.isUp, let index = rows.firstIndex(where: { $0.source.root.path == path }) else { return }
+        rows[index].state = state
+        redraw()
+    }
+
+    /// Why `source` cannot be listed, and the way to allow it. Asks its volume: not on the main thread.
+    private static func reason(_ error: Error, _ source: ImportSource) -> String {
+        let code = FolderScanner.posixCode(error), kind = source.isCard ? "card" : "folder"
+        switch code {
+        case EPERM: return "macOS does not let Peekaboo read this \(kind). \(ViewerWindowController.privacySetting(for: source.root))"
+        case EACCES:
+            return "Peekaboo cannot read this \(kind). Its permissions do not let you read it: Finder › Get Info › Sharing & Permissions"
+        default: return "Peekaboo cannot read this \(kind): \(code.map { String(cString: strerror($0)) } ?? error.localizedDescription)"
+        }
+    }
+
+    /// What is shown of them may be another card's now. To be followed by a `look`, as the listing under way ends here.
+    private func forgetListings(at path: String? = nil) {
+        planning?.raise()
+        for index in rows.indices where path == nil || rows[index].source.root.path == path { rows[index].state = .looking }
+    }
+
+    /// While the window is open: hear of cards that are put in or taken out (`DiskImageUpdate.start` says why on the queue).
+    private func watchVolumes() {
+        let hooks = hooks
+        queue.async { [observers, weak self] in
+            guard observers.tokens.isEmpty else { return }
+            let center = hooks.notifications()
+            observers.center = center
+            observers.tokens = [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification].map { name in
+                center.addObserver(forName: name, object: nil, queue: nil) { note in
+                    let volume = (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.standardizedFileURL.path
+                    DispatchQueue.main.async {
+                        guard let self, self.isOpen else { return }
+                        if let volume { self.forgetListings(at: volume) }
+                        self.look()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Add Folder…: photos are taken from it too, all that is in it, until Peekaboo quits. It takes back a press on Import from
+    /// before; one that comes while the folder is looked up waits for it.
+    func add(_ path: String) {
+        if isStarting { stop() }
+        let url = Self.url(path)
+        queue.async { [weak self] in
+            let source = ImportSource(folder: url)
+            DispatchQueue.main.async {
+                guard let self, let source, !self.isImporting else { return }
+                if let index = self.rows.firstIndex(where: { $0.source.root.path == source.root.path }) {
+                    self.rows[index].isTicked = true
+                } else {
+                    self.rows.append(Row(source: source, isAdded: true, isTicked: true))
+                }
+                self.forgetComparisons()
+                self.outcome = nil
+                self.replan()
+                self.draw()
+            }
+        }
+    }
+
+    private func tick(_ path: String, _ isTicked: Bool) {
+        guard let index = rows.firstIndex(where: { $0.source.root.path == path }) else { return }
+        rows[index].isTicked = isTicked
+        changed()
+    }
+
+    // MARK: To and Folder
+
+    private static func url(_ path: String) -> URL { URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true) }
+    private var toURL: URL { Self.url(to) }
+
+    /// Choose…: photos go to the folder at `path`.
+    private func choose(_ path: String) {
+        guard path != to else { return }
+        to = path
+        model.set("to", in: "import", to: .string(path), default: .string(AppConfig().importTo))
+        showTo()
+        changed()
+    }
+
+    private func typed(_ text: String) {
+        guard text != folder else { return }
+        folder = text
+        changed()
+    }
+
+    private func showTo() {
+        toLabel.stringValue = to
+        toLabel.toolTip = to
+    }
+
+    /// config.toml was loaded: what somebody else wrote there counts, what this window did is known.
+    private func configLoaded() {
+        model.fileLoaded()
+        showProblem()
+        takeSaved()
+    }
+
+    private func takeSaved() {
+        let now = (to: store.config.importTo, folder: store.config.importFolder)
+        guard now != saved, !isImporting else { return }
+        saved = now
+        guard now != (to, folder), folderField.currentEditor() == nil else { return }
+        (to, folder) = now
+        form.refresh()
+        showTo()
+        isStarting = false
+        replan()
+    }
+
+    private var store: ConfigStore { model.store }
+
+    // MARK: What is to be copied
+
+    /// The user changed something: what the last import did is no longer the news, and no import begins with what was pressed
+    /// before.
+    private func changed() {
+        outcome = nil
+        isStarting = false
+        replan()
+        draw()
+    }
+
+    /// List what is ticked and work out what the window as it is would copy, on the queue, then list what is not ticked; a newer
+    /// request ends the one before. Always listed anew: photos come into a folder, and change on a card, while the window is
+    /// open, and nobody may be told that everything is there because it once was. (30 ms for 10,000 files on the SSD.)
+    private func replan() {
+        guard isOpen || isStarting, !isImporting else { return }
+        planning?.raise()
+        let place: ImportFolder?
+        do { place = try ImportFolder(folder) } catch {
+            place = nil
+            cannotImport("\(error)")
+        }
+        guard hasLooked else { return }  // `found` goes on
+        let flag = Flag(), to = toURL, starts = isStarting
+        let ticked = zip(rows, named).filter { $0.0.isTicked && place != nil }.map(\.1)
+        let others = zip(rows, named).filter { !$0.0.isTicked || place == nil }.map(\.1)
+        planning = flag
+        isComparing = place != nil
+        isSlow = false
+        queue.async { [compared, weak self] in
+            func list(_ source: ImportSource) -> (ImportSource, [ImageFile])? {
+                let source = source.refreshed(), state: Row.State
+                var files: [ImageFile]?
+                do {
+                    guard let listing = try source.list(isStopped: { flag.isUp }) else { return nil }
+                    files = listing.files
+                    state = .listed(Listed(listing))
+                } catch {
+                    state = .failed(Self.reason(error, source))
+                }
+                DispatchQueue.main.async { self?.listed(source.root.path, state, flag) }
+                return files.map { (source, $0) }
+            }
+            let found = ticked.compactMap(list)
+            if let place, !flag.isUp {
+                let request = ImportPlan.Request(sources: found.map(\.0), destinations: [to], folder: place)
+                let made = Result { try ImportPlan.make(request, files: found.map(\.1), compared: &compared.pairs, isStopped: { flag.isUp }) }
+                let offer = made.map { $0.map(Offer.init) }
+                // (Only an import needs the files. Waits for it, as the end of the import does.)
+                let plan = starts ? try? made.get() : nil
+                DispatchQueue.main.sync { self?.planned(offer, plan, flag) }
+            }
+            for source in others { _ = list(source) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, planning === flag, isComparing else { return }
+            isSlow = true
+            redraw()
+        }
+    }
+
+    private func cannotImport(_ reason: String) {
+        (offer, problem) = (nil, reason)
+        isStarting = false
+    }
+
+    private func planned(_ result: Result<Offer?, Error>, _ plan: ImportPlan?, _ flag: Flag) {
+        guard !flag.isUp else { return }
+        (isComparing, isSlow) = (false, false)
+        switch result {
+        case .failure(let error): cannotImport("\(error)")
+        case .success(let made):
+            (offer, problem) = (made, nil)
+            if isStarting, let plan, made?.canStart == true { return begin(plan) }
+            isStarting = false
+        }
+        redraw()
+        if !isOpen {
+            let text = statusText
+            app.toast("Import: " + (text == " " ? unlisted.first ?? "No photos" : text))
+        }
+    }
+
+    /// What of the ticked cards and folders could not be listed.
+    private var unlisted: [String] {
+        zip(rows, named).filter(\.0.isTicked).flatMap { row, source -> [String] in
+            switch row.state {
+            case .listed(let listing): return listing.unread
+            case .failed(let reason): return ["\(source.name): \(reason)"]
+            case .looking: return []
+            }
+        }
+    }
+
+    /// `count` is of other files than `listing`: a card or folder was listed again since the offer was made, and is still compared.
+    private static func isOld(_ count: ImportPlan.Count, _ listing: Listed) -> Bool {
+        (count.files, count.bytes) != (listing.files, listing.bytes)
+    }
+
+    /// The offer is not of what the rows say.
+    private var isOfferOld: Bool {
+        rows.contains { row in
+            guard row.isTicked, case .listed(let listing) = row.state, let count = offer?.counts[row.source.root.path] else { return false }
+            return Self.isOld(count, listing)
+        }
+    }
+
+    /// A card or folder that counts is not listed yet.
+    private var isLooking: Bool { rows.contains { $0.isTicked && $0.isLooking } }
+
+    /// The line above the buttons.
+    private var statusText: String {
+        if let copier { return isStopping ? "Stopping…" : Self.progressText(copier.progress, of: copier.plan) }
+        if let outcome { return outcome.first }
+        if isStarting || isSlow && !isLooking { return "Comparing with what is there…" }
+        return problem ?? offerText
+    }
+
+    private var offerText: String {
+        guard let offer, !isLooking, !isOfferOld else { return " " }
+        guard offer.files > 0 else {
+            guard offer.counts.values.contains(where: { $0.files > 0 }) else { return " " }
+            return unlisted.isEmpty ? "Everything is there already." : "Everything that could be read is there already."
+        }
+        if let full = offer.spaces.first(where: { !$0.isEnough }) {
+            return "Not enough space on \(full.volume): \(Self.size(full.needed)) to copy, \(Self.size(max(0, full.free))) free."
+        }
+        let free = offer.spaces.map { "\(Self.size($0.free)) free on \($0.volume)" }.joined(separator: ", ")
+        return "\(ImportReport.files(offer.files)) to copy, \(Self.size(offer.bytes)). \(free)."
+    }
+
+    private static func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+
+    // MARK: Showing it
+
+    /// Show what is known, once, in a turn of its own: later when somebody steps through photos just now, and when it is closed
+    /// not before it is opened. What the user does in the window itself shows at once (`draw`).
+    private func redraw(after delay: Double = 0) {
+        isDrawn = false
+        guard isOpen, !isDrawing else { return }
+        isDrawing = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            isDrawing = false
+            guard isOpen, !isDrawn else { return }
+            if app.isQuiet() { draw() } else { redraw(after: 0.1) }
+        }
+    }
+
+    private func draw() {
+        isDrawn = true
+        let isOther = (showRows(), showState())
+        if isOther != (false, false) { window?.fitContent() }  // (most of the cost)
+    }
+
+    /// `view` has `value`; true when that is new.
+    private static func set<View: AnyObject, Value: Equatable>(_ view: View, _ key: ReferenceWritableKeyPath<View, Value>, _ value: Value) -> Bool {
+        guard view[keyPath: key] != value else { return false }
+        view[keyPath: key] = value
+        return true
+    }
+
+    /// `2,310 files, 96.4 GB · 1,204 new`, or why there is nothing.
+    private func text(of row: Row) -> String {
+        guard case .listed(let listing) = row.state else { return row.isLooking ? "Looking…" : "" }
+        var parts = [listing.files == 0 ? "No photos" : "\(ImportReport.files(listing.files)), \(Self.size(listing.bytes))"]
+        if listing.files > 0, row.isTicked, let count = offer?.counts[row.source.root.path], !Self.isOld(count, listing) {
+            parts.append(count.new == 0 ? "nothing new" : count.new == count.files ? "all new" : "\(count.new.formatted()) new")
+        }
+        if !listing.unread.isEmpty { parts.append("\(listing.unread.count.formatted()) cannot be read") }  // files and folders
+        return parts.joined(separator: " · ")
+    }
+
+    /// The paths that have a checkbox, or what is said instead of them.
+    private var shown: [String] = []
+
+    /// A checkbox for each card and folder, built again only when others are there. True when the window may need another height.
+    private func showRows() -> Bool {
+        let paths = rows.map(\.source.root.path), hint = hasLooked ? "No card found. Put one in, or add a folder." : "Looking…"
+        var isNew = false
+        if shown != (paths.isEmpty ? [hint] : paths) {
+            isNew = true
+            shown = paths.isEmpty ? [hint] : paths
+            for view in sourceList.arrangedSubviews { view.removeFromSuperview() }
+            boxes = []
+            notes = []
+            for path in paths {
+                let target = ControlAction { [weak self] box in self?.tick(path, (box as? NSButton)?.state == .on) }
+                let box = NSButton(checkboxWithTitle: "", target: target, action: #selector(ControlAction.fire(_:)))
+                objc_setAssociatedObject(box, &Self.targetKey, target, .OBJC_ASSOCIATION_RETAIN)
+                box.lineBreakMode = .byTruncatingMiddle
+                box.widthAnchor.constraint(lessThanOrEqualToConstant: 480).isActive = true
+                box.toolTip = path
+                let note = SettingsForm.noteLabel("")
+                note.isHidden = true
+                boxes.append(box)
+                notes.append(note)
+                sourceList.addArrangedSubview(box)
+                sourceList.addArrangedSubview(note)
+            }
+            if paths.isEmpty { sourceList.addArrangedSubview(NSTextField(labelWithString: hint)) }
+        }
+        for (n, (row, source)) in zip(rows, named).enumerated() {
+            _ = Self.set(boxes[n], \.state, row.isTicked ? .on : .off)
+            _ = Self.set(boxes[n], \.isEnabled, !isImporting)
+            let text = text(of: row), title = source.name + "   " + text
+            var reason = ""
+            if case .failed(let why) = row.state { reason = why }
+            guard boxes[n].title != title || notes[n].stringValue != reason else { continue }
+            isNew = true
+            let styled = NSMutableAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: NSFont.systemFontSize), .foregroundColor: NSColor.secondaryLabelColor])
+            styled.addAttribute(.foregroundColor, value: NSColor.controlTextColor, range: NSRange(location: 0, length: source.name.utf16.count))
+            boxes[n].attributedTitle = styled
+            boxes[n].setAccessibilityLabel([source.name, text, reason].filter { !$0.isEmpty }.joined(separator: ", "))
+            notes[n].stringValue = reason
+            notes[n].isHidden = reason.isEmpty
+        }
+        return isNew
+    }
+
+    private static var targetKey = 0
+
+    /// The line above the buttons, the bar, what went wrong and what can be pressed. True when the window may need another height.
+    private func showState() -> Bool {
+        var isNew = Self.set(status, \.stringValue, statusText)
+        // (It stays until the next offer is there.)
+        if offer != nil || problem != nil, Self.set(example, \.stringValue, exampleText) { isNew = true }
+        if showDetails() { isNew = true }
+        if let copier {
+            bar.maxValue = Double(max(copier.plan.bytes, 1))
+            bar.doubleValue = Double(copier.progress.bytes)
+        }
+        if Self.set(bar, \.isHidden, !isImporting) { isNew = true }
+        for control in [addButton, chooseButton, folderField] as [NSControl] { _ = Self.set(control, \.isEnabled, !isImporting) }
+        _ = Self.set(showButton, \.isEnabled, !isImporting && !folders.isEmpty)
+        _ = Self.set(importButton, \.title, isBusy ? "Stop" : Self.importTitle)
+        // Stop has no key: a stray one stops nothing.
+        _ = Self.set(importButton, \.keyEquivalent, isBusy ? "" : "\r")
+        _ = Self.set(importButton, \.isEnabled, isBusy ? !isStopping : offer?.canStart == true && !isLooking)
+        return isNew
+    }
+
+    /// Where the first photo goes.
+    private var exampleText: String { offer?.example.map { (to as NSString).appendingPathComponent($0) } ?? " " }
+
+    /// The rest of a report, which may name thousands of files: text that scrolls and can be copied.
+    private func showDetails() -> Bool {
+        let outcome = isImporting ? nil : outcome, isEmpty = outcome?.rest.isEmpty ?? true
+        if isEmpty { return details.map { Self.set($0.view, \.isHidden, true) } ?? false }
+        guard let outcome, !hasDetails || details?.view.isHidden == true else { return false }
+        let (view, height) = details ?? makeDetails()
+        view.isHidden = false
+        guard !hasDetails else { return true }
+        hasDetails = true
+        (view.documentView as! NSTextView).string = outcome.rest
+        height.constant = CGFloat(min(max(outcome.lines, 3), 10)) * 15 + 6
+        return true
+    }
+
+    private func makeDetails() -> (view: NSScrollView, height: NSLayoutConstraint) {
+        let view = NSTextView.scrollableTextView(), text = view.documentView as! NSTextView
+        text.isEditable = false
+        text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        text.textColor = .labelColor
+        text.setAccessibilityLabel("Files that were not copied")
+        view.borderType = .bezelBorder
+        let made = (view, view.heightAnchor.constraint(equalToConstant: 0))
+        bottom.insertArrangedSubview(view, at: 2)  // under the status and the progress
+        NSLayoutConstraint.activate([view.widthAnchor.constraint(equalToConstant: Self.width - 60), made.1])
+        details = made
+        return made
+    }
+
+    // MARK: Importing
+
+    private func startImport() {
+        guard !isBusy else { return }
+        // What was typed last counts: the end of the editing says it.
+        window?.makeFirstResponder(nil)
+        outcome = nil
+        isStarting = true
+        replan()
+        draw()
+    }
+
+    private func begin(_ plan: ImportPlan) {
+        let copier = ImportCopier(plan)
+        hooks.willCopy(copier)
+        self.copier = copier
+        isStarting = false
+        folders = []
+        startTimer()
+        redraw()
+        let work = app.work(), unread = unlisted
+        work?.begin()
+        // The Mac does not go to sleep meanwhile, unless its lid is closed.
+        let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Importing photos")
+        DispatchQueue(label: "peekaboo.import.copy", qos: .utility).async { [weak self] in
+            var report = copier.run()
+            let folders = Self.folders(of: plan)
+            ProcessInfo.processInfo.endActivity(activity)
+            work?.end()
+            if !unread.isEmpty {
+                report.notes.append((unread.count == 1 ? "This could not be read, and nothing of it was copied:"
+                    : "These could not be read, and nothing of them was copied:") + "\n" + unread.joined(separator: "\n"))
+            }
+            let outcome = Outcome(report)
+            // (Waits for it: so the plan, which may name ten thousands of files, is given back here and not on the main thread.)
+            DispatchQueue.main.sync { self?.ended(outcome, folders) }
+        }
+    }
+
+    /// The folders that the photos of `plan` went to. Looks at the disk.
+    private static func folders(of plan: ImportPlan) -> [URL] {
+        var seen: Set<String> = []
+        return plan.items.map(\.folder).filter { seen.insert($0).inserted }.map {
+            $0.isEmpty ? plan.request.destinations[0] : plan.request.destinations[0].appendingPathComponent($0, isDirectory: true)
+        }.filter { access($0.path, F_OK) == 0 }
+    }
+
+    private func stop() {
+        isStarting = false
+        if let copier {
+            isStopping = true
+            copier.stop()
+        }
+        if isOpen { draw() }
+    }
+
+    private func ended(_ outcome: Outcome, _ folders: [URL]) {
+        copier = nil
+        isStopping = false
+        timer?.invalidate()
+        timer = nil
+        (self.outcome, hasDetails) = (outcome, false)
+        self.folders = outcome.report.copied > 0 ? folders : []
+        offer = nil
+        if window?.isVisible != true { app.toast(Self.toast(outcome.report, key: key)) }
+        hooks.bounce()
+        app.ended()
+        takeSaved()
+        redraw()
+        // What is new now, on the cards too: photos may have come into a folder meanwhile.
+        if isOpen { look() } else { rest() }
+    }
+
+    /// The key that shows the window.
+    private var key: String? { KeyLabels.menuChord(for: .importPhotos, in: store.config.keymap).map(KeyLabels.label) }
+
+    /// What the viewer says at the end when the window is closed.
+    static func toast(_ report: ImportReport, key: String?) -> String {
+        if report.isAllWell { return "\(ImportReport.files(report.copied)) imported and checked" }
+        if let refused = report.refused { return "Import: " + refused }
+        let missing = report.missing
+        let more = key.map { " (\($0) shows \(missing == 1 ? "it" : missing > 1 ? "them" : "more"))" } ?? ""
+        if missing > 0 { return "Import: \(ImportReport.files(missing)) \(missing == 1 ? "was" : "were") not copied" + more }
+        return "Import: \(ImportReport.files(report.copied)) copied and checked" + (report.isStopped ? ", then stopped" : "") + more
+    }
+
+    // MARK: Progress
+
+    private func startTimer() {
+        guard timer == nil, isOpen else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    /// Twice a second while photos are copied and the window is open; nothing while the viewer is being used.
+    func tick() {
+        guard let copier, !isStopping, isDrawn, window?.isVisible == true, app.isQuiet() else { return }
+        let progress = copier.progress
+        status.stringValue = Self.progressText(progress, of: copier.plan)
+        bar.doubleValue = Double(progress.bytes)
+    }
+
+    /// `412 of 2,226 files · 17.0 of 91.2 GB · 182 MB/s · about 7 min left`.
+    static func progressText(_ progress: ImportCopier.Progress, of plan: ImportPlan) -> String {
+        let total = plan.bytes
+        let (unit, name) = total >= 1_000_000_000_000 ? (1e12, "TB") : total >= 1_000_000_000 ? (1e9, "GB") : (1e6, "MB")
+        func amount(_ bytes: Int64) -> String { (Double(bytes) / unit).formatted(.number.precision(.fractionLength(1))) }
+        var parts = ["\(progress.files.formatted()) of \(ImportReport.files(plan.items.count))",
+                     "\(amount(progress.bytes)) of \(amount(total)) \(name)"]
+        if progress.bytesPerSecond > 0 { parts.append("\(Int(progress.bytesPerSecond / 1e6).formatted()) MB/s") }
+        if let left = progress.secondsLeft { parts.append("about \(ImportReport.duration(left)) left") }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: Quit
+
+    /// Peekaboo is about to quit or to restart: false when photos are still imported, or are about to be, and the user keeps it.
+    /// Stop and Quit ends the import; the quit then waits until the files under way are gone (`App.work`).
+    func mayQuit() -> Bool {
+        guard isBusy, !isStopping else { return true }
+        let all = copier?.plan.items.count ?? 0, left = all - (copier?.progress.files ?? 0)
+        guard left > 0 || isStarting else { return true }
+        guard hooks.askQuit(Self.question(left: left, of: all)) == .stop else { return false }
+        if isBusy { stop() }  // (it may have ended while the question was up)
+        return true
+    }
+
+    /// `all` 0: Import was just pressed, and nothing is known yet.
+    static func question(left: Int, of all: Int) -> InstallAlert<QuitChoice> {
+        InstallAlert(message: "Photos are still being imported.",
+                     information: all == 0 ? "No file is copied yet. The next import brings them all."
+                         : "\(left.formatted()) of \(ImportReport.files(all)) \(left == 1 ? "is" : "are") not copied yet. "
+                             + "The next import goes on where this one stopped.",
+                     buttons: [.init(title: "Keep Importing", choice: .keep), .init(title: "Stop and Quit", choice: .stop)],
+                     escape: .keep)
+    }
+}

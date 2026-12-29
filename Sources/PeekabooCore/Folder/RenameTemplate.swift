@@ -51,8 +51,11 @@ public struct RenameTemplate: Equatable, Sendable {
     }
 
     /// Parse `text`. Throws `Invalid` for an unknown placeholder (`{foo}`), an `{index:N}` whose N is not 1–9, or an
-    /// unclosed `{`. `{{` is a `{` and `}}` a `}`; a lone `}` is itself.
-    public init(_ text: String) throws {
+    /// unclosed `{`. `{{` is a `{` and `}}` a `}`; a lone `}` is itself. `allowed`: the placeholders of a template that is not
+    /// for a photo's name (`ImportFolder`), and what each stands for; only these then.
+    public init(_ text: String) throws { try self.init(text, allowed: nil) }
+
+    init(_ text: String, allowed: [String: Part]?) throws {
         var parts: [Part] = []
         var literal = ""
         var rest = Substring(text)
@@ -70,8 +73,12 @@ public struct RenameTemplate: Equatable, Sendable {
             }
             let inner = rest[rest.index(after: open)..<close]
             let part: Part
-            if let known = Self.placeholders[String(inner)] {
+            if let known = (allowed ?? Self.placeholders)[String(inner)] {
                 part = known
+            } else if let allowed {
+                guard Self.placeholders[String(inner.prefix { $0 != ":" })] == nil else { throw Invalid(reason: "{\(inner)} cannot be used here") }
+                let list = allowed.keys.sorted().map { "{\($0)}" }.joined(separator: " ")
+                throw Invalid(reason: "unknown placeholder {\(inner)} (\(list); {{ and }} for braces)")
             } else if inner.hasPrefix("index:"), let width = Int(inner.dropFirst(6)), (1...9).contains(width) {
                 part = .index(width: width)
             } else {

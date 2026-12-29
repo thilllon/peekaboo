@@ -97,7 +97,12 @@ final class UpdateController {
         }
     }
 
+    /// False: something would be lost, and the user keeps Peekaboo open for it (an import, #131). Asked before the installer
+    /// starts, which waits for a quit and is never started twice.
+    var mayRestart: () -> Bool = { true }
+
     private func restart() {
+        guard mayRestart() else { return }
         let file = (viewer()?.pipeline.currentFile?.url).map(FileActions.current)
         guard updater.restartToUpdate(reopening: file) else { return }
         NSApp.terminate(nil)

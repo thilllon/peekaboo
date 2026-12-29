@@ -508,6 +508,14 @@ final class CommandTests: ViewerTestCase {
         XCTAssertFalse(viewer.isRunningFileOperation)
     }
 
+    /// Nor does it open the import window (#131), where that Return imports.
+    func testImportIsRefused() throws {
+        let viewer = try makeViewer()
+        viewer.onImport = { XCTFail("the window opened") }
+        XCTAssertEqual(run(viewer, "app.import"),
+                       .failed("app.import does not run for another app: press its key, as Return imports in the window it opens"))
+    }
+
     private static let folderActions = ["file.move:", "file.copy:", "file.copy_picks:", "file.copy_filtered:", "file.move_rejects:",
                                         "batch.picks:file.move:", "batch.picks:file.copy:", "batch.filtered:file.move:",
                                         "batch.filtered:file.copy:", "file.export:to="]

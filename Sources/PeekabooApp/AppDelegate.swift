@@ -20,6 +20,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var updateStatus: String? { updates?.updater.status }
     /// Built the first time `app.config` (⌘,) runs, never at launch.
     private(set) var settings: SettingsWindowController?
+    /// Built the first time `app.import` (⇧⌘I) runs, never at launch (#131).
+    private(set) var importer: ImportWindowController?
+    /// What the import asks of the system: nothing headless (tests set some).
+    lazy var importHooks: ImportWindowController.Hooks = presentation == .interactive ? .live : .init()
     /// First launch: macOS asks for Desktop, Documents and Downloads then (built a second after launch; tests set it).
     lazy var folderAccess = FolderAccessRequest()
     /// This launch installs Peekaboo into Applications instead of opening a window: it was started from a disk image or
@@ -73,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         viewer.onOpenPanel = { [weak self] ended in self?.showOpenPanel(ended: ended) }
         viewer.isOpenPanelUp = { [weak self] in self?.openPanel != nil }
         viewer.onOpenSettings = { [weak self] in self?.showSettings() }
+        viewer.onImport = { [weak self] in self?.showImport() }
         configStore.onChange = { [weak self] config in
             self?.viewer?.apply(config)
             self?.rebuildMenu(config.keymap)
@@ -180,10 +185,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Trace.log(String(format: "disk image: set up in %.3f ms on the main thread", Trace.ms(since: started)))
     }
 
+    /// A file operation or an import (#131) runs, or is about to.
+    var isRunningFileOperation: Bool { viewer?.isRunningFileOperation == true || importer?.isBusy == true }
+
     /// What the disk-image update asks of the app: the file shown, a file operation in flight, a toast.
     private func connect(_ update: DiskImageUpdate) {
         update.shownFile = { [weak self] in (self?.viewer?.pipeline.currentFile?.url).map(FileActions.current) }
-        update.isRunningFileOperation = { [weak self] in self?.viewer?.isRunningFileOperation ?? false }
+        update.isRunningFileOperation = { [weak self] in self?.isRunningFileOperation ?? false }
         update.toast = { [weak self] text in self?.viewer?.toast(text, seconds: 6) }
         viewer?.onFileOperationsEnded = { [weak self] in self?.diskImageUpdate?.fileOperationsEnded() }
     }
@@ -228,13 +236,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func startUpdates() {
         let started = Trace.now()
         updates = Updater(settings: configStore.config.updates).map { updater in
-            UpdateController(updater: updater) { [weak self] in self?.viewer }
+            connect(UpdateController(updater: updater) { [weak self] in self?.viewer })
         }
         updates?.updater.start()
         if updates != nil {
             Trace.log(String(format: "update: set up in %.3f ms, first check in %.0f s", Trace.ms(since: started),
                              UpdatePolicy().firstCheckDelay))
         }
+    }
+
+    /// A restart into an update asks about a running import first, as a quit does (#131; internal for tests).
+    func connect(_ updates: UpdateController) -> UpdateController {
+        updates.mayRestart = { [weak self] in self?.importer?.mayQuit() ?? true }
+        return updates
     }
 
     /// Tells AppKit that the quit it waits for goes on (tests take it).
@@ -246,9 +260,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// A quit while photos are renamed, trashed or moved with their companions (#125, #107): the work stops as with Esc, but
     /// never between a photo and its RAW or sidecar, so the quit waits for the photo it is at. The wait does not need
-    /// the main queue: a quit may come from a block of it, which then never goes on to the next one.
+    /// the main queue: a quit may come from a block of it, which then never goes on to the next one. An import (#131) is
+    /// stopped only if the user agrees, and the quit waits until its files under way are gone.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitWaits else { return .terminateCancel }  // a second ⌘Q: the first one goes on
+        guard importer?.mayQuit() ?? true else { return .terminateCancel }
         let delegate = WeakDelegate(value: self)
         let goOn: @Sendable () -> Void = {
             RunLoop.main.perform(inModes: [.common, .modalPanel]) {
@@ -391,6 +407,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Trace.log(String(format: "settings window %@ in %.2f ms", built ? "built" : "shown", Trace.ms(since: started)))
     }
 
+    /// `app.import`: the import window (#131), built on first use (internal for tests).
+    func showImport() {
+        let started = Trace.now()
+        let built = importer == nil
+        let controller = importer ?? ImportWindowController(store: configStore, app: importsApp, hooks: importHooks,
+                                                            presentation: presentation)
+        importer = controller
+        controller.show()
+        controller.window?.displayIfNeeded()
+        Trace.log(String(format: "import window %@ in %.2f ms", built ? "built" : "shown", Trace.ms(since: started)))
+    }
+
+    private var importsApp: ImportWindowController.App {
+        .init(open: { [weak self] in self?.open($0) }, toast: { [weak self] in self?.viewer?.toast($0, seconds: 6) },
+              openConfigFile: { [weak self] in self?.viewer?.perform(.configFile) },
+              isQuiet: { [weak self] in self?.viewer?.isQuiet ?? true }, work: { [weak self] in self?.viewer?.fileWork },
+              ended: { [weak self] in self?.diskImageUpdate?.fileOperationsEnded() })
+    }
+
     // MARK: Open panel
 
     /// The open panel while it is up. ⌘O brings it forward then: there is never a second one.
@@ -448,6 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case .open: showOpenPanel()
         case .quit: NSApp.terminate(nil)
         case .config: showSettings()
+        case .importPhotos: showImport()
         case .close where NSApp.keyWindow.map { $0 !== viewer?.window } == true:
             NSApp.keyWindow?.performClose(nil)  // File › Close Window closes the window in front (Settings)
         default: viewer?.run([action])
@@ -473,7 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let action = (item.representedObject as? ActionBox)?.action else { return true }
         // Plain-key equivalents must never fire while another window (open panel, alert) is key.
         let plain = !item.keyEquivalent.isEmpty && item.keyEquivalentModifierMask.isDisjoint(with: [.command, .control])
-        guard let viewer else { return action == .open || action == .quit }
+        guard let viewer else { return action == .open || action == .importPhotos || action == .quit }
         if let state = viewer.menuState(for: action) { item.state = state }
         return viewer.canPerform(action, plainKeyEquivalent: plain)
     }

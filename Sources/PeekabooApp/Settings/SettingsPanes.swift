@@ -231,7 +231,7 @@ final class FilesPane: SettingsForm, SettingsPane {
         appList.refresh(model.config.apps)
     }
 
-    private static func chooseFolder(_ window: NSWindow?, _ done: @escaping (String) -> Void) {
+    static func chooseFolder(_ window: NSWindow?, _ done: @escaping (String) -> Void) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false

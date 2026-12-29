@@ -131,6 +131,10 @@
 	<string>Peekaboo lists the images in the folder you open, so you can browse them.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
 	<string>Peekaboo lists the images in the folder you open, so you can browse them.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Peekaboo reads the photos on the cards and disks you open or import from.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Peekaboo reads the photos on the cards and disks you open or import from.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

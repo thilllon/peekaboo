@@ -4,7 +4,8 @@ import XCTest
 @testable import PeekabooCore
 
 /// The alerts `InstallAlert.show` runs (#139), built by `makeAlert` and answered through `choice(for:)`: every question of
-/// the copy started from a disk image (`Installation`) and of the running copy's hand-over (`DiskImageUpdate`). The alerts
+/// the copy started from a disk image (`Installation`), of the running copy's hand-over (`DiskImageUpdate`) and of a quit during an
+/// import (`ImportWindowController`). The alerts
 /// are laid out as `runModal` would lay them out, but never run: nothing is shown and nothing takes the focus.
 final class InstallAlertTests: ViewerTestCase {
     private typealias Response = NSApplication.ModalResponse
@@ -70,5 +71,12 @@ final class InstallAlertTests: ViewerTestCase {
             check(question, "photo \(photo), ready \(String(describing: ready))", titles: ["Replace and Restart", "Later"],
                   keys: ["", Self.escapeKey], escape: DiskImageUpdate.Choice.later)
         }
+    }
+
+    /// A quit during an import (#131): Return keeps importing, and so does Escape, which `run` hands to that button, as it has one
+    /// key already.
+    func testAQuitDuringAnImportAsksWithKeepOnReturn() {
+        check(ImportWindowController.question(left: 1_814, of: 2_226), "import", titles: ["Keep Importing", "Stop and Quit"],
+              keys: [Self.returnKey, ""], escape: .keep)
     }
 }

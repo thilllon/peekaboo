@@ -102,6 +102,8 @@ final class ConfigFileTests: XCTestCase {
         changed.embeddedJPEG = false
         changed.trace = true
         changed.updates = AppConfig.Updates(check: false, autoInstall: false)
+        changed.importTo = "/Volumes/Shoots/2026"
+        changed.importFolder = ""
         changed.vimKeys = true
         let read = try AppConfig(toml: ConfigFile.text(settings: changed))
         var expected = changed
@@ -950,9 +952,9 @@ final class ConfigFileTests: XCTestCase {
     /// the thumbnail grid's `shift+t` (#115), compare's `shift+s` and `shift+d` (#104),
     /// the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (#116), the metadata window's `cmd+i` (#121), the
     /// HDR key's `opt+d` (#130), the share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119), renaming's
-    /// `f2` and `shift+f2` (#125), the saved rotation's `cmd+s` (#126), printing's `cmd+p` and `cmd+shift+p` (#133) and the
-    /// bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing changes in effect, and a second launch
-    /// changes nothing more.
+    /// `f2` and `shift+f2` (#125), the saved rotation's `cmd+s` (#126), printing's `cmd+p` and `cmd+shift+p` (#133), the import
+    /// window's `cmd+shift+i` (#131) and the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing
+    /// changes in effect, and a second launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
@@ -969,7 +971,7 @@ final class ConfigFileTests: XCTestCase {
                         ["cmd+shift+f"],
                         ["shift+o"], ["opt+h"], ["opt+c"], ["opt+f"], ["opt+e"], ["cmd+i"], ["opt+d"],
                         ["cmd+shift+s"], ["f2"], ["cmd+s"], ["cmd+p"],
-                        ["shift+b"], ["shift+f2"], ["cmd+shift+p"]],
+                        ["shift+b"], ["shift+f2"], ["cmd+shift+p"], ["cmd+shift+i"]],
                        "in the order of their groups")
         let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
         XCTAssertEqual(upgrade, .appended(from: raw - 1, to: ConfigFile.generation))
@@ -984,7 +986,8 @@ final class ConfigFileTests: XCTestCase {
                         "\"file.share\" = \"cmd+shift+s\"",
                         "\"file.rename\" = \"f2\"", "\"file.save_rotation\" = \"cmd+s\"", "\"file.print\" = \"cmd+p\"",
                         "\"view.bursts\" = \"shift+b\"",
-                        "\"batch.picks:file.rename\" = \"shift+f2\"", "\"batch.picks:file.print\" = \"cmd+shift+p\""], upgraded)
+                        "\"batch.picks:file.rename\" = \"shift+f2\"", "\"batch.picks:file.print\" = \"cmd+shift+p\"",
+                        "\"app.import\" = \"cmd+shift+i\""], upgraded)
         XCTAssertEqual(upgraded.components(separatedBy: "embedded_jpeg").count, 2, "the setting, once")
         XCTAssertEqual(upgraded.components(separatedBy: "pixel_grid").count, 3, "the setting and the key, once each")
         let after = try AppConfig.read(toml: upgraded)
@@ -1529,6 +1532,45 @@ final class ConfigFileTests: XCTestCase {
         }
         // Out of range: refused with its line, the rest applies.
         XCTAssertThrowsError(try AppConfig(toml: "[slideshow]\ninterval = 0.1\n"))
+    }
+
+    /// The generation of the import window's `[import] to` and `folder` and its `cmd+shift+i` (`app.import`, #131): a full file of
+    /// the generation before has the key and the defaults at once and gets them once, the table at the end of the file and the
+    /// key at the end of `[keys]`, with the vim layer on or off. A line of the file's own on the key is kept.
+    func testAFileOfTheGenerationBeforeGetsTheImport() throws {
+        let settings = ConfigFile.settings.filter { $0.table == "import" }
+        XCTAssertEqual(settings.map(\.key), ["to", "folder"])
+        let generation = settings[0].generation
+        XCTAssertEqual(settings.map(\.generation), [generation, generation])
+        XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.importPhotos] }.map(\.generation), [generation])
+        let table = "\n[import]\n" + settings.map { ConfigFile.commented("\($0.key) = \($0.value(.default).tomlText)", $0.comment) }
+            .joined(separator: "\n") + "\n"
+        XCTAssertTrue(ConfigFile.defaultText.contains(table))
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        for name in ["import", "cmd+shift+i"] { XCTAssertFalse(before.contains(name), name) }
+        for vim in [false, true] {
+            let text = vim ? before.replacingOccurrences(of: "vim = false ", with: "vim = true  ") : before
+            let reading = try AppConfig.read(toml: text)
+            XCTAssertEqual(reading.config.importTo, "~/Pictures")
+            XCTAssertEqual(reading.config.importFolder, "{date}")
+            for context in [KeyContext.normal, .zoomed] {
+                XCTAssertEqual(reading.config.keymap.resolve(seq("cmd+shift+i"), context: context), .actions([.importPhotos]), "vim \(vim)")
+            }
+            let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(text))
+            XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+            XCTAssertTrue(upgraded.contains(table), upgraded)
+            XCTAssertEqual(appendedKeys(upgraded).filter { $0.contains("app.import") }, ["\"app.import\" = \"cmd+shift+i\""], upgraded)
+            XCTAssertEqual(try AppConfig.read(toml: upgraded).config, reading.config)
+            XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        }
+        let own = before.replacingOccurrences(of: "\n[keys.zoomed]", with: "\"cmd+shift+i\" = \"file.reveal\"\n\n[keys.zoomed]")
+        XCTAssertEqual(try AppConfig.read(toml: own).config.keymap.resolve(seq("cmd+shift+i"), context: .normal), .actions([.reveal]))
+        XCTAssertFalse(try XCTUnwrap(ConfigStore.upgraded(own)).0.contains("app.import"))
+        // A folder Peekaboo cannot find is refused; an empty one inside To is To.
+        for wrong in ["to = \"\"", "to = \"./Pictures\"", "to = 3", "folder = 3"] {
+            XCTAssertThrowsError(try AppConfig(toml: "[import]\n\(wrong)\n"), wrong)
+        }
+        XCTAssertEqual(try AppConfig(toml: "[import]\nto = \"/Volumes/Shoots\"\nfolder = \"\"\n").importFolder, "")
     }
 
     // MARK: Upgrading the files of earlier versions
