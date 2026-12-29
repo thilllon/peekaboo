@@ -311,4 +311,47 @@ final class FileOperationsExportTests: XCTestCase {
         XCTAssertEqual([result.copied, result.stopped], [2, 3])
         XCTAssertEqual(listing(), ["P1.jpg", "P2.jpg"])
     }
+
+    /// A folder in folders that are not there either: all of them are made for an export, and none is left without one.
+    func testTheFoldersMadeForNothingAreTakenAway() throws {
+        let failing = { (_: Int) throws -> (name: String, data: Data) in throw FileOperations.Failure("Damaged file") }
+        let photos = try photos(3), nested = out.appendingPathComponent("a/b/c", isDirectory: true)
+        XCTAssertEqual(FileOperations.exportAll(photos, toFolder: { _ in nested }, make: failing).failures.count, 3)
+        XCTAssertNotNil(message { try FileOperations.export(self.photo, toFolder: nested) { try failing(0) } })
+        XCTAssertFalse(fm.fileExists(atPath: out.path))
+        // What was there stays, and so does a folder that something came into meanwhile.
+        try fm.createDirectory(at: out, withIntermediateDirectories: true)
+        let kept = out.appendingPathComponent("a/notes.txt")
+        XCTAssertNotNil(message {
+            try FileOperations.export(self.photo, toFolder: nested) {
+                try Data().write(to: kept)
+                return try failing(0)
+            }
+        })
+        XCTAssertEqual(try fm.subpathsOfDirectory(atPath: out.path).sorted(), ["a", "a/notes.txt"])
+        try fm.removeItem(at: out.appendingPathComponent("a"))
+        XCTAssertNotNil(message { try FileOperations.export(self.photo, toFolder: nested) { try failing(0) } })
+        XCTAssertEqual(listing(), [])
+        // The first of a batch that is made keeps them.
+        let result = FileOperations.exportAll(photos, toFolder: { _ in nested }) { i in
+            i == 1 ? ("P2.jpg", Data("a picture".utf8)) : try failing(i)
+        }
+        XCTAssertEqual([result.copied, result.failures.count], [1, 2])
+        XCTAssertEqual(try fm.subpathsOfDirectory(atPath: out.path).sorted(), ["a", "a/b", "a/b/c", "a/b/c/P2.jpg"])
+    }
+
+    /// What is trashed or moved from the folder after the batch was asked for may come back: under its own name.
+    func testTheNamesInTheFolderAsItWasListedStayTaken() throws {
+        try put("p1.JPG")
+        try put("P2.CR3")
+        let photos = try photos(4), folders = FileOperations.StemIndex()
+        folders.list(out)
+        folders.list(root.appendingPathComponent("not there"))
+        for name in ["p1.JPG", "P2.CR3"] { try fm.removeItem(at: out.appendingPathComponent(name)) }
+        try put("P3.CR3")
+        folders.list(out)  // both lists count
+        let result = FileOperations.exportAll(photos, toFolder: { _ in out }, in: folders) { ("P\($0 + 1).jpg", Data("\($0)".utf8)) }
+        XCTAssertEqual([result.copied, result.renamed], [1, 3])
+        XCTAssertEqual(listing(), ["P1 2.jpg", "P2 2.jpg", "P3 2.jpg", "P3.CR3", "P4.jpg"])
+    }
 }
