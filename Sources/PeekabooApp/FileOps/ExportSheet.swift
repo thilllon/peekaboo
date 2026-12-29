@@ -88,7 +88,7 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
         changed()
     }
 
-    /// The rows, placed by hand: with Auto Layout every sheet would take 17 ms longer to open.
+    /// The rows, placed by hand: with Auto Layout every sheet would take 18 ms longer to open.
     private func layOut() {
         percent.alignment = .right
         percent.setAccessibilityElement(false)  // the slider says it
