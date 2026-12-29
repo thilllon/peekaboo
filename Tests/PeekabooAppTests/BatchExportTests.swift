@@ -22,7 +22,7 @@ final class BatchExportTests: ViewerTestCase {
     override func tearDown() {
         for hold in holds { hold.release() }
         holds = []
-        FileOperations.beforeExporting = nil
+        (FileOperations.beforeExporting, FileActions.whileExporting) = (nil, nil)
         FileActions.exports.sync {}
         spin(0.05)
         (FileOperations.movesByCopying, FileOperations.whileCopying) = (false, nil)
@@ -312,26 +312,15 @@ final class BatchExportTests: ViewerTestCase {
                        + "Unsupported format (also \(twelve) and 2 more) · ⌘Z")
     }
 
-    /// A file that is written to while it is read may give half of a picture. (One large enough that the writes come meanwhile.)
+    /// A file that is written to while it is read may give half of a picture.
     func testAPhotoWrittenToMeanwhileIsNamed() throws {
-        let viewer = try makeViewer(), url = folder.appendingPathComponent("img04.jpg")
+        let viewer = try makeViewer()
         writeSequence(8, width: 300, height: 200)
-        writeImage(url, width: 6000, height: 4000, gray: 0.5)
         try pick([1, 4, 6].map { folder.appendingPathComponent("img0\($0).jpg") })
         openAndWait(viewer, [folder.appendingPathComponent("img00.jpg")])
         waitForTags(viewer, 3)
-        let touching = DispatchQueue(label: "touching"), ends = Locked(false), begun = DispatchSemaphore(value: 0)
-        defer { ends.mutate { $0 = true } }
-        FileOperations.beforeExporting = { photo in
-            guard photo.lastPathComponent == "img04.jpg" else { return ends.mutate { $0 = photo.lastPathComponent == "img06.jpg" } }
-            touching.async {
-                begun.signal()
-                while !ends.value {
-                    utimes(url.path, nil)
-                    usleep(500)
-                }
-            }
-            begun.wait()
+        FileActions.whileExporting = { source in
+            if source.lastPathComponent == "img04.jpg" { utimes(source.path, nil) }
         }
         XCTAssertEqual(run(viewer, picks("size=150")), "Exported 2 of 3 picks to Web · N KB · 1 failed: Cannot export img04.jpg: it was "
                        + "changed while it was exported · ⌘Z")
@@ -656,10 +645,22 @@ final class BatchExportTests: ViewerTestCase {
     /// A batch that does not get on is passed over by the undos (#229). One that takes earlier exports out of its folder ends it:
     /// what it finds there is on its way to the Trash. One of something else leaves it alone.
     func testAnUndoOfEarlierExportsEndsABatchThatWasPassedOver() throws {
+        try undoEndsABatch(afterExportsTo: web)
+    }
+
+    /// Also when those went there by another path: the undo learns only on its own thread that it is the same folder.
+    func testAnUndoOfExportsMadeThroughALinkEndsTheBatchToo() throws {
+        let link = root.appendingPathComponent("Link", isDirectory: true)
+        try FileManager.default.createDirectory(at: web, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: web)
+        try undoEndsABatch(afterExportsTo: link)
+    }
+
+    private func undoEndsABatch(afterExportsTo earlier: URL) throws {
         let viewer = try makeViewer()
         _ = try openPicks(viewer, at: 5)
         let actions = try fileActions(viewer), patience = actions.patience
-        XCTAssertEqual(run(viewer, picks("size=150")), "Exported 5 picks to Web · N KB · ⌘Z")
+        XCTAssertEqual(run(viewer, picks("size=150", to: earlier)), "Exported 5 picks to \(earlier.lastPathComponent) · N KB · ⌘Z")
         viewer.perform(.trash)
         XCTAssertEqual(names(trash), ["img05.jpg"])
         let hold = hold(at: "img02.jpg"), trashing = Hold("img07.jpg")

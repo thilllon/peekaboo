@@ -752,8 +752,6 @@ final class FileActions {
         private let began = Date()
         /// It does not get on, and an undo has given it up: the undos go past it.
         var isPassedOver = false
-        /// One that went past it changes a folder that it exports into (`endExports`).
-        var losesExports = false
 
         /// When it was last seen to get on.
         var movedOn: Date { progress?.movedOn ?? began }
@@ -1014,13 +1012,16 @@ final class FileActions {
         return "Still \(operation.doing) · ⌘Z again undoes the \(operations.keepsEnded ? "last change" : "change before it")"
     }
 
-    /// An undo or a redo that went past a batch of exports changes `folders`: when the batch exports into one of them it ends before
-    /// its next photo. What it finds there now, and counts as there already, may be on its way to the Trash.
-    private func endExports(into folders: ChangedFolders?) {
-        guard let folders, let batch = inFlight.first(where: { $0.exports && $0.isPassedOver }),
-              batch.halfway?.paths.isDisjoint(with: folders.paths) == false else { return }
-        batch.losesExports = true
-        batch.progress?.cancel()
+    /// The batch of exports that the undos go past.
+    private var exportsPassedOver: InFlight? { inFlight.first { $0.exports && $0.isPassedOver } }
+
+    /// An undo or a redo that goes past `batch`, a batch of exports, changes `folders`: when the batch exports into one of them it
+    /// ends before its next photo. What it finds there now, and counts as there already, may be on its way to the Trash. Asked as
+    /// the undo begins, and again on its own thread before its first file goes: only there are the folders looked up, and one may
+    /// have two paths.
+    private static func end(_ batch: InFlight?, exportingInto folders: ChangedFolders?) {
+        guard let batch, let folders, batch.halfway?.paths.isDisjoint(with: folders.paths) == false else { return }
+        batch.progress?.cancel(losingExports: true)
     }
 
     /// The photo whose copy, move or trash the next undo would take back, and which is still on its way. One flag when nothing
@@ -1073,7 +1074,8 @@ final class FileActions {
         let photos = Self.photos(of: slow)
         var writes: URL?
         if case .turned(let url, _, _) = slow.change { writes = url }
-        endExports(into: changed)
+        let exports = exportsPassedOver
+        Self.end(exports, exportingInto: changed)
         let operation = begins(InFlight(slow.isUndo ? "undoing the last change" : "redoing the last change", at: slow.place,
                                         to: slow.folder, holds: { photos.photo(of: $0, parted: $1) != nil }, changes: changed,
                                         halfway: changed, photos: photos, holdsListings: slow.changesFolder, writes: writes))
@@ -1106,6 +1108,7 @@ final class FileActions {
         work.begin()
         DispatchQueue.global(qos: .userInitiated).async { [renames] in
             changed?.lookUp()
+            Self.end(exports, exportingInto: changed)
             let result = FileOperations.perform(slow, guarding: Self.guarding)
             work.end()
             DispatchQueue.main.async {
@@ -1164,7 +1167,8 @@ final class FileActions {
         progress.setTotal(total)
         startToasts(progress)
         let photos = Self.photos(of: slow)
-        endExports(into: changed)
+        let exports = exportsPassedOver
+        Self.end(exports, exportingInto: changed)
         let operation = begins(InFlight(progress.busy, at: slow.place, to: slow.folder,
                                         holds: isMarks ? Self.holds(photos, progress, sidecars: changesFolder)
                                             : { progress.isYetToDo(photos.photo(of: $0, parted: $1)) },
@@ -1181,6 +1185,7 @@ final class FileActions {
         DispatchQueue.global(qos: .utility).async {
             photos.find()
             changed?.lookUp()
+            Self.end(exports, exportingInto: changed)
             if !isUndo {
                 // The files a redone trash or move takes out of the browsing set, as the batch did: named here, before the
                 // files go (4,000 names made in the turn of the key cost it 2.4 ms, and their lookups 3 ms more).
@@ -1795,6 +1800,7 @@ final class FileActions {
         private var doneCount = 0
         private var totalCount: Int?
         private var cancelled = false
+        private var losing = false
         /// When it last did a file, or learned how many there are.
         private var moved = Date()
         private var chosen: PhotosOnTheWay?
@@ -1808,10 +1814,14 @@ final class FileActions {
             return cancelled
         }
 
+        /// It exports into a folder that an undo takes files out of (`end(_:exportingInto:)`), which stopped it.
+        var losesExports: Bool { lock.withLock { losing } }
+
         /// Stop before the next file; an `exec:` batch's running command is terminated too.
-        func cancel() {
+        func cancel(losingExports: Bool = false) {
             lock.lock()
             cancelled = true
+            if losingExports { losing = true }
             let process = running
             lock.unlock()
             if let process { terminate(process) }
@@ -2931,6 +2941,9 @@ final class FileActions {
     /// One after another: each may need as much memory as the RAW decode on screen, and the viewer needs the cores. (A test holds
     /// it.)
     static let exports = DispatchQueue(label: "peekaboo.exports", qos: .utility)
+    /// Tests: runs once a photo that is exported was looked at, before it is read, on the exporting thread (stands in for an app
+    /// that writes to it meanwhile).
+    nonisolated(unsafe) static var whileExporting: ((_ source: URL) -> Void)?
 
     /// What a batch of them finds as its key is pressed, however long it then waits for its turn, is looked up here. (A test waits
     /// for it.)
@@ -3030,7 +3043,9 @@ final class FileActions {
             }
             return FileStamp(file)
         }
-        let before = try there(), made = Result { (name: try name(), data: try exporter.data(for: photo)) }
+        let before = try there()
+        whileExporting?(source)
+        let made = Result { (name: try name(), data: try exporter.data(for: photo)) }
         guard try there() == before else { throw FileOperations.Failure("it was changed while it was exported") }
         do {
             return try made.get()
@@ -3112,7 +3127,7 @@ final class FileActions {
                 actions.ends(operation)
                 defer { actions.ended(followed) }
                 var result = result
-                if operation.losesExports { (result.stopped, result.alreadyThere) = (result.stopped + result.alreadyThere, 0) }
+                if job.losesExports { (result.stopped, result.alreadyThere) = (result.stopped + result.alreadyThere, 0) }
                 Trace.log(String(format: "export %@: %d of %d to %@ in %.0f ms, %@, %d already there, %d stopped, %d failed", noun.many,
                                  result.copied + result.renamed, total, place, Trace.ms(since: started), Self.size(result.bytes),
                                  result.alreadyThere, result.stopped, result.failures.count))

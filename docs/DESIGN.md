@@ -903,7 +903,7 @@ viewers score 21–26 dB and alias 10–25× more.
   once on another queue (`exportLooks`), and which photos have their RAW chosen comes along as a value, those a filter leaves out
   too (`ImagePipeline.rawChoices`). So the key's turn on the main thread looks at none of the photos, unless a relative target is
   a folder beside each of them. An undo that went past a batch which does not get on, and changes a folder that this exports
-  into, ends it (`endExports`): what is there now would count as there already. What gives photos other names or writes into them,
+  into, ends it (`end(_:exportingInto:)`): what is there now would count as there already. What gives photos other names or writes into them,
   a print, and every other batch, is refused meanwhile (`busy`). Esc and a quit end it before its next photo, a full disk as
   well. Between two photos it waits while the viewer decodes or the user skims, as idle work does (`ImagePipeline.givingWay`;
   5 s at most, so that it gets on beside a key held down for long). Without that, a key held down right after a folder was opened
