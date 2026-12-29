@@ -937,10 +937,11 @@ viewers score 21–26 dB and alias 10–25× more.
   meanwhile are failures by name; a card that is gone, or a disk that is gone or full, ends its part of the import. Reads
   leave the access times on the card alone. A quit asks, stops the import and waits for it in `FileActions.FileWork`, and a
   restart into an update asks before its installer starts; a press on Import that still waits for a listing counts as an
-  import for both. The main thread has the labels and numbers: the lists of files, the plan and the text of the report are
-  made, and freed, on the threads that work on them, so that no turn of it grows with the number of photos. What changes is
-  drawn once, in a turn of its own, only the controls that say something else, never while somebody steps through photos
-  (`isQuiet`) nor while the window is closed; so is the progress, twice a second (0.3 ms).
+  import for both. The main thread has the labels and numbers: the lists of files and the plan are made, and freed, on the
+  threads that work on them, and the text of the report is made there, so that no turn of it grows with the number of photos
+  (showing a report does with the files it names). What changes is drawn once, in a turn of its own, only the controls that
+  say something else, never while somebody steps through photos (`isQuiet`) nor while the window is closed; so is the
+  progress, twice a second (0.3 ms).
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the
