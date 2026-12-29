@@ -691,19 +691,17 @@ final class BatchMarksTests: ViewerTestCase {
     func testAStepBackShowsTheNewMarksAtOnce() throws {
         let (viewer, _, picked) = try openPicks()
         let red = FileTags.labelNames[6]
-        /// Steps by `action` to photo `name`, whose line is drawn ahead; whether it says Red in the step's own turn.
+        /// Steps by `action` to photo `name`, whose tags were read ahead; whether its line says Red in the step's own turn.
         func steps(_ action: Action, to name: String, line: UInt = #line) -> Bool {
-            XCTAssertTrue(spin(30) { viewer.neighbourLinesDrawnForTests }, "no lines", line: line)
+            readTags(viewer, line: line)
             viewer.perform(action)
             XCTAssertEqual(viewer.pipeline.currentFile?.name, name, line: line)
             return parts(viewer).contains { $0.contains(red) }
         }
-        /// `action` on every photo, once the lines of the neighbours are drawn and nothing of the last step is left to do: they
-        /// are drawn anew then, with no step to do it.
+        /// `action` on every photo, once nothing of the last step is left to do: the neighbours' lines are made anew after it, and
+        /// their tags read for them, with no step to do it.
         func run(_ action: Action) {
-            XCTAssertTrue(spin(30) {
-                (self.property(viewer, "prepareAfterSkim") as DispatchWorkItem?) == nil && viewer.neighbourLinesDrawnForTests
-            })
+            XCTAssertTrue(spin(30) { (self.property(viewer, "prepareAfterSkim") as DispatchWorkItem?) == nil })
             viewer.perform(action)
             settle(viewer)
         }
