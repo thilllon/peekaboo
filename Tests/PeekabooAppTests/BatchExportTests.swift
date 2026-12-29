@@ -534,41 +534,51 @@ final class BatchExportTests: ViewerTestCase {
         try body()
     }
 
-    /// The photos picked are exported, not what has their names by then: the RAW of a pair too, when that was chosen.
+    /// The photos picked are exported, not what has their names by then: the RAW of a pair too, when that was chosen. Nor does an
+    /// export become the JPEG of a RAW that came into its folder by then.
     func testAFileThatTookAPicksNameBeforeItsTurnIsNamed() throws {
         let viewer = try makeViewer()
         let raw = folder.appendingPathComponent("img04.CR3")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("raw".utf8).write(to: raw)
+        try FileManager.default.createDirectory(at: web, withIntermediateDirectories: true)
         let urls = try openPicks(viewer, at: 4)
         viewer.perform(.raw)
         try inLine(viewer, picks("size=150")) {
+            try Data("raw".utf8).write(to: web.appendingPathComponent("img06.CR3"))
             for url in [urls[2], raw] {
                 try FileManager.default.moveItem(at: url, to: root.appendingPathComponent(url.lastPathComponent))
                 try FileManager.default.copyItem(at: urls[0], to: url)
             }
         }
         done(viewer)
-        XCTAssertEqual(said(viewer), "Exported 3 of 5 picks to Web · N KB · 2 failed: Cannot export img02.jpg: another file has the name "
-            + "img02.jpg now (also img04.jpg) · ⌘Z")
-        XCTAssertEqual(names(web), ["img01.jpg", "img06.jpg", "img07.jpg"])
+        XCTAssertEqual(said(viewer), "Exported 3 of 5 picks to Web · N KB · 1 saved under a new name (img06 2.jpg) · 2 failed: Cannot export "
+            + "img02.jpg: another file has the name img02.jpg now (also img04.jpg) · ⌘Z")
+        XCTAssertEqual(names(web), ["img01.jpg", "img06 2.jpg", "img06.CR3", "img07.jpg"])
     }
 
-    /// Trashed while the batch waits, and put back once it runs: it is the same file.
+    /// Trashed right after the key, or later while the batch waits, and put back once it runs: it is the same file.
     func testAPickThatIsBackByItsTurnIsExported() throws {
         let viewer = try makeViewer()
         _ = try openPicks(viewer, at: 6)
-        let hold = hold(at: "img01.jpg")
-        inLine(viewer, picks("size=150")) {
+        for (isEarly, size) in [(false, 150), (true, 100)] {
+            show(viewer, "img06.jpg")
+            let hold = hold(at: "img01.jpg")
+            FileActions.exports.suspend()
+            if isEarly { FileActions.exportLooks.suspend() }
+            viewer.perform(picks("size=\(size) name={stem}-\(size)"))
+            if !isEarly { FileActions.exportLooks.sync {} }
             viewer.perform(.trash)
             XCTAssertEqual(names(trash), ["img06.jpg"])
+            if isEarly { FileActions.exportLooks.resume() }
+            FileActions.exports.resume()
+            reach(hold)
+            viewer.perform(.undo)
+            XCTAssertEqual(names(trash), [])
+            hold.release()
+            done(viewer)
+            XCTAssertEqual(said(viewer), "Exported 5 picks to Web · N KB · ⌘Z", isEarly ? "before it was looked at" : "after")
         }
-        reach(hold)
-        viewer.perform(.undo)
-        XCTAssertEqual(names(trash), [])
-        hold.release()
-        done(viewer)
-        XCTAssertEqual(said(viewer), "Exported 5 picks to Web · N KB · ⌘Z")
     }
 
     /// The name of a photo that was trashed meanwhile is not free: its undo brings it back under that.
@@ -647,10 +657,11 @@ final class BatchExportTests: ViewerTestCase {
     /// what it finds there is on its way to the Trash. One of something else leaves it alone.
     func testAnUndoOfEarlierExportsEndsABatchThatWasPassedOver() throws {
         let viewer = try makeViewer()
-        let urls = try openPicks(viewer)
+        _ = try openPicks(viewer, at: 5)
         let actions = try fileActions(viewer), patience = actions.patience
         XCTAssertEqual(run(viewer, picks("size=150")), "Exported 5 picks to Web · N KB · ⌘Z")
-        viewer.perform(.rate(4))
+        viewer.perform(.trash)
+        XCTAssertEqual(names(trash), ["img05.jpg"])
         let hold = hold(at: "img02.jpg"), trashing = Hold("img07.jpg")
         holds.append(trashing)
         viewer.perform(picks("size=150"))
@@ -660,7 +671,7 @@ final class BatchExportTests: ViewerTestCase {
         XCTAssertEqual(toastText(viewer), "Still exporting the picks · ⌘Z again undoes the change before it")
         actions.patience = patience
         viewer.perform(.undo)
-        XCTAssertTrue(spin(20) { FileOperations.tags(of: urls[0]).names.isEmpty }, "the rating")
+        XCTAssertTrue(spin(20) { self.names(trash).isEmpty }, "the photo is not back")
         let next = self.hold(at: "img04.jpg")
         hold.release()
         reach(next)  // it goes on
