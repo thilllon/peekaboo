@@ -18,6 +18,9 @@ public struct ExportPhoto: Sendable {
         self.fromRAW = fromRAW
         self.turn = turn
     }
+
+    /// The file that is read.
+    public var source: URL { fromRAW ? file.pairedRAW ?? file.url : file.url }
 }
 
 /// Makes the JPEG or the HEIC of an export (#127): SDR whatever `[decode] hdr` says, its pixels turned, transparent parts white,
@@ -39,7 +42,7 @@ public struct PhotoExporter: Sendable {
             // Room for all of it from the start (pages without a byte cost nothing): the allocator keeps the blocks that data
             // which grows leaves behind, 10 MB more after each export of 24 MP.
             guard let data = NSMutableData(capacity: image.bytesPerRow * image.height) else { throw DecodeError.outOfMemory }
-            var properties = Self.metadata(of: source(of: photo), recipe.metadata)
+            var properties = Self.metadata(of: photo.source, recipe.metadata)
             properties[kCGImageDestinationLossyCompressionQuality] = Double(recipe.quality) / 100
             let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
             if let destination { CGImageDestinationAddImage(destination, image, properties as CFDictionary) }
@@ -50,32 +53,50 @@ public struct PhotoExporter: Sendable {
         }
     }
 
-    private func source(of photo: ExportPhoto) -> URL { photo.fromRAW ? photo.file.pairedRAW ?? photo.file.url : photo.file.url }
-
     // MARK: Pixels
 
     /// The picture of `photo` at the size of the recipe (internal for tests).
     func image(for photo: ExportPhoto) throws -> CGImage {
         let decoded = try decode(photo), pixels = decoded.pixels
-        // A surface ImageIO decoded into is read on the CPU while it is locked.
-        var surface: IOSurfaceRef?
-        if case .surface(let decodedInto) = pixels.storage { surface = decodedInto }
-        if let surface { IOSurfaceLock(surface, .readOnly, nil) }
-        defer { if let surface { IOSurfaceUnlock(surface, .readOnly, nil) } }
         let orientation = decoded.orientation.turned(by: photo.turn)
         // vImage scales opaque pixels of 8 or 16 bits, which most are. (A half float is one of 16 bits to `PixelLayout` alone.)
         let scales = pixels.alpha == .opaque && ![.bgr10a2, .rgba16f].contains(pixels.layout)
-        let made = scales ? shrunk(pixels).flatMap { drawn($0, orientation) } : drawn(pixels, orientation).flatMap(shrunk)
+        let made = Self.reading(pixels) {
+            scales ? shrunk(pixels, of: decoded).flatMap { drawn($0, orientation) }
+                : drawn(pixels, orientation).flatMap { shrunk($0, of: decoded) }
+        }
         guard let made, let info = Thumbnail.bitmapInfo(made.layout, made.alpha),
               let image = Thumbnail.image(over: made, bitmapInfo: info) else { throw DecodeError.outOfMemory }
         return image
+    }
+
+    /// What `read` makes of `pixels`: a surface that ImageIO decoded into is read on the CPU while it is locked.
+    private static func reading<T>(_ pixels: PixelBuffer, _ read: () -> T) -> T {
+        guard case .surface(let surface) = pixels.storage else { return read() }
+        IOSurfaceLock(surface, .readOnly, nil)
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        return read()
     }
 
     /// `photo` with at least twice the pixels that it is to have, if it has them: from fewer, fine patterns get false rings. A RAW
     /// comes from the picture that the camera put into it, when that has as many as asked for; ImageIO makes it smaller cheaply
     /// only to less than half its size.
     private func decode(_ photo: ExportPhoto) throws -> DecodedImage {
-        let url = source(of: photo), info = try decoder.probe(url)
+        let url = photo.source, info = try decoder.probe(url)
+        guard info.isCameraRAW else { return try decode(photo, url, info) }
+        return try Self.notBlank { try decode(photo, url, info) }
+    }
+
+    /// `decode`, a second time when nothing came of the first: Apple's RAW decoder has given a black picture for a healthy file,
+    /// and the right one a moment later. Throws when the second is blank too.
+    static func notBlank(_ decode: () throws -> DecodedImage) throws -> DecodedImage {
+        if let decoded = try? decode(), !reading(decoded.pixels, { decoded.pixels.isBlank }) { return decoded }
+        let decoded = try decode()
+        guard !reading(decoded.pixels, { decoded.pixels.isBlank }) else { throw DecodeError.unreadable("") }
+        return decoded
+    }
+
+    private func decode(_ photo: ExportPhoto, _ url: URL, _ info: ImageInfo) throws -> DecodedImage {
         let long = max(info.pixelWidth, info.pixelHeight), size = min(recipe.size ?? long, long)
         // (`fromRAW` is true of any file with `[decode] embedded_jpeg` off.)
         if photo.fromRAW, info.isCameraRAW {
@@ -86,13 +107,18 @@ public struct PhotoExporter: Sendable {
         return try decoder.reduced(url, longSide: (size..<4 * size).contains(camera) ? camera : 2 * size, pool: pool)
     }
 
-    /// `pixels` with the long side of the recipe (Lanczos, on this thread alone: the other cores are the viewer's); themselves
-    /// when they have no more.
-    private func shrunk(_ pixels: PixelBuffer) -> PixelBuffer? {
+    /// `pixels`, decoded from `photo`, with the long side of the recipe (Lanczos, on this thread alone: the other cores are the
+    /// viewer's); themselves when they have no more.
+    private func shrunk(_ pixels: PixelBuffer, of photo: DecodedImage) -> PixelBuffer? {
         let long = max(pixels.width, pixels.height)
         guard let size = recipe.size, size < long else { return pixels }
-        func scaled(_ side: Int) -> Int { max(1, Int((Double(side) * Double(size) / Double(long)).rounded())) }
-        guard let small = pool.make(width: scaled(pixels.width), height: scaled(pixels.height), layout: pixels.layout,
+        var ratio = Double(min(pixels.width, pixels.height)) / Double(long)
+        // The photo's own, where these are its sides made smaller, and rounded once already. (The picture in a RAW may have
+        // another shape by some pixels.)
+        let whole = Double(min(photo.fullWidth, photo.fullHeight)) / Double(max(photo.fullWidth, photo.fullHeight))
+        if abs(whole - ratio) * Double(long) < 2 { ratio = whole }
+        let other = max(1, Int((ratio * Double(size)).rounded())), isWide = pixels.width >= pixels.height
+        guard let small = pool.make(width: isWide ? size : other, height: isWide ? other : size, layout: pixels.layout,
                                     alpha: .opaque, colorSpace: pixels.colorSpace) else { return nil }
         func buffer(_ pixels: PixelBuffer) -> vImage_Buffer {
             vImage_Buffer(data: pixels.baseAddress, height: UInt(pixels.height), width: UInt(pixels.width),
@@ -147,7 +173,19 @@ public struct PhotoExporter: Sendable {
         take(kCGImagePropertyTIFFDictionary, tiff)
         // Apps fill the comment with anything.
         take(kCGImagePropertyExifDictionary, kept == .all ? exif + [kCGImagePropertyExifUserComment] : exif)
+        // Of a Canon EOS R5 Mark II's CR3 ImageIO lists the ISO by the names of EXIF 2.3 alone; Finder reads only the old one.
+        if var values = found[kCGImagePropertyExifDictionary] as? [CFString: Any],
+           values[kCGImagePropertyExifISOSpeedRatings] == nil,
+           let iso = (values[kCGImagePropertyExifRecommendedExposureIndex] ?? values[kCGImagePropertyExifISOSpeed]) as? Int,
+           (1...65_535).contains(iso) {
+            values[kCGImagePropertyExifISOSpeedRatings] = [iso]
+            found[kCGImagePropertyExifDictionary] = values
+        }
         take(kCGImagePropertyIPTCDictionary, kept == .all ? nil : iptc)
+        // ImageIO writes a list of structures (the places created and shown, artworks) without any of them.
+        if let values = found[kCGImagePropertyIPTCDictionary] as? [CFString: Any] {
+            found[kCGImagePropertyIPTCDictionary] = values.filter { !($0.value is [[CFString: Any]]) }
+        }
         if kept == .all { take(kCGImagePropertyGPSDictionary, nil) }
         return found
     }

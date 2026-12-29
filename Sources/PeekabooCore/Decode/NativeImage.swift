@@ -57,9 +57,10 @@ enum NativeImage {
     }
 
     /// Copy `image` into a pooled buffer without converting. Returns nil when the layout is not
-    /// representable (the caller then draws into `.bgra8`, which converts — rare formats only).
+    /// representable (the caller then draws into `.bgra8`, which converts — rare formats only). Throws when it cannot be
+    /// decoded.
     /// `alpha`: how to read the fourth byte instead of what the image says (animation frames, see `AnimationDecoder`).
-    static func copy(_ image: CGImage, pool: PixelBufferPool, alpha forced: AlphaMode? = nil) -> PixelBuffer? {
+    static func copy(_ image: CGImage, pool: PixelBufferPool, alpha forced: AlphaMode? = nil) throws -> PixelBuffer? {
         guard let (layout, declared) = layout(of: image), image.colorSpace?.model ?? .rgb == .rgb else { return nil }
         let alpha = forced ?? declared
         let space = rgbSpace(image)
@@ -89,14 +90,15 @@ enum NativeImage {
             rows(from: UnsafeRawPointer(source))
             return pixels
         }
-        return draw(image, into: pixels) ? pixels : nil
+        return try draw(image, into: pixels) ? pixels : nil
     }
 
     /// Draw `image` into `pixels` through a context of the image's own bitmap format (no conversion
     /// when format and colour space match; this is also what forces lazy RAW decodes).
     ///
-    /// The buffer is cleared first, as `PixelBuffer.makeContext` does: 0.5 ms for 24 MP, 2.4 ms for a 61 MP RAW's.
-    static func draw(_ image: CGImage, into pixels: PixelBuffer) -> Bool {
+    /// The buffer is cleared first, as `PixelBuffer.makeContext` does: 0.5 ms for 24 MP, 2.4 ms for a 61 MP RAW's. Throws when
+    /// the image cannot be decoded.
+    static func draw(_ image: CGImage, into pixels: PixelBuffer) throws -> Bool {
         var info = image.bitmapInfo.rawValue
         // Bitmap contexts cannot hold straight alpha; such images are drawn premultiplied.
         let alphaMask = CGBitmapInfo.alphaInfoMask.rawValue
@@ -106,31 +108,43 @@ enum NativeImage {
                                       bitsPerComponent: image.bitsPerComponent, bytesPerRow: pixels.bytesPerRow,
                                       space: pixels.colorSpace, bitmapInfo: info) else { return false }
         memset(pixels.baseAddress, 0, pixels.byteCount)
+        try fill(context, with: image, over: pixels)
+        return true
+    }
+
+    /// Draw `image` over all of `pixels`, cleared, which `context` is of. Throws when nothing was drawn: Core Graphics does
+    /// not say that ImageIO could not decode a lazy image (a HEIC, an AVIF or a JPEG XL cut short), which would show as a black
+    /// picture.
+    private static func fill(_ context: CGContext, with image: CGImage, over pixels: PixelBuffer) throws {
+        // No picture begins with these bytes: 16 pixels of 8 bits, each other than the one before and none opaque.
+        let mark = (0..<min(64, pixels.width * pixels.layout.bytesPerPixel)).map { UInt8($0) }
+        memcpy(pixels.baseAddress, mark, mark.count)
         context.setBlendMode(.copy)
         context.interpolationQuality = .none
         context.draw(image, in: CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height))
-        return true
+        guard memcmp(pixels.baseAddress, mark, mark.count) == 0 else { return }
+        // Of some files that are cut short the first rows alone are missing.
+        memset(pixels.baseAddress, 0, mark.count)
+        if pixels.isBlank { throw DecodeError.unreadable("") }
     }
 
     /// Last resort for layouts the renderer cannot sample (gray, CMYK, 16-bit big-endian, 32-bit floats, …):
     /// a converting draw into premultiplied BGRA, in Display P3 where its RGB space (`rgbSpace`) has an extended range, which
-    /// has no 8-bit context.
-    static func convert(_ image: CGImage, pool: PixelBufferPool, opaque: Bool) -> PixelBuffer? {
+    /// has no 8-bit context. Throws when it cannot be decoded.
+    static func convert(_ image: CGImage, pool: PixelBufferPool, opaque: Bool) throws -> PixelBuffer? {
         var space = rgbSpace(image)
         if CGColorSpaceUsesExtendedRange(space) { space = ImageIODecoder.displayP3 }
         guard let pixels = pool.make(width: image.width, height: image.height, layout: .bgra8,
                                      alpha: opaque ? .opaque : .premultiplied, colorSpace: space),
               let context = pixels.makeContext() else { return nil }
-        context.setBlendMode(.copy)
-        context.interpolationQuality = .none
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        try fill(context, with: image, over: pixels)
         return pixels
     }
 
     /// Native copy when possible, converting draw otherwise.
     static func pixels(_ image: CGImage, pool: PixelBufferPool, opaque: Bool, alpha: AlphaMode? = nil) throws -> PixelBuffer {
-        if let pixels = copy(image, pool: pool, alpha: alpha) { return pixels }
-        if let pixels = convert(image, pool: pool, opaque: opaque) { return pixels }
+        if let pixels = try copy(image, pool: pool, alpha: alpha) { return pixels }
+        if let pixels = try convert(image, pool: pool, opaque: opaque) { return pixels }
         throw DecodeError.outOfMemory
     }
 }

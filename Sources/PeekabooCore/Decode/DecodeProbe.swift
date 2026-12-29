@@ -23,6 +23,7 @@ struct DecodeProbe {
         let hasThumbnailItem: Bool
         let bitDepth: Int
         let nclxMatrix: Int?
+        let hasGrayCurve: Bool
     }
 
     let source: CGImageSource
@@ -41,10 +42,13 @@ struct DecodeProbe {
     let bitDepth: Int
     /// HEIF / AVIF: the YCbCr matrix the file declares (`HEIFColour`), nil when it declares none.
     let nclxMatrix: Int?
+    /// Gray with a profile of another curve than sRGB's (gamma 1.8, a dot gain): the fast paths hand over its samples as they are
+    /// stored, so it takes ImageIO's public one, which converts them. (Core Graphics gives the gamma of 2.2 sRGB's curve.)
+    let hasGrayCurve: Bool
 
     var facts: Facts {
         Facts(index: index, kind: kind, info: info, hasThumbnailItem: hasThumbnailItem, bitDepth: bitDepth,
-              nclxMatrix: nclxMatrix)
+              nclxMatrix: nclxMatrix, hasGrayCurve: hasGrayCurve)
     }
 
     static let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -62,6 +66,7 @@ struct DecodeProbe {
         hasThumbnailItem = facts.hasThumbnailItem
         bitDepth = facts.bitDepth
         nclxMatrix = facts.nclxMatrix
+        hasGrayCurve = facts.hasGrayCurve
     }
 
     init(url: URL) throws {
@@ -132,6 +137,8 @@ struct DecodeProbe {
             hdrTransfer = CGColorSpaceUsesITUR_2100TF(space)
         }
         self.nclxMatrix = nclxMatrix
+        hasGrayCurve = profile != nil && profile != "Generic Gray Gamma 2.2 Profile"
+            && props[kCGImagePropertyColorModel] as? String == kCGImagePropertyColorModelGray as String
         self.kind = kind
         self.hasThumbnailItem = hasThumbnailItem
         info = ImageInfo(pixelWidth: width, pixelHeight: height, orientation: orientation, typeIdentifier: type,

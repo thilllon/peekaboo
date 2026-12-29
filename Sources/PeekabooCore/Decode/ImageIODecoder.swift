@@ -323,6 +323,10 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
                 let factor = scan.coding == .progressive ? 8 : baselineFactor
                 if let output = try? surfaceOrPublic(probe, subsample: factor, pool: pool) { return output }
             }
+            // libjpeg-turbo converts no gray.
+            if probe.hasGrayCurve {
+                return try surfaceOrPublic(probe, subsample: Self.coveringSubsample(long: long, target: target), pool: pool)
+            }
             // `.screen` of a progressive JPEG is a covering libjpeg-turbo decode unless `progressiveScreenCoverage`
             // relaxes it (DCT scales are 1/2, 1/4, 1/8 only; see `TurboJPEG.coveringScale`). Measured alternatives
             // (24 MP 5947×3964, 3456 px screen, M4 Pro, macOS 26.6): ImageIO /2 305.6 ms (IOSurface SPI) /
@@ -641,7 +645,7 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
     /// with alpha (no alpha plane), beyond the texture limit, or when the SPI declines.
     private func nativeYCbCr(_ probe: DecodeProbe, scale: Int, pool: PixelBufferPool) -> Output? {
         let deep = probe.bitDepth > 8, sdr = probe.hdrTransfer
-        guard IOSurfaceSPI.isAvailable, !probe.info.hasAlpha, deep || sdr || IOSurfaceSPI.canRequestFormat,
+        guard IOSurfaceSPI.isAvailable, !probe.info.hasAlpha, !probe.hasGrayCurve, deep || sdr || IOSurfaceSPI.canRequestFormat,
               max(probe.info.pixelWidth, probe.info.pixelHeight) <= YCbCrConverter.maxSide,
               let matrix = ycbcrMatrix(probe) else { return nil }
         guard let surface = IOSurfaceSPI.surface(probe.source, index: probe.index, subsample: 1,
@@ -662,7 +666,8 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
 
     /// Colour space and alpha semantics of the source pixels, without decoding. The SPI keeps the
     /// file's alpha as stored (PNG: straight, measured), so it is read from the lazy, header-only
-    /// CGImage; opaque images with a well-known profile skip even that.
+    /// CGImage; opaque images with a well-known profile skip even that. Only an 8-bit TIFF with premultiplied samples comes
+    /// out straight (one of 16 bits as it is stored: `PhotoExporterTests.testTransparencyIsWhite`).
     private func traits(_ probe: DecodeProbe) -> (CGColorSpace, AlphaMode) {
         if !probe.info.hasAlpha {
             switch probe.info.colorProfileName {
@@ -676,7 +681,8 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         }
         let alpha: AlphaMode
         switch image.alphaInfo {
-        case .premultipliedFirst, .premultipliedLast: alpha = .premultiplied
+        case .premultipliedFirst, .premultipliedLast:
+            alpha = probe.info.typeIdentifier == "public.tiff" && probe.bitDepth == 8 ? .straight : .premultiplied
         case .first, .last: alpha = .straight
         default: alpha = probe.info.hasAlpha ? .straight : .opaque
         }
@@ -685,7 +691,7 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
 
     private func surfaceOrPublic(_ probe: DecodeProbe, subsample: Int, pool: PixelBufferPool) throws -> Output {
         // A gray JPEG's surface has one channel, a layout nothing here reads: not decoded for nothing.
-        var isGray = false
+        var isGray = probe.hasGrayCurve
         if case .jpeg(let scan) = probe.kind { isGray = scan.components == 1 }
         if !isGray, let output = surface(probe, subsample: subsample, pool: pool) { return output }
         return try publicImage(probe, subsample: subsample, pool: pool,

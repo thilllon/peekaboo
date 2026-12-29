@@ -133,6 +133,11 @@ public final class PixelBuffer: @unchecked Sendable {
 
     public var byteCount: Int { bytesPerRow * height }
 
+    /// Every byte is 0, the padding of opaque pixels too, which no picture's is. (One look at the first of them, unless it is.)
+    var isBlank: Bool {
+        baseAddress.load(as: UInt8.self) == 0 && memcmp(baseAddress, baseAddress + 1, byteCount - 1) == 0
+    }
+
     /// Bytes this buffer keeps alive (for cache budgets).
     public var allocatedBytes: Int {
         switch storage {

@@ -24,7 +24,8 @@ final class PhotoExporterTests: XCTestCase {
 
     // MARK: Photos
 
-    /// Red, green, blue and grey, from the top left to the bottom right; `clear`: nothing in place of the grey.
+    /// Red, green, blue and grey, from the top left to the bottom right; `clear`: a grey that half covers in place of the blue,
+    /// and nothing in place of the grey.
     private func quarters(_ width: Int, _ height: Int, _ space: CFString = CGColorSpace.sRGB, clear: Bool = false,
                           bits: Int = 8) throws -> CGImage {
         let alpha = clear ? CGImageAlphaInfo.premultipliedLast : .noneSkipLast
@@ -39,7 +40,38 @@ final class PhotoExporterTests: XCTestCase {
             context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: rgb + [1])))
             context.fill(CGRect(x: x, y: y, width: w, height: h))
         }
-        if clear { context.clear(CGRect(x: w, y: 0, width: w, height: h)) }
+        if clear {
+            context.clear(CGRect(x: 0, y: 0, width: 2 * w, height: h))
+            context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [0.5, 0.5, 0.5, 0.5])))
+            context.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        return try XCTUnwrap(context.makeImage())
+    }
+
+    /// Four greys, from a dark one to a light one, in a gray `space`.
+    private func grays(_ width: Int, _ height: Int, _ space: CFString) throws -> CGImage {
+        let space = try XCTUnwrap(CGColorSpace(name: space))
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: space, bitmapInfo: 0))
+        let w = width / 2, h = height / 2
+        for (i, gray) in [0.2, 0.4, 0.6, 0.8].enumerated() {
+            context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [gray, 1])))
+            context.fill(CGRect(x: i % 2 * w, y: (1 - i / 2) * h, width: w, height: h))
+        }
+        return try XCTUnwrap(context.makeImage())
+    }
+
+    /// Noise, which makes a large file.
+    private func noise(_ width: Int, _ height: Int) throws -> CGImage {
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                              bytesPerRow: width * 4, space: TurboJPEG.sRGB,
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let words = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt32.self)
+        var word: UInt32 = 1
+        for i in 0..<width * height {
+            word = word &* 1_664_525 &+ 1_013_904_223
+            words[i] = word ^ word >> 16
+        }
         return try XCTUnwrap(context.makeImage())
     }
 
@@ -100,7 +132,10 @@ final class PhotoExporterTests: XCTestCase {
 
     func testTheLongSideIsTheSizeAndNothingIsEnlarged() throws {
         let wide = try write(quarters(2400, 1600), "wide.jpg"), tall = try write(quarters(1000, 1500), "tall.png", .png)
+        // Decoded at half of its size, 1500 × 751: half of that would be 376 (375.5).
+        let odd = try write(quarters(3000, 1501), "odd.jpg")
         let sizes: [(URL, String, [Int])] = [
+            (odd, "size=750", [750, 375]),
             (wide, "size=full", [2400, 1600]), (wide, "size=1200", [1200, 800]), (wide, "size=1001", [1001, 667]),
             (wide, "size=300", [300, 200]), (wide, "size=2399", [2399, 1599]), (wide, "size=2400", [2400, 1600]),
             (wide, "size=5000", [2400, 1600]), (tall, "size=600", [400, 600]), (tall, "size=5000", [1000, 1500]),
@@ -179,11 +214,35 @@ final class PhotoExporterTests: XCTestCase {
         }
     }
 
+    /// Those with a curve of their own too, which the fast decoders do not convert.
+    func testGrayPhotosHaveTheirTones() throws {
+        for (name, space) in [("1.8", "kCGColorSpaceGenericGray" as CFString), ("2.2", CGColorSpace.genericGrayGamma2_2),
+                              ("linear", CGColorSpace.linearGray)] {
+            let photo = try grays(1200, 800, space), expected = try colors(photo)
+            let progressive = [kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: true]]
+            var urls = [try write(photo, "\(name) progressive.jpg", .jpeg, progressive), try write(photo, "\(name).jpg"),
+                        try write(photo, "\(name).png", .png)]
+            if Self.formats.contains("heic") { urls.append(try write(photo, "\(name).heic", .heic)) }
+            for url in urls {
+                for recipe in ["size=full", "size=full color=original", "size=700", "size=200"] {
+                    assertSame(try colors(read(export(url, recipe)).image), expected, "\(url.lastPathComponent) \(recipe)")
+                }
+            }
+        }
+    }
+
+    /// What half covers the paper takes half of its white: whatever way a file keeps such pixels.
     func testTransparencyIsWhite() throws {
-        let url = try write(quarters(600, 400, clear: true), "clear.png", .png)
-        for recipe in ["size=full", "size=200"] {
-            let image = try read(export(url, recipe)).image
-            assertSame(try colors(image), [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]], recipe)
+        let photo = try quarters(600, 400, clear: true), deep = try quarters(600, 400, clear: true, bits: 16)
+        var urls = [try write(photo, "clear.png", .png), try write(photo, "clear.tiff", .tiff), try write(deep, "deep.png", .png),
+                    try write(deep, "deep.tiff", .tiff)]
+        if Self.formats.contains("heic") { urls.append(try write(photo, "clear.heic", .heic)) }
+        for url in urls {
+            for recipe in ["size=full", "size=200"] {
+                let image = try read(export(url, recipe)).image
+                assertSame(try colors(image), [[255, 0, 0], [0, 255, 0], [191, 191, 191], [255, 255, 255]],
+                           "\(url.lastPathComponent) \(recipe)")
+            }
         }
     }
 
@@ -230,6 +289,70 @@ final class PhotoExporterTests: XCTestCase {
         let url = directory.appendingPathComponent("text.jpg")
         try Data("not a photo".utf8).write(to: url)
         XCTAssertThrowsError(try export(url)) { XCTAssertTrue($0 is DecodeError, "\($0)") }
+    }
+
+    /// A HEIC cut short, as one still being copied is, has its sides and no picture, of which Core Graphics makes a black one
+    /// without a word.
+    func testAHEICCutShortIsNotExportedAsABlackPicture() throws {
+        guard Self.formats.contains("heic") else { throw XCTSkip("no HEIC encoder") }
+        let url = try write(noise(1200, 800), "cut.heic", .heic), whole = try Data(contentsOf: url)
+        XCTAssertGreaterThan(whole.count, 200_000)
+        XCTAssertEqual(try read(export(url)).image.width, 1200)
+        try whole.prefix(whole.count / 2).write(to: url)
+        XCTAssertEqual(try ImageIODecoder().probe(url).pixelWidth, 1200, "its header is whole")
+        for recipe in ["size=full", "size=300"] {
+            XCTAssertThrowsError(try export(url, recipe), recipe) {
+                guard case DecodeError.unreadable? = $0 as? DecodeError else { return XCTFail("\($0)") }
+            }
+        }
+        // Nor does the viewer show one.
+        let pool = PixelBufferPool(device: device)
+        for tier in [Tier.screen, .full] {
+            XCTAssertThrowsError(try ImageIODecoder().decode(url, tier: tier, targetLongSide: 1200, pool: pool), "\(tier)")
+        }
+    }
+
+    /// A photo that is all black, or all clear, is one.
+    func testABlackPhotoIsExported() throws {
+        for alpha in [CGImageAlphaInfo.noneSkipLast, .premultipliedLast] {
+            for bits in [8, 16] {
+                let order = bits == 16 ? CGBitmapInfo.byteOrder16Little.rawValue : 0
+                let context = try XCTUnwrap(CGContext(data: nil, width: 600, height: 400, bitsPerComponent: bits, bytesPerRow: 0,
+                                                      space: TurboJPEG.sRGB, bitmapInfo: alpha.rawValue | order))
+                let photo = try XCTUnwrap(context.makeImage()), paper = alpha == .noneSkipLast ? 0 : 255
+                for (name, type) in [("a.png", UTType.png), ("a.tiff", .tiff), ("a.heic", .heic), ("a.jpg", .jpeg)] {
+                    if type == .heic, !Self.formats.contains("heic") { continue }
+                    assertSame(try colors(read(export(write(photo, name, type))).image),
+                               Array(repeating: [paper, paper, paper], count: 4), "\(bits) bits, \(name)")
+                }
+            }
+        }
+    }
+
+    /// A RAW is decoded once more when nothing came of it, and is not exported when nothing does then either.
+    func testABlankRAWIsDecodedOnceMore() throws {
+        let pool = PixelBufferPool(device: device)
+        func picture(_ byte: Int32) throws -> DecodedImage {
+            let pixels = try XCTUnwrap(pool.make(width: 60, height: 40, layout: .rgba8, alpha: .opaque,
+                                                 colorSpace: TurboJPEG.sRGB))
+            memset(pixels.baseAddress, byte, pixels.byteCount)
+            return DecodedImage(pixels: pixels, tier: .full, fullWidth: 60, fullHeight: 40, orientation: .up, isHDR: false,
+                                decodeNanos: 0)
+        }
+        func made(_ bytes: [Int32?]) -> (first: UInt8?, count: Int) {
+            var count = 0
+            let decoded = try? PhotoExporter.notBlank {
+                count += 1
+                guard let byte = bytes[count - 1] else { throw DecodeError.unreadable("") }
+                return try picture(byte)
+            }
+            return (decoded?.pixels.baseAddress.load(as: UInt8.self), count)
+        }
+        for (bytes, first, count) in [([7], 7, 1), ([0, 7], 7, 2), ([nil, 7], 7, 2), ([0, 0], nil, 2), ([0, nil], nil, 2)]
+            as [([Int32?], UInt8?, Int)] {
+            XCTAssertEqual(made(bytes).first, first, "\(bytes)")
+            XCTAssertEqual(made(bytes).count, count, "\(bytes)")
+        }
     }
 
     /// In the corpus: the JPEG that the camera put into the RAW, where it has the pixels asked for, and the RAW data where it has
@@ -310,6 +433,46 @@ final class PhotoExporterTests: XCTestCase {
         XCTAssertNil((try read(none).properties[kCGImagePropertyExifDictionary] as? [CFString: Any])?[kCGImagePropertyExifFNumber])
         // Nothing that was true of the photo's pixels alone.
         XCTAssertNil(try read(all).properties[kCGImagePropertyOrientation])
+    }
+
+    /// Finder and most programs read the ISO by its old name, which some cameras no longer write.
+    func testTheISOIsThereByItsOldName() throws {
+        let new: [CFString: Any] = [kCGImagePropertyExifSensitivityType: 2, kCGImagePropertyExifRecommendedExposureIndex: 640]
+        let both = new.merging([kCGImagePropertyExifISOSpeedRatings: [200]]) { one, _ in one }
+        let cases: [([CFString: Any], [Int]?)] = [(new, [640]), (both, [200]), ([:], nil),
+                                                  ([kCGImagePropertyExifRecommendedExposureIndex: 102_400], nil)]
+        for (exif, expected) in cases {
+            let url = try write(quarters(600, 400), "iso.jpg", .jpeg, [kCGImagePropertyExifDictionary: exif])
+            for recipe in ["size=full", "metadata=all"] {
+                let kept = try read(export(url, recipe)).properties[kCGImagePropertyExifDictionary] as? [CFString: Any]
+                XCTAssertEqual(kept?[kCGImagePropertyExifISOSpeedRatings] as? [Int], expected, "\(recipe), \(exif)")
+            }
+        }
+        let cr3 = try corpus("raw/raw_canon_eosr5m2_45mp.CR3")
+        let kept = try read(export(cr3, "size=300")).properties[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        XCTAssertNotNil(kept?[kCGImagePropertyExifISOSpeedRatings])
+    }
+
+    /// ImageIO reads IPTC's lists of structures (where the photo was made, what it shows) and writes them empty.
+    func testNoEmptyListsAreWritten() throws {
+        let metadata = CGImageMetadataCreateMutable()
+        for (path, value) in [("Iptc4xmpExt:LocationCreated[0].Iptc4xmpExt:City", "CREATED-CITY"),
+                              ("Iptc4xmpExt:LocationShown[0].Iptc4xmpExt:City", "SHOWN-CITY"),
+                              ("Iptc4xmpExt:PersonInImage[0]", "A PERSON"),
+                              ("Iptc4xmpCore:CreatorContactInfo.Iptc4xmpCore:CiEmailWork", "jane@example.com")] {
+            XCTAssertTrue(CGImageMetadataSetValueWithPath(metadata, nil, path as CFString, value as CFString), path)
+        }
+        let url = directory.appendingPathComponent("lists.jpg")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImageAndMetadata(destination, try quarters(600, 400), metadata, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let created = ["LocationCreated", "CREATED-CITY"]
+        XCTAssertEqual(found(created, in: try Data(contentsOf: url)), created)
+        for format in Self.formats {
+            let all = try export(url, "metadata=all format=\(format)")
+            XCTAssertEqual(found(["LocationCreated", "LocationShown", "A PERSON", "jane@example.com"], in: all),
+                           ["A PERSON", "jane@example.com"], format)
+        }
     }
 
     /// In the corpus: photos of phones, with their place, maker notes, a gain map and previews.
