@@ -176,6 +176,54 @@ final class PipelineSetAsideTests: PipelineTestCase {
         XCTAssertEqual(pipeline.setAsideFiles, [])
     }
 
+    /// The RAW or the JPEG chosen for a photo (`setDecodesRAW`) stays while a view leaves it out, also once its pixels are gone,
+    /// and `rawChoices` has it meanwhile.
+    func testARAWChoiceOutlivesThePixelsSetAside() {
+        for embedded in [true, false] {
+            let pipeline = makePipeline(FakeDecoder()) { $0.embeddedJPEG = embedded }
+            // Of a pair (2, 21) and of a RAW alone (3, 22); 2 and 3 were never decoded.
+            var files = makeFiles(40, ext: "nef")
+            for k in [2, 21] { files[k] = files[k].with(companions: ["img\(k).nef"]) }
+            let chosen = [2, 3, 21, 22], others = [1, 20, 23], view = [files[5], files[20], files[35]]
+            func decodesRAW(_ k: Int) -> Bool { pipeline.rawChoices.decodesRAW(files[k]) }
+            func assertChoices(_ step: String, line: UInt = #line) {
+                XCTAssertEqual(chosen.map(decodesRAW), [true, embedded, true, embedded], step, line: line)
+                XCTAssertEqual(others.map(decodesRAW), others.map { _ in !embedded }, step, line: line)
+                assertBytesAddUp(pipeline, line: line)
+            }
+            browse(pipeline, files)
+            for k in chosen { pipeline.setDecodesRAW(files[k].pairedRAW != nil || embedded, for: files[k]) }
+            assertChoices("in the set")
+            XCTAssertEqual(files.map(pipeline.rawChoices.decodesRAW), files.map(pipeline.decodesRAW))
+
+            pipeline.setFiles(view, index: 1)
+            assertChoices("left out")
+            XCTAssertTrue(pipeline.setAsideTiers(for: files[21]).contains(.screen))
+            pipeline.redecode { _, _ in true }
+            XCTAssertEqual(pipeline.setAsideFiles, [])
+            assertChoices("decoded anew")
+            pipeline.setFiles([view[1]], index: 0)
+            assertChoices("in a view of another")
+            pipeline.handleMemoryPressure(critical: true)
+            assertChoices("without memory")
+            XCTAssertEqual(pipeline.setAsideEntries, chosen.count, "only for the choices")
+
+            // Another file of the name has none; and the photo's own goes with another folder.
+            let replaced = ImageFile(url: files[22].url, name: files[22].name, byteSize: 1000, modified: 1, fileID: 999)
+            XCTAssertEqual(pipeline.rawChoices.decodesRAW(replaced), !embedded)
+            pipeline.setFiles(files, index: 20)
+            XCTAssertEqual(pipeline.setAsideEntries, 0)
+            assertChoices("back")
+            XCTAssertEqual(chosen.map { pipeline.decodesRAW(files[$0]) }, [true, embedded, true, embedded])
+            pipeline.navigate(to: 21, isRepeat: false)
+            pipeline.navigate(to: 3, isRepeat: false)
+            pipeline.removeFile(at: 2)
+            assertChoices("taken out")
+            pipeline.setFiles(makeFiles(3), index: 0, settingAside: false)
+            XCTAssertEqual(chosen.map(decodesRAW), [false, !embedded, false, !embedded])
+        }
+    }
+
     /// Files of a name several folders share come back to their own place, each with its own tiers.
     func testFilesOfASharedNameComeBackToTheirOwnPlace() {
         let pipeline = makePipeline(FakeDecoder())
