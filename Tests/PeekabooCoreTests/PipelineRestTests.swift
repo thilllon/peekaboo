@@ -114,6 +114,54 @@ final class PipelineRestTests: PipelineTestCase {
         }
     }
 
+    /// The first photos of the bursts nearby (`prefetchHints`) are unknown after each listing until the bursts are made for it:
+    /// on a small budget nothing is decoded again for that either.
+    func testBurstsMadeAgainDecodeNothingInTurns() {
+        let all = makeFiles(200)
+        let cases = (3...5).map { tiers in
+            let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 4, .full: 4])
+            let pipeline = makeResting(decoder) { $0.screenBudget = tiers << 20 }
+            let hints = LockedValue([10, 90])
+            pipeline.prefetchHints = { _ in hints.value }
+            pipeline.setFiles(Array(all[0..<120]), index: 50)
+            return (what: "\(tiers) tiers", decoder: decoder, pipeline: pipeline, hints: hints)
+        }
+        spin(for: 0.3)  // the rest begins
+        XCTAssertTrue(comesToRest(cases.map(\.decoder)), "decodes went on")
+        let decoded = cases.map { $0.decoder.calls(.screen).count }, kept = cases.map { sharp($0.pipeline, all, around: 50) }
+        for k in 0..<10 {
+            for c in cases {
+                c.hints.mutate { $0 = [] }
+                c.pipeline.appendFiles([all[120 + k]])
+            }
+            spin(for: 0.02)
+            for c in cases {
+                c.hints.mutate { $0 = [10, 90] }
+                c.pipeline.prefetchHintsChanged()
+            }
+            spin(for: 0.05)
+        }
+        XCTAssertTrue(comesToRest(cases.map(\.decoder)), "decodes went on")
+        for (n, c) in cases.enumerated() {
+            XCTAssertEqual(c.decoder.calls(.screen).count, decoded[n], "\(c.what): decoded again")
+            XCTAssertEqual(sharp(c.pipeline, all, around: 50), kept[n], c.what)
+        }
+    }
+
+    /// A step to a photo that a small budget let go of decodes it at once, also while the order of the steps is not known (the
+    /// burst view of merged folders, its bursts being made again).
+    func testAStepToAPhotoLetGoOfDecodesItWhateverTheOrder() {
+        let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 4, .full: 4]), files = makeFiles(40)
+        let pipeline = makeResting(decoder) { $0.screenBudget = 3 << 20 }
+        pipeline.setFiles(files, index: 20)
+        XCTAssertTrue(spin { decoder.calls(.screen).contains { $0.url == files[22].url } })  // decoded and let go of
+        XCTAssertTrue(comesToRest(decoder))
+        XCTAssertEqual(sharp(pipeline, files, around: 20), [-1, 0, 1])
+        pipeline.browsingOrder = { .unknown }
+        for i in [21, 22] { pipeline.navigate(to: i, isRepeat: false) }
+        XCTAssertTrue(spin(timeout: 5) { self.has(pipeline, files[22], .screen) }, "the photo on screen is not decoded")
+    }
+
     /// What a small budget let go of is planned again when the photos next to the one on screen are others, or the budget is.
     func testWhatASmallBudgetLetGoComesBackWithTheRoomForIt() {
         let decoder = FakeDecoder(latencyMs: [.preview: 1, .screen: 4, .full: 4])
@@ -151,21 +199,27 @@ final class PipelineRestTests: PipelineTestCase {
     }
 
     /// Memory given back is not taken again at once, and the end of the pressure brings the neighbours back without a step.
+    /// The first photos of the bursts before and after (`prefetchHints`), which no plan asks for under pressure, change nothing
+    /// in that.
     func testTheEndOfThePressureBringsTheNeighboursBack() {
-        let decoder = FakeDecoder(), pipeline = makeResting(decoder), files = makeFiles(40)
-        pipeline.pressureHold = 700_000_000
-        pipeline.setFiles(files, index: 20)
-        XCTAssertTrue(spin { self.sharp(pipeline, files, around: 20) == self.window })
-        spin(for: 0.1)
-        let decoded = decoder.calls(.screen).count
-        let start = Trace.now()
-        pipeline.handleMemoryPressure(critical: true)
-        XCTAssertEqual(sharp(pipeline, files, around: 20), [0])
-        while Trace.ms(since: start) < 600 { spin(for: 0.01) }
-        if Trace.ms(since: start) < 690 {  // else this Mac held the test up past the pressure's end
-            XCTAssertEqual(decoder.calls(.screen).count, decoded, "decoded under pressure")
+        for hints in [[], [5, 35]] {
+            let decoder = FakeDecoder(), pipeline = makeResting(decoder), files = makeFiles(40)
+            let all = (window + hints.map { $0 - 20 }).sorted()
+            pipeline.pressureHold = 700_000_000
+            pipeline.prefetchHints = { _ in hints }
+            pipeline.setFiles(files, index: 20)
+            XCTAssertTrue(spin { self.sharp(pipeline, files, around: 20) == all }, "\(sharp(pipeline, files, around: 20))")
+            spin(for: 0.1)
+            let decoded = decoder.calls(.screen).count
+            let start = Trace.now()
+            pipeline.handleMemoryPressure(critical: true)
+            XCTAssertEqual(sharp(pipeline, files, around: 20), [0])
+            while Trace.ms(since: start) < 600 { spin(for: 0.01) }
+            if Trace.ms(since: start) < 690 {  // else this Mac held the test up past the pressure's end
+                XCTAssertEqual(decoder.calls(.screen).count, decoded, "decoded under pressure, hints \(hints)")
+            }
+            XCTAssertTrue(spin { self.sharp(pipeline, files, around: 20) == all }, "\(sharp(pipeline, files, around: 20))")
         }
-        XCTAssertTrue(spin { self.sharp(pipeline, files, around: 20) == self.window }, "\(sharp(pipeline, files, around: 20))")
     }
 
     /// Under pressure the neighbours of a user who rests are decoded within half the budgets: those a slow decoder had not come

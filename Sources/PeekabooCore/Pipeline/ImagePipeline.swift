@@ -384,8 +384,10 @@ public final class ImagePipeline {
     private struct Grounds: Equatable {
         var navigation: UInt64
         var budgets: [Int]
-        /// The photos next to the one on screen, in the order the steps go in, and those kept wherever they are.
-        var near: [URL?], kept: [URL]
+        /// The photos next to the one on screen, in the order the steps go in, and those compared with it. Not the first ones
+        /// of the bursts nearby (`prefetchHints`): under pressure, and until the bursts of a new listing are made, there are
+        /// none, with nothing else changed.
+        var near: [URL?], compared: [URL]
         var switched: Bool
         var redecoded: UInt64?
     }
@@ -1572,7 +1574,7 @@ public final class ImagePipeline {
         let underPressure = now < pressureUntil
         hinted = underPressure ? [] : (prefetchHints?(index) ?? []).filter { files.indices.contains($0) && $0 != index }
         let order = browsingOrder?() ?? .positions
-        if letGoOn != nil, !order.isUnknown { renewLetGo(order) }
+        if let letGoOn, !order.isUnknown || letGoOn.navigation != navigation.epoch { renewLetGo(order) }
         let hasLetGo = letGoOn != nil
         // Previews set aside are room: they go first as the sweep's land.
         let previewHeadroom = budget(.preview) - (tierBytes[Tier.preview.rawValue] - setAsideBytes[Tier.preview.rawValue])
@@ -2198,8 +2200,7 @@ public final class ImagePipeline {
             near = nearby
         }
         return Grounds(navigation: navigation.epoch, budgets: Tier.allCases.map(budget) + [totalBudget], near: near,
-                       kept: hinted.filter(files.indices.contains).map { files[$0].url } + comparedFiles.map(\.url),
-                       switched: switched != nil, redecoded: staleRendition?.since)
+                       compared: comparedFiles.map(\.url), switched: switched != nil, redecoded: staleRendition?.since)
     }
 
     private func recountBytes() { stats.cachedBytes = tierBytes.reduce(0, +) }
