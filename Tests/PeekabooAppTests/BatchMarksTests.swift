@@ -698,9 +698,12 @@ final class BatchMarksTests: ViewerTestCase {
             XCTAssertEqual(viewer.pipeline.currentFile?.name, name, line: line)
             return parts(viewer).contains { $0.contains(red) }
         }
-        /// `action` on every photo, once the lines of the neighbours are drawn: they are drawn anew then, with no step to do it.
+        /// `action` on every photo, once the lines of the neighbours are drawn and nothing of the last step is left to do: they
+        /// are drawn anew then, with no step to do it.
         func run(_ action: Action) {
-            XCTAssertTrue(spin(30) { viewer.neighbourLinesDrawnForTests })
+            XCTAssertTrue(spin(30) {
+                (self.property(viewer, "prepareAfterSkim") as DispatchWorkItem?) == nil && viewer.neighbourLinesDrawnForTests
+            })
             viewer.perform(action)
             settle(viewer)
         }
