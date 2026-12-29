@@ -900,8 +900,8 @@ viewers score 21–26 dB and alias 10–25× more.
   tree leaves them out from the start. What gives photos other names or writes into them, and every other batch, is refused
   meanwhile (`busy`). Esc and a quit end it before its next photo, a full disk as well. Between two photos it waits while the
   viewer decodes or the user skims, as idle work does (`ImagePipeline.givingWay`; 5 s at most, so that it gets on beside a key
-  held down for long). Without that, a key held down right after a folder was opened came to 82 % of its photos sharp instead of
-  87 %, and the photo it stopped at was sharp after 160 ms instead of 125.
+  held down for long). Without that, a key held down right after a folder was opened found 79 % of its photos sharp instead of
+  86 %, and the photo it stopped at was sharp after 171 ms instead of 93 (`pipeline --cold --trace burst`, 15 runs each).
   Release build at utility QoS, median of 9 in a row, 2,048 px and full size: JPEG of 24 MP 94 and 207 ms, HEIC of 50 MP 56
   and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP, which has
   no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them back;

@@ -1505,17 +1505,17 @@ needs a slot.
   one of each, in the folder's order (`Exporting picks to Web: 12 of 37…`, then `Exported 37 picks to Web · 52 MB · ⌘Z`; one ⌘Z
   puts them all in the Trash). A photo turned on screen alone is not turned in them: [save its rotation](#save-the-rotation)
   first. Two photos of one name, from two folders, both go into one, the second with a number. What is there already is left out,
-  so after three more picks the same key makes three more exports; with `{index}` in the name the photos after a new pick count on
-  from it, so those are made again under their new names.
+  so after three more picks the same key makes three more exports. With `{index}` in the name the photos after a new pick count on
+  from it and are all made again, under other names: undo the first exports before that, or take a new folder.
 - **Every photo is there, or named**: one that cannot be exported does not stop the others, and the summary says which those are
   (`Exported 34 of 37 picks to Web · 48 MB · 3 failed: Cannot export IMG_0042.CR3: Damaged file or not an image (also
   IMG_0050.CR3, IMG_0061.jpg) · ⌘Z`; it has room for 13 names). The same key again tries these once more. A full disk ends the batch,
   as Esc does (`· stopped: 21 not exported`).
-- **You go on culling while a batch runs**, which may take minutes and gives way to the photos you look at: its photos are rated, trashed and moved as ever, also those it
-  has not come to. One that is gone when its turn comes, or whose name another file has by then, is named as failed. ⌘Z undoes what
-  you did since the batch began; the exports themselves once it has ended. A rename, a saved rotation and another batch wait for
-  that (`Still exporting the picks: wait for it to finish`), and a photo exported on its own comes after the batch. A quit ends it
-  after the photo at hand.
+- **You go on culling while a batch runs**, which may take minutes and gives way to the photos you look at: its photos are
+  rated, trashed and moved as ever, also those it has not come to. One that is gone when its turn comes, or whose name
+  another file has by then, is named as failed. ⌘Z undoes what you did since the batch began; the exports themselves once it
+  has ended. A rename, a saved rotation and another batch wait for that (`Still exporting the picks: wait for it to finish`),
+  and a photo exported on its own comes after the batch. A quit ends it after the photo at hand.
 
 ### Save the rotation
 
