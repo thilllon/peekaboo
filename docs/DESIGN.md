@@ -913,6 +913,15 @@ viewers score 21–26 dB and alias 10–25× more.
   and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP, which has
   no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them back;
   Apple's RAW decoder takes 3.5 GB for that ARW (3.3 GB to show it).
+  Without a recipe a sheet asks (`file.export`, `ExportForm`). It is made when it is asked for and gone with its answer, as only
+  the closure that waits for that holds it. What the controls say is written as a recipe's text and read back by the parser of
+  the keys, so the sheet cannot answer what a key could not say, and the reason of a wrong answer is the parser's. That runs for
+  every letter typed (0.02 ms), so nothing in it looks at the disk: the new file is named as the recipe says, before a name that
+  is taken gets its number, and only its folder is shown while the capture time its name needs is not known. The answer is checked against
+  what the sheet asked about (the photo, the folder's opening, the filter), because a sheet stays open for as long as it likes;
+  the picks are read again. Pop-ups and sliders take the keyboard only with macOS's Keyboard navigation on, which is off at
+  first, so theirs are subclasses that always do. The rows are placed by hand, as Auto Layout took 17 ms more. Release build:
+  89 ms from the key to the finished sheet the first time, 55 ms after that; 20 ms of each is drawing it.
   Importing (#131, `app.import`) is not a file action of the viewer: a window of its own (`ImportWindowController`), built
   at the first ⇧⌘I, over four types of the core. `ImportSource` finds cards without touching anything else: the mount table
   names the volumes, DiskArbitration describes the local ones under `/Volumes` that no other person mounted, and only one

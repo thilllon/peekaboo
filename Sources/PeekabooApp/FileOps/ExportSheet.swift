@@ -88,6 +88,7 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
         changed()
     }
 
+    /// The rows, placed by hand: with Auto Layout every sheet would take 17 ms longer to open.
     private func layOut() {
         percent.alignment = .right
         percent.setAccessibilityElement(false)  // the slider says it
@@ -96,37 +97,39 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
         placeholders.setAccessibilityElement(false)  // the field's help
         file.maximumNumberOfLines = 1
         file.lineBreakMode = .byTruncatingMiddle
-        // As high for a short action as for a long one: an alert does not grow once it is up. Copied, it is whole.
+        file.setAccessibilityLabel(question.count == 1 ? "New file" : "First file")
         key.maximumNumberOfLines = 3
         key.cell?.truncatesLastVisibleLine = true
         key.setAccessibilityLabel("For a key")
-        file.setAccessibilityLabel(question.count == 1 ? "New file" : "First file")
-        let rows: [(String, NSView)] = [
-            ("Format", format), ("Long side", size), ("Quality", SettingsForm.hstack([quality, percent])), ("Color", color),
-            ("Metadata", metadata), ("Folder", folder), ("Name", name), ("", placeholders),
-            (question.count == 1 ? "New file" : "First file", file), ("For a key", key),
-        ]
-        let grid = NSGridView(views: rows.map { [NSTextField(labelWithString: $0.isEmpty ? "" : $0 + ":"), $1] })
-        grid.rowSpacing = 8
-        grid.columnSpacing = 8
-        grid.column(at: 0).xPlacement = .trailing
-        grid.rowAlignment = .firstBaseline
-        if let row = grid.cell(for: size)?.row {  // a combo box tells a baseline that its text is not on
-            (row.rowAlignment, row.yPlacement) = (.none, .center)
+        let rows: [(title: NSTextField, control: NSView)] = [
+            ("Format:", format), ("Long side:", size), ("Quality:", quality), ("Color:", color), ("Metadata:", metadata),
+            ("Folder:", folder), ("Name:", name), ("", placeholders), (question.count == 1 ? "New file:" : "First file:", file),
+            ("For a key:", key),
+        ].map { (NSTextField(labelWithString: $0), $1) }
+        func place(_ view: NSView, _ x: CGFloat, _ y: CGFloat, _ size: CGSize) {
+            view.frame = view.frame(forAlignmentRect: CGRect(origin: CGPoint(x: x, y: y), size: size))
+            self.view.addSubview(view)
         }
-        grid.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(grid)
-        for control in [format, size, color, metadata, folder, name, file, key] {
-            control.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
+        let gap: CGFloat = 8, left = (rows.map(\.title.intrinsicContentSize.width).max() ?? 0) + gap
+        var top: CGFloat = 0
+        for (title, control) in rows {
+            let words = title.intrinsicContentSize
+            var size = CGSize(width: Self.width, height: control.intrinsicContentSize.height)
+            // As high for a short action as for a long one: an alert does not grow once it is up. Copied, it is whole.
+            if control === key { size.height = Self.label("1\n2\n3").intrinsicContentSize.height }
+            if control === quality {
+                let number = percent.intrinsicContentSize
+                size.width -= number.width + gap
+                place(percent, left + size.width + gap, top + (size.height - number.height) / 2, number)
+            }
+            place(control, left, top, size)
+            // On the first line of a text, beside the middle of a control.
+            let down = control === file || control === key ? control.firstBaselineOffsetFromTop - title.firstBaselineOffsetFromTop
+                : (size.height - words.height) / 2
+            place(title, left - gap - words.width, top + down, words)
+            top += size.height + gap
         }
-        NSLayoutConstraint.activate([
-            percent.widthAnchor.constraint(equalToConstant: percent.fittingSize.width),
-            quality.widthAnchor.constraint(equalToConstant: Self.width - percent.fittingSize.width - 8),
-            key.heightAnchor.constraint(equalToConstant: Self.label("1\n2\n3").intrinsicContentSize.height),
-            grid.topAnchor.constraint(equalTo: view.topAnchor), grid.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            grid.trailingAnchor.constraint(equalTo: view.trailingAnchor), grid.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
-        view.setFrameSize(view.fittingSize)
+        view.setFrameSize(CGSize(width: left + Self.width, height: top - gap))
     }
 
     /// Small text that can be selected, also with the keyboard.
@@ -271,6 +274,8 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
 
 /// Holds the fields of a sheet or an alert: the standard editing keys (`EditingKeys`) go to the one being edited.
 private final class EditedView: NSView {
+    override var isFlipped: Bool { true }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         EditingKeys.perform(event, in: window) || super.performKeyEquivalent(with: event)
     }
