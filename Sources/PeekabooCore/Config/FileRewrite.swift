@@ -148,7 +148,8 @@ extension FileOperations {
         return isRead ? bytes : nil
     }
 
-    private static func write(_ bytes: [UInt8], to file: Int32, at offset: Int) -> Bool {
+    /// Every one of `bytes` to `file`, from `offset` on; false, with the reason in `errno`, when not all of them fit.
+    static func write(_ bytes: some ContiguousBytes, to file: Int32, at offset: Int) -> Bool {
         bytes.withUnsafeBytes { buffer in
             var done = 0
             while done < buffer.count {

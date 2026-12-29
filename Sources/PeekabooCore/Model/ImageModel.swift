@@ -255,6 +255,19 @@ public enum DecodeError: Error, Equatable {
     case unreadable(String)
     case unsupported(String)
     case outOfMemory
+
+    /// Why `file` was not decoded, for its user.
+    public static func reason(_ error: Error, for file: ImageFile) -> String {
+        func detail(_ s: String, _ generic: String) -> String {
+            s.isEmpty || s == file.name || s == file.url.path ? generic : "\(generic) (\(s))"
+        }
+        switch error as? DecodeError {
+        case .unsupported(let s)?: return detail(s, "Unsupported format")
+        case .unreadable(let s)?: return detail(s, "Damaged file or not an image")
+        case .outOfMemory?: return "Not enough memory to decode it"
+        case nil: return error.localizedDescription
+        }
+    }
 }
 
 /// Which shared resource a decode occupies, so the scheduler can bound concurrency per

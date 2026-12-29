@@ -534,6 +534,15 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         return long >= rawLong * (1 - previewAspectTolerance) && abs(long / short - ratio) <= previewAspectTolerance * ratio
     }
 
+    /// The long side of the largest picture that the camera put into the RAW at `url`: a JPEG, or HEVC in a CR3; 0: none.
+    /// Nothing is decoded.
+    func cameraPicture(_ url: URL) throws -> Int {
+        let probe = try DecodeProbe.make(url: url, cache: probes)
+        if probe.kind == .raw(cr3: true) { return CR3Preview.candidates(url: url).map { max($0.width, $0.height) }.max() ?? 0 }
+        let properties = CGImageSourceCopyProperties(probe.source, DecodeProbe.sourceOptions) as? [String: Any] ?? [:]
+        return Self.embeddedJPEGSizes(properties).map { max($0.width, $0.height) }.max() ?? 0
+    }
+
     private func cr3Preview(url: URL, info: ImageInfo, tier: Tier, target: Int, pool: PixelBufferPool) -> Output? {
         let candidates = CR3Preview.candidates(url: url).filter { abs(aspect($0.width, $0.height) - aspect(info.pixelWidth, info.pixelHeight))
             <= Self.previewAspectTolerance * aspect(info.pixelWidth, info.pixelHeight) }

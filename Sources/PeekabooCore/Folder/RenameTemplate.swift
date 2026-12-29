@@ -95,9 +95,10 @@ public struct RenameTemplate: Equatable, Sendable {
 
     /// The new name of `url` (its extension kept), the `index`-th (0-based) of `count` renamed together. `capture`: its
     /// capture metadata (nil: none known); `modified`: its modification time (seconds since 1970), for a photo without a
-    /// capture time. What it takes from the old name keeps its letters (#216). Throws `Invalid` when the result is no name a
-    /// file can have.
-    public func name(for url: URL, index: Int, count: Int, capture: CaptureMetadata?, modified: Double) throws -> String {
+    /// capture time. What it takes from the old name keeps its letters (#216). `newExt`: the extension of another file made from
+    /// it (an export's, #127), whose name this is. Throws `Invalid` when the result is no name a file can have.
+    public func name(for url: URL, index: Int, count: Int, capture: CaptureMetadata?, modified: Double,
+                     ext newExt: String? = nil) throws -> String {
         let name = FileOperations.letters(of: url)
         let ext = (name as NSString).pathExtension
         let stem = (name as NSString).deletingPathExtension
@@ -134,7 +135,7 @@ public struct RenameTemplate: Equatable, Sendable {
             case .camera: out += Self.camera(capture?.camera)
             }
         }
-        return try Self.fileName(stem: out, ext: ext)
+        return try Self.fileName(stem: out, ext: newExt ?? ext)
     }
 
     /// The renames of `files` (in their order: `{index}` counts among them) with their companions. The capture metadata

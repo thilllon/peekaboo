@@ -125,17 +125,18 @@ final class ConfigFileTests: XCTestCase {
             uncommented += 1
             return String(line.dropFirst(2))
         }
-        XCTAssertEqual(uncommented, 12, "4 slots, 2 apps, 5 more keys, 1 zoomed key: \(edited)")
+        XCTAssertEqual(uncommented, 13, "4 slots, 2 apps, 6 more keys, 1 zoomed key: \(edited)")
         let (config, warnings) = try AppConfig.parse(toml: edited.joined(separator: "\n"))
         XCTAssertEqual(warnings, [])
         XCTAssertEqual(config.slots.count, 4)
         XCTAssertEqual(config.apps["preview"], "com.apple.Preview")
         XCTAssertEqual(config.keymap.resolve(seq("s"), context: .normal), .actions([.move("keep")]))
         XCTAssertEqual(config.keymap.resolve(seq("ctrl+x p"), context: .normal), .actions([.exec("open -a 'Pixelmator Pro' {path}")]))
+        XCTAssertEqual(config.keymap.resolve(seq("ctrl+x w"), context: .normal), .actions([.export("size=2048 to=./Web")]))
         XCTAssertEqual(config.keymap.resolve(seq("space"), context: .zoomed), .actions([.pan(.down)]))
         // Apart from the example keys, the keymap is still the default one.
         var keymap = config.keymap
-        for spec in ["s", "o", "ctrl+x o", "ctrl+x p"] { keymap.bind(seq(spec), to: [.none]) }
+        for spec in ["s", "o", "ctrl+x o", "ctrl+x p", "ctrl+x w"] { keymap.bind(seq(spec), to: [.none]) }
         keymap.bind(seq("space"), to: [.none], context: .zoomed)
         XCTAssertEqual(lines(keymap), lines(Keymap.default))
     }

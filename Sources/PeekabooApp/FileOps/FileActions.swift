@@ -2,6 +2,7 @@ import AppKit
 import ImageIO
 import os
 import PeekabooCore
+import PeekabooRender
 import UniformTypeIdentifiers
 
 /// What a file action did to the browsing set, so the viewer can update its list.
@@ -78,7 +79,7 @@ struct FileActionResult: Equatable {
     /// The toast reports work running in the background: `.start` begins a run of progress toasts, and each `.update`
     /// shows only while the one before it is still on screen, so it never covers what the user did meanwhile.
     var progress: ProgressToast?
-    /// The folders a move or a copy put its files into: a folder opened with its subfolders leaves each out (#120) when
+    /// The folders a move, a copy or an export put its files into: a folder opened with its subfolders leaves each out (#120) when
     /// the move or the folder panel made it, or when it held none of the tree's photos, so that a file moved there
     /// leaves the set and a copy never joins it.
     var destinations: [Destination] = []
@@ -118,7 +119,7 @@ struct FileActionResult: Equatable {
 
     struct Destination: Equatable {
         let folder: URL
-        /// The move or copy made the folder (it was not there), or the folder panel's New Folder did.
+        /// It made the folder (which was not there), or the folder panel's New Folder did.
         let made: Bool
     }
 }
@@ -1052,7 +1053,7 @@ final class FileActions {
         case .copied(_, let to) where !slow.isUndo:
             leaving = nil
             started = FileActionResult(toast: "\(verb): copying to \(to.deletingLastPathComponent().lastPathComponent)…")
-        case .trashed, .copied, .tagged, .sidecar, .renamed, .turned, .batch:
+        case .trashed, .copied, .tagged, .sidecar, .renamed, .turned, .created, .batch:
             leaving = nil
             started = FileActionResult()
         }
@@ -1343,6 +1344,7 @@ final class FileActions {
         case .sidecar: return FileActionResult()  // never but with the marks of its photo
         case .turned:
             return FileActionResult(toast: "\(verb): Save Rotation")  // the photo's new version is its caller's (`SlowResult.turned`)
+        case .created(let url, _): return FileActionResult(toast: "\(verb): Export \(url.lastPathComponent)")
         case .batch(let changes):
             // Batches run in the background (`takeSlowUndo`, `takeSlowRedo`): not expected here.
             return FileActionResult(outcome: .batchEnded([]), toast: "\(verb): " + Self.batchText(changes))
@@ -1631,18 +1633,19 @@ final class FileActions {
     /// Run `work` (a photo's files: renames, copies, a write) on a utility queue, then on the main thread record its change, at
     /// the place `operation` has, and report what `finished` makes of it, with the companions that failed. When `work` throws (the
     /// photo itself could not go), `removes`, the photo the viewer took out as it began, comes back, with the reason. `renames`: a
-    /// rename (#125).
-    private func inBackground(_ operation: InFlight, removes: ImageFile?, renames: Bool = false,
+    /// rename (#125). `into`: the folder that gets a new file, of an operation that has nothing halfway in any.
+    private func inBackground(_ operation: InFlight, removes: ImageFile?, renames: Bool = false, into folder: URL? = nil,
+                              on queue: DispatchQueue = .global(qos: .utility),
                               work: @escaping @Sendable () throws -> FileOperations.Grouped,
                               finished: @escaping (FileOperations.Grouped) -> FileActionResult? = { _ in nil }) {
-        let changed = operation.halfway
+        let changed = operation.halfway ?? folder.map { folder in ChangedFolders(elsewhere: true) { [folder] } }
         let followed = began()
         if renames { isRenaming = true }
         let owner = WeakFileActions(self)
         let started = Trace.now()
         let running = self.work
         running.begin()
-        DispatchQueue.global(qos: .utility).async {
+        queue.async {
             changed?.lookUp()
             operation.changes?.lookUp()
             let result = Result { try work() }
@@ -1850,7 +1853,8 @@ final class FileActions {
             var folders: Set<URL> = []
             for change in changes() {
                 switch change {
-                case .trashed(let url, _), .tagged(let url, _, _), .renamed(let url, _), .copied(_, let url), .turned(let url, _, _):
+                case .trashed(let url, _), .tagged(let url, _, _), .renamed(let url, _), .copied(_, let url), .turned(let url, _, _),
+                     .created(let url, _):
                     folders.insert(url.deletingLastPathComponent())
                 case .moved(let from, let to): folders.formUnion([from.deletingLastPathComponent(), to.deletingLastPathComponent()])
                 case .sidecar, .batch: break
@@ -2836,6 +2840,56 @@ final class FileActions {
 
     /// The template a batch rename used last this session: the next one's sheet starts from it.
     private(set) var lastRenameTemplate = "{date}_{index:3}"
+
+    // MARK: Export (#127)
+
+    /// One after another: each may need as much memory as the RAW decode on screen, and the viewer needs the cores.
+    private static let exports = DispatchQueue(label: "peekaboo.exports", qos: .utility)
+
+    /// `file.export:<recipe>`: a new file made from `photo` on a queue of its own, after those asked for before. Until then nothing
+    /// takes the photo away, renames it or writes to it, as while it is copied; one that is on its way itself, or that its
+    /// rotation is being saved into, is not exported. `capture`: as `rename` has it.
+    func export(_ photo: ExportPhoto, as text: String, capture: CaptureMetadata?, context: FileActionContext) -> FileActionResult {
+        let file = photo.file, recipe: ExportRecipe
+        do {
+            recipe = try ExportRecipe(text)
+        } catch {
+            return .failed("Cannot export \(file.name): \(error)")
+        }
+        func refusal(asked: UInt64? = nil) -> FileActionResult? {
+            renamedSinceListed(file, asked: asked) ?? stillParts([file]).map { .failed($0) }
+        }
+        if let refusal = refusal() { return refusal }
+        let asked = recipe.folder == "ask" ? FileOperations.imageFile(at: file.url).fileID : nil
+        let folder: URL, chosenNew: Bool
+        switch destination(recipe.folder, title: "Export to…", prompt: "Export Here", context: context) {
+        case .folder(let url, let made): (folder, chosenNew) = (url, made)
+        case .none(let result): return result
+        }
+        if let asked, let refusal = refusal(asked: asked) { return refusal }
+        if let still = stillChanges(folder) { return .failed(still) }
+        let placed = FileActionResult.Destination(folder: folder, made: chosenNew || !isThere(folder))
+        let photos = PhotosOnTheWay { [PhotosOnTheWay.Photo(file, to: nil)] }
+        let operation = begins(InFlight("exporting \(file.name) to \(folder.lastPathComponent)",
+                                        at: operations.begin { $0 == file.url || file.companionURLs.contains($0) }, isAwaited: true,
+                                        to: folder, holds: { photos.photo(of: $0, parted: $1) != nil }, holdsListings: false))
+        inBackground(operation, removes: nil, into: folder, on: Self.exports, work: {
+            try FileOperations.export(file.url, toFolder: folder) {
+                do {
+                    return (try recipe.fileName(for: file, capture: capture),
+                            try PhotoExporter(recipe, device: RenderContext.shared.device).data(for: photo))
+                } catch let error as DecodeError {
+                    throw FileOperations.Failure(DecodeError.reason(error, for: file))
+                }
+            }
+        }, finished: { done in
+            guard case .created(let url, _) = done.change else { return nil }
+            let size = ByteCountFormatter.string(fromByteCount: done.byteSize ?? 0, countStyle: .file)
+            return FileActionResult(toast: "Exported \(url.lastPathComponent) to \(folder.lastPathComponent) · \(size) · ⌘Z",
+                                    toastSeconds: 2.5)
+        })
+        return FileActionResult(toast: "Exporting \(file.name)…", destinations: [placed])
+    }
 
     /// Rename `file` to what `text` makes of it (a plain name, or a template: `RenameTemplate`), its extension kept, in the
     /// background with its companions (#107: a pair's RAW and the sidecars take the new name along), as one change that

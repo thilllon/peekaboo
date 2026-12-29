@@ -386,8 +386,14 @@ public enum Thumbnail {
         guard let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: displayP3, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                                         | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+        draw(image, over: context, orientation: orientation)
+        return context.makeImage()
+    }
+
+    /// `image` drawn over all of `context`, turned by `orientation` (EXIF).
+    static func draw(_ image: CGImage, over context: CGContext, orientation: CGImagePropertyOrientation) {
         context.interpolationQuality = .high
-        let w = CGFloat(size.width), h = CGFloat(size.height)
+        let w = CGFloat(context.width), h = CGFloat(context.height)
         // Stored pixels → shown ones, in the context's coordinates (origin bottom left).
         let transform: CGAffineTransform
         switch orientation {
@@ -404,6 +410,5 @@ public enum Thumbnail {
         context.concatenate(transform)
         let turned = swapsAxes(orientation)
         context.draw(image, in: CGRect(x: 0, y: 0, width: turned ? h : w, height: turned ? w : h))
-        return context.makeImage()
     }
 }

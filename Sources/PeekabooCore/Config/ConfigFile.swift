@@ -295,6 +295,7 @@ public enum ConfigFile {
         commented("# \"ctrl+x o\" = \"exec:open -a ImageOptim {path}\"", "a sequence: ctrl+x, then o", column: 56),
         commented("# \"ctrl+x p\" = \"exec:open -a 'Pixelmator Pro' {path}\"", "{path} is passed safely quoted",
                   column: 56),
+        commented("# \"ctrl+x w\" = \"file.export:size=2048 to=./Web\"", "a smaller JPEG without the location", column: 56),
         commented("# \"d d\" = \"none\"", "with vim = true: \"none\" unbinds a key of the vim layer", column: 46),
     ]
 

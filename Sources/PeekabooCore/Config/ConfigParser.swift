@@ -440,9 +440,16 @@ extension Action {
                 return " (\(error))"
             }
         }
+        if name == "file.export", let colon = id.firstIndex(of: ":") {
+            do {
+                _ = try ExportRecipe(String(id[id.index(after: colon)...]))
+            } catch {
+                return " (\(error))"
+            }
+        }
         let known = simpleIDs + ["nav.jump", "zoom.set", "pan.edge", "file.move", "file.copy", "file.copy_picks",
-                                 "file.copy_filtered", "file.move_rejects", "file.open_with", "view.filter", "meta.rate",
-                                 "meta.label", "meta.flag", "exec", "batch.picks", "batch.filtered"]
+                                 "file.copy_filtered", "file.move_rejects", "file.open_with", "file.export", "view.filter",
+                                 "meta.rate", "meta.label", "meta.flag", "exec", "batch.picks", "batch.filtered"]
         if known.contains(name) { return " (check its argument)" }
         // A name that much longer than every id is near none, and may be a whole text another app sent (#134).
         guard name.count <= (known.lazy.map(\.count).max() ?? 0) + farthest else { return "" }
