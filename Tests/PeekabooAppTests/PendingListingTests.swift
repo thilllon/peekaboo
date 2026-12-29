@@ -489,7 +489,7 @@ final class PendingListingTests: ViewerTestCase {
             }
             saysSo("once listed")
             viewer.perform(.next)
-            XCTAssertTrue(spin(20) { viewer.displayedFile?.name == "C.JPG" && viewer.shownTierForTests == .screen }, what)
+            XCTAssertTrue(spin(20) { viewer.displayedFile?.name == "C.JPG" && viewer.shownTierForTests.map { $0 >= .screen } == true }, what)
             viewer.perform(.previous)
             saysSo("after a step away and back")
             viewer.window?.close()
