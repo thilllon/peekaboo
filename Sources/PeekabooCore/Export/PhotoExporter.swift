@@ -173,7 +173,8 @@ public struct PhotoExporter: Sendable {
         take(kCGImagePropertyTIFFDictionary, tiff)
         // Apps fill the comment with anything.
         take(kCGImagePropertyExifDictionary, kept == .all ? exif + [kCGImagePropertyExifUserComment] : exif)
-        // Of a Canon EOS R5 Mark II's CR3 ImageIO lists the ISO by the names of EXIF 2.3 alone; Finder reads only the old one.
+        // Of a Canon EOS R5 Mark II's CR3 ImageIO lists the ISO by the names of EXIF 2.3 alone, not by the old one, which other
+        // programs look for.
         if var values = found[kCGImagePropertyExifDictionary] as? [CFString: Any],
            values[kCGImagePropertyExifISOSpeedRatings] == nil,
            let iso = (values[kCGImagePropertyExifRecommendedExposureIndex] ?? values[kCGImagePropertyExifISOSpeed]) as? Int,

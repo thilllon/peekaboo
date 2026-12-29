@@ -472,7 +472,7 @@ final class PhotoExporterTests: XCTestCase {
         XCTAssertNil(try read(all).properties[kCGImagePropertyOrientation])
     }
 
-    /// Finder and most programs read the ISO by its old name, which some cameras no longer write.
+    /// Other programs look for the ISO by its old name, by which ImageIO does not list that of some cameras' RAW files.
     func testTheISOIsThereByItsOldName() throws {
         let new: [CFString: Any] = [kCGImagePropertyExifSensitivityType: 2, kCGImagePropertyExifRecommendedExposureIndex: 640]
         let both = new.merging([kCGImagePropertyExifISOSpeedRatings: [200]]) { one, _ in one }

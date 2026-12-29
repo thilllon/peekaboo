@@ -880,19 +880,20 @@ viewers score 21–26 dB and alias 10–25× more.
   each at 24 MP, and the allocator the blocks that growing data leaves behind (660 MB after 70 exports of 24 MP; now none).
   What the file says of itself is a list of what goes in, not of what stays out: the EXIF, TIFF and IPTC fields named in
   `PhotoExporter`, so a place that a camera writes where nobody looked for it is not in the export. HDR photos are decoded in SDR
-  whatever `[decode] hdr` says. A RAW of which only zeros come is decoded once more (Apple's decoder did that to a healthy CR3),
-  and is not exported when they come again.
+  whatever `[decode] hdr` says. A RAW that gives nothing but zeros is decoded once more (Apple's decoder has made a black
+  picture of a healthy CR3, and the right one a moment later), and is not exported when it gives them again.
   The bytes go to a hidden file in the folder, which gets its name by an exclusive rename once they are all there
   (`FileOperations.export`). A name counts as taken too when a RAW or an `.xmp` there has its stem, since the listing would
   pair the two, hide the RAW and trash them together. One recipe always gives one photo the same bytes, so the same export
   again is found by comparing them. Undo trashes the file, by the rules of a copy's undo. While it is made the photo is held as
   a copy's is (`InFlight`), and one that is being written to or is on its way with its RAW is refused (`stillParts`), as is one in
-  a folder where a rename runs; the folder's listings go on. Another app may rename it while its export waits: the file read
-  must have the file ID that the photo had at the key press. A quit waits as long as exports go on ending, each within 30 s
-  (`FileWork.watch`). Release build at utility QoS, median of 9 in a row, 2,048 px and full size: JPEG of 24 MP 94 and
-  207 ms, HEIC of 50 MP 56 and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP,
-  which has no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them
-  back; Apple's RAW decoder takes 3.5 GB for that ARW (3.3 GB to show it).
+  a folder where a rename runs; the folder's listings go on. Another app may rename the photo while its export waits: the
+  file read must have the file ID that the photo had at the key press. A quit waits until none was done for 30 s
+  (`FileWork.watch`).
+  Release build at utility QoS, median of 9 in a row, 2,048 px and full size: JPEG of 24 MP 94 and 207 ms, HEIC of 50 MP 56
+  and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP, which has
+  no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them back;
+  Apple's RAW decoder takes 3.5 GB for that ARW (3.3 GB to show it).
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the

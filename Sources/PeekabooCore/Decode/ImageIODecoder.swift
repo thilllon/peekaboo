@@ -690,7 +690,8 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
     }
 
     private func surfaceOrPublic(_ probe: DecodeProbe, subsample: Int, pool: PixelBufferPool) throws -> Output {
-        // A gray JPEG's surface has one channel, a layout nothing here reads: not decoded for nothing.
+        // A gray JPEG's surface has one channel, a layout nothing here reads: not decoded for nothing. That of another gray image
+        // is not converted (`hasGrayCurve`).
         var isGray = probe.hasGrayCurve
         if case .jpeg(let scan) = probe.kind { isGray = scan.components == 1 }
         if !isGray, let output = surface(probe, subsample: subsample, pool: pool) { return output }

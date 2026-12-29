@@ -1496,8 +1496,8 @@ needs a slot.
   moved, renamed or saved with its rotation (`Still exporting IMG_0042.CR3 to Web: wait for it to finish`), but rated and
   labelled as ever. A photo whose rotation is being saved, that is on its way somewhere with its RAW, or in whose folder photos
   are being renamed is not exported until that is done, and the toast says so. (A key that renames the photo and then exports
-  it only renames it: give the export its name with `name=`.) A quit waits for the exports, and gives up when one takes
-  more than 30 s. A file is there under its name once it is whole.
+  it only renames it: give the export its name with `name=`.) A quit waits for the exports, until none was done for 30 s. A
+  file is there under its name once it is whole.
 - **⌘Z** puts the export in the Trash, unless you edited it meanwhile, and ⇧⌘Z takes it back from there. The photo itself is
   only ever read.
 
