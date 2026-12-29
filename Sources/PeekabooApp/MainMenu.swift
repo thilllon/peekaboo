@@ -60,9 +60,10 @@ enum MainMenu {
         }
         main.addItem(submenu("File", [item(.open)] + recent + [
             item(.importPhotos), item(.openWithChooser), item(.share), item(.print), .separator(),
-            item(.rename(nil)), item(.saveRotation), item(.trash), item(.reveal), .separator(),
+            item(.rename(nil)), item(.export(nil)), item(.saveRotation), item(.trash), item(.reveal), .separator(),
             item(.sharePicks), item(.copyPicks("ask")), item(.copyFiltered("ask")), item(.batch(.picks, .rename(nil))),
-            item(.batch(.filtered, .rename(nil))), item(.batch(.picks, .print)), item(.batch(.filtered, .print)), .separator(),
+            item(.batch(.filtered, .rename(nil))), item(.batch(.picks, .export(nil))), item(.batch(.filtered, .export(nil))),
+            item(.batch(.picks, .print)), item(.batch(.filtered, .print)), .separator(),
             item(.trashRejects), item(.moveRejects("ask")), .separator(),
             item(.close),
         ]))

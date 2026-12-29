@@ -4,28 +4,29 @@ import UniformTypeIdentifiers
 /// What an export (#127) makes of a photo and where it puts that, as `file.export:<recipe>` says it: `setting=value`, separated
 /// by spaces, in any order and each once (`size=2048 to=./Web`). What is left out has the value below.
 public struct ExportRecipe: Equatable, Sendable {
-    enum Format: String, Sendable {
+    public enum Format: String, Sendable {
         case jpeg, heic
 
         var type: UTType { self == .jpeg ? .jpeg : .heic }
         var ext: String { self == .jpeg ? "jpg" : "heic" }
     }
 
-    enum Metadata: String, Sendable {
+    public enum Metadata: String, Sendable {
         case noLocation = "no-location", all, none
     }
 
-    private(set) var format = Format.jpeg
+    public var format = Format.jpeg
+    public static let sizes = 16...65_535
     /// The long side in pixels; nil: as many as the photo has, which is never enlarged.
-    private(set) var size: Int?
-    private(set) var quality = 85
+    public var size: Int?
+    public var quality = 85
     /// The colors stay in the photo's own space; else they are converted to sRGB.
-    private(set) var keepsColor = false
-    private(set) var metadata = Metadata.noLocation
+    public var keepsColor = false
+    public var metadata = Metadata.noLocation
     /// Where it goes, as a copy's target says it (`FileOperations.destination(for:slots:imageURL:)`).
-    public private(set) var folder = "./Export"
+    public var folder = "./Export"
     /// A `RenameTemplate`: the name without its extension.
-    private(set) var name = "{stem}"
+    public var name = "{stem}"
 
     /// Why a recipe is refused, e.g. `format must be jpeg or heic, got png`.
     public struct Invalid: Error, Equatable, CustomStringConvertible {
@@ -36,6 +37,9 @@ public struct ExportRecipe: Equatable, Sendable {
     /// Each with a value it may have.
     private static let settings: KeyValuePairs = ["format": "heic", "size": "2048", "quality": "85", "color": "original",
                                                   "metadata": "all", "to": "./Web", "name": "{stem}"]
+
+    /// The recipe that leaves everything out.
+    public init() {}
 
     /// Every word with lower-case letters and a `=` in front begins a setting, so that a typo is no part of a folder's name. The
     /// words after one that names a folder or a file go on with it.
@@ -71,8 +75,8 @@ public struct ExportRecipe: Equatable, Sendable {
                 format = known
             case "size":
                 guard value != "full" else { continue }
-                guard let pixels = Int(value), (16...65_535).contains(pixels) else {
-                    throw refused("full or a number of pixels from 16 to 65535")
+                guard let pixels = Int(value), Self.sizes.contains(pixels) else {
+                    throw refused("full or a number of pixels from \(Self.sizes.lowerBound) to \(Self.sizes.upperBound)")
                 }
                 size = pixels
             case "quality":
@@ -90,6 +94,20 @@ public struct ExportRecipe: Equatable, Sendable {
                 name = value
             }
         }
+    }
+
+    /// The recipe as `init(_:)` reads it back, with the format and what differs from the values above. A folder or a name that no
+    /// recipe can say (`./size=big ones`) comes back as something else, or not at all.
+    public var text: String {
+        let usual = ExportRecipe()
+        var text = "format=\(format.rawValue)"
+        if let size { text += " size=\(size)" }
+        if quality != usual.quality { text += " quality=\(quality)" }
+        if keepsColor { text += " color=original" }
+        if metadata != usual.metadata { text += " metadata=\(metadata.rawValue)" }
+        if folder != usual.folder { text += " to=\(folder)" }
+        if name != usual.name { text += " name=\(name)" }
+        return text
     }
 
     /// The name that the export of `file` is to have, the `index`-th (0-based) of `count` exported together. `capture`: what is

@@ -104,8 +104,8 @@ public enum Action: Hashable, Sendable {
     /// (#107) take the new name along. Run as a batch (`batch.picks:file.rename`), every photo with one template.
     case rename(String?)
     /// Make a new JPEG or HEIC from the photo on screen (#127), as it is turned there: the size, the quality, the metadata, the
-    /// folder and the name that its recipe says (`ExportRecipe`).
-    case export(String)
+    /// folder and the name that its recipe says (`ExportRecipe`), or a sheet that asks for them (nil: `file.export`).
+    case export(String?)
     /// Write the rotation and flips on screen into the photo's JPEG (#126): its orientation changes, by what its header says, and
     /// no pixel is compressed again. Nothing else writes to a photo.
     case saveRotation
@@ -114,7 +114,7 @@ public enum Action: Hashable, Sendable {
     case print
     /// Run a file action or an `exec:` template on every photo of the browsing set flagged Pick (`batch.picks:<id>`) or
     /// of the filter's result (`batch.filtered:<id>`), in its order, in the background (#124): `file.trash`,
-    /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.export:<recipe>` (#127), `file.print`,
+    /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.export` (#127), `file.print`,
     /// `exec:<command>`, or a rating, a label or a flag for all of them (#115; `Action.isBatchable`).
     indirect case batch(BatchScope, Action)
     // meta (stored as Finder tags)
@@ -164,7 +164,7 @@ public enum Action: Hashable, Sendable {
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
         "file.trash_rejects": .trashRejects, "file.share": .share, "file.share_picks": .sharePicks,
-        "file.rename": .rename(nil), "file.save_rotation": .saveRotation, "file.print": .print,
+        "file.rename": .rename(nil), "file.export": .export(nil), "file.save_rotation": .saveRotation, "file.print": .print,
         "app.undo": .undo, "app.redo": .redo, "app.config": .config, "app.config_file": .configFile,
         "app.reload_config": .reloadConfig,
         "app.escape": .escape, "app.close": .close, "app.quit": .quit, "app.open": .open,
@@ -269,7 +269,7 @@ public enum Action: Hashable, Sendable {
         case .filter(let criterion): return "view.filter:\(criterion)"
         case .openWith(let app): return "file.open_with:\(app)"
         case .rename(let template?): return "file.rename:\(template)"
-        case .export(let recipe): return "file.export:\(recipe)"
+        case .export(let recipe?): return "file.export:\(recipe)"
         case .rate(let n): return "meta.rate:\(n)"
         case .label(let color): return "meta.label:\(color)"
         case .flag(let flag): return "meta.flag:\(flag)"
@@ -304,7 +304,7 @@ public enum Action: Hashable, Sendable {
         case .move(let target), .copy(let target), .copyPicks(let target), .copyFiltered(let target),
              .moveRejects(let target):
             return target
-        case .export(let recipe): return (try? ExportRecipe(recipe))?.folder
+        case .export(let recipe?): return (try? ExportRecipe(recipe))?.folder
         case .batch(_, let action): return action.target
         default: return nil
         }

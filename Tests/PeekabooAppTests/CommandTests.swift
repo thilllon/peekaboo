@@ -516,6 +516,22 @@ final class CommandTests: ViewerTestCase {
                        .failed("app.import does not run for another app: press its key, as Return imports in the window it opens"))
     }
 
+    /// Nor does an export without a recipe (#127), whose sheet Return would answer: the error says how one runs.
+    func testAnExportThatAsksIsRefused() throws {
+        let viewer = try makeViewer(toml: slots)
+        _ = try openPicks(viewer)
+        viewer.answerExport = { _ in
+            XCTFail("asked")
+            return nil
+        }
+        XCTAssertEqual(run(viewer, "view.filter:label:red"), .text("Filter: Red · 2"))
+        for id in ["file.export", "batch.picks:file.export", "batch.filtered:file.export"] {
+            XCTAssertEqual(run(viewer, id), .failed("\(id) does not run for another app, as it asks in a sheet: say what to make and a slot "
+                                                    + "to put it in, as in \(id):size=2048 to=web"))
+        }
+        XCTAssertFalse(viewer.isRunningFileOperation)
+    }
+
     private static let folderActions = ["file.move:", "file.copy:", "file.copy_picks:", "file.copy_filtered:", "file.move_rejects:",
                                         "batch.picks:file.move:", "batch.picks:file.copy:", "batch.filtered:file.move:",
                                         "batch.filtered:file.copy:", "file.export:to="]

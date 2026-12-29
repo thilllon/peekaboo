@@ -102,6 +102,25 @@ final class ExportRecipeTests: XCTestCase {
         }
     }
 
+    /// What the export sheet (#127) shows for a key, and remembers: the format, and what is not left out.
+    func testItsTextGivesItBack() throws {
+        XCTAssertEqual(ExportRecipe().text, "format=jpeg")
+        XCTAssertEqual(try ExportRecipe(""), ExportRecipe())
+        for text in ["format=heic", "format=jpeg size=2048", "format=jpeg quality=100", "format=jpeg color=original",
+                     "format=jpeg metadata=all", "format=jpeg metadata=none", "format=jpeg to=~/Desktop/For the  Web",
+                     "format=jpeg name={date}_{index:3} of {count}",
+                     "format=heic size=16 quality=1 color=original metadata=none to=web name={stem} web"] {
+            XCTAssertEqual(try ExportRecipe(text).text, text)
+        }
+        XCTAssertEqual(try ExportRecipe("name={stem} to=./Export size=full quality=85").text, "format=jpeg")
+        // A folder that no recipe can say does not come back.
+        var odd = ExportRecipe()
+        odd.folder = "/Photos/a size=20"
+        XCTAssertNotEqual(try ExportRecipe(odd.text), odd)
+        odd.folder = "/Photos/a sizes=20"
+        XCTAssertThrowsError(try ExportRecipe(odd.text))
+    }
+
     func testActions() throws {
         let id = "file.export:size=2048 to=./Web"
         XCTAssertEqual(Action(id: id), .export("size=2048 to=./Web"))
@@ -111,7 +130,14 @@ final class ExportRecipeTests: XCTestCase {
         XCTAssertEqual(Action(id: "batch.picks:" + id), .batch(.picks, .export("size=2048 to=./Web")))
         XCTAssertEqual(Action(id: "batch.filtered:" + id)?.id, "batch.filtered:" + id)
         XCTAssertEqual(Action(id: "batch.filtered:" + id)?.target, "./Web")
-        for unknown in ["file.export", "file.export:", "file.export:size=big", "batch.picks:file.export", "batch.picks:file.export:size=big"] {
+        // Without a recipe, the sheet asks.
+        for (id, action) in [("file.export", Action.export(nil)), ("batch.picks:file.export", .batch(.picks, .export(nil))),
+                             ("batch.filtered:file.export", .batch(.filtered, .export(nil)))] {
+            XCTAssertEqual(Action(id: id), action)
+            XCTAssertEqual(action.id, id)
+            XCTAssertNil(action.target)
+        }
+        for unknown in ["file.export:", "file.export:size=big", "batch.picks:file.export:", "batch.picks:file.export:size=big"] {
             XCTAssertNil(Action(id: unknown), unknown)
         }
     }
@@ -133,7 +159,9 @@ final class ExportRecipeTests: XCTestCase {
         XCTAssertEqual(error("file.export:size=big"), "config.toml:4: unknown action \"file.export:size=big\" (size must be full or a "
                        + "number of pixels from 16 to 65535, got big)")
         XCTAssertEqual(error("file.export:to=wbe"), "config.toml:4: unknown slot \"wbe\" (add it under [slots])")
-        XCTAssertEqual(error("file.export"), "config.toml:4: unknown action \"file.export\" (check its argument)")
+        XCTAssertNil(error("file.export"))
+        XCTAssertNil(error("batch.filtered:file.export"))
+        XCTAssertEqual(error("file.exprt"), "config.toml:4: unknown action \"file.exprt\" (did you mean \"file.export\"?)")
         XCTAssertNil(error("batch.picks:file.export:size=2048 to=web"))
         XCTAssertEqual(error("batch.filtered:file.export:size=big"), "config.toml:4: unknown action \"batch.filtered:file.export:size=big"
                        + "\" (size must be full or a number of pixels from 16 to 65535, got big)")

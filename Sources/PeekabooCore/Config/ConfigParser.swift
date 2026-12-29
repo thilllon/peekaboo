@@ -443,7 +443,7 @@ extension Action {
             let action = String(id.dropFirst(name.count + 1))
             if action.hasPrefix("file.rename:") || action.hasPrefix("file.export:") { return suggestion(for: action) }
             return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename, "
-                + "file.export:<recipe>, file.print, meta.rate:<n>, meta.label:<colour>, meta.flag:<flag> or exec:<command>)"
+                + "file.export, file.print, meta.rate:<n>, meta.label:<colour>, meta.flag:<flag> or exec:<command>)"
         }
         if name == "file.rename", let colon = id.firstIndex(of: ":") {
             do {
@@ -460,7 +460,7 @@ extension Action {
             }
         }
         let known = simpleIDs + ["nav.jump", "zoom.set", "pan.edge", "file.move", "file.copy", "file.copy_picks",
-                                 "file.copy_filtered", "file.move_rejects", "file.open_with", "file.export", "view.filter",
+                                 "file.copy_filtered", "file.move_rejects", "file.open_with", "view.filter",
                                  "meta.rate", "meta.label", "meta.flag", "exec", "batch.picks", "batch.filtered"]
         if known.contains(name) { return " (check its argument)" }
         // A name that much longer than every id is near none, and may be a whole text another app sent (#134).
