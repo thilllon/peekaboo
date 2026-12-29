@@ -1529,11 +1529,12 @@ needs a slot.
 - **⌘Z** puts the export in the Trash, unless you edited it meanwhile, and ⇧⌘Z takes it back from there. The photo itself is
   only ever read.
 - **Every pick, or every photo of a filter**: `batch.picks:file.export` and `batch.filtered:file.export`, with a recipe or the
-  sheet, make one of each, in the folder's order (`Exporting picks to Web: 12 of 37…`, then
-  `Exported 37 picks to Web · 52 MB · ⌘Z`; one ⌘Z puts them all in the Trash). A photo turned on screen alone is not turned in them: [save its rotation](#save-the-rotation)
-  first. Two photos of one name, from two folders, both go into one, the second with a number. What is there already is left out,
-  so after three more picks the same key makes three more exports. With `{index}` in the name the photos after a new pick count on
-  from it and are all made again, under other names: undo the first exports before that, or take a new folder.
+  sheet, make one of each, in the folder's order (`Exporting picks to Web: 12 of 37…`, then `Exported 37 picks to Web · 52 MB
+  · ⌘Z`; one ⌘Z puts them all in the Trash). A photo turned on screen alone is not turned in them: [save its
+  rotation](#save-the-rotation) first. Two photos of one name, from two folders, both go into one, the second with a number.
+  What is there already is left out, so after three more picks the same key makes three more exports. With `{index}` in the
+  name the photos after a new pick count on from it and are all made again, under other names: undo the first exports before
+  that, or take a new folder.
 - **Every photo is there, or named**: one that cannot be exported does not stop the others, and the summary says which those are
   (`Exported 34 of 37 picks to Web · 48 MB · 3 failed: Cannot export IMG_0042.CR3: Damaged file or not an image (also
   IMG_0050.CR3, IMG_0061.jpg) · ⌘Z`; it has room for 13 names). The same key again tries these once more. A full disk ends the batch,

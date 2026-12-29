@@ -953,8 +953,8 @@ final class ConfigFileTests: XCTestCase {
     /// the inspection overlays' `opt+h`, `opt+c`, `opt+f` and `opt+e` (#116), the metadata window's `cmd+i` (#121), the
     /// HDR key's `opt+d` (#130), the share sheet's `cmd+shift+s` (#122), the camera clock's `shift+o` (#119), renaming's
     /// `f2` and `shift+f2` (#125), the saved rotation's `cmd+s` (#126), printing's `cmd+p` and `cmd+shift+p` (#133), exporting's
-    /// `cmd+e` and `cmd+shift+e` (#127), the import window's `cmd+shift+i` (#131) and the bursts' keys (#106) at the end of `[keys]`, and the current generation; nothing
-    /// changes in effect, and a second launch changes nothing more.
+    /// `cmd+e` and `cmd+shift+e` (#127), the import window's `cmd+shift+i` (#131) and the bursts' keys (#106) at the end of
+    /// `[keys]`, and the current generation; nothing changes in effect, and a second launch changes nothing more.
     func testAFileOfTheGenerationBeforeTheRAWKeyGetsThePixelGridToo() throws {
         let raw = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["decode", "embedded_jpeg"] }).generation
         let grid = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["view", "pixel_grid"] }).generation
