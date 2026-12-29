@@ -76,7 +76,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   on screen), bursts by gaps in capture time (⌥→ / ⌥← between them, ⇧B to browse within one), one key to copy every
   pick to a folder (`shift+c`, never overwriting) and one to move every reject to the Trash (⇧⌘⌫, after a confirmation;
   or to a slot such as `./_rejects`, File › Move All Rejects to…), each undone in one step, and a batch runner that runs a
-  move, a copy, the Trash, an app or a shell command (`exec:sips -Z 2048 {path} …`), or sets a rating, a label or a flag, on
+  move, a copy, the Trash, an app or a shell command (`exec:…`), makes a smaller JPEG or HEIC of each (`file.export:size=2048`),
+  or sets a rating, a label or a flag, on
   every pick or every photo of a filter in the background (Esc stops it), and renaming the photo (F2) or
   every pick (⇧F2) with a template of EXIF placeholders (`{date}_{camera}_{index:3}`, its RAW and sidecars along, never
   over another file, one undo), take a 5,000-photo shoot down to its keepers, over as many sittings as it takes: a folder opens again at the

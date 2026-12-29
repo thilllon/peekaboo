@@ -890,8 +890,15 @@ viewers score 21–26 dB and alias 10–25× more.
   again is found by comparing them. Undo trashes the file, by the rules of a copy's undo. While it is made the photo is held as
   a copy's is (`InFlight`), and one that is being written to or is on its way with its RAW is refused (`stillParts`), as is one in
   a folder where a rename runs; the folder's listings go on. Another app may rename the photo while its export waits: the
-  file read must have the file ID that the photo had at the key press. A quit waits until none was done for 30 s
-  (`FileWork.watch`).
+  file read must have the file ID that the photo had at the key press, and be the same after as before: one that is written to
+  meanwhile may give half of a picture. A quit waits until none was done for 30 s (`FileWork.watch`).
+  A batch of them (`batch.picks:file.export:…`, `FileOperations.exportAll`) is one block of that queue and one place on the undo
+  stack. It takes minutes where every other batch takes seconds, so it holds nothing: no photo (`InFlight.holds`: refusing the
+  trash of 500 photos for two minutes would cost the cull more than one named as gone in the summary), no undo of what was done
+  since it began (`FileActions.refusing`), and no listing but those of the folders it exports into, which show all of them at once
+  (`halfway`). Those folders are looked up first on its thread and told to the viewer before there is a file in them, so that a
+  tree leaves them out from the start. What gives photos other names or writes into them, and every other batch, is refused
+  meanwhile (`busy`). Esc and a quit end it before its next photo, a full disk as well.
   Release build at utility QoS, median of 9 in a row, 2,048 px and full size: JPEG of 24 MP 94 and 207 ms, HEIC of 50 MP 56
   and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP, which has
   no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them back;

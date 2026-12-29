@@ -243,7 +243,7 @@ Left out are hidden folders, packages (an app, a Photos library, …), symbolic 
 folder comes back through one; a folder reached twice by a hard link is listed once), and the folders the file
 operations move and copy photos to: a slot's or a binding's relative path (`./_keep`, `../Selects`: that folder next to
 any photo of the tree; a [batch](#batches)'s too, `batch.picks:file.move:./_keep`), one inside the tree by its full
-path, the folder of an [export](#export) key (`./Export` when it names none), a folder a move, copy or export made this
+path, the folder of an [export](#export) key, a batch's too (`./Export` when it names none), a folder a move, copy or export made this
 session (also with the folder panel's New Folder), and a folder of the tree that held none of its photos when one of them put
 photos there (an empty `Selects`). A photo moved to `./_keep` leaves the
 set, as it leaves one folder, and stays out when the folder is opened again; copying the picks into a folder of the tree
@@ -832,7 +832,7 @@ pin.
 | `file.save_rotation` | write the rotation and flips on screen into the photo's JPEG without recompressing it (see [save the rotation](#save-the-rotation)); undoable |
 | `file.export:<recipe>` | a JPEG or a HEIC of the photo on screen, smaller and without the location if you like: `file.export:size=2048 to=./Web` (see [export](#export)); undoable |
 | `file.print` | the print panel for the photo on screen, on paper or as a PDF (see [print](#print)) |
-| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.print`, `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
+| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.export:<recipe>`, `file.print`, `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text, the name [letter for letter](#move-and-copy) |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -1326,13 +1326,14 @@ action is one of these, written as on its own:
 | `file.copy:<target>` | the same as `file.copy_picks` / `file.copy_filtered`: never replacing a file, skipping copies made before |
 | `file.open_with:<app>` | in one app, all at once |
 | `file.rename`, `file.rename:<template>` | one [rename](#rename) template for every photo, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
+| `file.export:<recipe>` | a JPEG or a HEIC of it, as an [export](#export) of one photo makes: `{index}` and `{count}` count among the photos of the batch |
 | `file.print` | one print, on contact sheets or a photo a page, on paper or as a PDF (see [print](#print)) |
 | `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` | the [rating, label or flag](#ratings-labels-and-flags), without asking; `0` and `none` clear it |
 | `exec:<command>` | the command, once per photo, one after another: `{index}` and `{count}` count among the photos of the batch |
 
 ```toml
 [keys]
-"ctrl+x shift+m" = "batch.picks:exec:sips -Z 2048 {path} --out ~/Desktop/{name}"
+"ctrl+x shift+m" = "batch.picks:file.export:size=2048 to=~/Desktop/For Anna name={index:3}_{stem}"
 "ctrl+x shift+o" = "batch.filtered:file.open_with:preview"
 "ctrl+x shift+k" = "batch.picks:file.move:./_keep"
 "ctrl+x 4" = "batch.picks:meta.rate:4"            # every pick gets four stars
@@ -1343,7 +1344,7 @@ action is one of these, written as on its own:
 - **In the background**: the files go on a utility queue, and a command runs at utility QoS (it and what it starts), so
   on a slow disk their reads yield to the viewer's decodes; you can go on browsing meanwhile. A trash or a move takes
   the photos out of the browsing set at once and is one step of undo (⌘Z puts them all back), as for
-  [every reject](#picks); a copy, a rename and marks are one step too. A command's work cannot be undone.
+  [every reject](#picks); a copy, a rename, exports and marks are one step too. A command's work cannot be undone.
 - **Esc stops it** before its next photo (`Stopping…`); a command that runs is terminated (SIGTERM to it and what it
   started), so a hung or hour-long one stops too. What it did stays done (and undoable), and the summary says how many it
   left (`Ran sips … on 12 of 40 picks · stopped: 28 not run`). Until the batch has ended, Esc only stops it, however
@@ -1500,6 +1501,21 @@ needs a slot.
   file is there under its name once it is whole.
 - **⌘Z** puts the export in the Trash, unless you edited it meanwhile, and ⇧⌘Z takes it back from there. The photo itself is
   only ever read.
+- **Every pick, or every photo of a filter**: `batch.picks:file.export:<recipe>` and `batch.filtered:file.export:<recipe>` make
+  one of each, in the folder's order (`Exporting picks to Web: 12 of 37…`, then `Exported 37 picks to Web · 52 MB · ⌘Z`; one ⌘Z
+  puts them all in the Trash). A photo turned on screen alone is not turned in them: [save its rotation](#save-the-rotation)
+  first. Two photos of one name, from two folders, both go into one, the second with a number. What is there already is left out,
+  so after three more picks the same key makes three more exports; with `{index}` in the name the photos after a new pick count on
+  from it, so those are made again under their new names.
+- **Every photo is there, or named**: one that cannot be exported does not stop the others, and the summary says which those are
+  (`Exported 34 of 37 picks to Web · 48 MB · 3 failed: Cannot export IMG_0042.CR3: Damaged file or not an image (also
+  IMG_0050.CR3, IMG_0061.jpg) · ⌘Z`; it has room for 13 names). The same key again tries these once more. A full disk ends the batch,
+  as Esc does (`· stopped: 21 not exported`).
+- **You go on culling while a batch runs**, which may take minutes: its photos are rated, trashed and moved as ever, also those it
+  has not come to. One that is gone when its turn comes, or whose name another file has by then, is named as failed. ⌘Z undoes what
+  you did since the batch began; the exports themselves once it has ended. A rename, a saved rotation and another batch wait for
+  that (`Still exporting the picks: wait for it to finish`), and a photo exported on its own comes after the batch. A quit ends it
+  after the photo at hand.
 
 ### Save the rotation
 
@@ -1571,6 +1587,7 @@ peekaboo --list rating:4,label:red | while IFS= read -r photo; do sips -Z 2048 "
 | [rename](#rename) the photo on screen, or the picks | `run action "file.rename:Wedding"`, `"batch.picks:file.rename:{date}_{index:3}"`; without a template the sheet asks for the name |
 | the same for the photos a [filter](#filters) keeps | `view.filter:…` turns a criterion on or off, as its key does, so clear it first: `"view.filter:none"`, `"view.filter:rating:4"`, `"batch.filtered:file.copy:<slot>"` |
 | [export](#export) the photo on screen | `run action "file.export:size=2048 to=<slot>"`: nothing is asked, and the answer comes once the file is there (`Exported IMG_0042.jpg to Album · 1.4 MB · ⌘Z`); an error when it is there already |
+| export every pick, or every photo of a filter | `run action "batch.picks:file.export:size=2048 to=<slot>"`, `"batch.filtered:…"`: nothing is asked, and the answer comes once the last one is there (`Exported 37 picks to Album · 52 MB · ⌘Z`, or `All 37 picks are already in Album`); an error that names them when some could not be made |
 | rate, label or flag the photo on screen | `run action "meta.rate:5"`, `"meta.label:red"`, `"meta.flag:pick"` |
 | the same for every pick, or every photo of a filter | `run action "batch.picks:meta.rate:4"`, `"batch.filtered:meta.label:red"`: nothing is asked, and the answer comes once the last photo has it (`★★★★ on 35 picks · 2 had it already · ⌘Z`) |
 | anything else that has a key | `run action "<id>"`: the ids of [Actions](#actions) |
@@ -1601,7 +1618,7 @@ sheet shows; what you choose in it is between you and it.
   screen shown; the folder's tags and its subfolders, unless it is about the file of that photo alone; for what needs
   the ratings in the photos ([`[rating] xmp`](#xmp-ratings)) or their capture times (a list or a batch rename in
   [capture-time order](#capture-time-order), `nav.next_burst`), those too; for a list, the end of a batch that moves or
-  trashes photos; for a list and what goes by the names of files (`file.…`, `meta.…`, a batch, an undo,
+  trashes photos, or exports into the folder; for a list and what goes by the names of files (`file.…`, `meta.…`, a batch, an undo,
   `view.slideshow`), the end of a [rename](#rename) and the folder listed with its new names; for `file.…`, `meta.…` and a
   batch, the folder listed again when a photo that could not go came back, or one that ⌘Z had gone past has ended, as it may
   lack its RAW until then; and for every action, the end of a menu that is open. A minute at most: then nothing runs, and the

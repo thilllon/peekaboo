@@ -60,6 +60,10 @@ final class ExportRecipeTests: XCTestCase {
         XCTAssertEqual(try name("size=full"), "IMG_0042.jpg")
         XCTAssertEqual(try name("format=heic name={stem} small"), "IMG_0042 small.heic")
         XCTAssertEqual(try name("name={stem}_{ext}"), "IMG_0042_CR3.jpg", "the photo's own extension, where it is asked for")
+        let counted = try ExportRecipe("name={index:3} of {count}")
+        XCTAssertEqual(try counted.fileName(for: file, index: 6, count: 40, capture: nil), "007 of 40.jpg")
+        XCTAssertTrue(counted.numbers)
+        XCTAssertFalse(try ExportRecipe("name={date}_{stem}").numbers)
     }
 
     func testWhatItRefuses() {
@@ -104,8 +108,10 @@ final class ExportRecipeTests: XCTestCase {
         XCTAssertEqual(Action(id: id)?.id, id)
         XCTAssertEqual(Action(id: id)?.target, "./Web")
         XCTAssertEqual(Action(id: "file.export:size=2048")?.target, "./Export")
-        XCTAssertFalse(Action.export("size=2048").isBatchable)
-        for unknown in ["file.export", "file.export:", "file.export:size=big", "batch.picks:file.export:size=2048"] {
+        XCTAssertEqual(Action(id: "batch.picks:" + id), .batch(.picks, .export("size=2048 to=./Web")))
+        XCTAssertEqual(Action(id: "batch.filtered:" + id)?.id, "batch.filtered:" + id)
+        XCTAssertEqual(Action(id: "batch.filtered:" + id)?.target, "./Web")
+        for unknown in ["file.export", "file.export:", "file.export:size=big", "batch.picks:file.export", "batch.picks:file.export:size=big"] {
             XCTAssertNil(Action(id: unknown), unknown)
         }
     }
@@ -128,5 +134,9 @@ final class ExportRecipeTests: XCTestCase {
                        + "number of pixels from 16 to 65535, got big)")
         XCTAssertEqual(error("file.export:to=wbe"), "config.toml:4: unknown slot \"wbe\" (add it under [slots])")
         XCTAssertEqual(error("file.export"), "config.toml:4: unknown action \"file.export\" (check its argument)")
+        XCTAssertNil(error("batch.picks:file.export:size=2048 to=web"))
+        XCTAssertEqual(error("batch.filtered:file.export:size=big"), "config.toml:4: unknown action \"batch.filtered:file.export:size=big"
+                       + "\" (size must be full or a number of pixels from 16 to 65535, got big)")
+        XCTAssertEqual(error("batch.picks:file.export:to=wbe"), "config.toml:4: unknown slot \"wbe\" (add it under [slots])")
     }
 }

@@ -573,6 +573,38 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(listing(folder), ["img00.jpg", "img01.jpg"])
     }
 
+    /// Every pick, or every photo of the filter: answered once the last one is there, with the summary; one that failed or was not
+    /// reached makes it an error. Only a slot with a full path takes them, as for one photo.
+    func testABatchOfExportsAnswersWithItsSummary() throws {
+        let viewer = try makeViewer(toml: slots)
+        let urls = try openPicks(viewer)
+        func said(_ id: String) -> CommandAnswer? {
+            let text = { (text: String) in
+                text.replacingOccurrences(of: "· [0-9.,]+ (bytes|KB|MB)", with: "· N KB", options: .regularExpression)
+            }
+            return switch run(viewer, id) {
+            case .text(let answer)?: .text(text(answer))
+            case .failed(let answer)?: .failed(text(answer))
+            case let other: other
+            }
+        }
+        XCTAssertEqual(said("batch.picks:file.export:size=150 to=out"), .text("Exported 5 picks to out · N KB · ⌘Z"))
+        XCTAssertEqual(listing(out).count, 5)
+        XCTAssertEqual(said("batch.picks:file.export:size=150 to=out"), .text("All 5 picks are already in out"))
+        XCTAssertEqual(said("app.undo"), .text("Undo: Export 5 photos to out"))
+        XCTAssertEqual(said("batch.filtered:file.export:size=150 to=out"), .failed("No filter on: View › Filter chooses one"))
+        XCTAssertEqual(said("view.filter:label:red"), .text("Filter: Red · 2"))
+        try Data("no photo".utf8).write(to: urls[6])
+        XCTAssertEqual(said("batch.filtered:file.export:size=150 to=out"),
+                       .failed("Exported 1 of 2 photos to out · N KB · 1 failed: Cannot export img06.jpg: Unsupported format · ⌘Z"))
+        for target in ["", " to=./Web", " to=\(root.path)", " to=last"] {
+            let id = "batch.picks:file.export:size=150" + target
+            XCTAssertEqual(run(viewer, id), .failed("\(id) does not run for another app: name a folder by its full path under [slots] "
+                                                    + "in config.toml"))
+        }
+        XCTAssertEqual(listing(out), ["img02.jpg"])
+    }
+
     /// Nor a slot with a relative path, in any form: its folder is next to a photo, on the path the other app opened that by.
     /// Through a link in a folder of its own, `../Selects` is in that folder; with a photo of its own on screen, the copies
     /// of all photos go next to that one.
@@ -1803,6 +1835,30 @@ final class CommandTests: ViewerTestCase {
         holdSweep(viewer, false)
         XCTAssertEqual(wait(rename), .text("Renamed 4 picks · ⌘Z"))
         XCTAssertEqual((1...4).map { FileOperations.imageFile(at: folder.appendingPathComponent("W\($0).jpg")).fileID }, ids.reversed())
+    }
+
+    /// So does a batch of exports whose names count the photos, and no other.
+    func testExportsNumberedInCaptureOrderWaitForTheTimes() throws {
+        let viewer = try makeViewer(toml: "[general]\nsort = \"captured\"\n" + slots)
+        defer {
+            FolderScanner.order = .name
+            FolderScanner.captures = nil
+        }
+        for i in 0..<4 {
+            let url = try writePhoto("s\(i).jpg", second: 1000 - 100 * i)
+            try FileOperations.write(FileOperations.flag("pick", in: FileOperations.tags(of: url)), to: url)
+        }
+        holdSweep(viewer, true)
+        viewer.open([folder.appendingPathComponent("s3.jpg")])
+        guard case .text(let text)? = run(viewer, "batch.picks:file.export:to=out"), text.hasPrefix("Exported 4 picks to out · ") else {
+            return XCTFail("those without a number wait for nothing")
+        }
+        let numbered = send(viewer, "batch.picks:file.export:to=out name={index}_{stem}")
+        spin(0.3)
+        XCTAssertNil(numbered.value)
+        holdSweep(viewer, false)
+        guard case .text? = wait(numbered) else { return XCTFail("not exported") }
+        XCTAssertEqual(listing(out), ["1_s3.jpg", "2_s2.jpg", "3_s1.jpg", "4_s0.jpg", "s0.jpg", "s1.jpg", "s2.jpg", "s3.jpg"])
     }
 
     /// While the user's rename runs, a command that goes by names waits for its end and the listing after it, and is about its

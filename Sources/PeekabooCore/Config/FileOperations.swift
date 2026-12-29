@@ -120,6 +120,9 @@ public final class FileOperations {
     /// Tests: runs right before the tags of a file are written, and again before its label (stands in for a rename that comes
     /// in between).
     nonisolated(unsafe) static var beforeTagging: ((_ url: URL) -> Void)?
+    /// Tests: runs right before the export of a photo is made, on the exporting thread (so that a test can hold a batch between
+    /// two photos).
+    nonisolated(unsafe) static var beforeExporting: ((_ url: URL) -> Void)?
     /// Tests: the folder below which other disks are mounted, for a disk image of a test's own (`Disks`).
     nonisolated(unsafe) static var mounts = "/Volumes/"
     /// Tests: false renames as on a volume without exclusive renames.
@@ -1660,6 +1663,7 @@ public final class FileOperations {
     /// none.
     private static func exported(_ url: URL, toFolder typed: URL, in folders: StemIndex,
                                  make: () throws -> (name: String, data: Data)) throws -> (entry: Entry, other: String?) {
+        beforeExporting?(url)
         let photo = try requireItem(url), folder = typed.standardizedFileURL
         let temporary = Item(".peekaboo-\(UUID().uuidString).tmp", in: folder)
         var isPlaced = itemExists(folder)

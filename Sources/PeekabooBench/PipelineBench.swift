@@ -3,14 +3,16 @@ import Metal
 import PeekabooCore
 
 /// `peekaboo-bench pipeline [--corpus DIR] [--trace steady|burst|ab|random|all] [--screen PX] [--quick] [--cold]
-/// [--all-previews] [--metadata]`
+/// [--all-previews] [--metadata] [--export]`
 ///
 /// `--cold` starts each trace right after the first image is sharp, without the background preview sweep (as when
 /// the user starts browsing a folder at once): first-pixel latency is then measured instead of hidden by a warm
 /// preview cache. `--all-previews` restores the old planner rule that also prefetched expensive previews inside the
 /// screen-tier window (A/B against the default). `--metadata` gives the folder to the metadata sweep (#168) as the
 /// trace starts, as the viewer does once a folder's tags are read: with a large folder it reads all along the trace
-/// (one arm per run: A/B against a run without it; the lines end with the files it read during the trace).
+/// (one arm per run: A/B against a run without it; the lines end with the files it read during the trace). `--export` exports
+/// the folder's photos meanwhile, one after another at 2,048 px, as a batch of them does (#127: `PhotoExporter` on one utility
+/// thread), over and over until the trace ends (A/B likewise; the lines end with how many, and how long each took).
 ///
 /// Replays navigation traces against the real decoder and reports, per trace, the share of navigations that found
 /// the sharp tier cached (hit rate), time-to-first-pixel, time-to-early (the first screen-or-better tier, an early
@@ -35,6 +37,7 @@ func runPipelineBench(_ args: ArraySlice<String>) throws {
         case "--cold": options.cold = true
         case "--all-previews": options.allPreviews = true
         case "--metadata": options.metadata = true
+        case "--export": options.export = true
         case "--listing": listing = Int(rest.popFirst() ?? "") ?? 10_000
         default: throw BenchError.usage("unknown option \(arg)")
         }
@@ -59,14 +62,14 @@ func runPipelineBench(_ args: ArraySlice<String>) throws {
     guard files.count >= 8 else { throw BenchError.usage("need at least 8 images in \(folder.lastPathComponent)") }
     print("pipeline bench: \(files.count) files, screen \(screen) px, scan median \(fmt(median(scanTimes))) ms"
           + (options.cold ? ", cold (no sweep, no settle)" : "") + (options.allPreviews ? ", all previews" : "")
-          + (options.metadata ? ", metadata sweep" : ""))
+          + (options.metadata ? ", metadata sweep" : "") + (options.export ? ", exporting" : ""))
 
     let traces = makeTraces(count: files.count, quick: quick).filter { traceName == "all" || $0.name == traceName }
     guard !traces.isEmpty else { throw BenchError.usage("unknown trace \(traceName)") }
     print("trace    events  hit%  px@0%  first-pixel p50/p90/p99 ms  early p50/p90/p99 ms   sharp p50/p90/p99 ms   decodes"
           + " wasted  nav() p50/p99 µs  main ms/nav max")
     for trace in traces {
-        let result = replay(trace, files: files, device: device, screen: screen, options: options)
+        let result = try replay(trace, files: files, device: device, screen: screen, options: options)
         print(result.line(trace.name))
     }
 }
@@ -145,6 +148,8 @@ private struct ReplayResult {
     /// apart: the last one can be that far behind); what it read while the first image settled is not counted (nil: no
     /// sweep).
     var metadataRead: Int?
+    /// How long each photo took that was exported while the trace played (ms; nil: none was to be).
+    var exports: [Double]?
 
     func line(_ name: String) -> String {
         func pct(_ values: [Double]) -> String {
@@ -162,6 +167,7 @@ private struct ReplayResult {
             + "\(fmt(percentile(navigateMicros, 0.5)))/\(fmt(percentile(navigateMicros, 0.99)))".padding(toLength: 16, withPad: " ", startingAt: 0)
             + String(format: "  %.2f %.2f", events == 0 ? 0 : mainBusy.reduce(0, +) / Double(events), mainBusy.max() ?? 0)
             + (metadataRead.map { "  sweep read \($0)" } ?? "")
+            + (exports.map { "  exported \($0.count), \(fmt(median($0))) ms each" } ?? "")
     }
 }
 
@@ -169,10 +175,33 @@ private struct ReplayOptions {
     var cold = false
     var allPreviews = false
     var metadata = false
+    var export = false
+}
+
+/// A batch of exports that runs until `end`, on a serial utility queue as the app's.
+private final class ExportLoad: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "peekaboo.bench.exports", qos: .utility), lock = NSLock()
+    private var ends = false, times: [Double] = []
+
+    init(_ files: [ImageFile], _ device: MTLDevice) throws {
+        let exporter = PhotoExporter(try ExportRecipe("size=2048"), device: device)
+        queue.async { [self] in
+            for i in 0... where !lock.withLock({ ends }) {
+                let start = Trace.now()
+                if (try? exporter.data(for: ExportPhoto(file: files[i % files.count]))) != nil { times.append(Trace.ms(since: start)) }
+            }
+        }
+    }
+
+    /// Ends it after the photo at hand; returns how long each took.
+    func end() -> [Double] {
+        lock.withLock { ends = true }
+        return queue.sync { times }
+    }
 }
 
 private func replay(_ trace: NavTrace, files: [ImageFile], device: MTLDevice, screen: Int,
-                    options: ReplayOptions) -> ReplayResult {
+                    options: ReplayOptions) throws -> ReplayResult {
     var config = PipelineConfig(screenLongSide: screen)
     config.monitorsMemoryPressure = false
     if options.cold {
@@ -225,6 +254,7 @@ private func replay(_ trace: NavTrace, files: [ImageFile], device: MTLDevice, sc
     CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .defaultMode)
     defer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .defaultMode) }
 
+    let exports = options.export ? try ExportLoad(files, device) : nil
     let origin = Trace.now()
     for event in trace.events {
         let due = origin + UInt64(event.atMs * 1e6)
@@ -259,6 +289,7 @@ private func replay(_ trace: NavTrace, files: [ImageFile], device: MTLDevice, sc
     result.decodes = pipeline.stats.decodes - decodesBefore
     result.wasted = pipeline.stats.wasted - wastedBefore
     result.mainBusy = busy.iterations
+    result.exports = exports?.end()
     if options.metadata { result.metadataRead = pipeline.metadataPass.read - metadataBefore }
     return result
 }

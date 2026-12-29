@@ -2,7 +2,8 @@ import XCTest
 @testable import PeekabooCore
 
 /// Where an export's file goes (#127), `FileOperations.export`: nothing is replaced and nothing left behind, it never joins
-/// another photo, and its undo and redo take only that file away and back.
+/// another photo, and its undo and redo take only that file away and back. Of many photos (`exportAll`) each has its export, or is
+/// named or counted.
 final class FileOperationsExportTests: XCTestCase {
     private var root: URL!
     private var out: URL!
@@ -218,5 +219,96 @@ final class FileOperationsExportTests: XCTestCase {
         XCTAssertTrue(FileOperations.itemExists(out))
         XCTAssertEqual(listing(), [])
         XCTAssertEqual(url(try export().change), "IMG_1.jpg")
+    }
+
+    // MARK: Many photos
+
+    /// `count` photos of one folder: `P1.CR3`, …
+    private func photos(_ count: Int, in folder: String = "shoot") throws -> [URL] {
+        let folder = root.appendingPathComponent(folder, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        return try (1...count).map { k in
+            let url = folder.appendingPathComponent("P\(k).CR3")
+            try Data("photo \(k) of \(folder.lastPathComponent)".utf8).write(to: url)
+            return url
+        }
+    }
+
+    /// Exports each: its own text with `suffix`, by its own name. `make` runs first.
+    private func exportAll(_ photos: [URL], _ suffix: String = "", stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in },
+                           _ make: (Int) throws -> Void = { _ in }) -> FileOperations.BatchCopy {
+        FileOperations.exportAll(photos, toFolder: { _ in out }, stop: stop, progress: progress) { i in
+            try make(i)
+            return (photos[i].deletingPathExtension().lastPathComponent + ".jpg", try Data(contentsOf: photos[i]) + Data(suffix.utf8))
+        }
+    }
+
+    func testManyExportsAreOneChange() throws {
+        var done: [Int] = []
+        let photos = try photos(4), result = exportAll(photos, progress: { done.append($0) })
+        XCTAssertEqual([result.copied, result.renamed, result.alreadyThere, result.stopped], [4, 0, 0, 0])
+        XCTAssertEqual(result.bytes, 4 * 16)
+        XCTAssertEqual(done, [1, 2, 3, 4])
+        XCTAssertEqual(listing(), ["P1.jpg", "P2.jpg", "P3.jpg", "P4.jpg"])
+        XCTAssertEqual(try text("P3.jpg"), "photo 3 of shoot")
+        ops.record(result.batch)
+        // One was retouched meanwhile: it stays.
+        try put("P2.jpg", "retouched")
+        guard case .batch(let undone)? = try ops.undo() else { return XCTFail("not undone") }
+        XCTAssertEqual(undone.count, 3)
+        XCTAssertEqual(listing(), ["P2.jpg"])
+        XCTAssertNotNil(try ops.redo())
+        XCTAssertEqual(listing(), ["P1.jpg", "P2.jpg", "P3.jpg", "P4.jpg"])
+        XCTAssertEqual(try text("P2.jpg"), "retouched")
+        XCTAssertEqual(try photos.map { try String(contentsOf: $0, encoding: .utf8) }, (1...4).map { "photo \($0) of shoot" })
+    }
+
+    /// Of two photos of one name the second has a number, and both are there already when they are asked for again.
+    func testPhotosOfOneNameFromTwoFoldersAreBothThere() throws {
+        let both = try photos(2, in: "a") + photos(2, in: "b")
+        let first = exportAll(both)
+        XCTAssertEqual([first.copied, first.renamed], [2, 2])
+        XCTAssertEqual(first.firstRenamed, "P1 2.jpg")
+        XCTAssertEqual(try ["P1.jpg", "P1 2.jpg", "P2.jpg", "P2 2.jpg"].map(text), ["photo 1 of a", "photo 1 of b", "photo 2 of a", "photo 2 of b"])
+        let again = exportAll(both)
+        XCTAssertEqual([again.copied, again.renamed, again.alreadyThere], [0, 0, 4])
+        XCTAssertEqual(again.batch.count, 0, "nothing to undo")
+        XCTAssertEqual(listing().count, 4)
+        // Beside a RAW of the name, which came first, every one has a number.
+        try put("P1.CR3")
+        XCTAssertEqual(exportAll([both[0]], " again").firstRenamed, "P1 3.jpg")
+    }
+
+    func testAFailingPhotoIsNamedAndTheRestGoOn() throws {
+        let photos = try photos(5)
+        try fm.removeItem(at: photos[3])
+        let result = exportAll(photos) { if $0 == 1 { throw FileOperations.Failure("Damaged file") } }
+        XCTAssertEqual([result.copied, result.stopped], [3, 0])
+        XCTAssertEqual(result.failures, ["Cannot export P2.CR3: Damaged file", "P4.CR3 is no longer there"])
+        XCTAssertEqual(result.failed, ["P2.CR3", "P4.CR3"])
+        XCTAssertEqual(listing(), ["P1.jpg", "P3.jpg", "P5.jpg"])
+    }
+
+    /// Each photo after the one the disk had no room for would fail as well, after it was decoded.
+    func testAFullDiskStopsTheBatchAndLeavesNothingBehind() throws {
+        for code in [ENOSPC, EDQUOT] {
+            var asked: [Int] = []
+            let result = exportAll(try photos(5), "\(code)") {
+                asked.append($0)
+                if $0 == 2 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+            }
+            XCTAssertEqual(asked, [0, 1, 2])
+            XCTAssertEqual([result.copied + result.renamed, result.stopped], [2, 2])
+            XCTAssertEqual(result.failures, ["Cannot export P3.CR3: \(String(cString: strerror(code)))"])
+            XCTAssertEqual(result.failed, ["P3.CR3"])
+        }
+        XCTAssertEqual(listing(), ["P1 2.jpg", "P1.jpg", "P2 2.jpg", "P2.jpg"])
+    }
+
+    func testAStopEndsTheBatchBeforeItsNextPhoto() throws {
+        var made = 0
+        let result = exportAll(try photos(5), stop: { made == 2 }) { _ in made += 1 }
+        XCTAssertEqual([result.copied, result.stopped], [2, 3])
+        XCTAssertEqual(listing(), ["P1.jpg", "P2.jpg"])
     }
 }
