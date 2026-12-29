@@ -236,6 +236,9 @@ public final class ImagePipeline {
         var advised: UInt8 = 0
         /// QuickLook had no thumbnail: the sweep does not ask again.
         var quickLookMissed = false
+        /// Tiers let go of at rest (bit per tier) in round `letGoRound` (`ImagePipeline.Grounds`).
+        var letGo: UInt8 = 0
+        var letGoRound: UInt32 = 0
         var lanes: [DecodeLane?] = [nil, nil, nil]
         /// The file's own switch of a camera RAW's full tier (`setDecodesRAW`): its RAW decode (true) or its full-size
         /// JPEG (false); nil: as `PipelineConfig.embeddedJPEG` says.
@@ -369,6 +372,27 @@ public final class ImagePipeline {
     private var pressureUntil: UInt64 = 0
     /// How long a memory-pressure warning halves the budgets and pauses the sweeps (ns; tests shorten it).
     var pressureHold: UInt64 = 60_000_000_000
+    /// The set brought other photos next to the one on screen, which stayed: they are planned as after a step
+    /// (`NavModel.takeNeighbours`) from this time on (`Trace.now()`), by when no listing brings more of them
+    /// (`setFiles(oneOfMany:)`). 0: none are to come.
+    private var neighboursDue: UInt64 = 0
+
+    /// What decides which tiers the budgets hold for a user who rests. While it stays the same, a tier they let go of
+    /// (`Slot.letGo`) would be let go of again, so no plan asks for it: where they hold less than the windows, the photos
+    /// would else be decoded, evicted and decoded again for as long as the look takes, or whenever a listing far away or the
+    /// bursts ask for a plan.
+    private struct Grounds: Equatable {
+        var navigation: UInt64
+        var budgets: [Int]
+        /// The photos next to the one on screen, in the order the steps go in, and those kept wherever they are.
+        var near: [URL?], kept: [URL]
+        var switched: Bool
+        var redecoded: UInt64?
+    }
+
+    /// The grounds on which tiers were let go of in this round; nil: none was. Others begin the next round.
+    private var letGoOn: Grounds?
+    private var letGoRound: UInt32 = 1
     private var replanQueued = false
     /// `prefetchHints` as of the last plan: kept like the A/B partner's screen tier.
     private var hinted: [Int] = []
@@ -462,6 +486,10 @@ public final class ImagePipeline {
     /// (`[general] wrap`, #118), else nil past it.
     public func neighbour(_ offset: Int) -> Int? { navigation.index(at: offset, count: files.count) }
 
+    /// The photos the windows of a user who rests reach, by their places in the set (in the burst view of folders merged into
+    /// one timeline a step may go to others).
+    private var nearby: [URL?] { (-3...3).map { neighbour($0).map { files[$0].url } } }
+
     /// `[general] wrap` (#118): the set's ends join in the navigation model (`NavModel.ring`), or not.
     private func joinEnds() {
         navigation.wrap(around: config.wraps ? files.count : 0,
@@ -486,10 +514,13 @@ public final class ImagePipeline {
     /// the first images of a tree whose subfolders are still listing go on forwards from their last one, which is no end
     /// of the set. `renamed`: files the app renamed (#125), old URL to new: each keeps the pixels and the metadata it holds
     /// under its new name, as long as it is the same version of the file. With another folder (`settingAside` false): the name
-    /// its photo was opened by, whose running decodes go on too (`openedAs`).
+    /// its photo was opened by, whose running decodes go on too (`openedAs`). `oneOfMany`: it is a listing that others may
+    /// follow at once (an import): the photos it brings next to the one on screen are decoded for a user who rests once none
+    /// has for `quietMs`, so that not each is decoded as it comes.
     public func setFiles(_ files: [ImageFile], index: Int, keepingDirection: Bool = false, heading: Int? = nil,
-                         settingAside: Bool = true, renamed: [URL: URL] = [:]) {
+                         settingAside: Bool = true, renamed: [URL: URL] = [:], oneOfMany: Bool = false) {
         let previous = currentFile
+        let around = nearby
         let previousIndex = self.index
         if !renamed.isEmpty {
             // Before any other photo gets one of the names: that takes another rename. (One opened before its folder was
@@ -620,9 +651,11 @@ public final class ImagePipeline {
         if let previous, files[target] == previous, navigation.lastNav != 0 {
             self.index = target
             navigation.reindex(to: target)
+            if nearby != around { neighboursDue = listedAt + (oneOfMany ? UInt64(config.tuning.quietMs * 1e6) : 0) }
             replan()
         } else if keepingDirection, navigation.lastNav != 0 {
             navigation.reposition(to: target, now: Trace.now())
+            neighboursDue = 0
             arrive(at: target)
         } else {
             navigation.startOver()
@@ -734,6 +767,7 @@ public final class ImagePipeline {
         defer { flushReleases() }
         index = inverse[min(max(index, 0), n - 1)]
         navigation.reindex(to: index)
+        neighboursDue = Trace.now()
         if replans { replan() }
         return true
     }
@@ -855,6 +889,7 @@ public final class ImagePipeline {
         if files[target].url != currentFile?.url { fullRequested = nil }
         if let range = switched, range.url != files[target].url { resetRange() }
         self.index = target
+        neighboursDue = 0
         // Rewritten in place since it was decoded? That raises no directory event: `stat` it on arrival (off-main).
         if slots[target].hasDecoded { scheduleRecheck(files[target].url, afterMs: 0) }
         if isCached(target, .screen) {
@@ -1166,6 +1201,9 @@ public final class ImagePipeline {
         let partner = navigation.abPartner
         resolveCompared()
         let order = browsingOrder?()
+        let now = Trace.now()
+        pressureUntil = now + pressureHold
+        renewLetGo(order)
         for i in Array(cachedIndices) {
             let distance = order?.steps(from: index, to: i).map(abs) ?? self.distance(i, index, count: files.count)
             // A compared file's tiers stay with the current file's: its pane holds them anyway.
@@ -1179,10 +1217,9 @@ public final class ImagePipeline {
                 case (false, .screen): keep = distance <= 4 || i == partner || current
                 case (false, .full): keep = current
                 }
-                if !keep { evict(i, tier) }
+                if !keep { letGo(i, tier, order, now: now) }  // at rest it is not taken again at once
             }
         }
-        pressureUntil = Trace.now() + pressureHold
         enforceBudgets()
         flushReleases(drainPool: true)
         Trace.log("memory pressure \(critical ? "critical" : "warning"): cached \(stats.cachedBytes >> 20) MB")
@@ -1521,6 +1558,10 @@ public final class ImagePipeline {
         }
         let now = Trace.now()
         let tuning = config.tuning
+        if neighboursDue > 0, now >= neighboursDue {
+            navigation.takeNeighbours(now: now)
+            neighboursDue = 0
+        }
         if !comparedFiles.isEmpty { resolveCompared() }
         let snapshot = scheduler.snapshot()
         // Running / undelivered keys as index → tier bits (a handful of URL lookups per pass).
@@ -1530,6 +1571,9 @@ public final class ImagePipeline {
         }
         let underPressure = now < pressureUntil
         hinted = underPressure ? [] : (prefetchHints?(index) ?? []).filter { files.indices.contains($0) && $0 != index }
+        let order = browsingOrder?() ?? .positions
+        if letGoOn != nil, !order.isUnknown { renewLetGo(order) }
+        let hasLetGo = letGoOn != nil
         // Previews set aside are room: they go first as the sweep's land.
         let previewHeadroom = budget(.preview) - (tierBytes[Tier.preview.rawValue] - setAsideBytes[Tier.preview.rawValue])
         let windowReserve = tuning.previewMaxAhead + tuning.previewBehind
@@ -1540,7 +1584,9 @@ public final class ImagePipeline {
             busy: { [unowned self] j, tier in
                 let bit: UInt8 = 1 << tier.rawValue
                 return (busyBits[j] ?? 0) & bit != 0 || (self.slots[j].failed | self.slots[j].deferred) & bit != 0
+                    || hasLetGo && self.isLetGo(j, tier)
             },
+            letGo: hasLetGo ? { [unowned self] j, tier in self.isLetGo(j, tier) } : nil,
             estimate: { [unowned self] j, tier in self.estimate(j, tier) },
             cheapPreview: { [unowned self] j in self.isCheapPreview(j) },
             quickLookSweep: { [unowned self] j in
@@ -1551,7 +1597,7 @@ public final class ImagePipeline {
             sweepSlots: sweepSlots, sweepPaused: underPressure,
             decodeLanes: config.laneLimits.decodeLanes, reservedLanes: config.laneLimits.reservedLanes,
             compared: comparedIndices, comparedFull: comparedIndices.isEmpty ? [] : comparedFullIndices(now: now),
-            hints: hinted, order: browsingOrder?() ?? .positions)
+            hints: hinted, order: order, restHeld: neighboursDue > 0)
         let plan = planPrefetch(navigation, now: now, tuning: tuning, context: context)
 
         var jobs: [DecodeJob] = []
@@ -1608,10 +1654,12 @@ public final class ImagePipeline {
         // The plan of a skim is followed by one at its end (`Plan.wakeAfterMs`), which lets the idle work go.
         let skimming = navigation.isSkimming(now: now, tuning: tuning)
         scheduler.submit(jobs, visible: visible, partial: partial, skimming: skimming, sweepFollows: plan.sweepFollows)
-        // The end of a pressure window plans again: the budgets and the sweeps come back without a step.
+        // The end of a pressure window plans again: the budgets, the sweeps and the neighbours come back without a step. So
+        // does the quiet after a listing.
         var wake = plan.wakeAfterMs
-        if underPressure {
-            let left = Double(pressureUntil - now) / 1e6
+        let end = min(underPressure ? pressureUntil : .max, neighboursDue > 0 ? neighboursDue : .max)
+        if end < .max {
+            let left = Double(end - now) / 1e6
             wake = min(wake ?? left, left)
         }
         armWake(afterMs: wake)
@@ -2120,6 +2168,40 @@ public final class ImagePipeline {
         recountBytes()
     }
 
+    /// Evict a tier for want of room; at rest it is not planned again while the grounds are the same (`Grounds`).
+    private func letGo(_ j: Int, _ tier: Tier, _ order: BrowsingOrder?, now: UInt64) {
+        evict(j, tier)
+        guard navigation.rests(now: now, tuning: config.tuning) else { return }
+        if letGoOn == nil { letGoOn = grounds(order) }
+        if slots[j].letGoRound != letGoRound { (slots[j].letGo, slots[j].letGoRound) = (0, letGoRound) }
+        slots[j].letGo |= 1 << tier.rawValue
+    }
+
+    /// Whether the budgets let go of the tier in this round.
+    private func isLetGo(_ j: Int, _ tier: Tier) -> Bool {
+        slots[j].letGoRound == letGoRound && slots[j].letGo & (1 << tier.rawValue) != 0
+    }
+
+    /// Begin the next round if tiers were let go of on other grounds than now's: they may be planned again.
+    private func renewLetGo(_ order: BrowsingOrder?) {
+        guard let letGoOn, letGoOn != grounds(order) else { return }
+        self.letGoOn = nil
+        letGoRound &+= 1
+    }
+
+    private func grounds(_ order: BrowsingOrder?) -> Grounds {
+        let near: [URL?]
+        if let bursts = order?.bursts {
+            let place = bursts.place(of: index)
+            near = (-3...3).map { files.indices.contains(place + $0) ? files[bursts.photo(at: place + $0)].url : nil }
+        } else {
+            near = nearby
+        }
+        return Grounds(navigation: navigation.epoch, budgets: Tier.allCases.map(budget) + [totalBudget], near: near,
+                       kept: hinted.filter(files.indices.contains).map { files[$0].url } + comparedFiles.map(\.url),
+                       switched: switched != nil, redecoded: staleRendition?.since)
+    }
+
     private func recountBytes() { stats.cachedBytes = tierBytes.reduce(0, +) }
 
     /// Hand the pixels of a slot that is dropped to the releaser.
@@ -2163,11 +2245,11 @@ public final class ImagePipeline {
         for tier in Tier.allCases {
             let limit = budget(tier)
             while tierBytes[tier.rawValue] > limit, evictSetAside(tier) {}
-            while tierBytes[tier.rawValue] > limit, let (j, t) = victim(tier) { evict(j, t) }
+            while tierBytes[tier.rawValue] > limit, let (j, t) = victim(tier) { letGo(j, t, order, now: now) }
         }
         let total = totalBudget
         while tierBytes.reduce(0, +) > total, evictSetAside(nil) {}
-        while tierBytes.reduce(0, +) > total, let (j, t) = victim(nil) { evict(j, t) }
+        while tierBytes.reduce(0, +) > total, let (j, t) = victim(nil) { letGo(j, t, order, now: now) }
         compactSetAside()
         recountBytes()
     }

@@ -13,13 +13,6 @@ final class PipelineSetAsideTests: PipelineTestCase {
         spin(for: 0.05)
     }
 
-    /// Into a set of a few files, on the one on screen (the picks-only view's way), restarting the navigation clock as
-    /// the viewer does.
-    private func enter(_ pipeline: ImagePipeline, _ view: [ImageFile], at index: Int) {
-        pipeline.setFiles(view, index: index)
-        pipeline.navigate(to: index, isRepeat: false)
-    }
-
     /// The bytes per tier add up to the total, and the bytes counted as set aside are those its entries hold.
     private func assertBytesAddUp(_ pipeline: ImagePipeline, line: UInt = #line) {
         XCTAssertEqual(pipeline.stats.cachedBytes, Tier.allCases.reduce(0) { $0 + pipeline.cachedBytes(for: $1) },
@@ -39,7 +32,7 @@ final class PipelineSetAsideTests: PipelineTestCase {
         let bytes = pipeline.stats.cachedBytes
         let screenDecodes = decoder.calls(.screen).count
 
-        enter(pipeline, [files[5], files[20], files[35]], at: 1)
+        pipeline.setFiles([files[5], files[20], files[35]], index: 1)
         XCTAssertTrue(pipeline.cachedTiers(for: files[21]).isEmpty, "a file outside the set")
         for k in [19, 21, 22] { XCTAssertTrue(pipeline.setAsideTiers(for: files[k]).contains(.screen), files[k].name) }
         XCTAssertEqual(pipeline.setAsideFiles.first, files[22], "the farthest goes first")
@@ -71,7 +64,7 @@ final class PipelineSetAsideTests: PipelineTestCase {
         let files = makeFiles(40)
         browse(pipeline, files)
         // 19, 21 and 22 set aside; in the view, 10, 30 and 39 are decoded around 20: seven screen tiers.
-        enter(pipeline, [files[0], files[10], files[20], files[30], files[39]], at: 2)
+        pipeline.setFiles([files[0], files[10], files[20], files[30], files[39]], index: 2)
         XCTAssertTrue(spin { [10, 30, 39].allSatisfy { self.has(pipeline, files[$0], .screen) } },
                       "the view's files were not prefetched")
         spin(for: 0.1)
@@ -101,7 +94,7 @@ final class PipelineSetAsideTests: PipelineTestCase {
         let files = makeFiles(40)
         browse(pipeline, files)
         let view = [files[5], files[20], files[35]]
-        enter(pipeline, view, at: 1)
+        pipeline.setFiles(view, index: 1)
         XCTAssertFalse(pipeline.setAsideFiles.isEmpty)
         pipeline.handleMemoryPressure(critical: false)
         XCTAssertEqual(pipeline.setAsideFiles, [])
@@ -110,7 +103,7 @@ final class PipelineSetAsideTests: PipelineTestCase {
         XCTAssertFalse(has(pipeline, files[21], .screen), "kept through memory pressure")
 
         browse(pipeline, files)
-        enter(pipeline, view, at: 1)
+        pipeline.setFiles(view, index: 1)
         XCTAssertTrue(pipeline.setAsideTiers(for: files[21]).contains(.screen))
         let other = (0..<5).map { i in
             ImageFile(url: URL(fileURLWithPath: "/peekaboo-test/other/b\(i).jpg"), name: "b\(i).jpg", byteSize: 1000,
@@ -129,7 +122,7 @@ final class PipelineSetAsideTests: PipelineTestCase {
         let pipeline = makePipeline(FakeDecoder())
         let files = makeFiles(40)
         browse(pipeline, files)
-        enter(pipeline, [files[5], files[20], files[35]], at: 1)
+        pipeline.setFiles([files[5], files[20], files[35]], index: 1)
         let changed = ImageFile(url: files[21].url, name: files[21].name, byteSize: 2000, modified: 2,
                                 fileID: files[21].fileID)
         let replaced = ImageFile(url: files[22].url, name: files[22].name, byteSize: files[22].byteSize,
@@ -153,7 +146,7 @@ final class PipelineSetAsideTests: PipelineTestCase {
         let pipeline = makePipeline(FakeDecoder())
         let files = makeFiles(40)
         browse(pipeline, files)
-        enter(pipeline, [files[5], files[20], files[35]], at: 1)
+        pipeline.setFiles([files[5], files[20], files[35]], index: 1)
         XCTAssertTrue(pipeline.setAsideTiers(for: files[22]).contains(.screen))
         pipeline.redecode { _, tier in tier != .preview }
         for file in pipeline.setAsideFiles {
@@ -223,7 +216,7 @@ final class PipelineSetAsideTests: PipelineTestCase {
         spin(for: 0.3)
         // A view of every fourth file: three in four swept previews leave it, set aside.
         let view = stride(from: 0, to: 400, by: 4).map { files[$0] }
-        enter(pipeline, view, at: 50)
+        pipeline.setFiles(view, index: 50)
         let setAside = pipeline.setAsideFiles.count
         XCTAssertGreaterThan(setAside, 60)
         let swept = { view.filter { self.has(pipeline, $0, .preview) || self.has(pipeline, $0, .screen) }.count }
@@ -248,7 +241,7 @@ final class PipelineSetAsideTests: PipelineTestCase {
         pipeline.setFiles(files, index: 200)
         XCTAssertTrue(spin(timeout: 15) { pipeline.stats.sweepDecodes >= 100 }, "sweep decodes: \(pipeline.stats.sweepDecodes)")
         spin(for: 0.3)
-        enter(pipeline, [files[0], files[200], files[399]], at: 1)
+        pipeline.setFiles([files[0], files[200], files[399]], index: 1)
         XCTAssertTrue(spin { self.has(pipeline, files[0], .screen) && self.has(pipeline, files[399], .screen) },
                       "the view's files were not prefetched")
         spin(for: 0.6)  // and the speculative full resolution of the photo on screen

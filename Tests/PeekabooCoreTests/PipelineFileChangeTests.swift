@@ -762,14 +762,12 @@ final class PipelineFileChangeTests: PipelineTestCase {
         pipeline.setFiles(files, index: 0)
         XCTAssertTrue(spin { self.decodedBytes(pipeline, files[1]) == 400 }, "the partial file is prefetched")
         let all = pipeline.files
-        // A view without it, entered and left as the viewer does (`setFiles`, then the prefetch clock restarted).
+        // A view without it, entered and left.
         pipeline.setFiles([all[0], all[2]], index: 0)
-        pipeline.navigate(to: 0, isRepeat: false)
         XCTAssertEqual(pipeline.setAsideFiles.map(\.url), [files[1].url])
         try append("b.jpg", bytes: 600)
         spin(for: 1.5)  // its recheck runs meanwhile, and the copy is quiet
         pipeline.setFiles(all, index: 0)
-        pipeline.navigate(to: 0, isRepeat: false)
         XCTAssertTrue(spin(timeout: 5) { self.decodedBytes(pipeline, files[1]) == 1000 },
                       "still the partial decode: \(String(describing: decodedBytes(pipeline, files[1]))) bytes")
     }
@@ -791,11 +789,9 @@ final class PipelineFileChangeTests: PipelineTestCase {
                       "the preview, and the screen tier deferred")
         let all = pipeline.files
         pipeline.setFiles([all[0], all[2]], index: 0)
-        pipeline.navigate(to: 0, isRepeat: false)
         XCTAssertEqual(pipeline.setAsideFiles.map(\.url), [files[1].url])
         spin(for: 1.0)  // its recheck runs meanwhile, and the file is quiet
         pipeline.setFiles(all, index: 0)
-        pipeline.navigate(to: 0, isRepeat: false)
         XCTAssertTrue(spin(timeout: 5) { self.has(pipeline, files[1], .screen) }, "the deferred screen tier was never planned")
         XCTAssertEqual(failed, [], "reported as broken while it was being written")
     }

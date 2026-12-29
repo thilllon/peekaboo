@@ -233,8 +233,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var contentRevision = 0
     /// Neighbours not prepared while skimming are prepared when the skim ends.
     private var prepareAfterSkim: DispatchWorkItem?
-    /// The prefetch starts again once the folder is quiet (`restartPrefetchOnceQuiet`).
-    private var prefetchRestart: DispatchWorkItem?
 
     // Browsing
     private var browseSource = BrowseSource.none
@@ -3011,7 +3009,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         filterName = next.name
         allFiles = all
         pipeline.setFiles(set.files, index: set.kept ?? 0)
-        restartPrefetch()
+        prepareNewNeighbours()
         presentCurrent()
         updateHUD()
         if picksOnly {
@@ -3045,7 +3043,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             target = current.flatMap { all.firstIndex(of: $0) } ?? 0  // not expected: the set is a part of the folder
         }
         pipeline.setFiles(all, index: target)
-        if pipeline.currentFile == current { restartPrefetch() }
+        if pipeline.currentFile == current { prepareNewNeighbours() }
         presentCurrent()
         updateHUD()
         if let toast { hud.showToast(toast) }
@@ -3062,34 +3060,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard set.files != pipeline.files else { return }
         pipeline.setFiles(set.files, index: set.kept ?? 0)
         reorderPanes()  // another pane's photo may have left, and nothing else presents
-        restartPrefetch()
+        prepareNewNeighbours()
         updateHUD()
     }
 
-    /// The browsing set changed around the photo on screen (a filter began, ended or changed): prefetch for its new
-    /// neighbours as right after a key press. `setFiles` keeps the pipeline's navigation clock, so after a look at the
-    /// photo longer than the prefetch horizon (2.5 s) the new neighbours would seem too far off to decode, and the next
-    /// key press would find nothing ready. A step of 0 keeps the direction and the rhythm. The neighbours the set kept
-    /// decoded (#149) are prepared in the next turn, after this one's frame: 0.28 ms on an efficiency core, long before
-    /// the next key press.
-    private func restartPrefetch() {
-        pipeline.navigate(to: pipeline.index, isRepeat: false)
+    /// The browsing set changed around the photo on screen: the pipeline decodes its new neighbours, and those the set kept
+    /// decoded (#149) are prepared in the next turn, after this one's frame: 0.28 ms on an efficiency core, long before the
+    /// next key press.
+    private func prepareNewNeighbours() {
         DispatchQueue.main.async { [weak self] in self?.prepareNeighbours() }
-    }
-
-    /// `restartPrefetch` for listings that bring other photos next to the one on screen: once none has for `quietMs`, so that
-    /// photos imported one right after another are not each decoded as they come, and only after a look longer than any wait
-    /// for the full tier of the photo on screen, which the clock started again would hold back (a 1:1 zoom would then wait for
-    /// its decode). Before that the listing's own plan (`setFiles`) has the new neighbours: they are within the horizon.
-    private func restartPrefetchOnceQuiet() {
-        prefetchRestart?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.pipeline.navigation.msSinceNav(now: Trace.now())
-                    > self.pipeline.config.tuning.fullDwellMaxMs else { return }
-            self.restartPrefetch()
-        }
-        prefetchRestart = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(pipeline.config.tuning.quietMs)), execute: work)
     }
 
     /// The filtered set's newer stamps back in `allFiles` (`PickSet.merge`); returns where each of its entries is in it.
@@ -5169,7 +5148,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if currentLeaves { beginNavigation() }
             pipeline.setFiles(all, index: currentLeaves ? indexAfterRemoving(at: placeInAll, count: all.count) : placeInAll,
                               keepingDirection: true)
-            if !currentLeaves { restartPrefetch() }
+            if !currentLeaves { prepareNewNeighbours() }
             presentCurrent()
             updateHUD()
             emptied = true
@@ -5180,9 +5159,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let next = currentLeaves
                 ? burstsNext { places[$0] < 0 }.map { places[$0] } ?? indexAfterRemoving(at: place, count: kept.count) : place
             pipeline.setFiles(kept, index: next, keepingDirection: true)
-            // The photo on screen stays: `setFiles` keeps the navigation clock, which a look at it longer than the
-            // prefetch horizon has left too old to decode its new neighbours before the next key press.
-            if !currentLeaves { restartPrefetch() }
+            if !currentLeaves { prepareNewNeighbours() }
             presentCurrent()
             updateHUD()
         } else {
@@ -6737,7 +6714,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// the browsing set. `shown`: the photo on screen as the listing began (`folder` nil: a set of several, whose
     /// folders `applySetRescan` took, or a folder that could not be listed).
     private func applyRescan(_ rescan: Rescan, of folder: URL?, shown: ImageFile?) -> Bool {
-        let endsBatch = listingEndsBatch
+        let oneOfMany = !listingEndsBatch  // an import, folders merged by capture time
         listingEndsBatch = false
         // The app's own renames (#125): each photo keeps what is decoded and known of it under its new name. This listing
         // began after the last of them (`listingEpoch`) and has the names of them all (`setRescans` keeps the folders of one that
@@ -6791,26 +6768,23 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 allFiles = []
                 let place = current.flatMap { before.firstIndex(of: $0) } ?? 0
                 pipeline.setFiles(files, index: index ?? min(place, files.count - 1), keepingDirection: true,
-                                  renamed: renamed)
+                                  renamed: renamed, oneOfMany: oneOfMany)
             } else {
                 let inSet = set.kept ?? burstsNext(in: set.files, renamed) ?? min(pipeline.index, set.files.count - 1)
-                pipeline.setFiles(set.files, index: inSet, keepingDirection: true, renamed: renamed)
+                pipeline.setFiles(set.files, index: inSet, keepingDirection: true, renamed: renamed, oneOfMany: oneOfMany)
             }
         } else {
             // The photo on screen may have gone (another app moved it): the one in its place shows, or the one beside it in
             // its burst (`burstsNext`), and the direction of travel stays.
             pipeline.setFiles(files, index: index ?? burstsNext(in: files, renamed) ?? min(pipeline.index, files.count - 1),
-                              keepingDirection: true, renamed: renamed)
+                              keepingDirection: true, renamed: renamed, oneOfMany: oneOfMany)
         }
         if let current, pipeline.currentFile != current { showsPair(ofRAW: current.name) }
         if let opened { take(rescan.unlistedNow, openedAs: opened) }
         if pipeline.currentFile != current {
             beginNavigation()
         } else if nearPhotos() != around {
-            // Other photos are next to it now: they are prefetched as after a key press, however long the user has looked at
-            // the photo. At once after a batch (its undo brings thousands of photos back), whose end is one listing; any
-            // other listing (an import, folders merged by capture time) may be one of many.
-            if endsBatch { restartPrefetch() } else { restartPrefetchOnceQuiet() }
+            prepareNewNeighbours()
         }
         keepShown(renamed)
         // The message was about the previous state (an empty folder, a removed file's error); `presentCurrent`
@@ -6862,7 +6836,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var setFilesBack: [[URL]] = []
     /// A merged set's capture times or clock offsets changed (#205): its next rescan sorts it again, listed or not.
     private var setReorders = false
-    /// The next listing ends a batch (`.batchEnded`): when the photo on screen stays, its new neighbours are prefetched.
+    /// The next listing ends a batch (`.batchEnded`; its undo brings thousands of photos back): when the photo on screen
+    /// stays, its new neighbours are prefetched at once, as no other listing follows (`ImagePipeline.setFiles(oneOfMany:)`).
     private var listingEndsBatch = false
     /// `listingEpoch` when the set began to show: a file action since then changed what the listing in flight hands
     /// over (a file moved away would come back), which then lists again.
@@ -7624,7 +7599,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // The next photo is decoded now, forwards, however long the photo on screen was looked at or whichever way the
         // user browsed (a step of 0 with a heading).
         pipeline.navigate(to: pipeline.index, isRepeat: false, heading: 1)
-        DispatchQueue.main.async { [weak self] in self?.prepareNeighbours() }
+        prepareNewNeighbours()
         updateHUD()
         let interval = config.slideshowInterval.formatted(.number.precision(.fractionLength(0...1)))
         hud.showToast("Slideshow: \(interval) s" + (shuffle ? " · shuffled" : "") + " · any key stops it")
@@ -7654,12 +7629,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard restoring else { return }
         let started = Trace.now()
         if let back = shuffled.unshuffling(pipeline.files) {
-            pipeline.permute(back, replans: false)  // planned by `restartPrefetch`
+            pipeline.permute(back)
         } else {
             let back = shuffled.restored(pipeline.files, index: pipeline.index)
             pipeline.setFiles(back.files, index: back.index)
         }
-        restartPrefetch()
+        prepareNewNeighbours()
         presentCurrent()
         updateHUD()
         Trace.log(String(format: "slideshow order restored: %d files, %.2f ms", pipeline.files.count, Trace.ms(since: started)))

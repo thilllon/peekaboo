@@ -156,10 +156,157 @@ final class SchedulerTests: XCTestCase {
         }
     }
 
+    /// The windows of a user who rests: a look past the horizon plans 3 screen tiers ahead and 2 behind, one after another
+    /// (the next photo's beside any other decode), and the previews beside the photo, however long it takes and whatever the
+    /// pace was before (#262).
+    func testARestPlansTheNeighboursHoweverLongTheLook() {
+        var tuning = PrefetchTuning()
+        tuning.fullMaxCostMs = 0  // no full tier
+        for interval in [33.0, 150, 1000, 2000, 5000] {
+            for direction in [1, -1] {
+                let (nav, now) = steady(100, intervalMs: interval, direction: direction, isRepeat: interval < 100)
+                for look in [2501.0, 10_000, 3_600_000] {
+                    let what = "\(interval) ms, \(direction), a look of \(look) ms", at = now + UInt64(look * 1e6)
+                    var c = context(cached: [100]), sharp: Set<Int> = [100], order: [Int] = []
+                    var plan = planPrefetch(nav, now: at, tuning: tuning, context: c)
+                    XCTAssertEqual(offsets(plan, .preview, cursor: 100).map { $0 * direction }, [1, -1], what)
+                    // Kept once they land.
+                    XCTAssertTrue(plan.screenWindow.allSatisfy { nav.eta($0, now: at, tuning: tuning) <= tuning.screenHorizonMs }, what)
+                    while let next = offsets(plan, .screen, cursor: 100).first, order.count < 10 {
+                        XCTAssertEqual(offsets(plan, .screen, cursor: 100).count, 1, what)
+                        XCTAssertEqual(plan.screenWindow, [100 + next], "read ahead: \(what)")
+                        c.runningWorkMs = 30
+                        let beside = offsets(planPrefetch(nav, now: at, tuning: tuning, context: c), .screen, cursor: 100)
+                        XCTAssertEqual(beside, order.isEmpty ? [direction] : [], what)
+                        sharp.insert(100 + next)
+                        order.append(next * direction)
+                        c = context(cached: sharp)
+                        plan = planPrefetch(nav, now: at, tuning: tuning, context: c)
+                    }
+                    XCTAssertEqual(order, [1, -1, 2, -2, 3], what)
+                    XCTAssertTrue(plan.jobs.isEmpty, "\(what): \(plan.jobs)")
+                    XCTAssertNil(plan.wakeAfterMs, what)
+                }
+            }
+        }
+    }
+
+    /// While the photo on screen is not sharp, a rest reads no neighbour's file ahead: it would share the card or volume with it.
+    func testARestReadsNothingAheadBesideThePhotoOnScreen() {
+        let (nav, now) = steady(100, intervalMs: 1000)
+        for work in [0.0, 30] {
+            var c = context()
+            c.runningWorkMs = work
+            let plan = planPrefetch(nav, now: now + 10_000 * ms, tuning: PrefetchTuning(), context: c)
+            XCTAssertEqual(offsets(plan, .screen, cursor: 100), [1])
+            XCTAssertEqual(plan.screenWindow, [])
+        }
+    }
+
+    /// Other neighbours that a filter, a batch or an import brings are planned as after a step to the photo on screen, side by
+    /// side, whatever the look so far left of the windows; the look goes on.
+    func testNewNeighboursArePlannedAsAfterAStep() {
+        let tuning = PrefetchTuning()
+        for interval in [150.0, 400, 1000, 2000] {
+            for look in [1300.0, 1900, 2499, 10_000] {
+                let (stepped, start) = steady(100, intervalMs: interval)
+                var nav = stepped
+                let now = start + UInt64(look * 1e6)
+                nav.takeNeighbours(now: now)
+                XCTAssertEqual(nav.lastNav, start)
+                XCTAssertEqual(nav.epoch, stepped.epoch)
+                for later in [0, 200, 1300, 2499] as [UInt64] {
+                    let plan = planPrefetch(nav, now: now + later * ms, tuning: tuning, context: context(cached: [100]))
+                    let after = planPrefetch(stepped, now: start + later * ms, tuning: tuning, context: context(cached: [100]))
+                    let ahead = { (plan: Plan) in plan.jobs.filter { $0.tier != .full && $0.index != 100 } }
+                    XCTAssertEqual(ahead(plan), ahead(after), "\(interval) ms, a look of \(look) ms, \(later) ms after")
+                    XCTAssertEqual(plan.screenWindow, after.screenWindow)
+                }
+                XCTAssertTrue(nav.rests(now: now + 2501 * ms, tuning: tuning))
+            }
+        }
+    }
+
+    /// What the budgets let go of at rest is not planned again, and nothing farther off either, for which there is no more room;
+    /// nor is a photo a key may jump to, which would take the place of a neighbour.
+    func testARestPlansNothingFartherThanWhatTheBudgetsLetGo() {
+        var tuning = PrefetchTuning()
+        tuning.fullMaxCostMs = 0  // no full tier
+        let (nav, now) = steady(100, intervalMs: 1000)
+        func planned(sharp: Set<Int>, letGo: Int?) -> [Int] {
+            var c = context(cached: sharp)
+            c.busy = { j, tier in tier == .screen && j == letGo }
+            c.letGo = c.busy
+            c.hints = [150]
+            let plan = planPrefetch(nav, now: now + 10_000 * ms, tuning: tuning, context: c)
+            XCTAssertNil(plan.wakeAfterMs)
+            return offsets(plan, .screen, cursor: 100)
+        }
+        XCTAssertEqual(planned(sharp: [100, 101, 99], letGo: nil), [2])
+        XCTAssertEqual(planned(sharp: [100, 101, 99], letGo: 102), [])
+        XCTAssertEqual(planned(sharp: [100, 101, 99, 102], letGo: 98), [])
+        XCTAssertEqual(planned(sharp: [100, 101, 99, 102], letGo: 103), [-2])
+        XCTAssertEqual(planned(sharp: Set(98...102), letGo: 103), [])
+        XCTAssertEqual(planned(sharp: Set(98...103), letGo: nil), [50])
+    }
+
+    /// Before the rest the plans are those of a planner that knows none: the same jobs in the same order, at any pace.
+    func testTheRestChangesNoPlanBeforeIt() {
+        let tuning = PrefetchTuning()
+        var without = tuning
+        without.restIntervalMs = .infinity
+        for interval in [22.0, 33, 60, 110, 125, 200, 400, 700, 1000, 1500, 2000, 3500] {
+            for direction in [1, -1] {
+                let (nav, now) = steady(100, steps: 12, intervalMs: interval, direction: direction, isRepeat: interval < 120)
+                for look in [0.5, 10, 45, 119, 121, 400, 999, 1249, 1251, 1500, 1900, 2200, 2499] {
+                    let at = now + UInt64(look * 1e6), what = "\(interval) ms, \(direction), a look of \(look) ms"
+                    for cached: Set<Int> in [[], [100], [100, 100 + direction], [100, 101, 102, 103, 99]] {
+                        let c = context(cached: cached, sweepSlots: 20)
+                        let plan = planPrefetch(nav, now: at, tuning: tuning, context: c)
+                        let other = planPrefetch(nav, now: at, tuning: without, context: c)
+                        XCTAssertEqual(plan.jobs, other.jobs, what)
+                        XCTAssertEqual(plan.screenWindow, other.screenWindow, what)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where the horizon leaves a photo of the windows out, a plan follows as the rest begins; where all are sharp, none does.
+    func testAPlanFollowsAsTheRestBeginsWhereItHasSomethingToDecode() {
+        var tuning = PrefetchTuning()
+        tuning.fullMaxCostMs = 0  // nor one for the full tier
+        let (nav, now) = steady(100, intervalMs: 1000)
+        let left = planPrefetch(nav, now: now + 2000 * ms, tuning: tuning, context: context(cached: [100, 101, 99]))
+        XCTAssertEqual(left.wakeAfterMs ?? 0, 500, accuracy: 0.5)
+        XCTAssertNil(planPrefetch(nav, now: now + 2000 * ms, tuning: tuning, context: context(cached: Set(90...110))).wakeAfterMs)
+    }
+
+    /// A rest plans no neighbour while it is held (an import) or the horizons are 0 (a closed window), and asks for no plan of
+    /// its own; a step meanwhile plans what it always did.
+    func testARestThatIsHeldPlansNoNeighbour() {
+        let (nav, now) = steady(100, intervalMs: 1000)
+        var tuning = PrefetchTuning()
+        tuning.fullMaxCostMs = 0  // no full tier
+        var held = context(cached: [100])
+        held.restHeld = true
+        var plan = planPrefetch(nav, now: now + 10_000 * ms, tuning: tuning, context: held)
+        XCTAssertTrue(plan.jobs.isEmpty, "\(plan.jobs)")
+        XCTAssertNil(plan.wakeAfterMs)
+        XCTAssertEqual(planPrefetch(nav, now: now + ms, tuning: tuning, context: held).jobs,
+                       planPrefetch(nav, now: now + ms, tuning: tuning, context: context(cached: [100])).jobs)
+        (tuning.screenHorizonMs, tuning.previewHorizonMs) = (0, 0)
+        for look in [1, 1000, 10_000] as [UInt64] {
+            plan = planPrefetch(nav, now: now + look * ms, tuning: tuning, context: context(cached: [100]))
+            XCTAssertTrue(plan.jobs.isEmpty, "\(plan.jobs)")
+            XCTAssertNil(plan.wakeAfterMs)
+        }
+    }
+
     func testFastWindowsGrowWithVelocity() {
         let (nav, now) = steady(100, steps: 12, intervalMs: 150)
         let plan = planPrefetch(nav, now: now + ms, tuning: PrefetchTuning(), context: context())
-        let ie = nav.iEff(now: now + ms)
+        let ie = nav.iEff(now: now + ms, tuning: PrefetchTuning())
         let k1 = min(max(2 + Int((250 / ie).rounded(.up)), 2), 12)
         let k0 = min(max(4 + Int((1000 / ie).rounded(.up)), 4), 48)
         let screenAhead = offsets(plan, .screen, cursor: 100).filter { $0 > 0 }
@@ -245,7 +392,7 @@ final class SchedulerTests: XCTestCase {
         }
         XCTAssertTrue(nav.isAB)
         XCTAssertEqual(nav.abPartner, 6)
-        XCTAssertEqual(nav.eta(6, now: now, tuning: PrefetchTuning()), nav.iEff(now: now), accuracy: 0.001)
+        XCTAssertEqual(nav.eta(6, now: now, tuning: PrefetchTuning()), nav.iEff(now: now, tuning: PrefetchTuning()), accuracy: 0.001)
     }
 
     func testJumpResetsVelocity() {
