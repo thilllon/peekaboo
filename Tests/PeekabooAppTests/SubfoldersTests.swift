@@ -177,11 +177,12 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertEqual(viewer.treeStats.images, 18_002)
         XCTAssertEqual(viewer.treeStats.folders, 31)
         XCTAssertEqual(viewer.pipeline.stats.positionRebuilds, rebuilds, "a batch built the whole set's lookup again")
-        // A batch costs the main thread its own images, not the set's: 1.0 ms for 5,000 in a release build.
-        XCTAssertGreaterThan(viewer.treeStats.longestBatchMs, 0)
-        XCTAssertLessThan(viewer.treeStats.longestBatchMs, 50, "a batch took \(viewer.treeStats.longestBatchMs) ms")
         hudStarts(viewer, ["images › r00.jpg", "1/18002"])
         XCTAssertNotNil(property(viewer, "treeWatcher") as TreeWatcher?, "the tree is watched once listed")
+        // A batch costs the main thread its own images, not the set's: 1.0 ms for 5,000 in a release build. (CPU time, as a
+        // busy Mac makes the main thread wait: 4 ms on an M4 Pro in a debug build, 7 ms on its efficiency cores.)
+        XCTAssertGreaterThan(viewer.treeStats.longestBatchMs, 0)
+        XCTAssertLessThan(viewer.treeStats.longestBatchMs, 50, "a batch took \(viewer.treeStats.longestBatchMs) ms")
     }
 
     /// A folder without images of its own starts at its first subfolder's (listed first), and a tree without any says

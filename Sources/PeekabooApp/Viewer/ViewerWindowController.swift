@@ -476,8 +476,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     var beforeListingRest: (@Sendable () -> Void)?
     /// The subfolders of the folder opened are still listing (internal for tests).
     var isListingTree: Bool { treeListing != nil }
-    /// How the listing of the tree opened last went (internal for tests and the trace): its batches and the longest
-    /// main-thread turn one took, and once it ended, what it listed.
+    /// How the listing of the tree opened last went (internal for tests and the trace): its batches and the most
+    /// CPU time of the main thread one took, and once it ended, what it listed.
     private(set) var treeStats = TreeStats()
     struct TreeStats {
         var batches = 0
@@ -7398,7 +7398,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// O(batch): the photo on screen and its decodes stay), the set of the folders listed so far in its place (O(1), the one
     /// it replaces freed off the main thread), the image list's rows below the others, and the HUD's count.
     private func appendTreeBatch(_ set: BrowseSet, _ files: [ImageFile]) {
-        let started = Trace.now()
+        let started = Trace.now(), startedCPU = CPUClusters.threadNanos()
         let named = spansFolders
         let listed = if case .set(let before) = browseSource { before.items.count } else { 1 }
         let files = takenWhileListing.isEmpty ? files : withoutTaken(files[...])
@@ -7418,12 +7418,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         updateHUD()
         landed(from: listed)
-        let ms = Trace.ms(since: started)
         treeStats.batches += 1
-        treeStats.longestBatchMs = max(treeStats.longestBatchMs, ms)
+        treeStats.longestBatchMs = max(treeStats.longestBatchMs, Double(CPUClusters.threadNanos() - startedCPU) / 1e6)
         if Trace.enabled {
             Trace.log(String(format: "tree: %d more images, %d in %d folders, main thread %.3f ms", files.count,
-                             pipeline.files.count, set.items.count, ms))
+                             pipeline.files.count, set.items.count, Trace.ms(since: started)))
         }
     }
 
