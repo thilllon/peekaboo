@@ -417,6 +417,12 @@ final class FileOperationsBatchTests: XCTestCase {
             XCTAssertEqual(photos.map { stored($0.url) }, before)
             XCTAssertEqual(stored(other), others)
         }
+        // What another app set between the batch and its undo gives way to the tags from before the batch.
+        let operations = FileOperations()
+        operations.record(FileOperations.tagAll(photos, change: rated(3)))
+        try FileOperations.write(FileOperations.Tags(names: ["Print", "★★★"], label: 2), to: photos[0].url)
+        XCTAssertEqual(try step(operations, undo: true), [])
+        XCTAssertEqual(photos.map { stored($0.url) }, before)
     }
 
     /// A photo that has the marks already is left alone, whatever the order of its tags, and is no part of the undo: marks set
