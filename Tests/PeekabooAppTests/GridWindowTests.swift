@@ -748,6 +748,31 @@ final class GridWindowTests: ViewerTestCase {
         XCTAssertTrue(spin(20) { FileOperations.isPicked(self.folder.appendingPathComponent("img06.jpg")) })
     }
 
+    /// A key that marks every pick (#115) does it from the grid, which says so: the tiles of all of them follow at once, each
+    /// painted once, and so do they for the undo.
+    func testMarksForThePicksShowOnTheirTilesAtOnce() throws {
+        let (viewer, grid) = try openFolder(60, at: 0, toml: "[keys]\n\"batch.picks:meta.rate:3\" = \"d\"\n", pick: { $0 % 4 == 1 })
+        XCTAssertTrue(spin(20) { grid.tiles.loader.pendingCount == 0 })
+        spin(0.05)
+        // Every row has a pick.
+        let files = viewer.pipeline.files, rows = grid.tiles.layer.sublayers?.filter { $0.contents != nil }.count ?? 0
+        var painted = grid.tiles.stats.painted
+        for (key, start, end, stars) in [
+            (Key.letter("d"), "Setting ★★★ on 15 picks…", "★★★ on 15 picks · ⌘Z", 3),
+            (nil, "Undo: putting back the tags of 15 photos…", "Undo: Tags of 15 photos", 0),
+        ] {
+            if let key { XCTAssertTrue(press(viewer, key)) } else { viewer.perform(.undo) }
+            XCTAssertEqual(text(grid.toast), start)
+            XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && self.text(grid.toast) == end }, text(grid.toast) ?? "-")
+            XCTAssertTrue(spin(20) { files.enumerated().allSatisfy { grid.tiles.marks($1).rating == ($0 % 4 == 1 ? stars : 0) } })
+            drainMainQueue()
+            spin(0.05)
+            XCTAssertEqual(grid.tiles.stats.painted, painted + rows, "each row there is once")
+            painted = grid.tiles.stats.painted
+        }
+        XCTAssertTrue(viewer.gridInFront)
+    }
+
     /// The Trash, a rename and a print are for the photo with the border, and the sheets of the last two are the grid's.
     func testFileActionsAreForThePhotoWithTheBorder() throws {
         let trash = root.appendingPathComponent("Trash", isDirectory: true)

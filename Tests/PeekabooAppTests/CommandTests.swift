@@ -223,6 +223,31 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.files.count, 8)
     }
 
+    /// Marks for every pick, or every photo of a filter (#115), ask nothing and name no folder: another app sets them, and hears
+    /// how many got them once the last one has; the command after it goes by the new marks. An error says what did not happen.
+    func testABatchOfMarksAnswersWithItsSummary() throws {
+        let viewer = try makeViewer()
+        let urls = try openPicks(viewer)
+        viewer.confirm = { _, _, _ in XCTFail("it asks"); return false }
+        XCTAssertEqual(run(viewer, "batch.picks:meta.rate:3"), .text("★★★ on 5 picks · ⌘Z"))
+        XCTAssertEqual(names(run(viewer, picks: "rating:3")), [1, 2, 4, 6, 7].map { urls[$0].lastPathComponent })
+        XCTAssertEqual(run(viewer, "batch.picks:meta.rate:3"), .text("5 picks had ★★★ already"))
+        XCTAssertEqual(run(viewer, "batch.filtered:meta.label:blue"), .failed("No filter on: View › Filter chooses one"))
+        XCTAssertEqual(run(viewer, "view.filter:label:red"), .text("Filter: Red · 2"))
+        XCTAssertEqual(run(viewer, "batch.filtered:meta.flag:reject"), .text("Reject on 2 photos · ⌘Z"))
+        XCTAssertEqual(names(run(viewer, picks: "picks")), [1, 4, 7].map { urls[$0].lastPathComponent })
+        XCTAssertEqual(run(viewer, "app.undo"), .text("Undo: Tags of 2 photos"))
+        XCTAssertEqual(names(run(viewer, picks: "picks"))?.count, 5)
+        chmod(urls[4].path, 0o444)
+        if getuid() != 0 {
+            XCTAssertEqual(run(viewer, "batch.picks:meta.rate:0"),
+                           .failed("Rating cleared on 4 of 5 picks · 1 failed: Cannot tag img04.jpg: Permission denied · ⌘Z"))
+        }
+        chmod(urls[4].path, 0o644)
+        XCTAssertEqual(run(viewer, "batch.picks:meta.flag:none"), .text("Flag cleared on 5 picks · ⌘Z"))
+        XCTAssertEqual(run(viewer, "batch.picks:meta.flag:none"), .failed("No picks: P picks the photo on screen"))
+    }
+
     /// Work that fails after the action's toast makes the answer an error: a copy into a folder it may not write, an
     /// app that cannot open the photo.
     func testAFailureThatComesLateIsAnError() throws {

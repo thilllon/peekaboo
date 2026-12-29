@@ -2713,6 +2713,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// only the picks seen so far, such as the photo on screen).
     private var picksKnown: Bool { !picksListing.isEmpty }
 
+    /// The marks known are those of now: not while the tags a batch has just written are read (`picksToRead`), when what is done
+    /// with every photo of a mark would be done with those that had it before.
+    private var marksKnown: Bool { picksKnown && (picksToRead.isEmpty || !picks.isReading) }
+
     /// Which files of the browsing set are picks, rejects, rated and coloured (the same tag read): read off the main thread
     /// (utility QoS) after this run-loop turn, so at launch after the first frame. Files of the listing read last keep
     /// their known state while they are unchanged on disk; new, changed and returning files are read. The metadata sweep
@@ -2913,10 +2917,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         picks.finishRead(read)
         picksRevision &+= 1
         marksRevision &+= 1
-        Retired.release(picksListing, picksToRead)
+        Retired.release(picksListing)
         picksListing = read.listing
-        let isMarked = !picksToRead.isEmpty
-        picksToRead = []
+        // While a batch marks its photos they wait for the read at its end: this one may have been before the marks.
+        let isMarked = !picksToRead.isEmpty && fileActionsMade?.isMarking != true
+        if isMarked {
+            Retired.release(picksToRead)
+            picksToRead = []
+        }
         // The lines of the photo on screen and its neighbours show their tags too.
         defer {
             if isMarked { for case let file? in [pipeline.currentFile] + nearPhotos() { loadTags(for: file) } }
@@ -2934,8 +2942,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 return
             }
             // The picks-only view follows the picks; another filter any file's marks, which the read may have changed.
-            if filter != .picks || picks.urls != before || !wasKnown { refreshFilteredSet() }
-            if filter != .picks, !pipeline.files.contains(where: matches) {
+            if filter == .picks {
+                if picks.urls != before || !wasKnown { refreshFilteredSet() }
+            } else if !refreshFilteredSet(unlessEmpty: true) {
                 clearFilter(toast: "No photos in \(place) match \(filterName)")
                 return
             }
@@ -3069,17 +3078,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Rebuild the filtered set after the marks of photos not on screen changed (an undo, a redo, a read), keeping the
-    /// photo on screen.
-    private func refreshFilteredSet() {
-        guard let filter, let current = pipeline.currentFile else { return }
+    /// photo on screen. Returns whether the filter keeps any photo; when it keeps none, `unlessEmpty` leaves the set as it is, for
+    /// the caller to end the filter: the whole folder then follows it in one change.
+    @discardableResult
+    private func refreshFilteredSet(unlessEmpty: Bool = false) -> Bool {
+        guard let filter, let current = pipeline.currentFile else { return false }
         if slideshow?.shuffled != nil { stopSlideshow() }  // the filtered set is made in the folder's order
         mergeViewIntoAllFiles()
         let set = picks.subset(of: allFiles, by: filter, keeping: current)
-        guard set.files != pipeline.files else { return }
+        let isEmpty = set.files.count < 2 && !set.files.contains(where: matches)
+        guard set.files != pipeline.files, !(isEmpty && unlessEmpty) else { return !isEmpty }
         pipeline.setFiles(set.files, index: set.kept ?? 0)
         reorderPanes()  // another pane's photo may have left, and nothing else presents
         prepareNewNeighbours()
         updateHUD()
+        return !isEmpty
     }
 
     /// The browsing set changed around the photo on screen: the pipeline decodes its new neighbours, and those the set kept
@@ -3170,7 +3183,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard let file = pipeline.currentFile else { return }
-        guard !listingPending, picksKnown else {
+        guard !listingPending, marksKnown else {
             refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
@@ -3257,7 +3270,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             kept = filter
             photos = filter == .picks ? .picks : .photos
         }
-        guard !listingPending, picksKnown else {
+        guard !listingPending, marksKnown else {
             refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
@@ -3784,7 +3797,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard pipeline.currentFile != nil else { return }
-        guard !listingPending, picksKnown else {
+        guard !listingPending, marksKnown else {
             refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
