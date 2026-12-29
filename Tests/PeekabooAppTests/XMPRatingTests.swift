@@ -128,7 +128,8 @@ final class XMPRatingTests: ViewerTestCase {
         XCTAssertEqual(chflags(locked, UInt32(UF_IMMUTABLE)), 0)
         defer { chflags(locked, 0) }
         openAndWait(viewer, [raws[0]])
-        XCTAssertTrue(spin(20) { self.picks(viewer).count == 2 })
+        XCTAssertTrue(spin(20) { (self.property(viewer, "picksListing") as [ImageFile]?)?.isEmpty == false
+                && !self.picks(viewer).isReading })
         viewer.perform(.picksOnly)
         var seconds: TimeInterval = 0
         hud(viewer).onToast = { seconds = $1 }

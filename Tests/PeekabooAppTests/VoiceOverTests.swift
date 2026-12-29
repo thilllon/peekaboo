@@ -544,6 +544,20 @@ final class VoiceOverTests: ViewerTestCase {
         viewer.perform(.undo)
         XCTAssertTrue(spin(20) { self.said.last?.contains("Tags of 2 photos") == true && self.said.last?.contains("img00") == true })
         XCTAssertEqual(said.last, "Undo: Tags of 2 photos. img00.jpg, 1 of 3, Pick")
+
+        // How many photos a filter begun before they are read keeps is said once they are.
+        let held = DispatchQueue(label: "the folder's tag read")
+        held.suspend()
+        viewer.picksReadQueue = held
+        viewer.perform(.batch(.picks, .rate(4)))
+        XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation })
+        viewer.perform(.filter("rating:4"))
+        let words = said.count
+        let voiceOver: VoiceOver = try XCTUnwrap(property(viewer, "voiceOver"))
+        let scene: () -> VoiceOver.Scene? = try XCTUnwrap(property(voiceOver, "scene"))
+        XCTAssertEqual(scene()?.awaits.contains(.count), true)
+        held.resume()
+        XCTAssertTrue(spin(20) { self.said.count > words && self.said.last?.contains("1 of 2 in") == true }, said.last ?? "-")
     }
 
     /// A photo that turns out not to open is said again, with the reason.

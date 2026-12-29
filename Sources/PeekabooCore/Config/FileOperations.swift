@@ -621,7 +621,7 @@ public final class FileOperations {
         case .tagged(let url, let before, let after):
             return try marked(entry, url, before, isChange: before != after, &work)
         case .sidecar(let raw, _, let replaced):
-            try XMPSidecar.write(replaced, for: raw, unlessSaid: {})
+            try XMPSidecar.write(replaced, for: raw)
             return entry
         case .turned(let url, _, let edits):
             return try turned(entry, url, edits.reversed, back: true, &work)

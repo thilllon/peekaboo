@@ -217,7 +217,7 @@ public enum XMPSidecar {
         var edit = edit
         var replaced = Edit()
         if created {
-            if check != nil, edit.isSaid(by: Edit()) { return written(false, Edit()) }
+            if check != nil, edit.isSaid(by: Edit()) { return written(false, Edit()) }  // before the photo is read
             let seed = ownRating()
             if edit.rating == nil { edit.rating = .some(seed) }
             replaced = Edit(rating: .some(seed), label: edit.label.map { _ in nil },

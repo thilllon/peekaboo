@@ -698,13 +698,86 @@ final class BatchMarksTests: ViewerTestCase {
             XCTAssertEqual(viewer.pipeline.currentFile?.name, name, line: line)
             return parts(viewer).contains { $0.contains(red) }
         }
+        /// `action` on every photo, once the lines of the neighbours are drawn: they are drawn anew then, with no step to do it.
+        func run(_ action: Action) {
+            XCTAssertTrue(spin(30) { viewer.neighbourLinesDrawnForTests })
+            viewer.perform(action)
+            settle(viewer)
+        }
         let names = names(viewer), isPicked = names.map { picked.map(\.lastPathComponent).contains($0) }
         for k in 1..<8 { XCTAssertFalse(steps(.next, to: names[k])) }
-        viewer.perform(.batch(.picks, .label("red")))
-        settle(viewer)
+        run(.batch(.picks, .label("red")))
         for k in (0..<7).reversed() { XCTAssertEqual(steps(.previous, to: names[k]), isPicked[k], names[k]) }
-        viewer.perform(.undo)
-        settle(viewer)
+        run(.undo)
         for k in 1..<8 { XCTAssertFalse(steps(.next, to: names[k]), names[k]) }
+    }
+
+    /// While an undo or a redo changes the marks before they were read once, a read of the folder says nothing of them: a filter
+    /// begun then goes on waiting, whatever else that read finds, and one begun after it waits too.
+    func testAFilterWaitsForTheMarksOfAnUndoToo() throws {
+        let (viewer, _, picked) = try openPicks(at: 1)
+        let picks = picked.map(\.lastPathComponent)
+        /// Until `name`, a new photo with `tags`, is in the folder and its tags are read, but not the marks of what runs.
+        func add(_ name: String, _ tags: [String], line: UInt = #line) throws {
+            let made = writeImage(out.appendingPathComponent(name), width: 300, height: 200, gray: 0.5)
+            try FileOperations.write(FileOperations.Tags(names: tags), to: made)
+            try FileManager.default.moveItem(at: made, to: folder.appendingPathComponent(name))
+            XCTAssertTrue(spin(20) {
+                viewer.rescanFolder()
+                return (self.property(viewer, "picksListing") as [ImageFile]?)?.contains { $0.name == name } == true
+                    && !self.picks(viewer).isReading
+            }, line: line)
+        }
+        func ends(line: UInt = #line) { XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation }, line: line) }
+        // Blue, not blue and blue again, before any of it is read.
+        var reads = HeldReads(viewer)
+        viewer.perform(.batch(.picks, .label("blue")))
+        ends()
+        viewer.perform(.undo)
+        ends()
+        var hold = holdMarks(of: "img04.jpg")
+        viewer.perform(.redo)
+        reach(hold)
+        XCTAssertEqual(toastAfter(viewer, .filter("label:blue")), "Filter: Blue (reading the tags…)")
+        reads.release()
+        try add("img08.jpg", [])
+        XCTAssertEqual(names(viewer), ["img01.jpg"])
+        XCTAssertTrue(parts(viewer).contains("Blue …"), "\(parts(viewer))")
+        viewer.perform(.filter("none"))
+        XCTAssertEqual(toastAfter(viewer, .filter("label:blue")), "Filter: Blue (reading the tags…)")
+        hold.release()
+        settle(viewer)
+        XCTAssertEqual(names(viewer), picks)
+
+        // No picks, and picks again; another app's pick comes meanwhile.
+        reads = HeldReads(viewer)
+        viewer.perform(.batch(.filtered, .flag("none")))
+        ends()
+        hold = holdMarks(of: "img04.jpg")
+        viewer.perform(.undo)
+        reach(hold)
+        viewer.perform(.filter("none"))
+        XCTAssertEqual(toastAfter(viewer, .picksOnly), "Picks only (reading the tags…)")
+        reads.release()
+        try add("img09.jpg", ["Pick"])
+        hold.release()
+        settle(viewer)
+        XCTAssertEqual(names(viewer), picks + ["img09.jpg"])
+    }
+
+    /// A copy of the picks reads their tags itself: the marks a batch has just set are known with it.
+    func testACopyReadsTheMarksToo() throws {
+        let (viewer, _, picked) = try openPicks()
+        let reads = HeldReads(viewer)
+        viewer.perform(.batch(.picks, .rate(3)))
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation })
+        viewer.perform(.copyPicks(out.path))
+        XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation && !self.picks(viewer).isReading })
+        XCTAssertEqual(picks(viewer).ratedCount(atLeast: 3), 5)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path).sorted(), picked.map(\.lastPathComponent))
+        viewer.perform(.batch(.picks, .label("red")))
+        reads.release()
+        settle(viewer)
+        XCTAssertEqual(toastText(viewer), "Label Red on 5 picks · ⌘Z")
     }
 }

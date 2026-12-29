@@ -2130,7 +2130,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var listing = false, tree = false, refused = false
         /// The photos are named after their folders (`spansFolders`).
         var folders = false
-        var filter = "", filterKnown = false, picksKnown = false, picks = 0, rated = 0, rejects = 0, target = 0, minRating = 0
+        var filter = "", picksKnown = false, picks = 0, rated = 0, rejects = 0, target = 0, minRating = 0
         var autoAdvance = false, mode = AppConfig.HUDMode.minimal
         /// The burst view's bursts (`burstsChanges`; -1 with the view off, whose lines name no burst).
         var bursts = -1
@@ -2158,8 +2158,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return HUDState(open: openGeneration, files: pipeline.files.count, filesRevision: pipeline.filesRevision,
                         listing: listingPending, tree: treeListing != nil, refused: refusedListing != nil,
                         folders: spansFolders,
-                        filter: filter == nil ? "" : filterName, filterKnown: filterKnown, picksKnown: picksKnown,
-                        picks: picks.count, rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
+                        filter: filter == nil ? "" : filterName, picksKnown: picksKnown, picks: picks.count,
+                        rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
                         target: configStore.config.cullTarget, minRating: minRating, autoAdvance: autoAdvance, mode: hud.mode,
                         bursts: burstView ? burstsChanges : -1, pane: hud.paneSize, style: hud.style,
                         drawable: viewerView.metalLayer.drawableSize, keepZoom: renderer.keepZoom,
@@ -2942,10 +2942,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let beganBefore = filterAwaitsMarks
         filterAwaitsMarks = beganBefore && marksDue
-        // The lines of the photo on screen and its neighbours show their tags too.
+        // The lines of the photo on screen and of its neighbours show their tags too.
         defer {
             if isMarked {
-                for case let file? in [pipeline.currentFile] + nearPhotos() { loadTags(for: file) }
+                if let file = pipeline.currentFile { loadTags(for: file) }
                 if !pipeline.isSkimming { prepareNeighbourInfo() }
             }
         }
