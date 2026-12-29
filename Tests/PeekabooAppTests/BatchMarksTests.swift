@@ -550,8 +550,10 @@ final class BatchMarksTests: ViewerTestCase {
         reach(hold)
         try FileOperations.write(FileOperations.Tags(names: ["Reject"]), to: urls[5])
         viewer.tagCacheLimit = 0  // what is known of its neighbours is forgotten at the next one
-        show(viewer, "img05.jpg")
-        XCTAssertTrue(spin(20) { (self.property(viewer, "tagReadSerials") as [URL: Int]?)?.isEmpty == true })
+        for name in ["img05.jpg", "img00.jpg"] {
+            show(viewer, name)
+            XCTAssertTrue(spin(20) { (self.property(viewer, "tagReadSerials") as [URL: Int]?)?.isEmpty == true })
+        }
         XCTAssertEqual(picks(viewer).rejectCount, 0)
         queue.resume()
         isHeld = false

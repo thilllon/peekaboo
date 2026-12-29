@@ -194,10 +194,18 @@ final class XMPRatingTests: ViewerTestCase {
         }
         viewer.perform(.rate(1))
         XCTAssertEqual(toastText(viewer), "★")
-        XCTAssertEqual(viewer.rescanStats.compared, compared, "listed with a part of the sidecars")
+        viewer.rescanFolder()
+        XCTAssertEqual(property(viewer, "rescanInFlight"), false, "it would list a part of the sidecars")
         go.signal()
+        // Nor is one taken away once it has ended, until its new sidecar is listed.
+        asSoonAs({ !viewer.isRunningFileOperation }) { [self] in
+            XCTAssertEqual(toastText(viewer), "★★★ on 3 picks · ⌘Z")
+            for action: Action in [.trash, .move("./_out")] {
+                viewer.perform(action)
+                XCTAssertEqual(toastText(viewer), "Still reading the folder: try again in a moment", action.id)
+            }
+        }
         waitForListing(after: "the batch", in: viewer, since: compared)
-        XCTAssertEqual(toastText(viewer), "★★★ on 3 picks · ⌘Z")
         settle()
         XCTAssertLessThanOrEqual(viewer.rescanStats.compared, compared + 2, "at most once more, for late folder events")
         XCTAssertEqual(raws.map { value($0, "xmp:Rating") }, ["1", "3"])
