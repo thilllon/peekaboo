@@ -698,10 +698,13 @@ final class BatchMarksTests: ViewerTestCase {
             XCTAssertEqual(viewer.pipeline.currentFile?.name, name, line: line)
             return parts(viewer).contains { $0.contains(red) }
         }
-        /// `action` on every photo, once nothing of the last step is left to do: the neighbours' lines are made anew after it, and
-        /// their tags read for them, with no step to do it.
+        /// `action` on every photo, once the steps are no skim any more, during which no neighbour's line is made, and nothing of
+        /// the last one is left to do: the neighbours' lines are made anew after it, and their tags read for them, with no step
+        /// to do it.
         func run(_ action: Action) {
-            XCTAssertTrue(spin(30) { (self.property(viewer, "prepareAfterSkim") as DispatchWorkItem?) == nil })
+            XCTAssertTrue(spin(30) {
+                !viewer.pipeline.isSkimming && (self.property(viewer, "prepareAfterSkim") as DispatchWorkItem?) == nil
+            })
             viewer.perform(action)
             settle(viewer)
         }
