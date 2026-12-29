@@ -289,6 +289,23 @@ final class PhotoExporterTests: XCTestCase {
         XCTAssertLessThan(try export(url, "quality=30").count, try export(url, "quality=95").count)
     }
 
+    /// In another process too, where a Swift dictionary has its keys in another order, as one of another capacity has here.
+    func testWhatAFileSaysOfItselfHasOneOrder() {
+        let names = (0..<40).map { "Key\($0)" as CFString }
+        func keys(_ capacity: Int) -> (stored: [String], ordered: [String], inner: [String]) {
+            var values = [CFString: Any](minimumCapacity: capacity)
+            for name in names { values[name] = 1 }
+            let outer = PhotoExporter.ordered(["outer" as CFString: values])
+            return (values.keys.map { $0 as String }, PhotoExporter.ordered(values).allKeys.compactMap { $0 as? String },
+                    (outer["outer"] as? NSDictionary)?.allKeys.compactMap { $0 as? String } ?? [])
+        }
+        let (few, many) = (keys(40), keys(4000))
+        XCTAssertNotEqual(few.stored, many.stored)
+        XCTAssertEqual(few.ordered, many.ordered)
+        XCTAssertEqual(few.inner, many.inner)
+        XCTAssertEqual(few.inner.count, 40)
+    }
+
     /// Core Graphics keeps its converted copies of the last 32 images that it drew: 24 MB for each of these, if drawn whole.
     func testExportsInARowKeepNoPictures() throws {
         func inUse() -> Int {

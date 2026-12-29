@@ -45,7 +45,7 @@ public struct PhotoExporter: Sendable {
             var properties = Self.metadata(of: photo.source, recipe.metadata)
             properties[kCGImageDestinationLossyCompressionQuality] = Double(recipe.quality) / 100
             let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
-            if let destination { CGImageDestinationAddImage(destination, image, properties as CFDictionary) }
+            if let destination { CGImageDestinationAddImage(destination, image, Self.ordered(properties)) }
             guard let destination, CGImageDestinationFinalize(destination) else {
                 throw FileOperations.Failure("macOS cannot write it as \(recipe.format.rawValue.uppercased())")
             }
@@ -188,6 +188,16 @@ public struct PhotoExporter: Sendable {
         }
         if kept == .all { take(kCGImagePropertyGPSDictionary, nil) }
         return found
+    }
+
+    /// `dictionary`, and those in it, in one order, which ImageIO writes them in: a Swift dictionary has another one in every
+    /// process, and the bytes of the same export would be others after a launch (internal for tests).
+    static func ordered(_ dictionary: [CFString: Any]) -> NSDictionary {
+        let made = NSMutableDictionary()
+        for (key, value) in dictionary.sorted(by: { ($0.key as String) < ($1.key as String) }) {
+            made[key] = (value as? [CFString: Any]).map(ordered) ?? value
+        }
+        return made
     }
 
     private static let tiff = [
