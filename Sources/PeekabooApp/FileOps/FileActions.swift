@@ -79,9 +79,9 @@ struct FileActionResult: Equatable {
     /// The toast reports work running in the background: `.start` begins a run of progress toasts, and each `.update`
     /// shows only while the one before it is still on screen, so it never covers what the user did meanwhile.
     var progress: ProgressToast?
-    /// The folders a move, a copy or an export put its files into: a folder opened with its subfolders leaves each out (#120) when
-    /// the move or the folder panel made it, or when it held none of the tree's photos, so that a file moved there
-    /// leaves the set and a copy never joins it.
+    /// The folders a move, a copy or an export put its files into: a folder opened with its subfolders leaves each out
+    /// (#120) when the move or the folder panel made it, or when it held none of the tree's photos, so that a file moved
+    /// there leaves the set and a copy never joins it.
     var destinations: [Destination] = []
     /// How it ended: what a command of another app is told (#134), and whether the undos that wait (#125) go too. The
     /// viewer shows the toast either way.
@@ -599,6 +599,7 @@ final class FileActions {
         private let group = DispatchGroup()
         private let lock = NSLock()
         private var running = 0
+        private var ended = 0
         private var stopping = false
 
         /// The app quits: a batch ends before its next photo.
@@ -612,12 +613,13 @@ final class FileActions {
 
         /// The files are done (any thread); the result may still be on its way to the main thread.
         func end() {
-            lock.withLock { running -= 1 }
+            lock.withLock { (running, ended) = (running - 1, ended + 1) }
             ProcessInfo.processInfo.enableSuddenTermination()
             group.leave()
         }
 
-        /// Stop before the next photo and call `done` (any thread) once nothing runs; false when nothing does.
+        /// Stop before the next photo and call `done` (any thread) once nothing runs, or nothing goes on (`watch`: it may be
+        /// called twice then); false when nothing runs.
         func stop(_ done: @escaping @Sendable () -> Void) -> Bool {
             let runs = lock.withLock { () -> Bool in
                 stopping = running > 0
@@ -628,12 +630,28 @@ final class FileActions {
                 lock.withLock { stopping = false }
                 done()
             }
+            watch(done)
             return true
+        }
+
+        /// `done` once no work has ended from one look to the next (a hung network share must not keep the app from quitting).
+        /// Exports in line (#127) end one after another, and each has that time.
+        private func watch(_ done: @escaping @Sendable () -> Void) {
+            let before = lock.withLock { ended }
+            FileActions.lookLater { [self] in
+                let (runs, goesOn) = lock.withLock { (running > 0, ended > before) }
+                if runs { goesOn ? watch(done) : done() }
+            }
         }
     }
 
+    /// How long a quit waits for one photo's files (`FileWork.watch`); tests look when they like.
+    static var lookLater: (@escaping @Sendable () -> Void) -> Void = {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: $0)
+    }
+
     /// The app quits: the work on a photo and its companions stops before its next photo, and `done` is called (any
-    /// thread, never by way of the main queue) once the one it is at is whole. False when none runs.
+    /// thread, never by way of the main queue) once the one it is at is whole, or takes too long. False when none runs.
     func stopForQuit(_ done: @escaping @Sendable () -> Void) -> Bool { work.stop(done) }
 
     /// An XMP sidecar write that ended (#108).
@@ -2849,7 +2867,8 @@ final class FileActions {
 
     /// `file.export:<recipe>`: a new file made from `photo` on a queue of its own, after those asked for before. Until then nothing
     /// takes the photo away, renames it or writes to it, as while it is copied; one that is on its way itself, or that its
-    /// rotation is being saved into, is not exported. `capture`: as `rename` has it.
+    /// rotation is being saved into, is not exported, nor one of a folder where files get other names now (#125): its own may
+    /// be one of them. Another app may still give its name to another file. `capture`: as `rename` has it.
     func export(_ photo: ExportPhoto, as text: String, capture: CaptureMetadata?, context: FileActionContext) -> FileActionResult {
         let file = photo.file, recipe: ExportRecipe
         do {
@@ -2858,7 +2877,9 @@ final class FileActions {
             return .failed("Cannot export \(file.name): \(error)")
         }
         func refusal(asked: UInt64? = nil) -> FileActionResult? {
-            renamedSinceListed(file, asked: asked) ?? stillParts([file]).map { .failed($0) }
+            if let refusal = renamedSinceListed(file, asked: asked) { return refusal }
+            let renames = isRenaming ? stillChanges(file.url.deletingLastPathComponent()) : nil
+            return (stillParts([file]) ?? renames).map { .failed($0) }
         }
         if let refusal = refusal() { return refusal }
         let asked = recipe.folder == "ask" ? FileOperations.imageFile(at: file.url).fileID : nil
@@ -2870,6 +2891,7 @@ final class FileActions {
         if let asked, let refusal = refusal(asked: asked) { return refusal }
         if let still = stillChanges(folder) { return .failed(still) }
         let placed = FileActionResult.Destination(folder: folder, made: chosenNew || !isThere(folder))
+        let source = photo.source, fileID = FileOperations.imageFile(at: source).fileID
         let photos = PhotosOnTheWay { [PhotosOnTheWay.Photo(file, to: nil)] }
         let operation = begins(InFlight("exporting \(file.name) to \(folder.lastPathComponent)",
                                         at: operations.begin { $0 == file.url || file.companionURLs.contains($0) }, isAwaited: true,
@@ -2878,9 +2900,15 @@ final class FileActions {
             try FileOperations.export(file.url, toFolder: folder) {
                 let started = Trace.now()
                 defer { Trace.log(String(format: "export %@ (%@): made in %.1f ms", file.name, text, Trace.ms(since: started))) }
+                let data = Result { try PhotoExporter(recipe, device: RenderContext.shared.device).data(for: photo) }
+                let there = FileOperations.imageFile(at: source).fileID
+                guard there == fileID else {
+                    let name = source.lastPathComponent
+                    throw FileOperations.Failure(there == 0 ? "\(name) is no longer there"
+                                                     : "another file has the name \(name) now")
+                }
                 do {
-                    return (try recipe.fileName(for: file, capture: capture),
-                            try PhotoExporter(recipe, device: RenderContext.shared.device).data(for: photo))
+                    return (try recipe.fileName(for: file, capture: capture), try data.get())
                 } catch let error as DecodeError {
                     throw FileOperations.Failure(DecodeError.reason(error, for: file))
                 }

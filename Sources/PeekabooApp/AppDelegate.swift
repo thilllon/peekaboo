@@ -243,8 +243,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private struct WeakDelegate: @unchecked Sendable { weak var value: AppDelegate? }
     /// The quit waits for a file operation (`applicationShouldTerminate`).
     private var quitWaits = false
-    /// How long a quit waits for one photo's files at most (a hung network share must not keep the app from quitting).
-    private static let quitTimeout: TimeInterval = 30
 
     /// A quit while photos are renamed, trashed or moved with their companions (#125, #107): the work stops as with Esc, but
     /// never between a photo and its RAW or sidecar, so the quit waits for the photo it is at. The wait does not need
@@ -263,7 +261,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard viewer?.stopFileOperationsForQuit(goOn) == true else { return .terminateNow }
         quitWaits = true
         Trace.log("quit: waits for the file operation")
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.quitTimeout, execute: goOn)
         return .terminateLater
     }
 

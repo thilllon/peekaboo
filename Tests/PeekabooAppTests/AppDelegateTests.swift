@@ -118,6 +118,65 @@ final class AppDelegateTests: ViewerTestCase {
         XCTAssertEqual(replies, 1)
     }
 
+    /// Exports in line (#127) end one after another: a quit waits for all of them, each as long as for one photo's files, and
+    /// goes on without them once none ended in that time.
+    func testAQuitWaitsForTheExportsWhileTheyGoOn() throws {
+        let photo = writeImage(folder.appendingPathComponent("a.jpg"), width: 600, height: 400, gray: 0.4)
+        let delegate = AppDelegate()
+        delegate.presentation = .headless
+        self.delegate = delegate
+        var replies = 0, looks: [@Sendable () -> Void] = []
+        delegate.replyToTerminate = { replies += 1 }
+        let (lookLater, lock) = (FileActions.lookLater, NSLock())
+        FileActions.lookLater = { look in lock.withLock { looks.append(look) } }
+        defer { FileActions.lookLater = lookLater }
+        delegate.application(NSApp, open: [photo])
+        let viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
+        XCTAssertTrue(spin(10) { viewer.displayedFile?.name == "a.jpg" })
+        // The time a photo's files have is over.
+        func timeIsUp() throws {
+            let look = try XCTUnwrap(lock.withLock { looks.popLast() })
+            XCTAssertEqual(lock.withLock { looks.count }, 0)
+            look()
+            drainMainQueue()
+        }
+        // Lets one export after another go by.
+        let next = DispatchSemaphore(value: 0), begun = DispatchSemaphore(value: 0)
+        func hold() {
+            FileActions.exports.async {
+                begun.signal()
+                _ = next.wait(timeout: .now() + 60)
+            }
+        }
+        for side in [300, 200, 100] {
+            hold()
+            viewer.perform(.export("size=\(side) to=./Web name={stem}_\(side)"))
+        }
+        hold()
+        begun.wait()
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        for _ in 0..<2 {
+            next.signal()
+            begun.wait()
+            try timeIsUp()
+            XCTAssertEqual(replies, 0, "another export ended meanwhile")
+        }
+        try timeIsUp()
+        XCTAssertEqual(replies, 1, "nothing goes on")
+        let web = folder.appendingPathComponent("Web").path
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: web).sorted(), ["a_200.jpg", "a_300.jpg"])
+        next.signal()
+        next.signal()
+        XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation })
+        XCTAssertEqual(replies, 1)
+        // One that ends in time: no look is waited for.
+        viewer.perform(.export("size=50 to=./Web"))
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        XCTAssertTrue(spin(20) { replies == 2 })
+        try timeIsUp()
+        XCTAssertEqual(replies, 2)
+    }
+
     /// ⌘Z waits for a photo that is trashed with its RAW, and then the app quits: the quit waits for the photo, and the undo
     /// does not begin after it, in the middle of which the app would end.
     func testAQuitDropsTheUndoThatWaits() throws {

@@ -19,6 +19,7 @@ final class ExportViewerTests: ViewerTestCase {
     override func tearDown() {
         FileOperations.trashFolder = nil
         FileOperations.beforeRewriting = nil
+        FileOperations.beforeRenaming = nil
         FileOperations.whileCopying = nil
         FileOperations.movesByCopying = false
         super.tearDown()
@@ -208,6 +209,55 @@ final class ExportViewerTests: ViewerTestCase {
         XCTAssertEqual(names(web), [])
     }
 
+    /// The new name comes first: an export asked for meanwhile would look for the photo by the old one. The undo of a rename is
+    /// one too.
+    func testAPhotoThatIsBeingRenamedIsNotExported() throws {
+        let viewer = try makeViewer(toml: "[keys]\n\"k\" = [\"file.rename:other\", \"file.export:size=300 to=./Web\"]\n")
+        openAndWait(viewer, [writeSequence(2)[0]])
+        let naming = RenameHold(before: "img00.jpg")
+        XCTAssertTrue(viewer.handleKey(keyDown(viewer, keyCode: kVK_ANSI_K, characters: "k")))
+        let toast = toastText(viewer)
+        naming.release()
+        done(viewer)
+        XCTAssertEqual(toast, "Still renaming img00.jpg: wait for it to finish")
+        XCTAssertTrue(spin(10) { viewer.pipeline.currentFile?.name == "other.jpg" })
+        XCTAssertEqual(names(folder), ["img01.jpg", "other.jpg"])
+
+        let undoing = RenameHold(before: "other.jpg")
+        viewer.perform(.undo)
+        undoing.wait()
+        viewer.perform(.export("size=300 to=./Web"))
+        let undo = toastText(viewer)
+        undoing.release()
+        done(viewer)
+        XCTAssertEqual(undo, "Still undoing the last change: wait for it to finish")
+        XCTAssertTrue(spin(10) { viewer.pipeline.currentFile?.name == "img00.jpg" })
+        viewer.perform(.export("size=300 to=./Web"))
+        done(viewer)
+        XCTAssertEqual(names(web), ["img00.jpg"])
+    }
+
+    /// Another app renames the photo while its export waits: the photo that has its name then is not exported for it, nor a file
+    /// that is no longer there.
+    func testAnotherPhotoWithItsNameIsNotExportedForIt() throws {
+        let viewer = try makeViewer(), urls = writeSequence(3), files = FileManager.default
+        for (left, why) in [(urls[1], "another file has the name img00.jpg now"), (nil, "img00.jpg is no longer there")] {
+            openAndWait(viewer, [urls[0]])
+            let isThere = left != nil
+            FileActions.exports.suspend()
+            viewer.perform(.export("size=300 to=./Web"))
+            let toast = toastText(viewer)
+            let away = root.appendingPathComponent("away \(isThere).jpg")
+            _ = Result { try files.moveItem(at: urls[0], to: away) }
+            if let left { _ = Result { try files.moveItem(at: left, to: urls[0]) } }
+            FileActions.exports.resume()
+            done(viewer)
+            XCTAssertEqual(toast, "Exporting img00.jpg…")
+            XCTAssertEqual(toastText(viewer), isThere ? "Cannot export img00.jpg: \(why)" : why)
+            XCTAssertFalse(FileOperations.itemExists(web))
+        }
+    }
+
     /// A photo that cannot be decoded, and a recipe's folder that cannot be made: the reason, and nothing left there.
     func testWhatFailsSaysWhy() throws {
         let viewer = try makeViewer()
@@ -218,7 +268,7 @@ final class ExportViewerTests: ViewerTestCase {
         viewer.perform(.export("to=./Web"))
         done(viewer)
         XCTAssertEqual(toastText(viewer), "Cannot export a.jpg: Unsupported format")
-        XCTAssertEqual(names(web), [])
+        XCTAssertFalse(FileOperations.itemExists(web), "an empty folder")
         viewer.perform(.export("to=./a.jpg/Web"))
         done(viewer)
         XCTAssertEqual(toastText(viewer)?.hasPrefix("Cannot export a.jpg: cannot create the folder Web ("), true, toastText(viewer) ?? "")
