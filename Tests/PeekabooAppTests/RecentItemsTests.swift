@@ -111,7 +111,7 @@ final class RecentItemsTests: ViewerTestCase {
         let recent = OpenRecentMenu(urls: { items }, open: { opened.append($0) }, clear: { items = [] })
         let main = MainMenu.make(keymap: .default, target: NSObject(), openRecent: recent)
         let file = try XCTUnwrap(main.items.first { $0.title == "File" }?.submenu)
-        XCTAssertEqual(file.items.prefix(3).map(\.title), ["Open…", "Open Recent", KeyLabels.title(.openWithChooser)])
+        XCTAssertEqual(file.items.prefix(4).map(\.title), ["Open…", "Open Recent", "Import…", KeyLabels.title(.openWithChooser)])
         let submenu = try XCTUnwrap(file.items[1].submenu)
         XCTAssertEqual(submenu.items, [], "made when it opens, never at launch")
         submenu.delegate?.menuNeedsUpdate?(submenu)

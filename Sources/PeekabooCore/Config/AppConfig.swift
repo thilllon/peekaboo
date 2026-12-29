@@ -97,6 +97,10 @@ public struct AppConfig: Sendable, Equatable {
     public var slideshowLoop = true
     /// `slideshow.shuffle`: the slideshow plays the browsing set in a random order, starting at the photo on screen.
     public var slideshowShuffle = false
+    /// `import.to`: the folder that the import window (#131, `app.import`) copies photos to.
+    public var importTo = "~/Pictures"
+    /// `import.folder`: the folder it makes there (`ImportFolder`); empty: none.
+    public var importFolder = "{date}"
     /// `decode.hdr`: decode gain-map photos and PQ / HLG images to HDR (10–15× the SDR cost). `PEEKABOO_HDR=1` turns it
     /// on whatever this says.
     public var decodeHDR = false

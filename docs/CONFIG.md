@@ -85,6 +85,7 @@ value it lists is the one in effect.
 | 29 | `"file.print" = "cmd+p"` and `"batch.picks:file.print" = "cmd+shift+p"`, the keys of [printing](#print) |
 | 30 | `"view.grid" = "shift+t"`, the key of the [thumbnail grid](#navigation-and-view) |
 | 31 | `"file.save_rotation" = "cmd+s"`, the key that [saves the rotation](#save-the-rotation) on screen into the JPEG |
+| 32 | `[import]` `to = "~/Pictures"` and `folder = "{date}"`, and `"app.import" = "cmd+shift+i"`: where the [import window](#import) copies cards to, and its key |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -141,7 +142,8 @@ errors. A key made of anything other than letters, digits, `_` and `-` must be q
 key of this page: General (default viewer per image type, the config file, the version), Viewer (the slideshow
 too), Keyboard, Files (move/copy slots, open-with apps, ratings, the cull counter's target and rating), Performance
 (memory, HDR decoding, the fast decode path, the camera JPEG of RAWs at 100 %, trace logging) and Updates
-(`[updates]`, **Check Now** and the updater's status line, the version).
+(`[updates]`, **Check Now** and the updater's status line, the version). Only `[import]` is not there: the
+[import window](#import) shows and writes it.
 
 The file stays the single source of truth. A change in the window is written at once as a minimal edit:
 only the changed line moves, your comments, order and spacing stay, and the value is replaced in place,
@@ -213,9 +215,11 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `interval` | `3.0` | seconds each photo stays on screen in the [slideshow](#slideshow), 0.5–3600 |
 | `[slideshow]` `loop` | `true` | after the last photo the slideshow starts again at the first; `false`: it stops there |
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
+| `[import]` `to` | `"~/Pictures"` | the folder that the [import window](#import) copies photos to: a full path, or one in your home folder (`~/…`) |
+| `[import]` `folder` | `"{date}"` | the folder it makes there, from `{date}` (`2026-12-26`), `{year}`, `{month}`, `{day}` and `{card}` (the card's name); `/` makes a folder inside a folder, `""` makes none ([names](#import)) |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`31` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`32` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `opt+d` (`view.hdr`) switches the photo on screen alone ([HDR for one photo](#hdr-for-one-photo)). `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -861,6 +865,7 @@ pin.
 | `app.escape` | stop the [batch](#batches) or the [print](#print) that runs, else close an overlay, else leave full screen, else go back to an open [thumbnail grid](#navigation-and-view), else close the window; with the grid in front, stop the batch, else close the grid |
 | `app.close` | close the window (Peekaboo stays running, so the next open is instant) and the [thumbnail grid](#navigation-and-view) with it; with the grid in front, close the grid alone |
 | `app.quit`, `app.open` | quit / open files |
+| `app.import` | open the [import window](#import), which copies photos from cards into a folder |
 | `app.make_default` | make Peekaboo the default app for its image types (only when you run it) |
 | `exec:<command>` | run a shell command, see [exec](#exec-commands) |
 | `none` | unbind |
@@ -930,6 +935,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
 | `app.close` | `cmd+w` `q` |
+| `app.import` | `cmd+shift+i` |
 | `app.quit` / `app.open` | `cmd+q` / `cmd+o` |
 
 On other keyboard layouts the keys are matched as [above](#chord-syntax). A symbol that a layout
@@ -1613,6 +1619,7 @@ sheet shows; what you choose in it is between you and it.
 | an undo or redo that waited for a [rename](#rename) or for a [photo on its way](#move-and-copy), when you did something else first, the change before it failed, or a minute went by | `Another action came first: nothing done`, `The change before it failed: nothing done`, `Still copying IMG_0042.JPG to NAS · ⌘Z again undoes the change before it` |
 | `exec:` | an error: a script has a shell of its own |
 | `file.print`, in a batch too | an error: macOS's print panel prints with Return, which you may be typing for something else when it comes. Press ⌘P or ⇧⌘P in Peekaboo, or print the files of `list photos` in the script itself |
+| `app.import` | an error: Return imports in the window it opens. Press ⇧⌘I in Peekaboo |
 | a folder that is not under `[slots]` by its full path (`/…`, `~/…`), an app that is not under `[apps]` (`file.copy:~/Album`, an export without `to=`, `file.open_with:Preview`, in a batch too) | `file.copy:~/Album does not run for another app: name a folder by its full path under [slots] in config.toml`. Nor does a slot with a relative path (`./_keep`, `../Selects`): its folder depends on the path the photo was opened by, which the other app may have chosen. Nor does `last`: a script cannot know which folder that is. `ask` does. Your own bindings take any folder and app |
 | a question of Peekaboo's is open | `Peekaboo is asking something: answer it first` |
 
@@ -1712,6 +1719,42 @@ on contact sheets or one a page. macOS's print panel opens on the window with it
   gone (a card pulled out), the print stops there. A file that was cut short (a copy that broke off) prints as far as it can be
   read, as on screen, and is named only when nothing can.
 - Only you print: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
+
+### Import
+
+`app.import` (`cmd+shift+i`, File › Import…) opens a window of its own, with or without a photo open, that copies the photos of
+cards into a folder and checks each copy. Peekaboo looks for cards only while this window is open.
+
+- **From**: every card that is in, and folders you add (**Add Folder…**: a copied card, a folder of a drive; not remembered).
+  A card put in meanwhile appears, one taken out goes. A card is a volume with a `DCIM` folder whose medium comes out, or that is
+  formatted as cameras do (exFAT, FAT); disk images, network volumes and other accounts' disks are never looked at. Each says
+  what it holds and how much of it is new: `2,310 files, 96.4 GB · 1,204 new`. The card that **To** is on is not ticked.
+- **To** and **Folder** are `[import] to` and `folder`. The line below them shows where the first photo goes. `{date}` is the day
+  the camera wrote a photo's oldest file, so a RAW and its JPEG never part at midnight; a plain name (`Kim and Lee`) keeps a
+  wedding that ends after midnight in one folder. Return in the field imports into the folder just typed. A **To** that is not
+  there (its disk is not connected) is never made.
+- **What is copied**: from a card every visible file in `DCIM`, and the clips that some cameras keep elsewhere
+  (`PRIVATE/M4ROOT/CLIP`, `PRIVATE/AVCHD/BDMV/STREAM`); from another folder every visible file in it and its subfolders, but for
+  packages (a Photos library) and links. RAW, JPEG, video, sound, sidecars and what Peekaboo does not know: it may belong to the
+  shoot. Only two lists that cameras keep for themselves stay behind (`NC_FLLST.DAT`, `*.CTG`).
+- **Names stay**, with the time a file was last changed (and made, where the disk takes it) and its Finder tags. Another photo
+  of the same name becomes `IMG_0042 2`, its RAW, JPEG and sidecars alike; nothing is ever overwritten. A RAW on one card and its
+  JPEG on another come together as a pair, and two cards that hold the same photos are copied once.
+- **What is there already** is skipped: a file in that folder with the same name (or the numbered one), size and time. When the
+  time differs, or the size proves nothing since many files have it, the first and last 64 KB decide. A photo that was moved,
+  renamed or trashed since the last import is new again, and so is every photo once **Folder** is changed.
+- **Each file is checked**: it is read once from the card, written, flushed to the disk, read back from the disk and compared, and
+  only then gets its name. Until then it is in the hidden folder `.peekaboo-import` in **To**, which goes at the end; so a file
+  with its name is whole, whatever happened. Each card is read at its own pace, all at once.
+- **The card is only read**: nothing is written to it, renamed on it, deleted from it or formatted. There is no undo.
+- **Stop** ends it within about a second, at whole files, and so does **Stop and Quit**, which Peekaboo offers when you quit
+  meanwhile. **Import** then goes on where it stopped. The window can be closed: the import goes on, and a toast says how it
+  went. The Mac does not go to sleep meanwhile, unless its lid is closed.
+- **At the end** the window says how many files were copied and checked, and names every file that was not, with the reason
+  (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card that was taken out and a disk that is full. A bad file
+  does not stop the others. **Show Photos** opens the folders they went to.
+- 1 GB stays free on the startup disk: an import that would take it does not begin.
+- Only you import: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 
 ### Default viewer
 

@@ -88,7 +88,8 @@ public struct ImportPlan: Sendable {
     public let counts: [Count]
     public let spaces: [Space]
 
-    public var bytes: Int64 { items.reduce(0) { $0 + $1.file.byteSize } }
+    /// Of all items.
+    public let bytes: Int64
 
     /// The plan for `files`, what each source holds. A file is there already when its folder has one of its name (or
     /// `IMG_0042 2.CR3`), size and time; only when those cannot tell are the first and last 64 KB of both read, once for the
@@ -114,7 +115,7 @@ public struct ImportPlan: Sendable {
                 counts: files.enumerated().map { n, list in
                     Count(files: list.count, bytes: list.reduce(0) { $0 + $1.byteSize }, new: items.count { $0.source == n })
                 },
-                spaces: spaces(for: items, in: request.destinations))
+                spaces: spaces(for: items, in: request.destinations), bytes: items.reduce(0) { $0 + $1.file.byteSize })
         }
     }
 

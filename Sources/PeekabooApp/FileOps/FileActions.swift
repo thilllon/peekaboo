@@ -593,9 +593,9 @@ final class FileActions {
 
     /// Work that changes a photo and its companions one file after another (a rename, a trash or a move with companions, a
     /// batch of them, their undo and redo): a quit lets it finish the photo it is at, so that none is split from its RAW.
-    private let work = FileWork()
+    let work = FileWork()
 
-    private final class FileWork: @unchecked Sendable {
+    final class FileWork: @unchecked Sendable {
         private let group = DispatchGroup()
         private let lock = NSLock()
         private var running = 0

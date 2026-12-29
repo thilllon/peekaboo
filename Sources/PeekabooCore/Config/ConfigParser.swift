@@ -95,8 +95,8 @@ private struct ConfigReader {
     init(schema: ConfigSchema?) { self.schema = schema }
 
     private static let tables: Set<[String]> = [
-        ["general"], ["view"], ["fullscreen"], ["hud"], ["cache"], ["rating"], ["cull"], ["slideshow"], ["keymap"], ["decode"],
-        ["debug"], ["slots"], ["apps"], ["updates"], ["keys"], ["keys", "normal"], ["keys", "zoomed"],
+        ["general"], ["view"], ["fullscreen"], ["hud"], ["cache"], ["rating"], ["cull"], ["slideshow"], ["import"], ["keymap"],
+        ["decode"], ["debug"], ["slots"], ["apps"], ["updates"], ["keys"], ["keys", "normal"], ["keys", "zoomed"],
     ]
 
     mutating func fail(_ entry: TOMLEntry, _ message: String) {
@@ -187,6 +187,12 @@ private struct ConfigReader {
             case "slideshow.interval": if let v = number(entry, 0.5...3600) { config.slideshowInterval = v }
             case "slideshow.loop": if let v = bool(entry) { config.slideshowLoop = v }
             case "slideshow.shuffle": if let v = bool(entry) { config.slideshowShuffle = v }
+            case "import.to":
+                guard let v = string(entry) else { break }
+                if v.hasPrefix("/") || v == "~" || v.hasPrefix("~/") { config.importTo = v } else {
+                    fail(entry, "import.to must be the path of a folder, e.g. \"~/Pictures\"")
+                }
+            case "import.folder": if let v = string(entry) { config.importFolder = v }
             case "keymap.defaults": if let v = bool(entry) { config.keymapDefaults = v }
             case "keymap.vim": if let v = bool(entry) { config.vimKeys = v }
             case "keymap.generation": if let v = integer(entry, 1...1_000_000) { generation = v }
@@ -413,6 +419,12 @@ private struct ConfigReader {
         }
         if let value, range.contains(value) { return value }
         fail(entry, "\(entry.path.joined(separator: ".")) must be a number in \(range.lowerBound)…\(range.upperBound)")
+        return nil
+    }
+
+    private mutating func string(_ entry: TOMLEntry) -> String? {
+        if case .string(let v) = entry.value { return v }
+        fail(entry, "\(entry.path.joined(separator: ".")) must be a string, got \(entry.value.typeName)")
         return nil
     }
 

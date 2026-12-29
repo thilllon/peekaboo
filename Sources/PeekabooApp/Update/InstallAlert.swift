@@ -1,9 +1,10 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// What Peekaboo asks before it installs a copy from a disk image (#139): the copy started from one (`Installation`) and
-/// the running copy that staged one (`DiskImageUpdate`). One alert with the app's icon that names the versions; AppKit
-/// reads it to VoiceOver. Built only when it is asked; the hooks that ask it are faked in tests, which never show one
-/// (`makeAlert` and `choice(for:)` are tested on an alert that is never run).
+/// the running copy that staged one (`DiskImageUpdate`); and before it quits while it imports photos (#131). One alert with
+/// the app's icon; those of an install name the versions. AppKit reads it to VoiceOver. Built only when it is asked; the
+/// hooks that ask it are faked in tests, which never show one (`makeAlert` and `choice(for:)` are tested on an alert that is never run).
 struct InstallAlert<Choice: Equatable>: Equatable {
     struct Button: Equatable {
         var title: String
@@ -51,11 +52,20 @@ struct InstallAlert<Choice: Equatable>: Equatable {
 
     /// Show it, app-modal and in front, and hand the choice to `answer` on the main thread. It runs from the run loop,
     /// outside the Dispatch block that asks: a modal session inside one would hold up the main queue until it ends.
-    func show(_ answer: @escaping (Choice) -> Void) {
-        RunLoop.main.perform(inModes: [.default]) {
-            let alert = makeAlert()
-            NSApp.activate()
-            answer(choice(for: alert.runModal()))
-        }
+    func show(_ answer: @escaping (Choice) -> Void) { RunLoop.main.perform(inModes: [.default]) { answer(run()) } }
+
+    /// Show it, app-modal and in front, until it is answered.
+    func run() -> Choice {
+        let alert = makeAlert()
+        // A button has one key: Escape finds a default that it chooses too here.
+        let escapes = hasDefault && escape == buttons[0].choice
+        let monitor = escapes ? NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == UInt16(kVK_Escape) else { return event }
+            alert.buttons[0].performClick(nil)
+            return nil
+        } : nil
+        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+        NSApp.activate()
+        return choice(for: alert.runModal())
     }
 }

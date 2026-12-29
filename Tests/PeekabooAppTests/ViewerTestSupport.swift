@@ -27,7 +27,7 @@ func spinMainRunLoop(to end: Date, until condition: () -> Bool = { false }) -> B
 /// Nothing of a test run reaches the screen or the keyboard focus: the process can never become the active app, and
 /// viewers are `.headless` (ordered in, rendering, but transparent and off every screen). Every test fails if the
 /// process activated or a window became key or came on screen meanwhile (`assertNothingOnScreen`), or if it leaves a
-/// viewer, Settings, metadata or grid window open.
+/// viewer, Settings, import, metadata or grid window open.
 class ViewerTestCase: XCTestCase {
     /// Scratch directory of the test; `folder` (the browsed images) lives inside it.
     private(set) var root: URL!
@@ -209,8 +209,9 @@ class ViewerTestCase: XCTestCase {
         guard let delegate else { return }
         drainMainQueue()
         let viewer: ViewerWindowController? = property(delegate, "viewer")
-        guard delegate.settings != nil || viewer != nil else { return }
+        guard delegate.settings != nil || delegate.importer != nil || viewer != nil else { return }
         delegate.settings?.window?.close()
+        delegate.importer?.window?.close()
         viewer?.window?.close()
         spin(0.05)
     }

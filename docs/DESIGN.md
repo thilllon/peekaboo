@@ -913,6 +913,24 @@ viewers score 21–26 dB and alias 10–25× more.
   and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP, which has
   no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them back;
   Apple's RAW decoder takes 3.5 GB for that ARW (3.3 GB to show it).
+  Importing (#131, `app.import`) is not a file action of the viewer: a window of its own (`ImportWindowController`), built at the
+  first ⇧⌘I, over four types of the core. `ImportSource` finds cards without touching anything else: the mount table names
+  the volumes, DiskArbitration describes the local ones under `/Volumes` that no other person mounted, and only one that is no
+  disk image and whose medium comes out, or that is exFAT or FAT, gets the one lookup for its `DCIM`. The window looks again when
+  a volume comes or goes, and only while it is open. `ImportPlan` decides what is new and what each file is called: a shot's files
+  (one stem in one folder) share the day of the oldest and, where that name is another photo's, one number. A file is there when
+  the folder has its name, size and time; a size that several files of its kind have, or that is the only one of its kind,
+  proves nothing, and then the first and last 64 KB of both are compared, once while the window is open.
+  `ImportCopier` reads each file once and past the page cache (`F_NOCACHE`), which stays the viewer's: a reader for each
+  disk that photos come from, up to four pieces of 8 MB ahead, and a worker that hashes and writes them into
+  `.peekaboo-import` in the destination. The copy is flushed (`F_BARRIERFSYNC`), read back from the disk and compared with the
+  hash of what was read, and only then gets its name by an exclusive rename (`FileOperations.renameExclusively`: on exFAT and
+  FAT under the lock that every operation of Peekaboo's takes there); a full flush (`F_FULLFSYNC`) ends the import. A lock on a file in
+  that folder keeps a second import out, and only who holds it clears what a crash left. A file whose size or time changed
+  while it was read, a copy that differs and a name taken meanwhile are failures by name; a card that is gone, or a disk that is
+  gone or full, ends its part of the import. Reads leave the access times on the card alone. A quit asks, stops the import and waits
+  for it in `FileActions.FileWork`, and a restart into an update asks before its installer starts. The main thread has the
+  labels, the progress twice a second (0.3 ms), and not while somebody steps through photos (`isQuiet`).
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the

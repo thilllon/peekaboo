@@ -289,6 +289,9 @@ public struct Keymap: Sendable, Equatable {
                 n(.help, "?", "cmd+/"),
                 n(.close, "cmd+w", "q"),
                 n(.quit, "cmd+q"),
+                // The import window (#131), on Lightroom Classic's key for it: generation 32, so a full file of 1 to 31 gets it
+                // once.
+                n(.importPhotos, "cmd+shift+i").since(32),
                 n(.open, "cmd+o"),
             ]),
             DefaultGroup(title: "Pan", bindings: Action.Direction.allCases.map { z(.pan($0), $0.rawValue) } + [
