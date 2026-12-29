@@ -821,6 +821,16 @@ viewers score 21–26 dB and alias 10–25× more.
   apart, list it once where they listed it 6 times without the hold. Esc sets the job's flag, which the loops read before
   each file, and terminates the command that runs (`killpg`: a `Process` leads its own group); the key's turn pays one check
   of it, and nothing else of the batch is on the navigation path.
+  Marks for many photos (#115, `batch.*:meta.*`) are such a job too (`FileActions.markAll`), but change no set and hold no
+  rescans: `FileOperations.tagAll` reads, changes and writes the tags of one photo after another, one entry of the undo
+  stack at the place its key had. A photo whose tags do not read (they would be written over) or whose label is refused
+  after its names were written keeps, or gets back, those it had. A photo not done yet is held as a copy's is, so no other
+  mark falls between its read and its write, or between them and the undo. Nothing is told photo by photo: `.marked` ends
+  the job with the names, which the next folder-wide read takes for unknown (`picksToRead`: writing a tag changes no size,
+  date or inode), and its landing is the one change of the marks, the counter and the filtered set; a tag read of one photo that
+  lands before it leaves the marks to it, and a batch of the picks waits for it. With `[rating] xmp` each sidecar is written
+  in a turn of the sidecar queue (`guarding`), in line with those of single marks, and only then the rescans wait for the end
+  and the folder is listed once, as the photos' sidecars may be new.
   Printing (#133, `file.print`, `batch.*:file.print`) is a job that changes nothing: undo and redo do not wait for it,
   but for those that rename photos or turn one (`changesPhotosNext`), as it reads them by their names, turned as they
   were. macOS's print panel is a sheet on the window in front (`NSPrintOperation.runModal`), and with it closed AppKit asks

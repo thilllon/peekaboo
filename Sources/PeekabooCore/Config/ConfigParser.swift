@@ -431,7 +431,7 @@ extension Action {
             let action = String(id.dropFirst(name.count + 1))
             if action.hasPrefix("file.rename:") { return suggestion(for: action) }
             return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename, "
-                + "file.print or exec:<command>)"
+                + "file.print, meta.rate:<n>, meta.label:<colour>, meta.flag:<flag> or exec:<command>)"
         }
         if name == "file.rename", let colon = id.firstIndex(of: ":") {
             do {

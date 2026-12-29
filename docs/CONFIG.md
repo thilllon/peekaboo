@@ -830,7 +830,7 @@ pin.
 | `file.rename`, `file.rename:<template>` | rename the photo on screen in a sheet, or to what a template makes of it without asking (see [rename](#rename)); undoable |
 | `file.save_rotation` | write the rotation and flips on screen into the photo's JPEG without recompressing it (see [save the rotation](#save-the-rotation)); undoable |
 | `file.print` | the print panel for the photo on screen, on paper or as a PDF (see [print](#print)) |
-| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.print` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
+| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.print`, `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text, the name [letter for letter](#move-and-copy) |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -1117,7 +1117,8 @@ Lightroom, Capture One and Bridge read:
   or a flag (0 when the camera stored none), since Lightroom and Capture One read the sidecar instead of the RAW. Undo
   puts back what the sidecar held before (Lightroom's rating, label or flag), and redo writes the change again.
   Everything else in the sidecar (develop settings, keywords) stays; one Peekaboo cannot read is left alone, and a
-  toast says so. The writes run in the background and never list the folder again; a sidecar Peekaboo makes moves,
+  toast says so. The writes run in the background and never list the folder again (but for marks on
+  [many photos](#batches), once at their end); a sidecar Peekaboo makes moves,
   copies and goes to the Trash with its photo from then on, and a quit waits for the writes still running.
 - **Labels.** Finder's seven colours are written by their English names: `Red`, `Yellow`, `Green`, `Blue`, `Purple`,
   `Gray` and `Orange`. Lightroom's default label set (Red, Yellow, Green, Blue, Purple) has no Gray and no Orange, so
@@ -1322,6 +1323,7 @@ action is one of these, written as on its own:
 | `file.open_with:<app>` | in one app, all at once |
 | `file.rename`, `file.rename:<template>` | one [rename](#rename) template for every photo, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
 | `file.print` | one print, on contact sheets or a photo a page, on paper or as a PDF (see [print](#print)) |
+| `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` | the [rating, label or flag](#ratings-labels-and-flags), without asking; `0` and `none` clear it |
 | `exec:<command>` | the command, once per photo, one after another: `{index}` and `{count}` count among the photos of the batch |
 
 ```toml
@@ -1329,16 +1331,30 @@ action is one of these, written as on its own:
 "ctrl+x shift+m" = "batch.picks:exec:sips -Z 2048 {path} --out ~/Desktop/{name}"
 "ctrl+x shift+o" = "batch.filtered:file.open_with:preview"
 "ctrl+x shift+k" = "batch.picks:file.move:./_keep"
+"ctrl+x 4" = "batch.picks:meta.rate:4"            # every pick gets four stars
+"ctrl+x r" = "batch.filtered:meta.label:red"      # every photo of the filter gets the label Red
+"ctrl+x u" = "batch.filtered:meta.flag:none"      # and these are picks, or rejects, no more
 ```
 
 - **In the background**: the files go on a utility queue, and a command runs at utility QoS (it and what it starts), so
   on a slow disk their reads yield to the viewer's decodes; you can go on browsing meanwhile. A trash or a move takes
   the photos out of the browsing set at once and is one step of undo (⌘Z puts them all back), as for
-  [every reject](#picks); a copy and a rename are one step too. A command's work cannot be undone.
+  [every reject](#picks); a copy, a rename and marks are one step too. A command's work cannot be undone.
 - **Esc stops it** before its next photo (`Stopping…`); a command that runs is terminated (SIGTERM to it and what it
   started), so a hung or hour-long one stops too. What it did stays done (and undoable), and the summary says how many it
   left (`Ran sips … on 12 of 40 picks · stopped: 28 not run`). Until the batch has ended, Esc only stops it, however
   often it is pressed; once nothing runs, Esc is Esc again.
+- **Marks for many photos** (`meta.…`) are what the action sets on one: a rating replaces the rating, Reject replaces
+  Pick, and every other tag stays. The summary says how many got them, how many had them and what failed (`★★★★ on 35 picks ·
+  2 had it already · 1 failed: Cannot tag IMG_0042.jpg: Permission denied · ⌘Z`): a photo whose tags cannot be read or
+  written keeps those it has. They show all at once when the batch ends, on the photos, in the counter and in the
+  [filter](#filters), which photos may leave or join by then: a filter that keeps none any more ends. ⌘Z gives
+  every photo back the tags it had, your own among them, in their order. A mark you set on one of them meanwhile, or
+  after the batch, came later, so ⌘Z takes that back first; what another app changes in the tags between the batch and its
+  undo is replaced by what they were before the batch. Until a photo has its marks you can neither mark it, copy it nor
+  take it away (`Still setting ★★★★ on the picks: wait for it to finish`), and when another job has one of the photos (a
+  move to another disk, say) none is marked. With [`[rating] xmp`](#xmp-ratings) the sidecars of the RAWs among them are
+  written, undone and redone with their photos, and the folder is listed once at the end.
 - **Output into the folder you browse** (`exec:sips … --out {dir}/small-{name}`) is listed once, when the batch ends:
   the folder's rescans wait for it, as they do for every reject moved.
 - A command that fails names the photo in the summary (`1 failed: IMG_0042.jpg: <the end of its error output>`); the
@@ -1497,6 +1513,7 @@ peekaboo --list rating:4,label:red | while IFS= read -r photo; do sips -Z 2048 "
 | [rename](#rename) the photo on screen, or the picks | `run action "file.rename:Wedding"`, `"batch.picks:file.rename:{date}_{index:3}"`; without a template the sheet asks for the name |
 | the same for the photos a [filter](#filters) keeps | `view.filter:…` turns a criterion on or off, as its key does, so clear it first: `"view.filter:none"`, `"view.filter:rating:4"`, `"batch.filtered:file.copy:<slot>"` |
 | rate, label or flag the photo on screen | `run action "meta.rate:5"`, `"meta.label:red"`, `"meta.flag:pick"` |
+| the same for every pick, or every photo of a filter | `run action "batch.picks:meta.rate:4"`, `"batch.filtered:meta.label:red"`: nothing is asked, and the answer comes once the last photo has it (`★★★★ on 35 picks · 2 had it already · ⌘Z`) |
 | anything else that has a key | `run action "<id>"`: the ids of [Actions](#actions) |
 | the picks of a folder that is not open | no Peekaboo needed, they are Finder tags: `mdfind -onlyin <folder> 'kMDItemUserTags == "Pick"'` |
 | a key of Peekaboo that runs a shortcut | `exec:shortcuts run "<name>" -i {path}` ([exec](#exec-commands)) |

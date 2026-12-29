@@ -530,6 +530,22 @@ final class VoiceOverTests: ViewerTestCase {
         XCTAssertEqual(said.last, "Undo: Tags. img10.jpg, 11 of 12")
     }
 
+    /// The end of a batch of marks (#115), and of its undo, says what the photo on screen has now, once that is read.
+    func testMarksForManyPhotosAreSaidWithThePhotoOnScreen() throws {
+        let viewer = try makeViewer()
+        let urls = writeSequence(3)
+        for url in urls[..<2] { try mark(url, flag: "pick") }
+        openAndWait(viewer, [urls[0]])
+        XCTAssertTrue(spin(20) { (self.property(viewer, "picks") as PickSet?).map { $0.count == 2 && !$0.isReading } == true })
+        try turnOn(viewer)
+        viewer.perform(.batch(.picks, .rate(3)))
+        XCTAssertTrue(spin(20) { self.said.last?.contains("img00.jpg") == true }, said.last ?? "-")
+        XCTAssertEqual(said.last, "3 stars on 2 picks, Command Z. img00.jpg, 1 of 3, 3 stars, Pick")
+        viewer.perform(.undo)
+        XCTAssertTrue(spin(20) { self.said.last?.contains("Tags of 2 photos") == true && self.said.last?.contains("img00") == true })
+        XCTAssertEqual(said.last, "Undo: Tags of 2 photos. img00.jpg, 1 of 3, Pick")
+    }
+
     /// A photo that turns out not to open is said again, with the reason.
     func testAPhotoThatCannotBeOpenedIsSaid() throws {
         let viewer = try makeViewer()
