@@ -185,8 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Trace.log(String(format: "disk image: set up in %.3f ms on the main thread", Trace.ms(since: started)))
     }
 
-    /// A file operation or an import (#131) runs.
-    var isRunningFileOperation: Bool { viewer?.isRunningFileOperation == true || importer?.isImporting == true }
+    /// A file operation or an import (#131) runs, or is about to.
+    var isRunningFileOperation: Bool { viewer?.isRunningFileOperation == true || importer?.isBusy == true }
 
     /// What the disk-image update asks of the app: the file shown, a file operation in flight, a toast.
     private func connect(_ update: DiskImageUpdate) {

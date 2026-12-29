@@ -157,6 +157,22 @@ final class AppDelegateTests: ViewerTestCase {
         XCTAssertEqual(mac.questions.count, 1, "asked once")
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow, "nothing runs any more")
         XCTAssertEqual(mac.questions.count, 1)
+        // One that was only pressed counts as well: here the volumes are looked at once more first.
+        XCTAssertTrue(spin(30) { importer.importButton.isEnabled && importer.importButton.title == "Import" })
+        let look = Hold()
+        defer { look.release() }
+        mac.willDescribe = { _ in look.pass() }
+        mac.center.post(name: NSWorkspace.didMountNotification, object: nil)
+        XCTAssertTrue(spin(30) { look.isReached })
+        XCTAssertFalse(delegate.isRunningFileOperation)
+        importer.importButton.performClick(nil)
+        XCTAssertTrue(delegate.isRunningFileOperation)
+        mac.answer = .keep
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateCancel)
+        mac.answer = .stop
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow, "nothing was begun")
+        XCTAssertEqual(mac.questions.count, 3)
+        XCTAssertFalse(delegate.isRunningFileOperation)
     }
 
     /// Keep Importing cancels the quit, and the restart into an update before its installer starts, which waits for a quit and is
@@ -177,8 +193,9 @@ final class AppDelegateTests: ViewerTestCase {
         // A disk image's newer copy waits for it as for a file operation.
         XCTAssertTrue(delegate.isRunningFileOperation)
         hold.release()
-        XCTAssertTrue(spin(30) { !importer.isImporting })
-        XCTAssertEqual(importer.status.stringValue, "3 files copied and checked in 1 s.")
+        XCTAssertTrue(spin(30) { !importer.isBusy })
+        XCTAssertEqual(importer.report?.copied, 3)
+        XCTAssertEqual(importer.report?.isAllWell, true)
         XCTAssertFalse(delegate.isRunningFileOperation)
         XCTAssertTrue(updates.mayRestart(), "nothing to ask")
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow)

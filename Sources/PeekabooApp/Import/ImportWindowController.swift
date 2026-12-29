@@ -7,6 +7,7 @@ import os
 ///
 /// Nothing of it exists, and no volume is asked for, until it is first opened. The main thread has the labels and buttons: cards
 /// are found, listed and compared with what is there on one utility queue, and copied by `ImportCopier` on threads of its own.
+/// What the window says of a card or folder, and what Import copies, always comes from a listing made for it (`replan`).
 /// The window can be closed while photos are copied; the viewer then says how it went.
 final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// What the import asks of the system. As made here nothing is asked: `live` is the app's, and tests set what they need.
@@ -43,7 +44,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         var isQuiet: () -> Bool = { true }
         /// What a quit waits for: the import is in it.
         var work: () -> FileActions.FileWork? = { nil }
-        /// The import has ended.
+        /// The import has ended, or a press on Import led to none.
         var ended: () -> Void = {}
     }
 
@@ -52,9 +53,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// A card or folder in the window.
     private struct Row {
         enum State {
-            case new
-            case looking(Flag)
-            case listed(ImportSource.Listing)
+            /// It was not listed yet, or another card may be at its place now.
+            case looking
+            case listed(Listed)
             /// Why it cannot be listed.
             case failed(String)
         }
@@ -63,13 +64,51 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         /// The user added it: it is no card that was found.
         let isAdded: Bool
         var isTicked: Bool
-        var state = State.new
+        var state = State.looking
 
-        var isLooking: Bool {
-            switch state {
-            case .new, .looking: return true
-            case .listed, .failed: return false
-            }
+        var isLooking: Bool { if case .looking = state { true } else { false } }
+    }
+
+    // What the main thread knows of a listing, a plan and a report. The files, maybe ten thousands, stay on the threads that
+    // work on them: adding them up, or giving their memory back, takes longer the more they are.
+
+    private struct Listed {
+        let files: Int
+        let bytes: Int64
+        let unread: [String]
+
+        init(_ listing: ImportSource.Listing) { (files, bytes, unread) = (listing.files.count, listing.bytes, listing.unread) }
+    }
+
+    /// What Import would copy.
+    private struct Offer {
+        let files: Int
+        let bytes: Int64
+        let example: String?
+        let spaces: [ImportPlan.Space]
+        /// By the path of each card and folder.
+        let counts: [String: ImportPlan.Count]
+
+        init(_ plan: ImportPlan) {
+            (files, bytes, example, spaces) = (plan.items.count, plan.bytes, plan.example, plan.spaces)
+            counts = Dictionary(uniqueKeysWithValues: zip(plan.request.sources.map(\.root.path), plan.counts))
+        }
+
+        var canStart: Bool { files > 0 && spaces.allSatisfy(\.isEnough) }
+    }
+
+    /// How an import went: the report, its first line, the others and how many those are.
+    private struct Outcome {
+        let report: ImportReport
+        let first: String
+        let rest: String
+        let lines: Int
+
+        init(_ report: ImportReport) {
+            self.report = report
+            let lines = report.text.split(separator: "\n", maxSplits: 1).map(String.init)
+            (first, rest) = (lines[0], lines.count > 1 ? lines[1] : "")
+            self.lines = rest.utf8.reduce(1) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
         }
     }
 
@@ -101,21 +140,34 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// What config.toml said of them when it was last loaded.
     private var saved: (to: String, folder: String)
 
-    /// The plan of what the window shows, or of what it showed a moment ago; nil when that cannot be imported.
-    private var plan: ImportPlan?
-    private var planning: (request: ImportPlan.Request, flag: Flag)?
-    /// Import was pressed: the plan under way is to begin.
-    private var isStarting = false
-    /// The import that runs, and what could not be listed of its cards.
+    /// What the window as it is would copy, or would have a moment ago, from the same cards and folders; nil while that is not
+    /// known, and when nothing can be imported, for the reason in `problem`.
+    private var offer: Offer?
+    private var problem: String?
+    /// The listing and comparing for the window as it is; `isComparing` until the offer is there, `isSlow` from 0.3 s on.
+    private var planning: Flag?
+    private var isComparing = false, isSlow = false
+    /// Import was pressed: the first offer for all that is ticked begins, also when a card came in meanwhile, unless the user
+    /// changes something before.
+    private var isStarting = false {
+        didSet {
+            guard oldValue, !isStarting, !isImporting else { return }
+            app.ended()
+            if !isOpen { rest() }
+        }
+    }
+    /// The import that runs.
     private var copier: ImportCopier?
-    private var unread: [String] = []
     private var isStopping = false
     /// How the last import went, until something in the window is changed.
-    private(set) var report: ImportReport?
+    private var outcome: Outcome?
     /// The folders its photos went to.
     private var folders: [URL] = []
     /// Between the window's opening and its closing; also while it is in the Dock.
     private var isOpen = false
+    /// The window shows what is known; false: `redraw` is to show it.
+    private(set) var isDrawn = false
+    private var isDrawing = false
     private var timer: Timer?
     /// Of the mounts; on the queue only.
     private let observers = Observers()
@@ -146,14 +198,20 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     private(set) var example = SettingsForm.noteLabel(" ")
     private(set) var status = NSTextField(wrappingLabelWithString: " ")
     private(set) var bar = NSProgressIndicator()
-    /// The rest of a report: made at the first one that has more to say (its layout costs the first opening 6 ms).
+    /// The rest of a report: made at the first one that has more to say (its layout costs the first opening 6 ms). `hasDetails`:
+    /// it has that of `outcome`.
     private var details: (view: NSScrollView, height: NSLayoutConstraint)?
+    private var hasDetails = false
     private let bottom = NSStackView()
     private(set) var showButton: NSButton!
     private(set) var importButton: NSButton!
     private static let width: CGFloat = 620
+    private static let importTitle = "Import"
 
     var isImporting: Bool { copier != nil }
+    /// Photos are copied, or are about to be: Import was pressed.
+    var isBusy: Bool { isImporting || isStarting }
+    var report: ImportReport? { outcome?.report }
 
     init(store: ConfigStore, app: App, hooks: Hooks, presentation: Presentation = .interactive) {
         model = SettingsModel(store: store)
@@ -175,14 +233,12 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         let content = makeContent()
         form.refresh()
         showTo()
-        showRows()
-        showState()
         window.contentView = content
         configObserver = NotificationCenter.default.addObserver(forName: ConfigStore.didLoadNotification, object: store,
                                                                 queue: .main) { [weak self] _ in self?.configLoaded() }
         model.onProblemChanged = { [weak self] in self?.showProblem() }
         showProblem()
-        window.fitContent()
+        draw()
         window.center()
         if presentation == .headless { offScreenObserver = window.keepOffScreen() }
     }
@@ -242,9 +298,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             app.open(folders)
         }
-        importButton = form.button("Import") { [weak self] in
+        importButton = form.button(Self.importTitle) { [weak self] in
             guard let self else { return }
-            if isImporting { stop() } else { startImport() }
+            // What is pressed is what the button says. (The second click of a double click on Import stops nothing.)
+            if importButton.title == Self.importTitle { startImport() } else if !Self.isSecondClick(NSApp.currentEvent) { stop() }
         }
         let buttons = NSStackView(views: [NSView(), showButton, importButton])
         for view in [status, bar, buttons] { bottom.addArrangedSubview(view) }
@@ -265,6 +322,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         return content
     }
 
+    static func isSecondClick(_ event: NSEvent?) -> Bool { event.map { $0.type == .leftMouseUp && $0.clickCount > 1 } ?? false }
+
     /// Bring the window to the front, and look for cards when it was closed; headless: order it in out of sight.
     func show() {
         if !isOpen {
@@ -273,10 +332,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             watchVolumes()
             if isImporting { startTimer() } else {
                 forgetListings()
-                showRows()
-                stay(" ")
+                offer = nil
                 look()
             }
+            draw()
         }
         let wasVisible = window?.isVisible == true
         if presentation == .headless { window?.orderInOutOfSight() } else {
@@ -294,19 +353,18 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         timer?.invalidate()
         timer = nil
         // An import that was just begun goes on, also while it still compares.
-        if !isImporting, !isStarting { rest() }
+        if !isBusy { rest() }
     }
 
     /// Closed, and nothing is copied: nothing is asked, listed or heard of any more.
     private func rest() {
-        planning?.flag.raise()
-        planning = nil
-        forgetListings()
+        planning?.raise()
+        isComparing = false
         queue.async { [observers] in observers.remove() }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        // To may have changed in Finder meanwhile.
+        // Something may have come into a folder, or To may have changed, in Finder meanwhile.
         replan()
     }
 
@@ -327,52 +385,29 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func found(_ cards: [(card: ImportSource, holdsTo: Bool)]) {
-        guard isOpen, !isImporting else { return }
-        let before = rows, first = !hasLooked
+        guard isOpen || isStarting, !isImporting else { return }
+        let before = rows
         rows = cards.map { card, holdsTo in
             before.first { $0.source == card && !$0.isAdded } ?? Row(source: card, isAdded: false, isTicked: !holdsTo)
         } + before.filter { row in row.isAdded && !cards.contains { $0.card.root.path == row.source.root.path } }
         hasLooked = true
-        for row in before where !rows.contains(where: { $0.source == row.source }) {
-            if case .looking(let flag) = row.state { flag.raise() }
-        }
-        let isNew = rows.contains { if case .new = $0.state { true } else { false } }
-        // (To's disk may be what came.)
-        if first || isNew || rows.map(\.source) != before.map(\.source) { sourcesChanged() } else { replan() }
-    }
-
-    private func sourcesChanged() {
-        // Another card of the same name may come to the same place, with other photos under the same paths.
-        queue.async { [compared] in compared.pairs = [:] }
-        list()
-        showRows()
+        if rows.map(\.source) != before.map(\.source) { offer = nil }
+        if offer == nil || rows.contains(where: \.isLooking) { forgetComparisons() }
+        // (Always: To's disk may be what came.)
         replan()
+        redraw()
     }
 
-    /// List each card and folder that is not listed yet, on the queue.
-    private func list() {
-        for index in rows.indices {
-            guard case .new = rows[index].state else { continue }
-            let flag = Flag(), source = rows[index].source
-            rows[index].state = .looking(flag)
-            queue.async { [weak self] in
-                let state: Row.State
-                do {
-                    guard let listing = try source.list(isStopped: { flag.isUp }) else { return }
-                    state = .listed(listing)
-                } catch {
-                    state = .failed(Self.reason(error, source))
-                }
-                DispatchQueue.main.async { self?.listed(state, flag) }
-            }
-        }
-    }
+    /// Another card of the same name may come to the same place, with other photos under the same paths.
+    private func forgetComparisons() { queue.async { [compared] in compared.pairs = [:] } }
 
-    private func listed(_ state: Row.State, _ flag: Flag) {
-        guard let index = rows.firstIndex(where: { if case .looking(let own) = $0.state { own === flag } else { false } }) else { return }
+    /// The rows' cards and folders, with names that tell them apart.
+    private var named: [ImportSource] { ImportSource.apart(rows.map(\.source)) }
+
+    private func listed(_ path: String, _ state: Row.State, _ flag: Flag) {
+        guard !flag.isUp, let index = rows.firstIndex(where: { $0.source.root.path == path }) else { return }
         rows[index].state = state
-        showRows()
-        replan()
+        redraw()
     }
 
     /// Why `source` cannot be listed, and the way to allow it. Asks its volume: not on the main thread.
@@ -386,12 +421,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// The listings are not of now any more: each is made again at the next look.
+    /// What is shown of them may be another card's now. To be followed by a `look`, as the listing under way ends here.
     private func forgetListings(at path: String? = nil) {
-        for index in rows.indices where path == nil || rows[index].source.root.path == path {
-            if case .looking(let flag) = rows[index].state { flag.raise() }
-            rows[index].state = .new
-        }
+        planning?.raise()
+        for index in rows.indices where path == nil || rows[index].source.root.path == path { rows[index].state = .looking }
     }
 
     /// While the window is open: hear of cards that are put in or taken out (`DiskImageUpdate.start` says why on the queue).
@@ -405,36 +438,36 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                 center.addObserver(forName: name, object: nil, queue: nil) { note in
                     let volume = (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.standardizedFileURL.path
                     DispatchQueue.main.async {
-                        if let volume { self?.forgetListings(at: volume) }
-                        self?.look()
+                        guard let self, self.isOpen else { return }
+                        if let volume { self.forgetListings(at: volume) }
+                        self.look()
                     }
                 }
             }
         }
     }
 
-    /// Add Folder…: photos are taken from it too, until Peekaboo quits.
+    /// Add Folder…: photos are taken from it too, all that is in it, until Peekaboo quits.
     func add(_ path: String) {
         let url = Self.url(path)
         queue.async { [weak self] in
             let source = ImportSource(folder: url)
             DispatchQueue.main.async {
                 guard let self, let source, !self.isImporting else { return }
-                self.report = nil
                 if let index = self.rows.firstIndex(where: { $0.source.root.path == source.root.path }) {
                     self.rows[index].isTicked = true
                 } else {
                     self.rows.append(Row(source: source, isAdded: true, isTicked: true))
                 }
-                self.sourcesChanged()
+                self.forgetComparisons()
+                self.changed()
             }
         }
     }
 
-    private func tick(_ source: ImportSource, _ isTicked: Bool) {
-        guard let index = rows.firstIndex(where: { $0.source == source }) else { return }
+    private func tick(_ path: String, _ isTicked: Bool) {
+        guard let index = rows.firstIndex(where: { $0.source.root.path == path }) else { return }
         rows[index].isTicked = isTicked
-        showRows()
         changed()
     }
 
@@ -478,6 +511,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         (to, folder) = now
         form.refresh()
         showTo()
+        isStarting = false
         replan()
     }
 
@@ -485,112 +519,158 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: What is to be copied
 
-    /// The user changed something: what the last import did is no longer the news.
+    /// The user changed something: what the last import did is no longer the news, and no import begins with what was pressed
+    /// before.
     private func changed() {
-        report = nil
+        outcome = nil
+        isStarting = false
         replan()
+        draw()
     }
 
-    /// Work out on the queue what the window as it is would copy; a newer request ends the one before. `starts`: and begin.
-    private func replan(starts: Bool = false) {
-        guard isOpen, !isImporting else { return }
-        let ticked = rows.filter(\.isTicked)
-        let place: ImportFolder
-        do {
-            guard !ticked.contains(where: \.isLooking), hasLooked else { return stay(" ") }
-            place = try ImportFolder(folder)
-        } catch {
-            return stay("\(error)")
+    /// List what is ticked and work out what the window as it is would copy, on the queue, then list what is not ticked; a newer
+    /// request ends the one before. Always listed anew: photos come into a folder, and change on a card, while the window is
+    /// open, and nobody may be told that everything is there because it once was. (30 ms for 10,000 files on the SSD.)
+    private func replan() {
+        guard isOpen || isStarting, !isImporting else { return }
+        planning?.raise()
+        let place: ImportFolder?
+        do { place = try ImportFolder(folder) } catch {
+            place = nil
+            cannotImport("\(error)")
         }
-        var sources: [ImportSource] = [], files: [[ImageFile]] = []
-        for row in ticked {
-            guard case .listed(let listing) = row.state else { continue }
-            sources.append(row.source)
-            files.append(listing.files)
-        }
-        let request = ImportPlan.Request(sources: sources, destinations: [toURL], folder: place)
-        isStarting = starts || isStarting && request == planning?.request
-        planning?.flag.raise()
-        let flag = Flag()
-        planning = (request, flag)
+        guard hasLooked else { return }  // `found` goes on
+        let flag = Flag(), to = toURL, starts = isStarting
+        let ticked = zip(rows, named).filter { $0.0.isTicked && place != nil }.map(\.1)
+        let others = zip(rows, named).filter { !$0.0.isTicked || place == nil }.map(\.1)
+        planning = flag
+        isComparing = place != nil
+        isSlow = false
         queue.async { [compared, weak self] in
-            let result = Result { try ImportPlan.make(request, files: files, compared: &compared.pairs, isStopped: { flag.isUp }) }
-            DispatchQueue.main.async { self?.planned(result, flag) }
+            func list(_ source: ImportSource) -> (ImportSource, [ImageFile])? {
+                let source = source.refreshed(), state: Row.State
+                var files: [ImageFile]?
+                do {
+                    guard let listing = try source.list(isStopped: { flag.isUp }) else { return nil }
+                    files = listing.files
+                    state = .listed(Listed(listing))
+                } catch {
+                    state = .failed(Self.reason(error, source))
+                }
+                DispatchQueue.main.async { self?.listed(source.root.path, state, flag) }
+                return files.map { (source, $0) }
+            }
+            let found = ticked.compactMap(list)
+            if let place, !flag.isUp {
+                let request = ImportPlan.Request(sources: found.map(\.0), destinations: [to], folder: place)
+                let made = Result { try ImportPlan.make(request, files: found.map(\.1), compared: &compared.pairs, isStopped: { flag.isUp }) }
+                let offer = made.map { $0.map(Offer.init) }
+                // (Only an import needs the files.)
+                let plan = starts ? try? made.get() : nil
+                DispatchQueue.main.async { self?.planned(offer, plan, flag) }
+            }
+            for source in others { _ = list(source) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, planning?.flag === flag else { return }
-            showState("Comparing with what is there…")
+            guard let self, planning === flag, isComparing else { return }
+            isSlow = true
+            redraw()
         }
     }
 
-    /// Nothing can be imported, for the reason in `text`.
-    private func stay(_ text: String) {
-        planning?.flag.raise()
-        planning = nil
+    private func cannotImport(_ reason: String) {
+        (offer, problem) = (nil, reason)
         isStarting = false
-        plan = nil
-        example.stringValue = " "
-        showState(text)
     }
 
-    private func planned(_ result: Result<ImportPlan?, Error>, _ flag: Flag) {
-        guard planning?.flag === flag else { return }
-        let starts = isStarting
-        planning = nil
-        isStarting = false
+    private func planned(_ result: Result<Offer?, Error>, _ plan: ImportPlan?, _ flag: Flag) {
+        guard !flag.isUp else { return }
+        (isComparing, isSlow) = (false, false)
         switch result {
-        case .failure(let error): stay("\(error)")
-        case .success(nil): break
-        case .success(let made?):
-            plan = made
-            example.stringValue = made.example.map { (to as NSString).appendingPathComponent($0) } ?? " "
-            if starts, canStart { return begin(made) }
-            showState()
+        case .failure(let error): cannotImport("\(error)")
+        case .success(let made):
+            (offer, problem) = (made, nil)
+            if isStarting, let plan, made?.canStart == true { return begin(plan) }
+            isStarting = false
         }
-        showRows()
+        redraw()
         if !isOpen {
-            app.toast("Import: " + status.stringValue)
-            rest()
+            let text = statusText
+            app.toast("Import: " + (text == " " ? unlisted.first ?? "No photos" : text))
         }
     }
-
-    private var canStart: Bool { plan.map { !$0.items.isEmpty && $0.spaces.allSatisfy(\.isEnough) } ?? false }
 
     /// What of the ticked cards and folders could not be listed.
     private var unlisted: [String] {
-        rows.filter(\.isTicked).flatMap { row -> [String] in
+        zip(rows, named).filter(\.0.isTicked).flatMap { row, source -> [String] in
             switch row.state {
             case .listed(let listing): return listing.unread
-            case .failed(let reason): return ["\(row.source.name): \(reason)"]
-            case .new, .looking: return []
+            case .failed(let reason): return ["\(source.name): \(reason)"]
+            case .looking: return []
             }
         }
     }
 
-    /// The line above the buttons, before an import.
-    private var planText: String {
-        guard let plan else { return " " }
-        guard !plan.items.isEmpty else {
-            guard plan.counts.contains(where: { $0.files > 0 }) else { return " " }
+    /// A card or folder that counts is not listed yet.
+    private var isLooking: Bool { rows.contains { $0.isTicked && $0.isLooking } }
+
+    /// The line above the buttons.
+    private var statusText: String {
+        if let copier { return isStopping ? "Stopping…" : Self.progressText(copier.progress, of: copier.plan) }
+        if let outcome { return outcome.first }
+        if isStarting || isSlow && !isLooking { return "Comparing with what is there…" }
+        return problem ?? offerText
+    }
+
+    private var offerText: String {
+        guard let offer, !isLooking else { return " " }
+        guard offer.files > 0 else {
+            guard offer.counts.values.contains(where: { $0.files > 0 }) else { return " " }
             return unlisted.isEmpty ? "Everything is there already." : "Everything that could be read is there already."
         }
-        if let full = plan.spaces.first(where: { !$0.isEnough }) {
+        if let full = offer.spaces.first(where: { !$0.isEnough }) {
             return "Not enough space on \(full.volume): \(Self.size(full.needed)) to copy, \(Self.size(max(0, full.free))) free."
         }
-        let free = plan.spaces.map { "\(Self.size($0.free)) free on \($0.volume)" }.joined(separator: ", ")
-        return "\(ImportReport.files(plan.items.count)) to copy, \(Self.size(plan.bytes)). \(free)."
+        let free = offer.spaces.map { "\(Self.size($0.free)) free on \($0.volume)" }.joined(separator: ", ")
+        return "\(ImportReport.files(offer.files)) to copy, \(Self.size(offer.bytes)). \(free)."
     }
 
     private static func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 
     // MARK: Showing it
 
+    /// Show what is known, once, in a turn of its own: later when somebody steps through photos just now, and when it is closed
+    /// not before it is opened. What the user does in the window itself shows at once (`draw`).
+    private func redraw(after delay: Double = 0) {
+        isDrawn = false
+        guard isOpen, !isDrawing else { return }
+        isDrawing = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            isDrawing = false
+            guard isOpen, !isDrawn else { return }
+            if app.isQuiet() { draw() } else { redraw(after: 0.1) }
+        }
+    }
+
+    private func draw() {
+        isDrawn = true
+        let isOther = (showRows(), showState())
+        if isOther != (false, false) { window?.fitContent() }  // (most of the cost)
+    }
+
+    /// `view` has `value`; true when that is new.
+    private static func set<View: AnyObject, Value: Equatable>(_ view: View, _ key: ReferenceWritableKeyPath<View, Value>, _ value: Value) -> Bool {
+        guard view[keyPath: key] != value else { return false }
+        view[keyPath: key] = value
+        return true
+    }
+
     /// `2,310 files, 96.4 GB · 1,204 new`, or why there is nothing.
     private func text(of row: Row) -> String {
         guard case .listed(let listing) = row.state else { return row.isLooking ? "Looking…" : "" }
-        var parts = [listing.files.isEmpty ? "No photos" : "\(ImportReport.files(listing.files.count)), \(Self.size(listing.bytes))"]
-        if !listing.files.isEmpty, row.isTicked, let plan, let n = plan.request.sources.firstIndex(of: row.source) {
-            let count = plan.counts[n]
+        var parts = [listing.files == 0 ? "No photos" : "\(ImportReport.files(listing.files)), \(Self.size(listing.bytes))"]
+        if listing.files > 0, row.isTicked, let count = offer?.counts[row.source.root.path] {
             parts.append(count.new == 0 ? "nothing new" : count.new == count.files ? "all new" : "\(count.new.formatted()) new")
         }
         if !listing.unread.isEmpty {
@@ -600,86 +680,91 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         return parts.joined(separator: " · ")
     }
 
-    private var shownSources: [ImportSource]?
+    /// The paths that have a checkbox, or what is said instead of them.
+    private var shown: [String] = []
 
-    /// A checkbox for each card and folder, built again only when others are there.
-    private func showRows() {
-        let sources = rows.map(\.source)
-        if shownSources != sources || sources.isEmpty {
-            shownSources = sources
+    /// A checkbox for each card and folder, built again only when others are there. True when the window may need another height.
+    private func showRows() -> Bool {
+        let paths = rows.map(\.source.root.path), hint = hasLooked ? "No card found. Put one in, or add a folder." : "Looking…"
+        var isNew = false
+        if shown != (paths.isEmpty ? [hint] : paths) {
+            isNew = true
+            shown = paths.isEmpty ? [hint] : paths
             for view in sourceList.arrangedSubviews { view.removeFromSuperview() }
             boxes = []
             notes = []
-            for source in sources {
-                let target = ControlAction { [weak self] box in self?.tick(source, (box as? NSButton)?.state == .on) }
+            for path in paths {
+                let target = ControlAction { [weak self] box in self?.tick(path, (box as? NSButton)?.state == .on) }
                 let box = NSButton(checkboxWithTitle: "", target: target, action: #selector(ControlAction.fire(_:)))
                 objc_setAssociatedObject(box, &Self.targetKey, target, .OBJC_ASSOCIATION_RETAIN)
                 box.lineBreakMode = .byTruncatingMiddle
                 box.widthAnchor.constraint(lessThanOrEqualToConstant: 480).isActive = true
+                box.toolTip = path
                 let note = SettingsForm.noteLabel("")
+                note.isHidden = true
                 boxes.append(box)
                 notes.append(note)
                 sourceList.addArrangedSubview(box)
                 sourceList.addArrangedSubview(note)
             }
-            if sources.isEmpty {
-                let text = hasLooked ? "No card found. Put one in, or add a folder." : "Looking…"
-                sourceList.addArrangedSubview(NSTextField(labelWithString: text))
-            }
+            if paths.isEmpty { sourceList.addArrangedSubview(NSTextField(labelWithString: hint)) }
         }
-        for (n, row) in rows.enumerated() {
-            let text = text(of: row)
-            let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-            let title = NSMutableAttributedString(string: row.source.name,
-                                                  attributes: [.font: font, .foregroundColor: NSColor.controlTextColor])
-            title.append(NSAttributedString(string: "   " + text,
-                                            attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
+        for (n, (row, source)) in zip(rows, named).enumerated() {
+            _ = Self.set(boxes[n], \.state, row.isTicked ? .on : .off)
+            _ = Self.set(boxes[n], \.isEnabled, !isImporting)
+            let text = text(of: row), title = source.name + "   " + text
             var reason = ""
             if case .failed(let why) = row.state { reason = why }
-            boxes[n].attributedTitle = title
-            boxes[n].state = row.isTicked ? .on : .off
-            boxes[n].isEnabled = !isImporting
-            boxes[n].toolTip = row.source.root.path
-            boxes[n].setAccessibilityLabel([row.source.name, text, reason].filter { !$0.isEmpty }.joined(separator: ", "))
+            guard boxes[n].title != title || notes[n].stringValue != reason else { continue }
+            isNew = true
+            let styled = NSMutableAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: NSFont.systemFontSize), .foregroundColor: NSColor.secondaryLabelColor])
+            styled.addAttribute(.foregroundColor, value: NSColor.controlTextColor, range: NSRange(location: 0, length: source.name.utf16.count))
+            boxes[n].attributedTitle = styled
+            boxes[n].setAccessibilityLabel([source.name, text, reason].filter { !$0.isEmpty }.joined(separator: ", "))
             notes[n].stringValue = reason
             notes[n].isHidden = reason.isEmpty
         }
-        window?.fitContent()
+        return isNew
     }
 
     private static var targetKey = 0
 
-    /// The line above the buttons, the bar, what went wrong and what can be pressed. `text`: instead of the plan's.
-    private func showState(_ text: String? = nil) {
+    /// The line above the buttons, the bar, what went wrong and what can be pressed. True when the window may need another height.
+    private func showState() -> Bool {
+        var isNew = Self.set(status, \.stringValue, statusText)
+        // (It stays until the next offer is there.)
+        if offer != nil || problem != nil, Self.set(example, \.stringValue, exampleText) { isNew = true }
+        if showDetails() { isNew = true }
         if let copier {
-            status.stringValue = isStopping ? "Stopping…" : Self.progressText(copier.progress, of: copier.plan)
-        } else if let report {
-            let lines = report.text.split(separator: "\n", maxSplits: 1).map(String.init)
-            status.stringValue = lines[0]
-            showDetails(lines.count > 1 ? lines[1] : "")
-        } else {
-            status.stringValue = text ?? planText
+            bar.maxValue = Double(max(copier.plan.bytes, 1))
+            bar.doubleValue = Double(copier.progress.bytes)
         }
-        if copier != nil || report == nil { showDetails("") }
-        bar.isHidden = copier == nil
-        for control in [addButton, chooseButton, folderField] as [NSControl] { control.isEnabled = copier == nil }
-        showButton.isEnabled = copier == nil && !folders.isEmpty
-        importButton.title = copier == nil ? "Import" : "Stop"
+        if Self.set(bar, \.isHidden, !isImporting) { isNew = true }
+        for control in [addButton, chooseButton, folderField] as [NSControl] { _ = Self.set(control, \.isEnabled, !isImporting) }
+        _ = Self.set(showButton, \.isEnabled, !isImporting && !folders.isEmpty)
+        _ = Self.set(importButton, \.title, isBusy ? "Stop" : Self.importTitle)
         // Stop has no key: a stray one stops nothing.
-        importButton.keyEquivalent = copier == nil ? "\r" : ""
-        importButton.isEnabled = copier == nil ? canStart : !isStopping
-        window?.fitContent()
+        _ = Self.set(importButton, \.keyEquivalent, isBusy ? "" : "\r")
+        _ = Self.set(importButton, \.isEnabled, isBusy ? !isStopping : offer?.canStart == true && !isLooking)
+        return isNew
     }
 
+    /// Where the first photo goes.
+    private var exampleText: String { offer?.example.map { (to as NSString).appendingPathComponent($0) } ?? " " }
+
     /// The rest of a report, which may name thousands of files: text that scrolls and can be copied.
-    private func showDetails(_ text: String) {
-        details?.view.isHidden = text.isEmpty
-        guard !text.isEmpty else { return }
+    private func showDetails() -> Bool {
+        let outcome = isImporting ? nil : outcome, isEmpty = outcome?.rest.isEmpty ?? true
+        if isEmpty { return details.map { Self.set($0.view, \.isHidden, true) } ?? false }
+        guard let outcome, !hasDetails || details?.view.isHidden == true else { return false }
         let (view, height) = details ?? makeDetails()
-        let textView = view.documentView as! NSTextView
-        if textView.string != text { textView.string = text }
-        let lines = text.utf8.reduce(1) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
-        height.constant = CGFloat(min(max(lines, 3), 10)) * 15 + 6
+        view.isHidden = false
+        guard !hasDetails else { return true }
+        hasDetails = true
+        (view.documentView as! NSTextView).string = outcome.rest
+        height.constant = CGFloat(min(max(outcome.lines, 3), 10)) * 15 + 6
+        return true
     }
 
     private func makeDetails() -> (view: NSScrollView, height: NSLayoutConstraint) {
@@ -699,34 +784,38 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     // MARK: Importing
 
     private func startImport() {
-        guard !isImporting else { return }
+        guard !isBusy else { return }
         // What was typed last counts: the end of the editing says it.
         window?.makeFirstResponder(nil)
-        // The plan is made again: To may have got files since.
-        report = nil
-        replan(starts: true)
+        outcome = nil
+        isStarting = true
+        replan()
+        draw()
     }
 
     private func begin(_ plan: ImportPlan) {
         let copier = ImportCopier(plan)
         hooks.willCopy(copier)
         self.copier = copier
-        unread = unlisted
+        isStarting = false
         folders = []
-        bar.maxValue = Double(max(plan.bytes, 1))
-        bar.doubleValue = 0
         startTimer()
-        showRows()
-        showState()
-        let work = app.work()
+        redraw()
+        let work = app.work(), unread = unlisted
         work?.begin()
         // The Mac does not go to sleep meanwhile, unless its lid is closed.
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Importing photos")
         DispatchQueue(label: "peekaboo.import.copy", qos: .utility).async { [weak self] in
-            let report = copier.run(), folders = Self.folders(of: plan)
+            var report = copier.run()
+            let folders = Self.folders(of: plan)
             ProcessInfo.processInfo.endActivity(activity)
             work?.end()
-            DispatchQueue.main.async { self?.ended(report, folders) }
+            if !unread.isEmpty {
+                report.notes.append((unread.count == 1 ? "This could not be read, and nothing of it was copied:"
+                    : "These could not be read, and nothing of them was copied:") + "\n" + unread.joined(separator: "\n"))
+            }
+            let outcome = Outcome(report)
+            DispatchQueue.main.async { self?.ended(outcome, folders) }
         }
     }
 
@@ -739,31 +828,30 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func stop() {
-        isStopping = true
-        copier?.stop()
-        showState()
+        isStarting = false
+        if let copier {
+            isStopping = true
+            copier.stop()
+        }
+        if isOpen { draw() }
     }
 
-    private func ended(_ report: ImportReport, _ folders: [URL]) {
-        var report = report
-        if !unread.isEmpty {
-            report.notes.append((unread.count == 1 ? "This could not be read, and nothing of it was copied:"
-                : "These could not be read, and nothing of them was copied:") + "\n" + unread.joined(separator: "\n"))
-        }
+    private func ended(_ outcome: Outcome, _ folders: [URL]) {
+        let over = copier
         copier = nil
+        queue.async { withExtendedLifetime(over) {} }  // its plan may name ten thousands of files
         isStopping = false
         timer?.invalidate()
         timer = nil
-        self.report = report
-        self.folders = report.copied > 0 ? folders : []
-        plan = nil
-        showRows()
-        showState()
-        if window?.isVisible != true { app.toast(Self.toast(report, key: key)) }
+        (self.outcome, hasDetails) = (outcome, false)
+        self.folders = outcome.report.copied > 0 ? folders : []
+        offer = nil
+        if window?.isVisible != true { app.toast(Self.toast(outcome.report, key: key)) }
         hooks.bounce()
         app.ended()
         takeSaved()
-        // Nothing is new now, or what was not copied is.
+        redraw()
+        // What is new now, on the cards too: photos may have come into a folder meanwhile.
         if isOpen { look() } else { rest() }
     }
 
@@ -792,7 +880,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     /// Twice a second while photos are copied and the window is open; nothing while the viewer is being used.
     func tick() {
-        guard let copier, !isStopping, window?.isVisible == true, app.isQuiet() else { return }
+        guard let copier, !isStopping, isDrawn, window?.isVisible == true, app.isQuiet() else { return }
         let progress = copier.progress
         status.stringValue = Self.progressText(progress, of: copier.plan)
         bar.doubleValue = Double(progress.bytes)
@@ -812,21 +900,23 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: Quit
 
-    /// Peekaboo is about to quit or to restart: false when photos are still imported and the user keeps it. Stop and Quit ends
-    /// the import; the quit then waits until the files under way are gone (`App.work`).
+    /// Peekaboo is about to quit or to restart: false when photos are still imported, or are about to be, and the user keeps it.
+    /// Stop and Quit ends the import; the quit then waits until the files under way are gone (`App.work`).
     func mayQuit() -> Bool {
-        guard let copier, !isStopping else { return true }
-        let all = copier.plan.items.count, left = all - copier.progress.files
-        guard left > 0 else { return true }
+        guard isBusy, !isStopping else { return true }
+        let all = copier?.plan.items.count ?? 0, left = all - (copier?.progress.files ?? 0)
+        guard left > 0 || isStarting else { return true }
         guard hooks.askQuit(Self.question(left: left, of: all)) == .stop else { return false }
-        if isImporting { stop() }  // (it may have ended while the question was up)
+        if isBusy { stop() }  // (it may have ended while the question was up)
         return true
     }
 
+    /// `all` 0: Import was just pressed, and nothing is known yet.
     static func question(left: Int, of all: Int) -> InstallAlert<QuitChoice> {
         InstallAlert(message: "Photos are still being imported.",
-                     information: "\(left.formatted()) of \(ImportReport.files(all)) are not copied yet. "
-                         + "The next import goes on where this one stopped.",
+                     information: all == 0 ? "No file is copied yet. The next import brings them all."
+                         : "\(left.formatted()) of \(ImportReport.files(all)) \(left == 1 ? "is" : "are") not copied yet. "
+                             + "The next import goes on where this one stopped.",
                      buttons: [.init(title: "Keep Importing", choice: .keep), .init(title: "Stop and Quit", choice: .stop)],
                      escape: .keep)
     }

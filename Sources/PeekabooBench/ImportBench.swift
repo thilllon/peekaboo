@@ -4,7 +4,7 @@ import PeekabooCore
 
 /// `peekaboo-bench import <source> <to> [<backup>] [--files N] [--chunk MB]`
 ///
-/// An import (#131) from a card, or any folder, into a new folder in `<to>` (and one in `<backup>`), which is deleted at the end:
+/// An import (#131) from all of a card, or any folder, into a new folder in `<to>` (and one in `<backup>`), which is deleted at the end:
 /// what #169 measures cards, readers and disks with. First a plain read of the same files past the page cache, one after another
 /// in pieces of `--chunk` MB (default 8), which is as fast as an import can be; then the import, checked, with where its time
 /// went; then a second import into the same folder, which finds everything there. `--files`: only the first N. Nothing is written
@@ -21,6 +21,10 @@ func runImportBench(_ args: ArraySlice<String>) throws {
     }
     guard (2...3).contains(paths.count), let source = ImportSource(folder: paths[0]) else {
         throw ImportBenchError.usage
+    }
+    // (Before anything is made: nothing is written into a source.)
+    guard !paths.dropFirst().contains(where: source.holds) else {
+        throw ImportBenchError.failed("choose a folder outside the one the photos come from")
     }
     let fm = FileManager.default
     let destinations = paths.dropFirst().map { $0.appendingPathComponent("peekaboo-bench-\(UUID().uuidString)", isDirectory: true) }
@@ -44,8 +48,7 @@ func runImportBench(_ args: ArraySlice<String>) throws {
 
     let (files, listed) = try list()
     let bytes = files.reduce(Int64(0)) { $0 + $1.byteSize }
-    print(String(format: "%@: %d files, %.1f MB, %@; listed in %.1f ms", source.name, files.count, Double(bytes) / 1e6,
-                 source.isCard ? "a card" : "a folder", listed))
+    print(String(format: "%@: %d files, %.1f MB; listed in %.1f ms", source.name, files.count, Double(bytes) / 1e6, listed))
     let read = try onUtility { try plainRead(files, piece: piece) }
     print("plain read     \(String(format: "%7.2f s", read))  \(perSecond(bytes, read))")
 

@@ -15,6 +15,8 @@ final class ImportMac: @unchecked Sendable {
     var questions: [InstallAlert<ImportWindowController.QuitChoice>] = []
     var answer = ImportWindowController.QuitChoice.keep
     var willCopy: (ImportCopier) -> Void = { _ in }
+    /// DiskArbitration is asked for the volume of that name: on the import's queue.
+    var willDescribe: @Sendable (String) -> Void = { _ in }
 
     init(_ root: URL) { mounts = root.appendingPathComponent("Volumes", isDirectory: true) }
 
@@ -29,6 +31,7 @@ final class ImportMac: @unchecked Sendable {
             }
         }, disk: { [self] url in
             lock.withLock { asked += 1 }
+            willDescribe(url.lastPathComponent)
             return DiskDescription(isDiskImage: false, isRemovable: true, fileSystem: "exfat", volumeName: url.lastPathComponent)
         }, mounts: mounts.path + "/", notifications: { [center] in center }, chooseFolder: { [self] _, done in chosen.map(done) },
               askQuit: { [self] question in
@@ -72,7 +75,7 @@ final class ImportWindowTests: ViewerTestCase {
     private var to: URL!
     private var delegate: AppDelegate?
     private var controller: ImportWindowController?
-    private var toasts: [String] = [], opened: [[URL]] = [], isQuiet = true
+    private var toasts: [String] = [], opened: [[URL]] = [], isQuiet = true, ends = 0
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -83,7 +86,7 @@ final class ImportWindowTests: ViewerTestCase {
 
     override func tearDown() {
         controller?.window?.close()
-        XCTAssertTrue(spin(30) { controller?.isImporting != true && delegate?.importer?.isImporting != true }, "an import goes on")
+        XCTAssertTrue(spin(30) { controller?.isBusy != true && delegate?.importer?.isBusy != true }, "an import goes on")
         closeWindows(of: delegate)
         (controller, delegate) = (nil, nil)
         super.tearDown()
@@ -95,7 +98,7 @@ final class ImportWindowTests: ViewerTestCase {
         let store = ConfigStore(url: config)
         store.load()
         let app = ImportWindowController.App(open: { [weak self] in self?.opened.append($0) }, toast: { [weak self] in self?.toasts.append($0) },
-                                             isQuiet: { [weak self] in self?.isQuiet ?? true })
+                                             isQuiet: { [weak self] in self?.isQuiet ?? true }, ended: { [weak self] in self?.ends += 1 })
         let controller = ImportWindowController(store: store, app: app, hooks: mac.hooks, presentation: .headless)
         self.controller = controller
         return controller
@@ -119,7 +122,26 @@ final class ImportWindowTests: ViewerTestCase {
 
     private func finish(_ controller: ImportWindowController, line: UInt = #line) {
         controller.importButton.performClick(nil)
-        XCTAssertTrue(spin(30) { controller.report != nil && !controller.isImporting }, controller.status.stringValue, line: line)
+        ended(controller, line: line)
+    }
+
+    /// The import has ended, and the window says so.
+    private func ended(_ controller: ImportWindowController, line: UInt = #line) {
+        XCTAssertTrue(spin(30) { controller.report != nil && !controller.isBusy && controller.isDrawn }, controller.status.stringValue, line: line)
+    }
+
+    /// The first line of a report, without the time that it took: a busy Mac may need any.
+    private func copied(_ controller: ImportWindowController) -> String {
+        controller.status.stringValue.components(separatedBy: " in ")[0]
+    }
+
+    private func becomeKey(_ controller: ImportWindowController) {
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    }
+
+    /// The row of the only card or folder.
+    private func waitForRow(_ controller: ImportWindowController, _ row: String, line: UInt = #line) {
+        XCTAssertTrue(spin(30) { self.rows(controller) == [row] }, "\(rows(controller))", line: line)
     }
 
     private func rows(_ controller: ImportWindowController) -> [String] {
@@ -249,7 +271,8 @@ final class ImportWindowTests: ViewerTestCase {
         try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
         try mac.put("EOS_DIGITAL", ["DCIM/B.JPG"])
         let controller = try open("[import]\nto = \"\(place.path)\"\n")
-        XCTAssertEqual(rows(controller), ["[ ] SHUTTLE   1 file, 2 KB", "[x] EOS_DIGITAL   1 file, 2 KB · all new"])
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[ ] SHUTTLE   1 file, 2 KB", "[x] EOS_DIGITAL   1 file, 2 KB · all new"] },
+                      "\(rows(controller))")
         controller.boxes[0].performClick(nil)
         wait(controller, "Choose a folder outside the ones the photos come from.")
         XCTAssertFalse(controller.importButton.isEnabled)
@@ -265,7 +288,7 @@ final class ImportWindowTests: ViewerTestCase {
         var buttons: [String] = []
         mac.willCopy = { copier in copier.afterFile = { _ in } ; buttons.append(controller.importButton.title) }
         finish(controller)
-        XCTAssertEqual(controller.status.stringValue, "3 files copied and checked in 1 s.")
+        XCTAssertEqual(copied(controller), "3 files copied and checked")
         XCTAssertEqual(there(), ["2026-12-26/IMG_0001.CR3", "2026-12-26/IMG_0001.JPG", "2026-12-26/IMG_0002.CR3"])
         for name in ["IMG_0001.CR3", "IMG_0001.JPG", "IMG_0002.CR3"] {
             XCTAssertEqual(try Data(contentsOf: to.appendingPathComponent("2026-12-26/\(name)")),
@@ -275,12 +298,191 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertEqual(mac.bounces, 1)
         XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_DIGITAL   3 files, 6 KB · nothing new"] }, "\(rows(controller))")
         XCTAssertFalse(controller.importButton.isEnabled)
-        XCTAssertEqual(controller.status.stringValue, "3 files copied and checked in 1 s.", "until something is changed")
+        XCTAssertEqual(copied(controller), "3 files copied and checked", "until something is changed")
         controller.showButton.performClick(nil)
         XCTAssertEqual(opened.map { $0.map(\.path) }, [[to.path + "/2026-12-26"]])
         controller.boxes[0].performClick(nil)
         controller.boxes[0].performClick(nil)
         wait(controller, "Everything is there already.")
+    }
+
+    /// Photos that come into a folder while the window is open are seen when it comes to the front, when the folder is ticked or
+    /// added again and at the end of an import: the window never says that everything is there because it once was.
+    func testPhotosThatComeLaterAreSeen() throws {
+        let controller = try open(status: " "), phone = root.appendingPathComponent("Phone", isDirectory: true)
+        try mac.write(1_000, to: phone.appendingPathComponent("1.JPG"))
+        mac.chosen = phone.path
+        let add = try button("Add Folder…", controller)
+        add.performClick(nil)
+        ready(controller)
+        for (n, again) in [{ self.becomeKey(controller) }, { controller.boxes[0].performClick(nil); controller.boxes[0].performClick(nil) },
+                           { add.performClick(nil) }].enumerated() {
+            finish(controller)
+            waitForRow(controller, "[x] Phone   \(ImportReport.files(n + 1)), \(n + 1) KB · nothing new")
+            try mac.write(1_000, to: phone.appendingPathComponent("\(n + 2).JPG"))
+            again()
+            waitForRow(controller, "[x] Phone   \(n + 2) files, \(n + 2) KB · 1 new")
+            ready(controller)
+        }
+        // One that comes while the others are copied.
+        let hold = Hold()
+        mac.willCopy = { $0.afterFile = { _ in hold.pass() } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        try mac.write(1_000, to: phone.appendingPathComponent("5.JPG"))
+        hold.release()
+        ended(controller)
+        waitForRow(controller, "[x] Phone   5 files, 5 KB · 1 new")
+        ready(controller)
+        finish(controller)
+        XCTAssertEqual(there().count, 5)
+    }
+
+    /// Import copies what is there when it is pressed, not what was there when the window was opened.
+    func testImportListsTheCardAnew() throws {
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/A.JPG", "DCIM/B.JPG"]), controller = try open()
+        // As when its rotation is saved.
+        try mac.write(3_000, to: card.appendingPathComponent("DCIM/A.JPG"))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_798_300_000)],
+                                              ofItemAtPath: card.appendingPathComponent("DCIM/A.JPG").path)
+        try FileManager.default.removeItem(at: card.appendingPathComponent("DCIM/B.JPG"))
+        try mac.write(1_000, to: card.appendingPathComponent("DCIM/C.JPG"))
+        finish(controller)
+        XCTAssertEqual(controller.report?.failures, [])
+        XCTAssertEqual(controller.report?.isAllWell, true)
+        XCTAssertEqual(there().map { ($0 as NSString).lastPathComponent }.sorted(), ["A.JPG", "C.JPG"])
+        let copy = try XCTUnwrap(there().first { $0.hasSuffix("A.JPG") })
+        XCTAssertEqual(try Data(contentsOf: to.appendingPathComponent(copy)), try Data(contentsOf: card.appendingPathComponent("DCIM/A.JPG")))
+        waitForRow(controller, "[x] EOS_DIGITAL   2 files, 4 KB · nothing new")
+    }
+
+    /// Import is pressed while a card that was just put in is looked at: both are imported when it is listed. Until then it counts as
+    /// an import: a quit asks, and an update waits.
+    func testAPressWaitsForACardThatComesIn() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let controller = try open(), hold = Hold()
+        defer { hold.release() }
+        mac.willDescribe = { if $0 == "NIKON" { hold.pass() } }
+        try mac.put("NIKON", ["DCIM/B.JPG"])
+        XCTAssertTrue(spin(30) { hold.isReached })
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(controller.isBusy)
+        XCTAssertEqual(controller.status.stringValue, "Comparing with what is there…")
+        XCTAssertEqual(controller.importButton.title, "Stop")
+        XCTAssertFalse(controller.mayQuit())
+        XCTAssertEqual(mac.questions.map(\.information), ["No file is copied yet. The next import brings them all."])
+        // Closed and opened again meanwhile.
+        controller.window?.close()
+        controller.show()
+        XCTAssertTrue(controller.isBusy)
+        hold.release()
+        ended(controller)
+        XCTAssertEqual(there(), ["2026-12-26/A.JPG", "2026-12-26/B.JPG"])
+        XCTAssertTrue(controller.mayQuit())
+        XCTAssertEqual(mac.questions.count, 1)
+    }
+
+    /// Return in the Folder field before the cards are found imports them as soon as they are.
+    func testReturnBeforeTheCardsAreListedImports() throws {
+        let hold = Hold()
+        defer { hold.release() }
+        mac.willDescribe = { _ in hold.pass() }
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let controller = try makeController()
+        controller.show()
+        XCTAssertTrue(spin(30) { hold.isReached })
+        XCTAssertTrue(controller.window?.makeFirstResponder(controller.folderField) == true)
+        try XCTUnwrap(controller.folderField.currentEditor() as? NSTextView).insertNewline(nil)
+        XCTAssertTrue(controller.isBusy)
+        // Closed meanwhile, it goes on, and then looks for nothing more.
+        controller.window?.close()
+        XCTAssertTrue(controller.isBusy)
+        hold.release()
+        XCTAssertTrue(spin(30) { !controller.isBusy })
+        XCTAssertEqual(toasts, ["1 file imported and checked"])
+        XCTAssertEqual(there(), ["2026-12-26/A.JPG"])
+        let looks = mac.looks
+        try mac.put("NIKON", ["DCIM/B.JPG"])
+        spin(0.2)
+        XCTAssertEqual(mac.looks, looks)
+    }
+
+    /// The window looks for cards, as when a disk came, and waits at the first one until the hold is released.
+    private func holdLook() throws -> Hold {
+        let hold = Hold()
+        mac.willDescribe = { _ in hold.pass() }
+        mac.center.post(name: NSWorkspace.didMountNotification, object: nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        return hold
+    }
+
+    /// Stop, a change and Stop and Quit take a press back that has not begun yet, and what waited for the import goes on.
+    func testAPressIsTakenBack() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let controller = try open()
+        mac.answer = .stop
+        for (n, back) in [{ controller.importButton.performClick(nil) }, { controller.boxes[0].performClick(nil); controller.boxes[0].performClick(nil) },
+                          { XCTAssertTrue(controller.mayQuit()) }].enumerated() {
+            let hold = try holdLook()
+            controller.importButton.performClick(nil)
+            XCTAssertTrue(controller.isBusy)
+            XCTAssertEqual(ends, n)
+            back()
+            XCTAssertFalse(controller.isBusy, "\(n)")
+            XCTAssertEqual(ends, n + 1)
+            hold.release()
+            XCTAssertTrue(spin(30) { controller.importButton.title == "Import" && controller.importButton.isEnabled
+                && controller.status.stringValue.hasPrefix("1 file to copy") }, controller.status.stringValue)
+        }
+        XCTAssertNil(controller.report)
+        XCTAssertEqual(there(), [])
+    }
+
+    /// The second click of a double click on Import is no Stop.
+    func testADoubleClickImports() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let controller = try open(), hold = try holdLook()
+        func click(_ count: Int) throws {
+            NSApp.postEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: controller.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: count, pressure: 1)), atStart: false)
+            let event = NSApp.nextEvent(matching: .leftMouseUp, until: Date(timeIntervalSinceNow: 10), inMode: .eventTracking, dequeue: true)
+            XCTAssertEqual(event?.clickCount, count)
+            controller.importButton.performClick(nil)
+        }
+        try click(1)
+        XCTAssertTrue(controller.isBusy)
+        try click(2)
+        XCTAssertTrue(controller.isBusy)
+        try click(1)
+        XCTAssertFalse(controller.isBusy, "a click of its own")
+        hold.release()
+    }
+
+    /// Closed, the window is not drawn: it shows what happened when it is opened again.
+    func testAClosedWindowIsNotDrawn() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let controller = try open(), hold = Hold()
+        mac.willCopy = { $0.afterFile = { _ in hold.pass() } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached && controller.isDrawn })
+        controller.window?.close()
+        let shown = controller.status.stringValue
+        hold.release()
+        XCTAssertTrue(spin(30) { !controller.isImporting })
+        spin(0.3)
+        XCTAssertEqual(controller.status.stringValue, shown)
+        XCTAssertFalse(controller.isDrawn)
+        XCTAssertEqual(toasts, ["1 file imported and checked"])
+        controller.show()
+        XCTAssertEqual(copied(controller), "1 file copied and checked")
+    }
+
+    func testTheQuestionOfAQuit() {
+        func text(_ left: Int, _ all: Int) -> String { ImportWindowController.question(left: left, of: all).information }
+        XCTAssertEqual(text(1_814, 2_226), "1,814 of 2,226 files are not copied yet. The next import goes on where this one stopped.")
+        XCTAssertEqual(text(1, 2_226), "1 of 2,226 files is not copied yet. The next import goes on where this one stopped.")
+        XCTAssertEqual(text(1, 1), "1 of 1 file is not copied yet. The next import goes on where this one stopped.")
     }
 
     /// Stop ends it between two files, at whole ones; it has no key. The next import brings what is left.
@@ -290,21 +492,21 @@ final class ImportWindowTests: ViewerTestCase {
         let hold = Hold()
         mac.willCopy = { $0.afterFile = { _ in hold.pass() } }
         controller.importButton.performClick(nil)
-        XCTAssertTrue(spin(30) { hold.isReached })
+        XCTAssertTrue(spin(30) { hold.isReached && controller.isDrawn })
         XCTAssertEqual(controller.importButton.title, "Stop")
         XCTAssertEqual(controller.importButton.keyEquivalent, "", "no key stops it")
         for control in [controller.boxes[0], controller.folderField!] as [NSControl] { XCTAssertFalse(control.isEnabled) }
         controller.importButton.performClick(nil)
         XCTAssertFalse(controller.importButton.isEnabled)
         hold.release()
-        XCTAssertTrue(spin(30) { !controller.isImporting })
+        ended(controller)
         XCTAssertEqual(controller.status.stringValue, "Stopped: 1 of 4 files copied and checked. Import goes on where it stopped.")
         XCTAssertEqual(there(), ["2026-12-26/IMG_0001.CR3"])
         mac.willCopy = { _ in }
         ready(controller)
         XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   4 files, 8 KB · 3 new"])
         finish(controller)
-        XCTAssertEqual(controller.status.stringValue, "3 files copied and checked in 1 s.")
+        XCTAssertEqual(copied(controller), "3 files copied and checked")
         XCTAssertEqual(there().count, 4)
     }
 
@@ -331,7 +533,7 @@ final class ImportWindowTests: ViewerTestCase {
         mac.willCopy = { _ in }
         controller.show()
         ready(controller)
-        XCTAssertEqual(controller.status.stringValue, "2 files copied and checked in 1 s.")
+        XCTAssertEqual(copied(controller), "2 files copied and checked")
         XCTAssertTrue(labels(controller).contains("1 file was not copied:\nEOS_DIGITAL/DCIM/100CANON/IMG_0002.CR3: Input/output error"),
                       "\(labels(controller))")
         // Closed right after Import, while it still compares: it goes on too.
@@ -361,8 +563,9 @@ final class ImportWindowTests: ViewerTestCase {
         let controller = try open()
         let hold = Hold()
         mac.willCopy = { $0.afterFile = { _ in hold.pass() } }
-        isQuiet = false
         controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { controller.isImporting && controller.isDrawn })
+        isQuiet = false
         XCTAssertTrue(spin(30) { hold.isReached })
         let before = controller.status.stringValue
         XCTAssertTrue(before.hasPrefix("0 of 2 files · "), before)
@@ -374,8 +577,19 @@ final class ImportWindowTests: ViewerTestCase {
         controller.tick()
         XCTAssertTrue(controller.status.stringValue.hasPrefix("1 of 2 files · 0.0 of 0.0 MB · "), controller.status.stringValue)
         XCTAssertEqual(controller.bar.doubleValue, 2_000)
+        // Nor does its end draw anything.
+        isQuiet = false
+        let shown = controller.status.stringValue
         hold.release()
         XCTAssertTrue(spin(30) { !controller.isImporting })
+        spin(0.3)
+        XCTAssertEqual(controller.status.stringValue, shown)
+        XCTAssertEqual(controller.importButton.title, "Stop")
+        controller.importButton.performClick(nil)
+        XCTAssertEqual(copied(controller), "2 files copied and checked", "what the user does there shows at once")
+        XCTAssertFalse(controller.isBusy, "Stop begins nothing, though nothing is left to stop")
+        isQuiet = true
+        ended(controller)
         // What the app says: a step is no pause until `quietTime` after it.
         viewer.quietTime = 3600
         viewer.perform(.next)
@@ -457,7 +671,7 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertTrue(labels(controller).contains(reason), "\(labels(controller))")
         XCTAssertEqual(controller.boxes[1].accessibilityLabel(), "LOCKED, " + reason)
         finish(controller)
-        XCTAssertEqual(controller.status.stringValue, "1 file copied and checked in 1 s.")
+        XCTAssertEqual(copied(controller), "1 file copied and checked")
         XCTAssertEqual(controller.report?.isAllWell, false)
         XCTAssertTrue(labels(controller).contains("These could not be read, and nothing of them was copied:\n"
             + "EOS_DIGITAL/DCIM/101CANON: Permission denied\nLOCKED: " + reason), "\(labels(controller))")
@@ -519,6 +733,21 @@ final class ImportWindowTests: ViewerTestCase {
     }
 
     /// Add Folder… takes any folder too, once, and a config.toml with an error keeps nobody from importing.
+    func testAddedFoldersOfOneNameAreToldApart() throws {
+        let controller = try open(status: " ")
+        for (parent, count) in [("Canon", 1), ("Nikon", 2)] {
+            let folder = root.appendingPathComponent(parent + "/DCIM", isDirectory: true)
+            for n in 1...count { try mac.write(1_000, to: folder.appendingPathComponent("\(parent)\(n).JPG")) }
+            mac.chosen = folder.path
+            try button("Add Folder…", controller).performClick(nil)
+        }
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] Canon/DCIM   1 file, 1 KB · all new", "[x] Nikon/DCIM   2 files, 2 KB · all new"] },
+                      "\(rows(controller))")
+        mac.willCopy = { $0.reads = { $0.lastPathComponent == "Nikon2.JPG" ? EIO : 0 } }
+        finish(controller)
+        XCTAssertEqual(controller.report?.failures, ["Nikon/DCIM/Nikon2.JPG: Input/output error"])
+    }
+
     func testAnAddedFolderAndABrokenConfig() throws {
         let controller = try open(status: " ")
         let copied = root.appendingPathComponent("Copied", isDirectory: true)
@@ -548,12 +777,16 @@ final class ImportWindowTests: ViewerTestCase {
         func toast(_ change: (inout ImportReport) -> Void) -> String {
             var report = ImportReport()
             report.copied = 2_226
-            report.total = 2_226
+            report.total = 2_230
             change(&report)
             return ImportWindowController.toast(report, key: "⇧⌘I")
         }
         XCTAssertEqual(toast { _ in }, "2,226 files imported and checked")
-        XCTAssertEqual(toast { $0.failures = ["a", "b"] }, "Import: 2 files were not copied (⇧⌘I shows them)")
+        XCTAssertEqual(toast { $0.failures = ["a", "b"]; $0.missing = 2 }, "Import: 2 files were not copied (⇧⌘I shows them)")
+        XCTAssertEqual(toast { report in
+            (report.copied, report.missing, report.failures) = (2_226, 4, ["a", "b"])
+            report.ended = [.init(name: "Shoots", reason: "is full", files: 4)]
+        }, "Import: 4 files were not copied (⇧⌘I shows them)", "two of the four that are not on it are named too")
         XCTAssertEqual(toast { $0.notes = ["a"] }, "Import: 2,226 files copied and checked (⇧⌘I shows more)")
         XCTAssertEqual(toast { $0.refused = "Shoots is not there." }, "Import: Shoots is not there.")
         XCTAssertEqual(toast { $0.isStopped = true }, "Import: 2,226 files copied and checked, then stopped (⇧⌘I shows more)")

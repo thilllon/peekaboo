@@ -244,6 +244,16 @@ final class ImportCopierTests: ImportTestCase {
         XCTAssertEqual(both.missing, 1)
     }
 
+    /// Making a copier asks no disk: that is done on the main thread, and a share may take long to answer.
+    func testOnlyRunLooksAtTheDisks() throws {
+        let photos = try shoot(1), plan = try plan(["CARD"]), away = root.appendingPathComponent("away")
+        try FileManager.default.moveItem(at: to, to: away)
+        let copier = ImportCopier(plan)
+        try FileManager.default.moveItem(at: away, to: to)
+        XCTAssertTrue(copier.run().isAllWell)
+        assertWhole(photos)
+    }
+
     func testStopLeavesWholeFilesAndNoEmptyFolder() throws {
         let photos = try shoot(9)
         let none = copy(try plan(["CARD"])) { copier in copier.afterWriting = { _, _ in copier.stop() } }
