@@ -2843,8 +2843,9 @@ final class FileActions {
 
     // MARK: Export (#127)
 
-    /// One after another: each may need as much memory as the RAW decode on screen, and the viewer needs the cores.
-    private static let exports = DispatchQueue(label: "peekaboo.exports", qos: .utility)
+    /// One after another: each may need as much memory as the RAW decode on screen, and the viewer needs the cores. (A test holds
+    /// it.)
+    static let exports = DispatchQueue(label: "peekaboo.exports", qos: .utility)
 
     /// `file.export:<recipe>`: a new file made from `photo` on a queue of its own, after those asked for before. Until then nothing
     /// takes the photo away, renames it or writes to it, as while it is copied; one that is on its way itself, or that its
@@ -2875,6 +2876,8 @@ final class FileActions {
                                         to: folder, holds: { photos.photo(of: $0, parted: $1) != nil }, holdsListings: false))
         inBackground(operation, removes: nil, into: folder, on: Self.exports, work: {
             try FileOperations.export(file.url, toFolder: folder) {
+                let started = Trace.now()
+                defer { Trace.log(String(format: "export %@ (%@): made in %.1f ms", file.name, text, Trace.ms(since: started))) }
                 do {
                     return (try recipe.fileName(for: file, capture: capture),
                             try PhotoExporter(recipe, device: RenderContext.shared.device).data(for: photo))

@@ -635,6 +635,25 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertEqual(places(viewer), ["Ceremony/r00.jpg", "Ceremony/Card A/c00.jpg", "Ceremony/Card A/c01.jpg"])
     }
 
+    /// Nor does an export (#127), which is a photo too, wherever in the tree it goes: a folder that it makes, or an empty one.
+    func testExportsStayOut() throws {
+        let viewer = try makeViewer()
+        photos(2, in: folder, prefix: "r")
+        photos(1, in: sub("Ceremony"), prefix: "c")
+        try FileManager.default.createDirectory(at: sub("Empty"), withIntermediateDirectories: true)
+        openTree(viewer, at: "r00.jpg")
+        let all = places(viewer)
+        for name in ["Web", "Empty"] {
+            viewer.perform(.export("size=100 to=./\(name)"))
+            XCTAssertTrue(spin(30) { !viewer.isRunningFileOperation })
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sub(name).appendingPathComponent("r00.jpg").path), name)
+            let compared = viewer.rescanStats.compared
+            viewer.rescanFolder()
+            XCTAssertTrue(spin(30) { viewer.rescanStats.compared > compared && !viewer.isListingAgainForTests })
+            XCTAssertEqual(places(viewer), all, name)
+        }
+    }
+
     /// A batch move of the picks across the tree to a relative target (#124): each pick goes to `_keep` next to it, the
     /// set loses them, and opened again the tree leaves every `_keep` out, as it does a `file.move:` binding's.
     func testABatchMoveOfThePicksAcrossTheTreeStaysOut() throws {

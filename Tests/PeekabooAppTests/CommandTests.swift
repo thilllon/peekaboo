@@ -508,17 +508,17 @@ final class CommandTests: ViewerTestCase {
         XCTAssertFalse(viewer.isRunningFileOperation)
     }
 
-    private static let folderActions = ["file.move", "file.copy", "file.copy_picks", "file.copy_filtered", "file.move_rejects",
-                                        "batch.picks:file.move", "batch.picks:file.copy", "batch.filtered:file.move",
-                                        "batch.filtered:file.copy"]
-    private static let appActions = ["file.open_with", "batch.picks:file.open_with", "batch.filtered:file.open_with"]
+    private static let folderActions = ["file.move:", "file.copy:", "file.copy_picks:", "file.copy_filtered:", "file.move_rejects:",
+                                        "batch.picks:file.move:", "batch.picks:file.copy:", "batch.filtered:file.move:",
+                                        "batch.filtered:file.copy:", "file.export:to="]
+    private static let appActions = ["file.open_with:", "batch.picks:file.open_with:", "batch.filtered:file.open_with:"]
 
     /// Each of `ids` with `name` is refused.
     private func assertRefused(_ viewer: ViewerWindowController, _ ids: [String], _ name: String, _ table: String,
                                line: UInt = #line) {
         for id in ids {
-            XCTAssertEqual(run(viewer, "\(id):\(name)"),
-                           .failed("\(id):\(name) does not run for another app: name \(table) in config.toml"), line: line)
+            XCTAssertEqual(run(viewer, id + name),
+                           .failed("\(id)\(name) does not run for another app: name \(table) in config.toml"), line: line)
         }
     }
 
@@ -553,6 +553,24 @@ final class CommandTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { self.listing(other).count == 1 }, "a key takes a path")
         viewer.perform(.copy("last"))
         XCTAssertTrue(spin(10) { self.listing(other).count == 2 }, "and the last folder")
+    }
+
+    /// An export to a slot (#127) is answered once the file is there, with its name; one to the folder next to the photo, where a
+    /// key puts it, is refused.
+    func testAnExportGoesToASlot() throws {
+        let viewer = try makeViewer(toml: slots)
+        let urls = writeSequence(2)
+        XCTAssertEqual(run(viewer, "file.export:to=out"), .failed("No image is open"))
+        openAndWait(viewer, [urls[0]])
+        guard case .text(let text)? = run(viewer, "file.export:size=300 to=out") else { return XCTFail("not exported") }
+        XCTAssertTrue(text.hasPrefix("Exported img00.jpg to out · ") && text.hasSuffix(" KB · ⌘Z"), text)
+        XCTAssertEqual(listing(out), ["img00.jpg"])
+        XCTAssertEqual(run(viewer, "file.export:size=300 to=out"), .failed("img00.jpg is in out already"))
+        XCTAssertEqual(run(viewer, "file.export:size=300"), .failed("file.export:size=300 does not run for another app: "
+                                                                   + "name a folder by its full path under [slots] in config.toml"))
+        XCTAssertEqual(run(viewer, "app.undo"), .text("Undo: Export img00.jpg"))
+        XCTAssertEqual(listing(out), [])
+        XCTAssertEqual(listing(folder), ["img00.jpg", "img01.jpg"])
     }
 
     /// Nor a slot with a relative path, in any form: its folder is next to a photo, on the path the other app opened that by.
@@ -1646,7 +1664,7 @@ final class CommandTests: ViewerTestCase {
         XCTAssertEqual(keys, ["Last: out": "\r", "1   _keep  (./_keep)": "1", "out   out  (\(out.path))": "", "Other Folder…": "o"])
         for id in Self.folderActions {
             keys = nil
-            XCTAssertEqual(run(viewer, id + ":ask"), .cancelled)
+            XCTAssertEqual(run(viewer, id + "ask"), .cancelled)
             XCTAssertEqual(keys?.count, 4, id)
             XCTAssertEqual(keys?.values.filter { !$0.isEmpty }, [], id)
         }
