@@ -33,6 +33,9 @@ public final class FileOperations {
         case renamed(from: URL, to: URL)
         /// A JPEG turned as it is shown by what its header says, and nothing else of it (#126).
         case turned(URL, by: CGImagePropertyOrientation, edits: [ByteEdit])
+        /// A new file made from a photo (an export, #127). Its undo puts it in the Trash, where it is `trashed` then, and its redo
+        /// takes it back from there.
+        case created(URL, trashed: URL?)
         /// Many files trashed, moved, copied or marked by one action (every reject, every pick), in order: one undo puts them
         /// all back and one redo does it again, each file with the checks of its own change.
         case batch([Change])
@@ -201,7 +204,7 @@ public final class FileOperations {
         var origin: URL? {
             switch change {
             case .trashed(let url, _), .moved(let url, _), .copied(let url, _), .renamed(let url, _): return url
-            case .tagged, .sidecar, .turned, .batch: return nil
+            case .tagged, .sidecar, .turned, .created, .batch: return nil
             }
         }
 
@@ -209,14 +212,16 @@ public final class FileOperations {
         var destination: URL? {
             switch change {
             case .moved(_, let url), .copied(_, let url): return url
-            case .trashed, .tagged, .sidecar, .renamed, .turned, .batch: return nil
+            case .trashed, .tagged, .sidecar, .renamed, .turned, .created, .batch: return nil
             }
         }
 
         /// What its undo, or its redo, looks up and where it puts it. None for a batch: its parts have them.
         func places(undo: Bool) -> [URL] {
             switch change {
-            case .trashed(let url, _), .tagged(let url, _, _), .sidecar(let url, _, _), .turned(let url, _, _): return [url]
+            case .trashed(let url, _), .tagged(let url, _, _), .sidecar(let url, _, _), .turned(let url, _, _),
+                 .created(let url, _):
+                return [url]
             case .moved(let from, let to), .renamed(let from, let to): return undo ? [to, from] : [from, to]
             case .copied(let from, let to): return undo ? [to] : [from, to]
             case .batch: return []
@@ -226,7 +231,8 @@ public final class FileOperations {
         /// One of its files is, or was before it, where `isAbout` says. Asked of thousands (a batch): it makes nothing.
         func concerns(_ isAbout: (URL) -> Bool) -> Bool {
             switch change {
-            case .trashed(let url, _), .tagged(let url, _, _), .sidecar(let url, _, _), .turned(let url, _, _):
+            case .trashed(let url, _), .tagged(let url, _, _), .sidecar(let url, _, _), .turned(let url, _, _),
+                 .created(let url, _):
                 if isAbout(url) { return true }
             case .moved(let from, let to), .copied(let from, let to), .renamed(let from, let to):
                 if isAbout(from) || isAbout(to) { return true }
@@ -276,7 +282,7 @@ public final class FileOperations {
                 entry.change = .sidecar(raw: renames[raw] ?? raw, wrote: wrote, replaced: replaced)
             case .turned(let url, let turn, let edits): entry.change = .turned(renames[url] ?? url, by: turn, edits: edits)
             case .copied(let from, let to): entry.change = .copied(from: renames[from] ?? from, to: to)
-            case .trashed, .moved, .renamed, .batch: break
+            case .trashed, .moved, .renamed, .created, .batch: break
             }
             entry.companions = companions.map { $0.following(renames) }
             return entry
@@ -625,6 +631,11 @@ public final class FileOperations {
             return entry
         case .turned(let url, _, let edits):
             return try turned(entry, url, edits.reversed, back: true, &work)
+        case .created(let url, _):
+            // One edited since stays.
+            let gone = try performTrash(check(entry.stamp, at: url, missing: "is no longer there", since: "exported"))
+            guard case .trashed(_, let trashed) = gone.change else { throw Failure("Cannot undo this change here") }
+            return Entry(change: .created(url, trashed: trashed), stamp: gone.stamp, was: entry.stamp, name: entry.name)
         case .renamed, .batch:
             throw Failure("Cannot undo this change here")
         }
@@ -775,6 +786,17 @@ public final class FileOperations {
             return Entry(change: .sidecar(raw: raw, wrote: wrote, replaced: replaced), stamp: nil)
         case .turned(let url, _, let edits):
             return try turned(entry, url, edits, back: false, &work)
+        case .created(let url, let trashed):
+            let export = try check(entry.stamp, at: trashed ?? url, from: url, missing: "is no longer in the Trash",
+                                   since: "trashed"), folder = url.deletingLastPathComponent()
+            var name = entry.name ?? url.lastPathComponent
+            if itemExists(folder) { name = try freeExportName(name, in: folder, work.folders) }
+            let there = try restore(export, in: folder, as: name, work.folders) {
+                work.away(entry) == nil ? work.spelled(folder) : nil
+            }
+            let again = Entry(change: .created(there.url, trashed: nil), stamp: Stamp(there.path), name: there.name)
+            work.files.add(entry.was, again.stamp)
+            return again
         case .renamed, .batch:
             throw Failure("Cannot redo this change here")
         }
@@ -1140,7 +1162,7 @@ public final class FileOperations {
             return photos.map { photo in
                 let leaves = switch photo.change {
                 case .trashed, .moved: true
-                case .copied: isUndo
+                case .copied, .created: isUndo
                 case .tagged, .sidecar, .renamed, .turned, .batch: false
                 }
                 let files = ([photo] + photo.companions).flatMap { file in
@@ -1159,6 +1181,7 @@ public final class FileOperations {
             case .trashed(let original, _): isUndo ? original : nil
             case .moved(let from, let to): isUndo ? from : again(from, to)
             case .copied(let from, let to): isUndo ? nil : again(from, to)
+            case .created(let url, _): isUndo ? nil : url
             case .tagged, .sidecar, .renamed, .turned, .batch: nil
             }
         }
@@ -1200,7 +1223,7 @@ public final class FileOperations {
             case .moved(let from, let to):
                 several = Self.hasSidecar(to)
                 copies = !several && Self.crossesVolumes(to, from.deletingLastPathComponent())
-            case .turned: copies = true
+            case .turned, .created: copies = true
             case .trashed, .copied, .tagged, .sidecar, .renamed, .batch: break
             }
         }
@@ -1222,7 +1245,7 @@ public final class FileOperations {
             case .moved(let from, let to):
                 several = Self.hasSidecar(from)
                 copies = !several && Self.crossesVolumes(from, to.deletingLastPathComponent())
-            case .copied, .turned: copies = true
+            case .copied, .turned, .created: copies = true
             case .tagged, .sidecar, .renamed, .batch: break
             }
         }
@@ -1381,7 +1404,7 @@ public final class FileOperations {
         switch change {
         case .trashed(let original, _): return original
         case .moved(let from, _), .renamed(let from, _): return from
-        case .copied, .tagged, .sidecar, .turned, .batch: return nil
+        case .copied, .tagged, .sidecar, .turned, .created, .batch: return nil
         }
     }
 
@@ -1435,7 +1458,8 @@ public final class FileOperations {
             } catch let failure as Failure {
                 throw failure
             } catch {
-                throw Failure("Cannot move \(item.name) to the Trash: \(reason(error))")
+                // One that has none never takes it: an undo of an export (#127) is given up.
+                throw Failure("Cannot move \(item.name) to the Trash: \(reason(error))", permanent: hasNoTrash(error))
             }
         }
         let change = Change.trashed(original: item.url, trashed: trashed)
@@ -1577,6 +1601,83 @@ public final class FileOperations {
         return Entry(change: entry.change, stamp: now, was: was)
     }
 
+    // MARK: An export (#127)
+
+    /// Make one new file in `folder` (created if missing) from the photo at `url`: `make` gives its name and its bytes, once the
+    /// folder is known to take a file. Thread-safe, not recorded. Nothing is ever replaced: a name that is taken gets a number,
+    /// and so does one that would make a shot of the export and another photo's RAW or sidecar there (`freeExportName`). Throws,
+    /// and leaves nothing there, nor the folder if it made that, when it cannot be made, or when the folder holds that very file
+    /// already.
+    public static func export(_ url: URL, toFolder typed: URL, make: () throws -> (name: String, data: Data)) throws -> Grouped {
+        let photo = try requireItem(url), folder = typed.standardizedFileURL, folders = StemIndex()
+        let temporary = Item(".peekaboo-\(UUID().uuidString).tmp", in: folder)
+        var isPlaced = itemExists(folder)
+        defer { if !isPlaced { rmdir(folder.path) } }  // unless something else is in it by now
+        do {
+            try makeFolder(folder, as: typed)
+        } catch {
+            throw Failure("Cannot export \(photo.name): cannot create the folder \(folder.lastPathComponent) (\(reason(error)))")
+        }
+        do {
+            let file = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
+            guard file >= 0 else { throw PlaceFailure(errno) }
+            var isLeft = true
+            defer { if isLeft { discard(temporary, folders) } }
+            let made = Result { try make() }.flatMap { made in
+                write(made.data, to: file, at: 0) ? .success(made) : .failure(PlaceFailure(errno))
+            }
+            guard close(file) == 0 else { throw PlaceFailure(errno) }
+            let (name, data) = try made.get()
+            let free = try freeExportName(name, in: folder, folders, data)
+            let there = try give(free, in: folder, folders, to: temporary.path, reachable: true)
+            (isLeft, isPlaced) = (false, true)
+            return Grouped(entry: Entry(change: .created(there.url, trashed: nil), stamp: Stamp(there.path), name: there.name),
+                           failures: [])
+        } catch let there as ThereAlready {
+            throw Failure("\(there.name) is in \(folder.lastPathComponent) already")
+        } catch let failure as PlaceFailure {
+            throw Failure("Cannot export \(photo.name): \(failure.reason)")
+        } catch {
+            throw Failure("Cannot export \(photo.name): \(error)")
+        }
+    }
+
+    private struct ThereAlready: Error {
+        let name: String
+    }
+
+    /// `name`, or the first "stem 2.ext", "stem 3.ext", … of `folder` that is free and whose stem no RAW and no sidecar there has:
+    /// the listing would take the export for that RAW's JPEG (#107), hide the RAW behind it and trash them together. Throws
+    /// `ThereAlready` when one of those taken holds `data`.
+    private static func freeExportName(_ name: String, in folder: URL, _ folders: StemIndex, _ data: Data? = nil) throws -> String {
+        var n = 1
+        while true {
+            let target = folders.item(numbered(name, n), in: folder)
+            if itemExists(target.path) {
+                if let data, holds(target, data) { throw ThereAlready(name: target.name) }
+            } else if try !folders.files(ofStem: stem(target.name), in: folder).contains(where: { $0.isRAW || isSidecar($0.name) }) {
+                return target.name
+            }
+            n += 1
+        }
+    }
+
+    /// The file `item` holds `data` and nothing else.
+    private static func holds(_ item: Item, _ data: Data) -> Bool {
+        let file = open(item.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { return false }
+        defer { close(file) }
+        var st = stat()
+        guard fstat(file, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_size == data.count else { return false }
+        return data.withUnsafeBytes { bytes in
+            stride(from: 0, to: bytes.count, by: 1 << 20).allSatisfy { start in
+                let count = min(bytes.count - start, 1 << 20)
+                guard let part = read(file, count: count, at: start), part.count == count else { return false }
+                return memcmp(part, bytes.baseAddress! + start, count) == 0
+            }
+        }
+    }
+
     // MARK: A photo and its companions
 
     /// What a trash, a move or a copy did to a photo and to its companions (#107: the RAW of a RAW+JPEG pair, the `.xmp`
@@ -1592,6 +1693,8 @@ public final class FileOperations {
         public fileprivate(set) var left: [String] = []
         /// A saved rotation's (#126).
         public var turned: Turned? { entry.turned(back: false) }
+        /// The size in bytes of the file it left, which an undo goes by.
+        public var byteSize: Int64? { entry.stamp?.size }
         /// A rename (#125) that failed halfway and could not be taken back whole (`failures` says so): its change is of the
         /// files that kept the new name, and its undo puts them back with the rest of the photo.
         public var isSplit: Bool { entry.rejoins }
@@ -3140,7 +3243,7 @@ public final class FileOperations {
     private static func stamp(undoing change: Change) -> Stamp? {
         switch change {
         case .trashed(_, let trashed): return Stamp(trashed.path)
-        case .moved(_, let to), .copied(_, let to), .renamed(_, let to): return Stamp(to.path)
+        case .moved(_, let to), .copied(_, let to), .renamed(_, let to), .created(let to, _): return Stamp(to.path)
         case .tagged, .sidecar, .turned, .batch: return nil
         }
     }

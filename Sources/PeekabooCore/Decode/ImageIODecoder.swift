@@ -337,10 +337,12 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
                 let coverage = tier == .screen && scan.coding == .progressive ? Self.progressiveScreenCoverage : 1
                 let covering = Int((Double(target) * coverage).rounded(.up))
                 let bytes = try data ?? Data(contentsOf: url, options: [.alwaysMapped])
+                let tones = probe.hasGrayCurve ? try GrayTones(probe) : nil
                 if let early, scan.coding == .progressive, Self.earlyRenditionFits(scan, target: covering) {
-                    early.start(bytes, target: covering, info: probe.info, pool: pool)
+                    early.start(bytes, target: covering, info: probe.info, tones: tones, pool: pool)
                 }
                 let pixels = try bytes.withUnsafeBytes { try TurboJPEG.decode($0, targetLongSide: covering, pool: pool) }
+                if let tones, !tones.convert(pixels) { throw DecodeError.outOfMemory }
                 return Output(pixels: pixels, orientation: probe.info.orientation, path: "libjpeg-turbo")
             } catch TurboJPEG.Failure.memory {
                 throw DecodeError.outOfMemory
@@ -534,6 +536,15 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         return long >= rawLong * (1 - previewAspectTolerance) && abs(long / short - ratio) <= previewAspectTolerance * ratio
     }
 
+    /// The long side of the largest picture that the camera put into the RAW at `url`: a JPEG, or HEVC in a CR3; 0: none.
+    /// Nothing is decoded.
+    func cameraPicture(_ url: URL) throws -> Int {
+        let probe = try DecodeProbe.make(url: url, cache: probes)
+        if probe.kind == .raw(cr3: true) { return CR3Preview.candidates(url: url).map { max($0.width, $0.height) }.max() ?? 0 }
+        let properties = CGImageSourceCopyProperties(probe.source, DecodeProbe.sourceOptions) as? [String: Any] ?? [:]
+        return Self.embeddedJPEGSizes(properties).map { max($0.width, $0.height) }.max() ?? 0
+    }
+
     private func cr3Preview(url: URL, info: ImageInfo, tier: Tier, target: Int, pool: PixelBufferPool) -> Output? {
         let candidates = CR3Preview.candidates(url: url).filter { abs(aspect($0.width, $0.height) - aspect(info.pixelWidth, info.pixelHeight))
             <= Self.previewAspectTolerance * aspect(info.pixelWidth, info.pixelHeight) }
@@ -613,11 +624,15 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
             let pixels = PixelBuffer(width: IOSurfaceGetWidth(surface), height: IOSurfaceGetHeight(surface),
                                      bytesPerRow: IOSurfaceGetBytesPerRow(surface), layout: layout, alpha: alpha,
                                      colorSpace: space, storage: .surface(surface))
+            if probe.hasGrayCurve {
+                guard let toned = try? GrayTones(probe).converted(pixels, pool: pool) else { return nil }
+                return Output(pixels: toned, orientation: probe.info.orientation, path: "iosurface /\(subsample) gray")
+            }
             return Output(pixels: pixels, orientation: probe.info.orientation, path: "iosurface /\(subsample)")
         }
         // No alpha plane: an image with alpha takes the public path.
-        guard !probe.info.hasAlpha, YCbCrConverter.format(of: surface) != nil, let matrix = ycbcrMatrix(probe),
-              let pixels = YCbCrConverter.convert(surface, matrix: matrix, pool: pool,
+        guard !probe.info.hasAlpha, YCbCrConverter.format(of: surface) != nil, let colors = ycbcrColors(probe),
+              let pixels = YCbCrConverter.convert(surface, colors: colors, pool: pool,
                                                   colorSpace: sdr ? Self.displayP3 : traits(probe).0)
         else { return nil }
         return Output(pixels: pixels, orientation: probe.info.orientation,
@@ -634,26 +649,30 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         let deep = probe.bitDepth > 8, sdr = probe.hdrTransfer
         guard IOSurfaceSPI.isAvailable, !probe.info.hasAlpha, deep || sdr || IOSurfaceSPI.canRequestFormat,
               max(probe.info.pixelWidth, probe.info.pixelHeight) <= YCbCrConverter.maxSide,
-              let matrix = ycbcrMatrix(probe) else { return nil }
+              let colors = ycbcrColors(probe) else { return nil }
         guard let surface = IOSurfaceSPI.surface(probe.source, index: probe.index, subsample: 1,
                                                  request: sdr ? kCGImageSourceDecodeToSDR : nil,
                                                  format: deep || sdr ? nil : YCbCrConverter.fourCC("420f")),
               YCbCrConverter.format(of: surface) != nil,
-              let pixels = YCbCrConverter.convert(surface, matrix: matrix, scale: scale, pool: pool,
+              let pixels = YCbCrConverter.convert(surface, colors: colors, scale: scale, pool: pool,
                                                   colorSpace: sdr ? Self.displayP3 : traits(probe).0) else { return nil }
         return Output(pixels: pixels, orientation: probe.info.orientation,
                       path: "iosurface ycbcr → gpu /\(scale) \(pixels.layout)\(sdr ? " (sdr)" : "")")
     }
 
-    /// The YCbCr matrix of `probe`'s bi-planar surfaces: the file's (`nclx`), or BT.2020 for the SDR rendition of a PQ /
-    /// HLG image. nil: a matrix the converter does not implement (ImageIO's BGRA path follows).
-    private func ycbcrMatrix(_ probe: DecodeProbe) -> YCbCrConverter.Matrix? {
-        probe.hdrTransfer ? YCbCrConverter.sdrRendition : YCbCrConverter.matrix(coefficients: probe.nclxMatrix)
+    /// What `probe`'s bi-planar surfaces hold: YCbCr in the file's matrix (`nclx`), or in BT.2020's for the SDR rendition of a
+    /// PQ / HLG image; or gray. nil: a matrix the converter does not implement (ImageIO's BGRA path follows).
+    private func ycbcrColors(_ probe: DecodeProbe) -> YCbCrConverter.Colors? {
+        if probe.hasGrayCurve { return (try? GrayTones(probe)).map { .gray(curve: $0.curve) } }
+        if probe.isGray { return .gray(curve: [0, 1]) }
+        if probe.hdrTransfer { return .ycbcr(YCbCrConverter.sdrRendition) }
+        return YCbCrConverter.matrix(coefficients: probe.nclxMatrix).map { .ycbcr($0) }
     }
 
     /// Colour space and alpha semantics of the source pixels, without decoding. The SPI keeps the
     /// file's alpha as stored (PNG: straight, measured), so it is read from the lazy, header-only
-    /// CGImage; opaque images with a well-known profile skip even that.
+    /// CGImage; opaque images with a well-known profile skip even that. Only an 8-bit TIFF with premultiplied samples comes
+    /// out straight (one of 16 bits as it is stored: `PhotoExporterTests.testTransparencyIsWhite`).
     private func traits(_ probe: DecodeProbe) -> (CGColorSpace, AlphaMode) {
         if !probe.info.hasAlpha {
             switch probe.info.colorProfileName {
@@ -667,7 +686,8 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
         }
         let alpha: AlphaMode
         switch image.alphaInfo {
-        case .premultipliedFirst, .premultipliedLast: alpha = .premultiplied
+        case .premultipliedFirst, .premultipliedLast:
+            alpha = probe.info.typeIdentifier == "public.tiff" && probe.bitDepth == 8 ? .straight : .premultiplied
         case .first, .last: alpha = .straight
         default: alpha = probe.info.hasAlpha ? .straight : .opaque
         }
@@ -748,7 +768,7 @@ final class EarlyRendition: @unchecked Sendable {
 
     /// Decode the first-pass scans of `bytes` at the scale covering `target`, at the caller's QoS, if the sink still
     /// wants a rendition.
-    func start(_ bytes: Data, target: Int, info: ImageInfo, pool: PixelBufferPool) {
+    func start(_ bytes: Data, target: Int, info: ImageInfo, tones: GrayTones? = nil, pool: PixelBufferPool) {
         guard sink.wanted() else { return }
         let qos = DispatchQoS.QoSClass(rawValue: qos_class_self()) ?? .userInitiated
         DispatchQueue.global(qos: qos).async { [self] in
@@ -758,7 +778,7 @@ final class EarlyRendition: @unchecked Sendable {
             let decoded = autoreleasepool {
                 try? bytes.withUnsafeBytes { try TurboJPEG.decodeFirstPasses($0, targetLongSide: target, pool: pool) }
             }
-            guard let pixels = decoded, !isFinished, sink.wanted() else { return }
+            guard let pixels = decoded, !isFinished, sink.wanted(), tones?.convert(pixels) != false else { return }
             Trace.log("decode \(url.lastPathComponent) \(tier) early first-pass scans: \(pixels.width)x\(pixels.height) "
                       + String(format: "%.2f ms (%.2f ms after the decode began)", Trace.ms(since: t0), Trace.ms(since: start)))
             sink.deliver(DecodedImage(pixels: pixels, tier: tier, fullWidth: info.orientedWidth, fullHeight: info.orientedHeight,

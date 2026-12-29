@@ -1764,7 +1764,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // Recorded for every file, current or prefetched: the pipeline never retries it (and never reports it again),
         // so reaching it later must show this error.
-        let reason = Self.failureReason(error, file: file)
+        let reason = DecodeError.reason(error, for: file)
         failures[file.url] = Failure(version: FileStamp(file), reason: reason)
         guard file == pipeline.currentFile else {
             neighbourInfoChanged(file)   // its line says it cannot be opened
@@ -1772,18 +1772,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         showFailure(file, reason: reason)
-    }
-
-    private static func failureReason(_ error: Error, file: ImageFile) -> String {
-        func detail(_ s: String, _ generic: String) -> String {
-            s.isEmpty || s == file.name || s == file.url.path ? generic : "\(generic) (\(s))"
-        }
-        switch error as? DecodeError {
-        case .unsupported(let s)?: return detail(s, "Unsupported format")
-        case .unreadable(let s)?: return detail(s, "Damaged file or not an image")
-        case .outOfMemory?: return "Not enough memory to decode it"
-        case nil: return error.localizedDescription
-        }
     }
 
     /// Why `file` (as it is now) cannot be shown, if its decode failed.
@@ -3428,6 +3416,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         handle(fileActions.rename(file, as: text, capture: capture))
     }
 
+    /// `file.export:<recipe>` (#127): a new file from the photo on screen (in compare mode, the selected pane's) as it is turned
+    /// there, and from its RAW data when it shows these.
+    private func export(_ recipe: String) {
+        guard let file = pipeline.currentFile else { return }
+        // Right after a step the photo before is still on screen, turned its own way.
+        let turn = isShowing(file) ? renderer.userOrientation : .up
+        let photo = ExportPhoto(file: file, fromRAW: pipeline.decodesRAW(file), turn: turn)
+        let capture = pipeline.captureIndex.metadata(of: file) ?? pipeline.info(for: file)?.capture
+        runFileAction(.export(recipe)) {
+            fileActions.export(photo, as: recipe, capture: capture, context: FileActionContext(
+                file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow))
+        }
+    }
+
     /// `file.save_rotation` (#126): the rotation and flips of the photo on screen (in compare mode, of the selected pane's) go
     /// into its JPEG in the background, without decoding it.
     private func saveRotation() {
@@ -4448,6 +4450,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .moveRejects(let target): removeRejects(to: target)
         case .batch(let scope, let action): runBatch(scope, action)
         case .rename(let template): rename(as: template)
+        case .export(let recipe): export(recipe)
         case .saveRotation: saveRotation()
         case .print:
             if let busy = fileActions.busyBatch { return refuse(busy) }
@@ -4859,7 +4862,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `action` is about the file of the photo on screen, or an undo: nothing of the photos around it.
     private func isAboutFile(_ action: Action) -> Bool {
         switch action {
-        case .rename, .saveRotation: return true  // the viewer's own
+        case .rename, .export, .saveRotation: return true  // the viewer's own
         default: return fileActions.handles(action)
         }
     }

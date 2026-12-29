@@ -132,18 +132,19 @@ public enum Thumbnail {
     }
 
     /// An image that reads `pixels` in place (no copy) and keeps them alive until it is let go (a pooled buffer is reused
-    /// once released). A surface must stay locked while it is read on the CPU.
-    static func image(over pixels: PixelBuffer, bitmapInfo info: UInt32) -> CGImage? {
-        let retained = Unmanaged.passRetained(pixels)
-        guard let provider = CGDataProvider(dataInfo: retained.toOpaque(), data: pixels.baseAddress, size: pixels.byteCount,
+    /// once released). A surface must stay locked while it is read on the CPU. `rows`: of these alone.
+    static func image(over pixels: PixelBuffer, bitmapInfo info: UInt32, rows: Range<Int>? = nil) -> CGImage? {
+        let retained = Unmanaged.passRetained(pixels), rows = rows ?? 0..<pixels.height, bytes = pixels.bytesPerRow
+        guard let provider = CGDataProvider(dataInfo: retained.toOpaque(), data: pixels.baseAddress + rows.lowerBound * bytes,
+                                            size: rows.count * bytes,
                                             releaseData: { info, _, _ in
                                                 if let info { Unmanaged<PixelBuffer>.fromOpaque(info).release() }
                                             }) else {
             retained.release()
             return nil
         }
-        return CGImage(width: pixels.width, height: pixels.height, bitsPerComponent: pixels.layout.bitsPerComponent,
-                       bitsPerPixel: pixels.layout.bytesPerPixel * 8, bytesPerRow: pixels.bytesPerRow,
+        return CGImage(width: pixels.width, height: rows.count, bitsPerComponent: pixels.layout.bitsPerComponent,
+                       bitsPerPixel: pixels.layout.bytesPerPixel * 8, bytesPerRow: bytes,
                        space: pixels.colorSpace, bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider,
                        decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
@@ -387,7 +388,16 @@ public enum Thumbnail {
                                       space: displayP3, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                                         | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
         context.interpolationQuality = .high
-        let w = CGFloat(size.width), h = CGFloat(size.height)
+        turn(context, by: orientation)
+        let turned = swapsAxes(orientation)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: turned ? size.height : size.width,
+                                       height: turned ? size.width : size.height))
+        return context.makeImage()
+    }
+
+    /// What is drawn into `context` from now on is turned by `orientation` (EXIF), about all of it.
+    static func turn(_ context: CGContext, by orientation: CGImagePropertyOrientation) {
+        let w = CGFloat(context.width), h = CGFloat(context.height)
         // Stored pixels → shown ones, in the context's coordinates (origin bottom left).
         let transform: CGAffineTransform
         switch orientation {
@@ -402,8 +412,5 @@ public enum Thumbnail {
         @unknown default: transform = .identity
         }
         context.concatenate(transform)
-        let turned = swapsAxes(orientation)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: turned ? h : w, height: turned ? w : h))
-        return context.makeImage()
     }
 }

@@ -287,7 +287,8 @@ final class DecodeCR3Tests: XCTestCase {
                              hasAlpha: false, hasGainMap: false, frameCount: 1, colorProfileName: nil, exif: [:])
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
         return DecodeProbe(source: source, facts: DecodeProbe.Facts(index: 0, kind: .raw(cr3: true), info: info,
-                                                                    hasThumbnailItem: false, bitDepth: 16, nclxMatrix: nil))
+                                                                    hasThumbnailItem: false, bitDepth: 16, nclxMatrix: nil,
+                                                                    isGray: false, hasGrayCurve: false))
     }
 
     /// The full tier of a CR3 whose track 1 is a full-size JPEG is that JPEG, decoded as its screen tier is, not the RAW.

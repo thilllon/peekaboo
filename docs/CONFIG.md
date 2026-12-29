@@ -243,8 +243,9 @@ Left out are hidden folders, packages (an app, a Photos library, …), symbolic 
 folder comes back through one; a folder reached twice by a hard link is listed once), and the folders the file
 operations move and copy photos to: a slot's or a binding's relative path (`./_keep`, `../Selects`: that folder next to
 any photo of the tree; a [batch](#batches)'s too, `batch.picks:file.move:./_keep`), one inside the tree by its full
-path, a folder a move or copy made this session (also with the folder panel's New Folder), and a folder of the tree that
-held none of its photos when a move or copy put photos there (an empty `Selects`). A photo moved to `./_keep` leaves the
+path, the folder of an [export](#export) key (`./Export` when it names none), a folder a move, copy or export made this
+session (also with the folder panel's New Folder), and a folder of the tree that held none of its photos when one of them put
+photos there (an empty `Selects`). A photo moved to `./_keep` leaves the
 set, as it leaves one folder, and stays out when the folder is opened again; copying the picks into a folder of the tree
 never brings the copies into the set. A move into a folder that has photos of the set keeps the photo in the set, at its
 new place.
@@ -829,6 +830,7 @@ pin.
 | `file.move_rejects:<target>` | move every photo of the folder flagged Reject to a slot, a path, `ask` or `last`; a relative one (`./_rejects`) is a folder next to each photo |
 | `file.rename`, `file.rename:<template>` | rename the photo on screen in a sheet, or to what a template makes of it without asking (see [rename](#rename)); undoable |
 | `file.save_rotation` | write the rotation and flips on screen into the photo's JPEG without recompressing it (see [save the rotation](#save-the-rotation)); undoable |
+| `file.export:<recipe>` | a JPEG or a HEIC of the photo on screen, smaller and without the location if you like: `file.export:size=2048 to=./Web` (see [export](#export)); undoable |
 | `file.print` | the print panel for the photo on screen, on paper or as a PDF (see [print](#print)) |
 | `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.print`, `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
@@ -1450,6 +1452,55 @@ known yet.
   [one timeline from several folders](#one-timeline-from-several-folders) too), and the folder is listed once at the end. A
   photo opened on its own together with other files or folders stays in the set, at its place.
 
+### Export
+
+`file.export:<recipe>` makes a new file of the photo on screen, for the web or for whoever gets it: a JPEG or a HEIC of the
+size you say, turned and flipped as you see it, without the place where it was taken. No key does it at first; bind one:
+
+```toml
+[keys]
+"ctrl+x w" = "file.export:size=2048 to=./Web"
+"ctrl+x f" = "file.export:format=heic quality=90 color=original metadata=all to=~/Desktop/For Anna name={date}_{stem}"
+```
+
+| Setting | Values | Left out |
+|---|---|---|
+| `format` | `jpeg`, `heic` | `jpeg` |
+| `size` | `full`, or the long side in pixels, 16 to 65535; a photo that has fewer keeps its own size | `full` |
+| `quality` | 1 to 100 | `85` |
+| `color` | `srgb`, `original` (the photo's own: Display P3, Adobe RGB, …; gray and CMYK files become sRGB) | `srgb` |
+| `metadata` | `no-location`, `all`, `none` | `no-location` |
+| `to` | a slot, a path, `ask` or `last`, as for a [copy](#move-and-copy) | `./Export`, next to the photo |
+| `name` | a template as for a [rename](#rename), without the extension | `{stem}`, the photo's own |
+
+The settings are separated by spaces, in any order, each once, with no space around the `=`. The value of `to` and of `name`
+may have spaces in it, without quotes around it, but every `word=` begins a setting: a typo is an error of the config file
+(`size must be full or a number of pixels from 16 to 65535, got big`), not a part of a folder's name. A folder with such a name
+needs a slot.
+
+- **Metadata**: `no-location` keeps the camera, the lens, the exposure, the dates, the author, the copyright, the title, the
+  caption and the keywords (a place written in a caption or a keyword stays), and nothing else: no GPS, no city or country, no
+  place in an XMP or a maker note, no preview and no gain map. `all` adds the GPS position, the comment and the IPTC fields:
+  places, people, contact data (not IPTC's lists with details, as of the locations created and shown, which macOS does not
+  write). `none` leaves the size and the colour profile. What other apps keep in an `.xmp` beside a RAW is never in it.
+- **The picture**: 8 bits, always with its colour profile, and in SDR as it looks with HDR off. What is transparent is white. An
+  animation gives its first image. A RAW gives the picture its camera embedded when that is as large as the export, else its RAW
+  data, and always these when they are on screen (`j`, or `embedded_jpeg = false`); so does the RAW of a
+  [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars), which otherwise gives its JPEG. A photo that macOS cannot decode, a HEIC cut
+  short say, gives no file: `Cannot export IMG_0042.HEIC: Damaged file or not an image`.
+- **Nothing is ever replaced**: a name that is taken gets a number (`IMG_0042 2.jpg`). So does one that would make the
+  export the JPEG of a RAW, or the photo of an `.xmp`, that is in that folder. When the folder has exactly the same export
+  already, nothing is made, and the toast says so (`IMG_0042.jpg is in Web already`).
+- **In the background**, one after another: you can go on browsing at once (`Exporting IMG_0042.CR3…`, then `Exported
+  IMG_0042.jpg to Web · 1.4 MB · ⌘Z`). What you turn after the key is not in it. Until it is done the photo is not trashed,
+  moved, renamed or saved with its rotation (`Still exporting IMG_0042.CR3 to Web: wait for it to finish`), but rated and
+  labelled as ever. A photo whose rotation is being saved, that is on its way somewhere with its RAW, or in whose folder photos
+  are being renamed is not exported until that is done, and the toast says so. (A key that renames the photo and then exports
+  it only renames it: give the export its name with `name=`.) A quit waits for the exports, until none was done for 30 s. A
+  file is there under its name once it is whole.
+- **⌘Z** puts the export in the Trash, unless you edited it meanwhile, and ⇧⌘Z takes it back from there. The photo itself is
+  only ever read.
+
 ### Save the rotation
 
 `r`, `shift+r`, `|` and `_` turn the view alone, until you leave the photo. `file.save_rotation` (`cmd+s`, File › Save
@@ -1471,7 +1522,7 @@ rotation. A photo you left meanwhile and came back to is shown as its file is.
   not trashed, deleted, moved, copied, rated, labelled or flagged (`Still saving the rotation of IMG_0042.JPG: wait for
   it to finish`): a mark could go to the file that the new one replaces, and be lost with it. In a key's list of actions
   the mark goes before `file.save_rotation`, since the list ends at one that has to wait. A ⌘Z that comes to the save
-  waits for it, as for a photo [on its way](#move-and-copy). Nor is a photo written to while it is being copied.
+  waits for it, as for a photo [on its way](#move-and-copy). Nor is a photo written to while it is being copied or [exported](#export).
 - **What is not saved, and why, is what the toast says**: another format than JPEG (`only a JPEG can keep one without
   being recompressed`), a locked or a read-only file, a photo that changed since it came on screen, a damaged header,
   an XMP whose orientation cannot be changed in place; and for a photo without an orientation also a folder that takes
@@ -1519,6 +1570,7 @@ peekaboo --list rating:4,label:red | while IFS= read -r photo; do sips -Z 2048 "
 | copy them to any other folder, open them in any other app | do that with the files of `list photos filter "picks"` (`peekaboo --list picks`) in the script itself |
 | [rename](#rename) the photo on screen, or the picks | `run action "file.rename:Wedding"`, `"batch.picks:file.rename:{date}_{index:3}"`; without a template the sheet asks for the name |
 | the same for the photos a [filter](#filters) keeps | `view.filter:…` turns a criterion on or off, as its key does, so clear it first: `"view.filter:none"`, `"view.filter:rating:4"`, `"batch.filtered:file.copy:<slot>"` |
+| [export](#export) the photo on screen | `run action "file.export:size=2048 to=<slot>"`: nothing is asked, and the answer comes once the file is there (`Exported IMG_0042.jpg to Album · 1.4 MB · ⌘Z`); an error when it is there already |
 | rate, label or flag the photo on screen | `run action "meta.rate:5"`, `"meta.label:red"`, `"meta.flag:pick"` |
 | the same for every pick, or every photo of a filter | `run action "batch.picks:meta.rate:4"`, `"batch.filtered:meta.label:red"`: nothing is asked, and the answer comes once the last photo has it (`★★★★ on 35 picks · 2 had it already · ⌘Z`) |
 | anything else that has a key | `run action "<id>"`: the ids of [Actions](#actions) |
@@ -1526,7 +1578,7 @@ peekaboo --list rating:4,label:red | while IFS= read -r photo; do sips -Z 2048 "
 | a key of Peekaboo that runs a shortcut | `exec:shortcuts run "<name>" -i {path}` ([exec](#exec-commands)) |
 
 `run action` answers once the action has ended, with the toast the window shows: a batch once its last photo is done,
-a rename once the files have their names, `file.save_rotation` once the file has it, `app.open` once the panel is closed,
+a rename once the files have their names, `file.save_rotation` once the file has it, `file.export:…` once the export is made, `app.open` once the panel is closed,
 `zoom.face` and `zoom.af_point` once they have zoomed. `file.share` and `file.share_picks` answer when macOS's share
 sheet shows; what you choose in it is between you and it.
 
@@ -1542,7 +1594,7 @@ sheet shows; what you choose in it is between you and it.
 | an undo or redo that waited for a [rename](#rename) or for a [photo on its way](#move-and-copy), when you did something else first, the change before it failed, or a minute went by | `Another action came first: nothing done`, `The change before it failed: nothing done`, `Still copying IMG_0042.JPG to NAS · ⌘Z again undoes the change before it` |
 | `exec:` | an error: a script has a shell of its own |
 | `file.print`, in a batch too | an error: macOS's print panel prints with Return, which you may be typing for something else when it comes. Press ⌘P or ⇧⌘P in Peekaboo, or print the files of `list photos` in the script itself |
-| a folder that is not under `[slots]` by its full path (`/…`, `~/…`), an app that is not under `[apps]` (`file.copy:~/Album`, `file.open_with:Preview`, in a batch too) | `file.copy:~/Album does not run for another app: name a folder by its full path under [slots] in config.toml`. Nor does a slot with a relative path (`./_keep`, `../Selects`): its folder depends on the path the photo was opened by, which the other app may have chosen. Nor does `last`: a script cannot know which folder that is. `ask` does. Your own bindings take any folder and app |
+| a folder that is not under `[slots]` by its full path (`/…`, `~/…`), an app that is not under `[apps]` (`file.copy:~/Album`, an export without `to=`, `file.open_with:Preview`, in a batch too) | `file.copy:~/Album does not run for another app: name a folder by its full path under [slots] in config.toml`. Nor does a slot with a relative path (`./_keep`, `../Selects`): its folder depends on the path the photo was opened by, which the other app may have chosen. Nor does `last`: a script cannot know which folder that is. `ask` does. Your own bindings take any folder and app |
 | a question of Peekaboo's is open | `Peekaboo is asking something: answer it first` |
 
 - **Waiting**: commands run in the order they came, each once all it needs is there: the folder listed and the photo on

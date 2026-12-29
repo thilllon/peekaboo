@@ -103,6 +103,9 @@ public enum Action: Hashable, Sendable {
     /// without asking (`file.rename:<template>`: `RenameTemplate`'s placeholders); its extension stays, and its companions
     /// (#107) take the new name along. Run as a batch (`batch.picks:file.rename`), every photo with one template.
     case rename(String?)
+    /// Make a new JPEG or HEIC from the photo on screen (#127), as it is turned there: the size, the quality, the metadata, the
+    /// folder and the name that its recipe says (`ExportRecipe`).
+    case export(String)
     /// Write the rotation and flips on screen into the photo's JPEG (#126): its orientation changes, by what its header says, and
     /// no pixel is compressed again. Nothing else writes to a photo.
     case saveRotation
@@ -211,6 +214,9 @@ public enum Action: Hashable, Sendable {
         case "file.rename":
             guard (try? RenameTemplate(arg)) != nil else { return nil }
             self = .rename(arg)
+        case "file.export":
+            guard (try? ExportRecipe(arg)) != nil else { return nil }
+            self = .export(arg)
         case "meta.rate":
             guard let n = Int(arg), (0...5).contains(n) else { return nil }
             self = .rate(n)
@@ -261,6 +267,7 @@ public enum Action: Hashable, Sendable {
         case .filter(let criterion): return "view.filter:\(criterion)"
         case .openWith(let app): return "file.open_with:\(app)"
         case .rename(let template?): return "file.rename:\(template)"
+        case .export(let recipe): return "file.export:\(recipe)"
         case .rate(let n): return "meta.rate:\(n)"
         case .label(let color): return "meta.label:\(color)"
         case .flag(let flag): return "meta.flag:\(flag)"
@@ -288,12 +295,14 @@ public enum Action: Hashable, Sendable {
         }
     }
 
-    /// The destination a move or a copy names (a slot, a path, `ask` or `last`), a batch's too: what the config checks.
+    /// The destination a move, a copy or an export names (a slot, a path, `ask` or `last`), a batch's too: what the config
+    /// checks.
     public var target: String? {
         switch self {
         case .move(let target), .copy(let target), .copyPicks(let target), .copyFiltered(let target),
              .moveRejects(let target):
             return target
+        case .export(let recipe): return (try? ExportRecipe(recipe))?.folder
         case .batch(_, let action): return action.target
         default: return nil
         }

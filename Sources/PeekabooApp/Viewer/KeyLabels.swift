@@ -183,6 +183,7 @@ enum KeyLabels {
             }
         case .openWith(let a): return "Open With \(a)"
         case .rename(let t): return t.map { "Rename as \($0)" } ?? "Rename…"
+        case .export(let recipe): return "Export: \(recipe)"
         case .saveRotation: return "Save Rotation"
         case .print: return "Print…"
         case .batch(let scope, let action): return (scope == .picks ? "All Picks: " : "Filtered Photos: ") + title(action)
@@ -235,7 +236,7 @@ enum KeyLabels {
              .playPause, .frameNext, .framePrevious, .imageList, .grid, .pixelGrid, .compare, .slideshow,
              .syncClock, .histogram, .clipping, .focusPeaking, .exposureBoost, .hdr, .metadata: return 3
         case .trash, .delete, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .move, .copy, .openWith, .exec, .share,
-             .rename, .saveRotation, .print:
+             .rename, .export, .saveRotation, .print:
             return 4
         case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .sharePicks, .filter, .copyFiltered, .trashRejects,
              .moveRejects, .batch:

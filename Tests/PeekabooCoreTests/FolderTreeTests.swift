@@ -114,6 +114,7 @@ final class FolderTreeTests: XCTestCase {
         try folder("Picks/Other", ["o.jpg"])
         try folder("Made", ["m.jpg"])
         try folder("Dump", ["d.jpg"])
+        try folder("For the Web", ["w.jpg"])
         var config = try AppConfig(toml: """
         [slots]
         1 = "./_keep"
@@ -122,6 +123,7 @@ final class FolderTreeTests: XCTestCase {
         "s" = "file.copy:../Selects"
         "shift+s" = "file.move:./Picks/./Selected"
         "shift+d" = "file.move_rejects:./Dump"
+        "x" = "file.export:size=2048 to=./For the Web"
         """)
         config.slots["3"] = "~/Pictures/Elsewhere"
         var made = FolderTree.Skips()
@@ -134,8 +136,8 @@ final class FolderTreeTests: XCTestCase {
             defer { free(real) }
             var resolved = FolderTree.Skips()
             resolved.add(String(cString: real) + "/Card A")
-            XCTAssertEqual(try list(skipping: resolved).folders, ["", "_keep", "Dump", "Made", "Picks", "Picks/Other",
-                                                                  "Picks/Selected", "Selects"])
+            XCTAssertEqual(try list(skipping: resolved).folders, ["", "_keep", "Dump", "For the Web", "Made", "Picks",
+                                                                  "Picks/Other", "Picks/Selected", "Selects"])
         }
     }
 
