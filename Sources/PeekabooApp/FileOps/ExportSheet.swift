@@ -36,6 +36,10 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
     private(set) var recipe: ExportRecipe?
     /// The recipe came, or went.
     var onChange: (() -> Void)?
+    /// Has VoiceOver say why Export is off (tests listen), `quietTime` after the sheet came up at the earliest: VoiceOver reads the
+    /// sheet then, which would cut that short.
+    lazy var say: (String) -> Void = { [unowned self] in VoiceOver.post(.announcement($0), of: view) }
+    var quietTime: TimeInterval = 1
 
     private static let formats: [ExportRecipe.Format] = [.jpeg, .heic]
     private static let metadatas: [ExportRecipe.Metadata] = [.noLocation, .all, .none]
@@ -44,25 +48,31 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
     private static let width: CGFloat = 330
 
     private let question: ExportQuestion
-    private let slots: [String: String]
+    private let currentSlots: () -> [String: String]
+    /// The slots that the pop-up lists.
+    private var slots: [String: String]
     private let chooseFolder: (NSWindow?, @escaping (String) -> Void) -> Void
     /// The recipe's folder: the pop-up shows it, whether or not it lists it.
     private var target: String
-    /// The long side as it is typed or picked: the box has a picked one a moment later.
-    private var side: String
+    /// The size and the name as they were last read.
+    private var texts: [String] = []
+    private var isUp = false, speaks = false
+    /// What `say` said last, nil when Export has been on since.
+    private var said: String?
     private let percent = NSTextField(labelWithString: "100")
 
-    init(_ question: ExportQuestion, slots: [String: String],
+    /// `slots`: those of the config, which may change behind the sheet.
+    init(_ question: ExportQuestion, slots: @escaping () -> [String: String],
          chooseFolder: @escaping (NSWindow?, @escaping (String) -> Void) -> Void) {
-        (self.question, self.slots, self.chooseFolder) = (question, slots, chooseFolder)
+        (self.question, currentSlots, self.slots, self.chooseFolder) = (question, slots, slots(), chooseFolder)
         let start = question.start
         target = start.folder
-        side = start.size.map { "\($0) px" } ?? Self.fullSize
         super.init()
 
         format.selectItem(at: Self.formats.firstIndex(of: start.format) ?? 0)
         size.addItems(withObjectValues: [Self.fullSize] + Self.sizes.map { "\($0) px" })
-        size.stringValue = side
+        size.numberOfVisibleItems = size.numberOfItems
+        size.stringValue = start.size.map { "\($0) px" } ?? Self.fullSize
         size.setAccessibilityLabel("Long side")
         size.delegate = self
         quality.minValue = 1
@@ -86,6 +96,7 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
         folder.action = #selector(folderChanged)
         layOut()
         changed()
+        NotificationCenter.default.addObserver(self, selector: #selector(configLoaded), name: ConfigStore.didLoadNotification, object: nil)
     }
 
     /// The rows, placed by hand: with Auto Layout every sheet would take 18 ms longer to open.
@@ -172,24 +183,40 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
         }
     }
 
-    @objc private func controlChanged() { changed() }
-
-    func controlTextDidChange(_: Notification) {
-        side = size.stringValue
+    @objc private func controlChanged() {
+        quality.doubleValue = quality.doubleValue.rounded()  // what VoiceOver reads there
         changed()
     }
 
-    func comboBoxSelectionDidChange(_: Notification) {
-        guard let picked = size.objectValueOfSelectedItem as? String else { return }
-        side = picked
+    func controlTextDidChange(_: Notification) { changed() }
+
+    /// The slots that the config has now, set in Settings or an editor behind the sheet: it shows where the export goes then.
+    @objc private func configLoaded() {
+        let now = currentSlots()
+        guard now != slots else { return }
+        slots = now
+        listFolders()
         changed()
+    }
+
+    /// After every event while the sheet is up (`NSWindow.didUpdateNotification`), and as Export is pressed: reads the two texts
+    /// again. Nothing tells of a size picked in the box's list, of a syllable while it is composed, nor of a text that an assistive
+    /// app sets; and a row that the arrow keys only pass in that list is told like one that is picked.
+    @objc func look() {
+        if texts != [size.stringValue, name.stringValue] { changed() }
+        guard !isUp else { return }
+        isUp = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + quietTime) { [weak self] in
+            self?.speaks = true
+            self?.speak()
+        }
     }
 
     /// Why the controls give no recipe.
     private struct Wrong: Error { let reason: String }
 
     private func changed() {
-        let wasRight = recipe != nil
+        texts = [size.stringValue, name.stringValue]
         percent.integerValue = answered.quality
         do {
             let answers = try answers()
@@ -202,11 +229,19 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
             key.stringValue = (error as? Wrong)?.reason ?? "\(error)"
             key.textColor = .systemRed
             recipe = nil
-            if wasRight { VoiceOver.post(.announcement(key.stringValue), of: view) }
         }
+        speak()
         // What does not fit.
         (folder.toolTip, file.toolTip, key.toolTip) = (folder.titleOfSelectedItem, file.stringValue, key.stringValue)
         onChange?()
+    }
+
+    /// Each reason once, until there is another or none.
+    private func speak() {
+        let reason = recipe == nil ? key.stringValue : nil
+        guard speaks, reason != said else { return }
+        said = reason
+        if let reason { say(reason) }
     }
 
     /// What the controls say, but for the long side.
@@ -224,7 +259,7 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
     /// The recipe of the controls, which its own text gives back.
     private func answers() throws -> ExportRecipe {
         var recipe = answered
-        let side = side.trimmingCharacters(in: .whitespaces)
+        let side = size.stringValue.trimmingCharacters(in: .whitespaces)
         if side.caseInsensitiveCompare(Self.fullSize) != .orderedSame {
             let digits = side.hasSuffix("px") ? side.dropLast(2).trimmingCharacters(in: .whitespaces) : side
             guard let pixels = Int(digits), ExportRecipe.sizes.contains(pixels) else {
@@ -241,6 +276,9 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
         guard slots[target] != nil || FileOperations.isPathLike(target) else {
             throw Wrong(reason: "Slot \(target) is not set: add it under [slots] in config.toml")
         }
+        guard slots[target] != nil || target.trimmingCharacters(in: .whitespaces) == target else {
+            throw Wrong(reason: "Exports cannot go to a folder whose name ends in a space: choose another")
+        }
         guard target != "ask", target != "last", canBeSaid({ $0.folder = target }) else {
             throw Wrong(reason: slots[target] == nil ? "This folder needs a slot (Settings › Files): a recipe cannot have its path, where a "
                 + "word begins like a setting (size=)" : "This slot needs another name: a recipe cannot have it")
@@ -252,10 +290,13 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
         return recipe
     }
 
-    /// Where `recipe` puts the first photo's export, but for the number that a name taken there gets, which only making it tells.
-    /// Throws when the photo cannot have that name.
+    /// Where `recipe` puts the first photo's export, but for the number that it gets when another file there has its name, which
+    /// only making it tells. Throws when the photo cannot have that name.
     private func place(_ recipe: ExportRecipe) throws -> String {
-        let folder = FileOperations.destination(for: recipe.folder, slots: slots, imageURL: question.first.url)?.path ?? ""
+        func path(_ target: String, _ slots: [String: String]) -> String {
+            FileOperations.destination(for: target, slots: slots, imageURL: question.first.url)?.path ?? ""
+        }
+        let folder = path(recipe.folder, slots)
         // Its capture time may still have to be read, which the export does.
         let reads = try RenameTemplate(recipe.name).readsCapture
         guard question.capture != nil || !reads else { return abbreviatedPath(folder) + "/" }
@@ -264,8 +305,9 @@ final class ExportForm: NSObject, NSComboBoxDelegate {
         let named = ImageFile(url: URL(fileURLWithPath: "/" + first.name, isDirectory: false), name: first.name,
                               byteSize: first.byteSize, modified: first.modified, fileID: first.fileID)
         do {
-            return abbreviatedPath((folder as NSString).appendingPathComponent(
-                try recipe.fileName(for: named, index: 0, count: question.count, capture: question.capture)))
+            var name = try recipe.fileName(for: named, index: 0, count: question.count, capture: question.capture)
+            if folder == path("./", [:]) { name = FileOperations.exportName(name, beside: first) }  // never the photo's own
+            return abbreviatedPath((folder as NSString).appendingPathComponent(name))
         } catch {
             throw Wrong(reason: "\(first.name): \(error)")
         }
@@ -301,7 +343,7 @@ final class KeySlider: NSSlider {
     override func moveUp(_: Any?) { move(by: 1) }
 
     private func move(by step: Double) {
-        doubleValue = doubleValue.rounded() + step
+        doubleValue += step
         sendAction(action, to: target)
     }
 }

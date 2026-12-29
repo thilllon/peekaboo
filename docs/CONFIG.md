@@ -1475,10 +1475,12 @@ Peekaboo's defaults, `PeekabooExportRecipe`, not in this file.)
 
 - **Long side** has the usual sizes and takes any number of pixels from 16 to 65535. **Folder** has your slots, and Other Folder…
   any other. **Name** is a template as for a [rename](#rename); the new file, or the first one, is named under it with its folder.
-- **For a key** is the same export as an action: select it, copy it (⌘C) and bind it under `[keys]`, or paste it under Add an
-  action in Settings › Keyboard, and that key exports without asking.
+  When another file there has that name, the export gets a number as it is made.
+- **For a key** is the same export as an action: select it, copy it (⌘C) and bind it under `[keys]` (in single quotes when there
+  is a `"` or a `\` in it), or paste it under Add an action in Settings › Keyboard, and that key exports without asking.
 - What cannot be is said there in red, and Export is off until it is put right: an unknown placeholder, a size that is no
-  number, a slot that is no longer in this file.
+  number, a slot that is no longer in this file. The sheet follows the slots: one that you add or change in Settings or here
+  meanwhile is in it at once.
 - Tab goes to every field, and Escape cancels. The answer is for the photo that the sheet named, or for the picks there are by
   then: when another photo, folder or filter came meanwhile, nothing is exported, and a toast says so.
 

@@ -24,17 +24,17 @@ final class ExportSheetTests: ViewerTestCase {
 
     /// Of a photo that is nowhere, but as `first` says.
     private func question(_ start: String = "", count: Int = 1, first: String = "/Photos/Wedding/IMG_0042.CR3",
-                          capture: CaptureMetadata? = nil) throws -> ExportQuestion {
+                          companions: [String] = [], capture: CaptureMetadata? = nil) throws -> ExportQuestion {
         let url = URL(fileURLWithPath: first, isDirectory: false)
         return ExportQuestion(title: "Export", informative: "", id: count == 1 ? "file.export" : "batch.picks:file.export",
                               start: try ExportRecipe(start), first: ImageFile(url: url, name: url.lastPathComponent, byteSize: 1,
-                                                                               modified: 0, fileID: 1),
+                                                                               modified: 0, fileID: 1, companions: companions),
                               count: count, capture: capture)
     }
 
     private func form(_ question: ExportQuestion, slots: [String: String] = [:],
                       choose: @escaping () -> String? = { nil }) -> ExportForm {
-        ExportForm(question, slots: slots) { _, done in choose().map(done) }
+        ExportForm(question, slots: { slots }) { _, done in choose().map(done) }
     }
 
     private func set(_ control: NSControl, _ change: () -> Void) {
@@ -100,11 +100,13 @@ final class ExportSheetTests: ViewerTestCase {
             if let file { XCTAssertEqual(form.file.stringValue, file, line: line) }
         }
         check("", "/Photos/Wedding/Export/IMG_0042.jpg")
-        // Picked, the box still holds what it had as it tells.
+        XCTAssertEqual(form.size.numberOfVisibleItems, form.size.numberOfItems)
         form.size.selectItem(withObjectValue: "2048 px")
+        form.look()
         check(" size=2048")
         set(form.quality) { form.quality.doubleValue = 70.4 }
         check(" quality=70")
+        XCTAssertEqual(form.quality.doubleValue, 70, "as VoiceOver reads it")
         XCTAssertTrue(form.view.descendants.contains { ($0 as? NSTextField)?.stringValue == "70" }, "beside the slider")
         pick(form.color, "The photo’s own")
         check(" color=original")
@@ -206,6 +208,31 @@ final class ExportSheetTests: ViewerTestCase {
         }
         pick(form.folder, "Export, next to the photo")
         XCTAssertEqual(form.recipe, ExportRecipe())
+    }
+
+    /// The parser of the keys, and a slot's path, lose the space.
+    func testAFolderWhoseNameEndsInASpaceIsRefused() throws {
+        let form = form(try question()) { "/Photos/Web " }
+        pick(form.folder, "Other Folder…")
+        XCTAssertNil(form.recipe)
+        XCTAssertEqual(form.key.stringValue, "Exports cannot go to a folder whose name ends in a space: choose another")
+    }
+
+    /// In the photo's own folder the name of the photo, of its RAW or of a sidecar is taken: never that name, which would read as
+    /// if the photo were replaced.
+    func testBesideThePhotoItHasANumber() throws {
+        func file(_ recipe: String, _ first: String, _ companions: [String] = [], count: Int = 1) throws -> String {
+            form(try question(recipe, count: count, first: "/Photos/Wedding/" + first, companions: companions)).file.stringValue
+        }
+        for own in ["to=/Photos/Wedding", "to=./", "to=../Wedding"] {
+            XCTAssertEqual(try file(own, "IMG_0042.JPG"), "/Photos/Wedding/IMG_0042 2.jpg", own)
+            XCTAssertEqual(try file(own, "IMG_0042.CR3", count: 2), "/Photos/Wedding/IMG_0042 2.jpg", own)
+        }
+        XCTAssertEqual(try file("format=heic to=./", "a.jpg", ["a.CR3"]), "/Photos/Wedding/a 2.heic")
+        XCTAssertEqual(try file("format=heic to=./", "a.jpg", ["a.jpg.xmp"]), "/Photos/Wedding/a 2.heic")
+        XCTAssertEqual(try file("format=heic to=./", "a.jpg"), "/Photos/Wedding/a.heic")
+        XCTAssertEqual(try file("to=./ name={stem}_web", "a.jpg"), "/Photos/Wedding/a_web.jpg")
+        XCTAssertEqual(try file("to=/Photos/Web", "a.jpg"), "/Photos/Web/a.jpg")
     }
 
     /// The slot of the last answers went from the config: the sheet shows it and says so, and puts nothing else in its place.
@@ -313,6 +340,86 @@ final class ExportSheetTests: ViewerTestCase {
         XCTAssertEqual(delegate.editor.selectedRange().length, (form.key.stringValue as NSString).length)
         window.makeFirstResponder(form.format)
         XCTAssertFalse(form.view.performKeyEquivalent(with: copy))
+    }
+
+    /// A sheet on its window, which AppKit updates after every event while it shows.
+    private func sheet(_ start: String = "", in viewer: ViewerWindowController) throws -> (alert: NSAlert, form: ExportForm) {
+        let sheet = try fileActions(viewer).exportSheet(question(start))
+        sheet.alert.layout()
+        return sheet
+    }
+
+    /// The long side is what the box holds: a row that the arrow keys pass in its list is told as if it were picked, and Escape
+    /// leaves the text there was.
+    func testARowOnlyPassedInTheListIsNoAnswer() throws {
+        let (alert, form) = try sheet("size=2048", in: makeViewer())
+        func pass(_ row: String) {
+            let text = form.size.stringValue
+            form.size.selectItem(withObjectValue: row)
+            form.size.stringValue = text
+            alert.window.update()
+        }
+        pass("1080 px")
+        XCTAssertEqual(form.recipe?.text, "format=jpeg size=2048")
+        XCTAssertTrue(form.key.stringValue.hasSuffix(" size=2048"), form.key.stringValue)
+        type("big", in: form.size)
+        pass("4096 px")
+        XCTAssertNil(form.recipe)
+        XCTAssertFalse(alert.buttons[0].isEnabled)
+        form.size.selectItem(withObjectValue: "1600 px")
+        alert.window.update()
+        XCTAssertEqual(form.recipe?.text, "format=jpeg size=1600")
+        XCTAssertTrue(alert.buttons[0].isEnabled)
+    }
+
+    /// A syllable that an input method still composes, which no delegate hears of, is in the name that the sheet says, and stays
+    /// in composition.
+    func testASyllableBeingComposedIsInTheName() throws {
+        let (alert, form) = try sheet(in: makeViewer())
+        XCTAssertTrue(alert.window.makeFirstResponder(form.name))
+        let editor = try XCTUnwrap(form.name.currentEditor() as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 6, length: 0))
+        editor.insertText(" 김민", replacementRange: NSRange(location: NSNotFound, length: 0))
+        for (composed, name) in [("ㅈ", "IMG_0042 김민ㅈ"), ("지", "IMG_0042 김민지")] {
+            editor.setMarkedText(composed, selectedRange: NSRange(location: 1, length: 0),
+                                 replacementRange: NSRange(location: NSNotFound, length: 0))
+            alert.window.update()
+            XCTAssertEqual(form.file.stringValue, "/Photos/Wedding/Export/\(name).jpg")
+            XCTAssertTrue(editor.hasMarkedText())
+        }
+    }
+
+    /// An assistive app sets a field without its focus, and nobody is told: Export answers with what the fields hold, or refuses.
+    func testExportReadsTheFieldsAgain() throws {
+        let viewer = try makeViewer(), actions = try fileActions(viewer), (_, form) = try sheet(in: viewer)
+        form.size.cell?.accessibilitySetValue("2048 px", forAttribute: .value)
+        XCTAssertEqual(actions.exported(form)?.text, "format=jpeg size=2048")
+        XCTAssertNil(toastText(viewer))
+        form.name.cell?.accessibilitySetValue("{foo}", forAttribute: .value)
+        XCTAssertNil(actions.exported(form))
+        XCTAssertTrue(toastText(viewer)?.hasPrefix("Nothing exported: unknown placeholder {foo}") == true, toastText(viewer) ?? "")
+    }
+
+    /// VoiceOver says why Export is off once it has begun to read the sheet, and then every other reason, each once.
+    func testEveryReasonIsSaid() throws {
+        let (alert, form) = try sheet("to=3", in: makeViewer())
+        var said: [String] = []
+        form.say = { said.append($0) }
+        form.quietTime = 0
+        drainMainQueue()
+        XCTAssertEqual(said, [], "before the sheet is up")
+        alert.window.update()
+        XCTAssertEqual(said, [], "in the turn that shows it")
+        XCTAssertTrue(spin(30) { !said.isEmpty })
+        let slot = "Slot 3 is not set: add it under [slots] in config.toml", size = "The long side is Full size or a number of pixels "
+            + "from 16 to 65535"
+        XCTAssertEqual(said, [slot])
+        for text in ["b", "bi", "2048"] { type(text, in: form.size) }
+        alert.window.update()
+        XCTAssertEqual(said, [slot, size, slot])
+        pick(form.folder, "Export, next to the photo")
+        type("b", in: form.size)
+        XCTAssertEqual(said, [slot, size, slot, size])
     }
 
     /// Nothing holds the sheet once it is answered.
@@ -482,6 +589,57 @@ final class ExportSheetTests: ViewerTestCase {
         done(viewer)
         XCTAssertEqual(names(folder), urls.map(\.lastPathComponent))
         XCTAssertEqual(names(other[0].deletingLastPathComponent()), ["o00.jpg", "o01.jpg"])
+    }
+
+    /// A slot that Settings or an editor sets, changes or takes away behind the sheet: the sheet says where the export goes now, and
+    /// it goes there.
+    func testTheSheetFollowsTheSlots() throws {
+        let state = ViewerUIState.inMemory()
+        state.setExportedRecipe("size=100 to=web")
+        let viewer = try makeViewer(toml: "", uiState: state), url = writeSequence(1, width: 300, height: 200)[0]
+        openAndWait(viewer, [url])
+        let store: ConfigStore = try XCTUnwrap(property(viewer, "configStore")), actions = try fileActions(viewer)
+        func set(_ slots: String) {
+            XCTAssertNoThrow(try Data("[slots]\n\(slots)".utf8).write(to: root.appendingPathComponent("config.toml")))
+            store.load()
+        }
+        viewer.answerExport = { [unowned self] question in
+            let (alert, form) = actions.exportSheet(question)
+            XCTAssertTrue(form.key.stringValue.hasPrefix("Slot web is not set"), form.key.stringValue)
+            XCTAssertFalse(alert.buttons[0].isEnabled)
+            set("web = \"./A\"")
+            XCTAssertEqual(form.folder.titleOfSelectedItem, "web   A  (./A)")
+            XCTAssertEqual(form.file.stringValue, abbreviatedPath(folder.path) + "/A/img00.jpg")
+            XCTAssertTrue(alert.buttons[0].isEnabled)
+            set("other = \"./A\"")
+            XCTAssertNil(form.recipe)
+            XCTAssertFalse(alert.buttons[0].isEnabled)
+            set("web = \"./B\"")
+            XCTAssertEqual(form.file.stringValue, abbreviatedPath(folder.path) + "/B/img00.jpg")
+            return actions.exported(form)
+        }
+        viewer.perform(.export(nil))
+        done(viewer)
+        XCTAssertEqual(names(folder), ["B", "img00.jpg"])
+        XCTAssertEqual(names(folder.appendingPathComponent("B")), ["img00.jpg"])
+    }
+
+    /// Exported beside itself, the photo's copy has the name that the sheet said.
+    func testTheNumberIsTheOneItGets() throws {
+        let viewer = try makeViewer(), url = writeSequence(1, width: 300, height: 200)[0]
+        openAndWait(viewer, [url])
+        let own = folder.path
+        var said = ""
+        viewer.answerExport = { [unowned self] question in
+            let form = form(question) { own }
+            pick(form.folder, "Other Folder…")
+            said = (form.file.stringValue as NSString).lastPathComponent
+            return form.recipe
+        }
+        viewer.perform(.export(nil))
+        done(viewer)
+        XCTAssertEqual(said, "img00 2.jpg")
+        XCTAssertEqual(names(folder), ["img00 2.jpg", "img00.jpg"])
     }
 
     /// The photo under the name that another app gave it meanwhile is still the one that the sheet asked about.

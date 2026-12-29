@@ -67,6 +67,23 @@ final class FileOperationsExportTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: photo, encoding: .utf8), "the photo")
     }
 
+    /// What the export sheet says of an export beside the photo, without a look at the folder, is the name that it gets there.
+    func testTheNameBesideThePhotoIsKnownBefore() throws {
+        for (i, (files, name, expected)) in ([
+            (["a.jpg"], "a.jpg", "a 2.jpg"), (["A.JPG"], "a.jpg", "a 2.jpg"), (["a.png"], "a.jpg", "a.jpg"),
+            (["a.CR3"], "a.jpg", "a 2.jpg"), (["a.jpg", "a.CR3"], "a.heic", "a 2.heic"), (["a.png", "a.png.xmp"], "a.jpg", "a 2.jpg"),
+            (["a.png", "a.xmp"], "a.jpg", "a 2.jpg"), (["a 2.CR3"], "a 2.jpg", "a 2 2.jpg"), (["a.CR3"], "b.jpg", "b.jpg"),
+        ] as [([String], String, String)]).enumerated() {
+            let folder = root.appendingPathComponent("\(i)", isDirectory: true)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            for file in files { try Data(file.utf8).write(to: folder.appendingPathComponent(file)) }
+            let photo = ImageFile(url: folder.appendingPathComponent(files[0]), name: files[0], byteSize: 1, modified: 0, fileID: 0,
+                                  companions: Array(files.dropFirst()))
+            XCTAssertEqual(FileOperations.exportName(name, beside: photo), expected, "\(files)")
+            XCTAssertEqual(url(try FileOperations.export(photo.url, toFolder: folder) { (name, Data("new".utf8)) }.change), expected, "\(files)")
+        }
+    }
+
     func testNothingIsReplaced() throws {
         try put("IMG_1.jpg")
         try put("img_1 2.JPG")

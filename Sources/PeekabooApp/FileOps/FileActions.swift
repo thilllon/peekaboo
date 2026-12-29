@@ -2998,18 +2998,28 @@ final class FileActions {
     lazy var askExport: (_ question: ExportQuestion, _ window: NSWindow, _ answer: @escaping (ExportRecipe?) -> Void) -> Void = {
         [unowned self] asked, window, answer in
         let (alert, form) = exportSheet(asked)
-        alert.beginSheetModal(for: window) { answer($0 == .alertFirstButtonReturn ? form.recipe : nil) }
+        alert.beginSheetModal(for: window) { answer($0 == .alertFirstButtonReturn ? self.exported(form) : nil) }
+    }
+
+    /// What Export in the sheet answers: what its fields hold then. A text that an assistive app has just set there may be a wrong
+    /// one before the sheet has seen it: nothing is exported, and a toast says why.
+    func exported(_ form: ExportForm) -> ExportRecipe? {
+        form.look()
+        if form.recipe == nil { onLateResult?(.failed("Nothing exported: \(form.key.stringValue)")) }
+        return form.recipe
     }
 
     /// The sheet of `askExport` and its controls, which only what waits for its answer holds. Making it shows nothing.
     func exportSheet(_ asked: ExportQuestion) -> (alert: NSAlert, form: ExportForm) {
         let alert = question(asked.title, asked.informative, "Export")
-        let form = ExportForm(asked, slots: config().slots, chooseFolder: FilesPane.chooseFolder)
+        let form = ExportForm(asked, slots: { [config] in config().slots }, chooseFolder: FilesPane.chooseFolder)
         let export = alert.buttons[0]
         form.onChange = { [unowned form, weak export] in export?.isEnabled = form.recipe != nil }
         form.onChange?()
         alert.accessoryView = form.view
         alert.window.initialFirstResponder = form.name
+        NotificationCenter.default.addObserver(form, selector: #selector(ExportForm.look), name: NSWindow.didUpdateNotification,
+                                               object: alert.window)
         return (alert, form)
     }
 

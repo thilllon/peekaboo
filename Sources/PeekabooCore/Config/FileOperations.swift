@@ -1723,13 +1723,27 @@ public final class FileOperations {
             let target = folders.item(numbered(name, n), in: folder)
             if itemExists(target.path) {
                 if let data, holds(target, data) { throw ThereAlready(name: target.name) }
-            } else if try !folders.files(ofStem: stem(target.name), in: folder).contains(where: {
-                $0.isRAW || isSidecar($0.name) || folded($0.name) == folded(target.name)
-            }) {
+            } else if try !folders.files(ofStem: stem(target.name), in: folder).contains(where: { takes(target.name, $0) }) {
                 return target.name
             }
             n += 1
         }
+    }
+
+    /// No export gets `name` beside `file`, which has its stem.
+    private static func takes(_ name: String, _ file: ImageFile) -> Bool {
+        file.isRAW || isSidecar(file.name) || folded(file.name) == folded(name)
+    }
+
+    /// `name` as `freeExportName` has it in a folder with nothing but `photo` and its companions: known without a look at the disk.
+    public static func exportName(_ name: String, beside photo: ImageFile) -> String {
+        let nowhere = URL(fileURLWithPath: "/")  // only names are compared
+        let files = StemIndex.stems(([photo.name] + photo.companions).map {
+            ImageFile(url: nowhere, name: $0, byteSize: 0, modified: 0, fileID: 0)
+        })
+        var n = 1
+        while let there = files[folded(stem(numbered(name, n)))], there.contains(where: { takes(numbered(name, n), $0) }) { n += 1 }
+        return numbered(name, n)
     }
 
     /// The file `item` holds `data` and nothing else.
@@ -2037,7 +2051,7 @@ public final class FileOperations {
             return Array(found.values)
         }
 
-        private static func stems(_ files: [ImageFile]) -> [String: [ImageFile]] {
+        fileprivate static func stems(_ files: [ImageFile]) -> [String: [ImageFile]] {
             var stems = [String: [ImageFile]](minimumCapacity: files.count)
             func add(_ file: ImageFile, to stem: String) { stems[FileOperations.folded(stem), default: []].append(file) }
             for file in files {
