@@ -136,8 +136,6 @@ public struct PickSet: Equatable, Sendable {
     public func contains(_ file: ImageFile) -> Bool { urls.contains(file.url) }
     /// A folder-wide read is in flight: not every pick is known yet.
     public var isReading: Bool { changedDuringRead != nil }
-    /// Files left the set since the folder-wide read in flight began: its listing still has them.
-    public var lostFilesDuringRead: Bool { changedDuringRead?.values.contains { $0.marks == nil } ?? false }
 
     /// The files rated `stars` or more (0 for fewer than one star).
     public func ratedCount(atLeast stars: Int) -> Int {

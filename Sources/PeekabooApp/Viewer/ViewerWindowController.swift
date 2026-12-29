@@ -314,9 +314,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Files the viewer took out of the browsing set (moved away, trashed) since the folder was opened: one that comes
     /// back (Finder, Put Back) is read again rather than taken for what it was before it left.
     private var picksForgotten: Set<URL> = []
-    /// The same, for the files a batch took out (every reject): kept as the batch's lists, which the folder's read adds
-    /// to `picksForgotten` on its own queue (4,000 URLs hashed: 1.8 ms of the main thread).
-    private var picksForgottenBatches: [[ImageFile]] = []
+    /// The same, for the files a batch took out (every reject): kept as the lookups the batch made, whose URLs the folder's
+    /// read adds to `picksForgotten` on its own queue (4,000 URLs hashed: 1.8 ms of the main thread).
+    private var picksForgottenBatches: [NamedFiles] = []
     /// Drops the result of a folder-wide read that a newer listing (or another folder) replaced.
     private var picksReadGeneration = 0
     /// The generation of the toast that shows the progress of copying the picks: a newer toast (another action's)
@@ -2649,9 +2649,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `file` as the set lists it: an undo, and a sidecar written, know a photo opened in another letter case (#217) by the
     /// name it was opened by. One lookup, unless the set browsed has nothing by that name.
-    private func listed(_ file: ImageFile) -> ImageFile {
+    private func listed(_ file: ImageFile) -> ImageFile { found(file) ?? file }
+
+    /// `listed(_:)`, nil when the set browsed does not have it.
+    private func found(_ file: ImageFile) -> ImageFile? {
         if let i = pipeline.index(of: file.url, name: file.name) { return pipeline.files[i] }
-        guard isBrowsed(file), let i = Rescan.place(of: file, in: browsingSet) else { return file }
+        guard isBrowsed(file), let i = Rescan.place(of: file, in: browsingSet) else { return nil }
         return browsingSet[i]
     }
 
@@ -2724,7 +2727,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             self.picksReadQueue.async { [weak self] in
                 let started = Trace.now()
                 var unknown = forgotten
-                for batch in forgottenBatches { for file in batch { unknown.insert(file.url) } }
+                for batch in forgottenBatches { unknown.formUnion(batch.urls) }
                 // A photo renamed meanwhile (#125: the listing that has its new name is read again) is read where it is.
                 let read = FileOperations.readPicks(of: listing, previous: previous, known: known, unknown: unknown,
                                                     star: star, sidecars: sidecars, place: { FileActions.current($0) })
@@ -2753,11 +2756,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// changed) join their marks, unless a RAW's sidecar has one, which Lightroom reads instead. Nothing without the
     /// setting. A large batch (the first of a pass lists every rated file of the set, most of which the marks hold
     /// already after a rescan) is compared with a copy of the marks off the main thread first, so that the main thread
-    /// takes only what changed.
+    /// takes only what changed. While the folder's tags are read none is taken: the listing read may lack photos the batch
+    /// has, and the sweep that follows the read brings every rating again.
     private func takeCapturedRatings() {
         let ratings = pipeline.capturedRatings
         guard configStore.config.ratingXMP, configStore.config.ratingStorage == .finderTags, !ratings.isEmpty,
-              picksKnown else { return }
+              picksKnown, !picks.isReading else { return }
         guard ratings.count > capturedRatingsOnMainThread else { return applyCapturedRatings(ratings) }
         let known = picks, generation = picksReadGeneration
         ratingsCompared += 1
@@ -2790,15 +2794,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let current = pipeline.currentFile?.url
         var changed = 0
         var refilter = false
+        // Made for a photo among the forgotten alone: with a filter on `pipeline` does not say which came back.
+        lazy var browsed = NamedFiles(allFiles)
         for rating in ratings {
-            let name = rating.url.lastPathComponent
             // A file the browsing set no longer has (moved away since the sweep listed it) gets no marks.
-            if filter == nil, pipeline.index(of: rating.url, name: name) == nil { continue }
+            if filter == nil, pipeline.index(of: rating.url, name: rating.url.lastPathComponent) == nil { continue }
             var marks = picks.marks(of: rating.url)
             guard !marks.fromSidecar, marks.fileRating != rating.stars else { continue }
-            // With a filter on the pipeline does not say so: one that left is among the forgotten, unless it came back.
-            if filter != nil, picksForgotten.contains(rating.url),
-               !allFiles.contains(where: { $0.name == name && $0.url == rating.url }) { continue }
+            if filter != nil, isForgotten(rating.url), !browsed.contains(rating.url) { continue }
             marks.fileRating = rating.stars
             guard let flips = setMarks(rating.url, marks, refiltering: false) else { continue }
             changed += 1
@@ -2811,6 +2814,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         updateHUD()
         Trace.log(String(format: "xmp: %d of %d file ratings from the metadata sweep taken in %.3f ms", changed,
                          ratings.count, Trace.ms(since: started)))
+    }
+
+    /// Whether the viewer took the photo at `url` out of the browsing set (it may have come back since): a lookup for the
+    /// photos that left alone, and one for each batch.
+    private func isForgotten(_ url: URL) -> Bool {
+        picksForgotten.contains(url) || picksForgottenBatches.contains { $0.contains(url) }
     }
 
     /// The watcher of `folder` when it is one the viewer watches alone (the folder browsed, a folder of a set of
@@ -2843,9 +2852,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 allFiles[j] = allFiles[j].with(companions: allFiles[j].companions + [sidecar])
             }
         }
-        // An undo can reach a photo of the folder browsed before, whose marks are not this set's.
-        let file = listed(ImageFile(url: write.file, name: name, byteSize: 0, modified: 0, fileID: 0))
-        guard configStore.config.ratingXMP, picksKnown, isBrowsed(file) else { return }
+        // An undo can reach a photo of the folder browsed before, whose marks are not this set's; nor are those of a photo that
+        // left before this was heard of.
+        guard configStore.config.ratingXMP, picksKnown,
+              let file = found(ImageFile(url: write.file, name: name, byteSize: 0, modified: 0, fileID: 0)),
+              isBrowsed(file) else { return }
         var marks = picks.marks(of: file)
         if let rating = write.rating {
             marks = marks.sidecarRating(rating)
@@ -2877,7 +2888,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func finishReadingPicks(_ read: PicksRead, ms: Double) {
         let before = picks.urls
         let wasKnown = picksKnown
-        let isStale = picks.lostFilesDuringRead
         // The marks the read replaces (a folder's rejects, say) are freed off the main thread.
         Retired.release(picks)
         picks.finishRead(read)
@@ -2886,9 +2896,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         Retired.release(picksListing)
         picksListing = read.listing
         // The tags are read: the metadata sweep goes on over the same listing (the array `picksListing` keeps, so the
-        // sweep adds no reference to the pipeline's set), but for photos that left meanwhile: it would bring their ratings back.
+        // sweep adds no reference to the pipeline's set).
         holdSweep()
-        pipeline.sweepMetadata(of: isStale ? browsingSet : read.listing)
+        pipeline.sweepMetadata(of: read.listing)
         Trace.log(String(format: "picks: %d of %d files, %d rejects, %d rated (%d read in %.1f ms)", picks.count,
                          read.listing.count, picks.rejectCount, picks.ratedCount(atLeast: 1), read.read, ms))
         if let filter {
@@ -5131,7 +5141,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // the folder's read hashes their URLs, off the main thread). A tag read in flight must not bring its tags, or its
         // marks, back.
         for file in left { picks.remove(file) }
-        picksForgottenBatches.append(left)
+        picksForgottenBatches.append(leaving)
         for url in Array(tagReadSerials.keys) where leaving.contains(url) { tagReadSerials[url] = nil }
         var emptied = false
         if filter != nil {
@@ -5172,8 +5182,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // (`trimTagCache`: a few lookups, where looking up every cached file cost ~1 ms); a photo shown later is read
         // again, one `getxattr` off the main thread.
         if !tags.isEmpty { trimTagCache() }
-        // The replaced set and the lookup are possibly the last references to thousands of entries.
-        Retired.release(files, leaving)
+        // The replaced set and the list are possibly the last references to thousands of entries.
+        Retired.release(files, left)
         Trace.log(String(format: "batch: %d of %d files left the set, main thread %.2f ms", files.count - kept.count,
                          files.count, Trace.ms(since: started)))
         return emptied
@@ -8335,6 +8345,9 @@ private struct NamedFiles {
             }
         }
     }
+
+    /// Every file's.
+    var urls: Set<URL> { sharing.union(byName.values) }
 
     func contains(_ file: ImageFile) -> Bool { contains(file.url, name: file.name) }
 
