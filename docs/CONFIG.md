@@ -1726,33 +1726,40 @@ on contact sheets or one a page. macOS's print panel opens on the window with it
 cards into a folder and checks each copy. Peekaboo looks for cards only while this window is open.
 
 - **From**: every card that is in, and folders you add (**Add Folder…**: a copied card, a folder of a drive; not remembered).
-  A card put in meanwhile appears, one taken out goes. A card is a volume with a `DCIM` folder whose medium comes out, or that is
-  formatted as cameras do (exFAT, FAT); disk images, network volumes and other accounts' disks are never looked at. Each says
-  what it holds and how much of it is new: `2,310 files, 96.4 GB · 1,204 new`. The card that **To** is on is not ticked.
-- **To** and **Folder** are `[import] to` and `folder`. The line below them shows where the first photo goes. `{date}` is the day
-  the camera wrote a photo's oldest file, so a RAW and its JPEG never part at midnight; a plain name (`Kim and Lee`) keeps a
-  wedding that ends after midnight in one folder. Return in the field imports into the folder just typed. A **To** that is not
-  there (its disk is not connected) is never made.
+  A card put in meanwhile appears, one taken out goes. A card is a volume with a `DCIM` folder whose medium comes out, or that
+  is formatted as cameras do (exFAT, FAT); disk images, network volumes and other accounts' disks are never looked at. Each
+  says what it holds and how much of it is new: `2,310 files, 96.4 GB · 1,204 new`. The card that **To** is on is not ticked.
+  Two folders of one name show where they are too (`Canon/DCIM`, `Nikon/DCIM`).
+- **Import** copies what is there when you press it: everything ticked is listed again then, and so it is whenever the window
+  comes to the front, something is ticked or added, and at the end of an import. Pressed while a card that was just put in is
+  still being looked at, it begins once that is listed, with both cards; until then **Stop**, or any change in the window,
+  takes the press back.
+- **To** and **Folder** are `[import] to` and `folder`. The line below them shows where the first photo goes. `{date}` is the
+  day the camera wrote a shot's oldest file, so a RAW and its JPEG on one card never part at midnight; a plain name (`Kim and
+  Lee`) keeps a wedding that ends after midnight in one folder. Return in the field imports into the folder just typed. A
+  **To** that is not there (its disk is not connected) is never made.
 - **What is copied**: from a card every visible file in `DCIM`, and the clips that some cameras keep elsewhere
-  (`PRIVATE/M4ROOT/CLIP`, `PRIVATE/AVCHD/BDMV/STREAM`); from another folder every visible file in it and its subfolders, but for
-  packages (a Photos library) and links. RAW, JPEG, video, sound, sidecars and what Peekaboo does not know: it may belong to the
-  shoot. Only two lists that cameras keep for themselves stay behind (`NC_FLLST.DAT`, `*.CTG`).
+  (`PRIVATE/M4ROOT/CLIP`, `PRIVATE/AVCHD/BDMV/STREAM`); from a folder you add every visible file in it and its subfolders,
+  also when it is a copied card with more than its `DCIM`, but for packages (a Photos library) and links. RAW, JPEG, video,
+  sound, sidecars and what Peekaboo does not know: it may belong to the shoot. Only two lists that cameras keep for themselves
+  in `DCIM` stay behind (`NC_FLLST.DAT`, `*.CTG`).
 - **Names stay**, with the time a file was last changed (and made, where the disk takes it) and its Finder tags. Another photo
-  of the same name becomes `IMG_0042 2`, its RAW, JPEG and sidecars alike; nothing is ever overwritten. A RAW on one card and its
-  JPEG on another come together as a pair, and two cards that hold the same photos are copied once.
-- **What is there already** is skipped: a file in that folder with the same name (or the numbered one), size and time. When the
-  time differs, or the size proves nothing since many files have it, the first and last 64 KB decide. A photo that was moved,
-  renamed or trashed since the last import is new again, and so is every photo once **Folder** is changed.
-- **Each file is checked**: it is read once from the card, written, flushed to the disk, read back from the disk and compared, and
-  only then gets its name. Until then it is in the hidden folder `.peekaboo-import` in **To**, which goes at the end; so a file
-  with its name is whole, whatever happened. Each card is read at its own pace, all at once.
+  of the same name becomes `IMG_0042 2`, its RAW, JPEG and sidecars alike, and so does one whose name a folder, a link or a
+  hidden file has there; nothing is ever overwritten. A RAW on one card and its JPEG on another come together as a pair, and
+  two cards that hold the same photos are copied once.
+- **What is there already** is skipped: a file in that folder with the same name (or the numbered one), size and time. When
+  the time differs, or the size proves nothing since many files have it, the first and last 64 KB decide. A photo that was
+  moved, renamed or trashed since the last import is new again, and so is every photo once **Folder** is changed.
+- **Each file is checked**: it is read once from the card, written, flushed to the disk, read back from the disk and compared,
+  and only then gets its name. Until then it is in the hidden folder `.peekaboo-import` in **To**, which goes at the end; so a
+  file with its name is whole, whatever happened. Each card is read at its own pace, all at once.
 - **The card is only read**: nothing is written to it, renamed on it, deleted from it or formatted. There is no undo.
 - **Stop** ends it within about a second, at whole files, and so does **Stop and Quit**, which Peekaboo offers when you quit
   meanwhile. **Import** then goes on where it stopped. The window can be closed: the import goes on, and a toast says how it
   went. The Mac does not go to sleep meanwhile, unless its lid is closed.
 - **At the end** the window says how many files were copied and checked, and names every file that was not, with the reason
-  (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card that was taken out and a disk that is full. A bad file
-  does not stop the others. **Show Photos** opens the folders they went to.
+  (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card or a disk that was taken out and a disk that is full.
+  A bad file does not stop the others. **Show Photos** opens the folders they went to.
 - 1 GB stays free on the startup disk: an import that would take it does not begin.
 - Only you import: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 

@@ -228,6 +228,7 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertEqual(mac.looks, 2, "the mount table, and the disk of the one volume")
         mac.pull(card)
         XCTAssertTrue(spin(30) { controller.boxes.isEmpty })
+        XCTAssertFalse(controller.importButton.isEnabled, "what it would have copied is gone too")
         XCTAssertEqual(mac.looks, 3)
         controller.window?.close()
         mac.plug(card)
