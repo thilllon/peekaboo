@@ -1239,6 +1239,7 @@ final class PeekabooRenderTests: XCTestCase {
         let sources: [(name: String, source: String, options: () -> MTLCompileOptions?)] = [
             ("renderer", Shaders.source, RenderContext.compileOptions),
             ("YCbCr converter", YCbCrConverter.shaderSource, { nil }),
+            ("YCbCr converter of gray images", YCbCrConverter.shaderSource, { YCbCrConverter.grayOptions }),
             ("inspection overlays", InspectShaders.source, RenderContext.compileOptions),
         ]
         for (name, source, runtimeOptions) in sources {

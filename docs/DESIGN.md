@@ -130,8 +130,10 @@ would show there. Of a HEIC, an AVIF or a JPEG XL cut short it draws nothing at 
 draw looks whether the buffer's first bytes are still those it put there (`NativeImage.fill`), and then that photo cannot be
 decoded, instead of being black. A grayscale JPEG goes to the lazy draw at once: its IOSurface has one channel, which nothing
 reads (24 MP: screen tier 33 instead of 52 ms). The other fast paths (a HEIC's surface, libjpeg-turbo) hand over the samples of
-a gray image unconverted, also of one whose profile has another curve than sRGB's (gamma 1.8, linear): a table converts these
-(`GrayTones`, 2 ms at 24 MP). The surface of an 8-bit TIFF with premultiplied alpha holds it straight, whatever the lazy image
+a gray image unconverted, also of one whose profile has another curve than sRGB's (gamma 1.8, linear): `GrayTones` converts
+these, in the pass that converts a HEIC's YCbCr (at no cost) or by a table (progressive JPEG, HEIC with alpha: 2 ms at 24 MP).
+Of a gray HEIC that pass reads luma alone (`YCbCrConverter.Colors.gray`): the chroma that ImageIO gives one of 10 bits is wrong
+where it is white. The surface of an 8-bit TIFF with premultiplied alpha holds it straight, whatever the lazy image
 says (`traits`).
 
 HDR (gain-map HEIC/JPEG, PQ / HLG HEIF and PNG) with `[decode] hdr` on (Settings › Performance; `PEEKABOO_HDR=1` forces it;

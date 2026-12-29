@@ -71,11 +71,24 @@ enum YCbCrConverter {
     /// sources: as BT.601 green is +0.65 levels off on average and a saturated HLG green 21 levels; 0.00 as BT.2020).
     static let sdrRendition = bt2020
 
-    /// `surface` (in `matrix`) as RGB in `colorSpace`, reduced by `scale` ∈ {1, 2, 4, 8} (output size rounded up), or
+    /// What the planes hold.
+    enum Colors {
+        case ycbcr(Matrix)
+        /// Luma alone counts. ImageIO's surfaces of gray HEICs of 10 bits have a chroma of 0, not of the middle, where they are
+        /// white: read, it makes them green. `curve`: what samples evenly spaced from 0 to 1 are in the space asked for, in 4 KB.
+        case gray(curve: [Float])
+    }
+
+    /// `surface` (of `colors`) as RGB in `colorSpace`, reduced by `scale` ∈ {1, 2, 4, 8} (output size rounded up), or
     /// nil (not a supported layout, larger than a texture, no Metal, out of memory).
-    static func convert(_ surface: IOSurfaceRef, matrix: Matrix, scale: Int = 1, pool: PixelBufferPool,
+    static func convert(_ surface: IOSurfaceRef, colors: Colors, scale: Int = 1, pool: PixelBufferPool,
                         colorSpace: CGColorSpace) -> PixelBuffer? {
-        guard let format = format(of: surface), let gpu = GPU.shared(pool.device) else { return nil }
+        var matrix = bt601, curve: [Float]?
+        switch colors {
+        case .ycbcr(let of): matrix = of
+        case .gray(let of): curve = of
+        }
+        guard let format = format(of: surface), let gpu = GPU.shared(pool.device, gray: curve != nil) else { return nil }
         let width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface)
         let chromaWidth = IOSurfaceGetWidthOfPlane(surface, 1), chromaHeight = IOSurfaceGetHeightOfPlane(surface, 1)
         let scale = max(1, min(scale, 8))
@@ -101,6 +114,10 @@ enum YCbCrConverter {
               let commands = gpu.queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return nil }
         var params = Params(format: format, matrix: matrix, scale: scale,
                             chromaScale: SIMD2(Float(chromaWidth) / Float(width), Float(chromaHeight) / Float(height)))
+        if let curve {
+            params.curveSteps = Int32(curve.count - 1)
+            encoder.setBytes(curve, length: MemoryLayout<Float>.stride * curve.count, index: 1)
+        }
         commands.label = "YCbCr → RGB"
         encoder.setComputePipelineState(gpu.pipeline)
         encoder.setTexture(luma, index: 0)
@@ -122,7 +139,7 @@ enum YCbCrConverter {
         var scale: SIMD4<Float>    // y, cb, cr scales
         var chromaScale: SIMD2<Float>
         var reduction: Int32
-        var pad: Int32 = 0
+        var curveSteps: Int32 = 0
 
         init(format: Format, matrix m: Matrix, scale reduction: Int, chromaScale: SIMD2<Float>) {
             let kg = 1 - m.kr - m.kb
@@ -144,15 +161,20 @@ enum YCbCrConverter {
     }
 
     /// The kernel, compiled at runtime in the running system's newest Metal language version: it must stay within MSL
-    /// 3.1, the newest macOS 14 compiles (`testShadersCompileAsMetal31ForMacOS14`).
+    /// 3.1, the newest macOS 14 compiles (`testShadersCompileAsMetal31ForMacOS14`). With `grayOptions` it is another one, for
+    /// `Colors.gray`: a branch for it in the one kernel would cost every photo (50 MP HEIC 0.3 of 27 ms).
     static let shaderSource = """
     #include <metal_stdlib>
     using namespace metal;
-    struct P { float4 r, g, b, offset, scale; float2 chromaScale; int reduction, pad; };
+    struct P { float4 r, g, b, offset, scale; float2 chromaScale; int reduction, curveSteps; };
     kernel void ycbcrToRGB(texture2d<float, access::read> luma [[texture(0)]],
                            texture2d<float, access::sample> chroma [[texture(1)]],
                            texture2d<float, access::write> out [[texture(2)]],
-                           constant P& p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+                           constant P& p [[buffer(0)]],
+    #ifdef GRAY
+                           constant float* curve [[buffer(1)]],
+    #endif
+                           uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
         constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
         // Box filter over the reduction's block of luma texels (clipped at the right and bottom edges).
@@ -164,43 +186,55 @@ enum YCbCrConverter {
         for (uint j = origin.y; j < end.y; j++)
             for (uint i = origin.x; i < end.x; i++) y += luma.read(uint2(i, j)).r;
         y = (y / float((end.x - origin.x) * (end.y - origin.y)) - p.offset.x) * p.scale.x;
+    #ifdef GRAY
+        float at = saturate(y) * float(p.curveSteps);
+        int below = min(int(at), p.curveSteps - 1);
+        out.write(float4(float3(mix(curve[below], curve[below + 1], at - float(below))), 1.0f), gid);
+    #else
         // Chroma at the block's centre, in luma texels.
         float2 centre = (float2(origin) + float2(end)) * 0.5f;
         float2 c = (chroma.sample(s, centre * p.chromaScale).rg - p.offset.yz) * p.scale.yz;
         float3 ycc = float3(y, c.x, c.y);
         out.write(float4(saturate(float3(dot(p.r.xyz, ycc), dot(p.g.xyz, ycc), dot(p.b.xyz, ycc))), 1.0f), gid);
+    #endif
     }
     """
 
-    /// Device, queue and pipeline, created on first use.
+    static var grayOptions: MTLCompileOptions {
+        let options = MTLCompileOptions()
+        options.preprocessorMacros = ["GRAY": 1 as NSNumber]
+        return options
+    }
+
+    /// Device, queue and pipeline, created on first use; those for gray images with the first of these.
     private final class GPU: @unchecked Sendable {
         let device: MTLDevice
         let queue: MTLCommandQueue
         let pipeline: MTLComputePipelineState
 
         private static let lock = NSLock()
-        nonisolated(unsafe) private static var instance: GPU?
-        nonisolated(unsafe) private static var failed = false
+        nonisolated(unsafe) private static var instances: [Bool: GPU] = [:]
+        nonisolated(unsafe) private static var failed: Set<Bool> = []
 
-        static func shared(_ device: MTLDevice) -> GPU? {
+        static func shared(_ device: MTLDevice, gray: Bool) -> GPU? {
             lock.lock(); defer { lock.unlock() }
-            if let instance, instance.device === device { return instance }
-            guard !failed else { return nil }
-            guard let made = GPU(device: device) else { failed = true; return nil }
-            instance = made
+            if let instance = instances[gray], instance.device === device { return instance }
+            guard !failed.contains(gray) else { return nil }
+            guard let made = GPU(device: device, gray: gray) else { failed.insert(gray); return nil }
+            instances[gray] = made
             return made
         }
 
-        private init?(device: MTLDevice) {
+        private init?(device: MTLDevice, gray: Bool) {
             let start = Trace.now()
             guard let queue = device.makeCommandQueue(),
-                  let library = try? device.makeLibrary(source: YCbCrConverter.shaderSource, options: nil),
+                  let library = try? device.makeLibrary(source: YCbCrConverter.shaderSource, options: gray ? grayOptions : nil),
                   let function = library.makeFunction(name: "ycbcrToRGB"),
                   let pipeline = try? device.makeComputePipelineState(function: function) else { return nil }
             self.device = device
             self.queue = queue
             self.pipeline = pipeline
-            Trace.log("YCbCr converter ready in \(String(format: "%.1f", Trace.ms(since: start))) ms")
+            Trace.log("YCbCr\(gray ? " gray" : "") converter ready in \(String(format: "%.1f", Trace.ms(since: start))) ms")
         }
     }
 }

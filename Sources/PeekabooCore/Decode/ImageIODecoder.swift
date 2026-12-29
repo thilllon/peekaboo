@@ -624,11 +624,15 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
             let pixels = PixelBuffer(width: IOSurfaceGetWidth(surface), height: IOSurfaceGetHeight(surface),
                                      bytesPerRow: IOSurfaceGetBytesPerRow(surface), layout: layout, alpha: alpha,
                                      colorSpace: space, storage: .surface(surface))
+            if probe.hasGrayCurve {
+                guard let toned = try? GrayTones(probe).converted(pixels, pool: pool) else { return nil }
+                return Output(pixels: toned, orientation: probe.info.orientation, path: "iosurface /\(subsample) gray")
+            }
             return Output(pixels: pixels, orientation: probe.info.orientation, path: "iosurface /\(subsample)")
         }
         // No alpha plane: an image with alpha takes the public path.
-        guard !probe.info.hasAlpha, YCbCrConverter.format(of: surface) != nil, let matrix = ycbcrMatrix(probe),
-              let pixels = YCbCrConverter.convert(surface, matrix: matrix, pool: pool,
+        guard !probe.info.hasAlpha, YCbCrConverter.format(of: surface) != nil, let colors = ycbcrColors(probe),
+              let pixels = YCbCrConverter.convert(surface, colors: colors, pool: pool,
                                                   colorSpace: sdr ? Self.displayP3 : traits(probe).0)
         else { return nil }
         return Output(pixels: pixels, orientation: probe.info.orientation,
@@ -644,24 +648,25 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
     private func nativeYCbCr(_ probe: DecodeProbe, scale: Int, pool: PixelBufferPool) -> Output? {
         let deep = probe.bitDepth > 8, sdr = probe.hdrTransfer
         guard IOSurfaceSPI.isAvailable, !probe.info.hasAlpha, deep || sdr || IOSurfaceSPI.canRequestFormat,
-              !(probe.hasGrayCurve && deep),  // more than `GrayTones` converts
               max(probe.info.pixelWidth, probe.info.pixelHeight) <= YCbCrConverter.maxSide,
-              let matrix = ycbcrMatrix(probe) else { return nil }
+              let colors = ycbcrColors(probe) else { return nil }
         guard let surface = IOSurfaceSPI.surface(probe.source, index: probe.index, subsample: 1,
                                                  request: sdr ? kCGImageSourceDecodeToSDR : nil,
                                                  format: deep || sdr ? nil : YCbCrConverter.fourCC("420f")),
               YCbCrConverter.format(of: surface) != nil,
-              let pixels = YCbCrConverter.convert(surface, matrix: matrix, scale: scale, pool: pool,
+              let pixels = YCbCrConverter.convert(surface, colors: colors, scale: scale, pool: pool,
                                                   colorSpace: sdr ? Self.displayP3 : traits(probe).0) else { return nil }
-        if probe.hasGrayCurve, (try? GrayTones(probe))?.convert(pixels) != true { return nil }
         return Output(pixels: pixels, orientation: probe.info.orientation,
                       path: "iosurface ycbcr → gpu /\(scale) \(pixels.layout)\(sdr ? " (sdr)" : "")")
     }
 
-    /// The YCbCr matrix of `probe`'s bi-planar surfaces: the file's (`nclx`), or BT.2020 for the SDR rendition of a PQ /
-    /// HLG image. nil: a matrix the converter does not implement (ImageIO's BGRA path follows).
-    private func ycbcrMatrix(_ probe: DecodeProbe) -> YCbCrConverter.Matrix? {
-        probe.hdrTransfer ? YCbCrConverter.sdrRendition : YCbCrConverter.matrix(coefficients: probe.nclxMatrix)
+    /// What `probe`'s bi-planar surfaces hold: YCbCr in the file's matrix (`nclx`), or in BT.2020's for the SDR rendition of a
+    /// PQ / HLG image; or gray. nil: a matrix the converter does not implement (ImageIO's BGRA path follows).
+    private func ycbcrColors(_ probe: DecodeProbe) -> YCbCrConverter.Colors? {
+        if probe.hasGrayCurve { return (try? GrayTones(probe)).map { .gray(curve: $0.curve) } }
+        if probe.isGray { return .gray(curve: [0, 1]) }
+        if probe.hdrTransfer { return .ycbcr(YCbCrConverter.sdrRendition) }
+        return YCbCrConverter.matrix(coefficients: probe.nclxMatrix).map { .ycbcr($0) }
     }
 
     /// Colour space and alpha semantics of the source pixels, without decoding. The SPI keeps the
@@ -690,9 +695,8 @@ public final class ImageIODecoder: ImageDecoder, @unchecked Sendable {
     }
 
     private func surfaceOrPublic(_ probe: DecodeProbe, subsample: Int, pool: PixelBufferPool) throws -> Output {
-        // A gray JPEG's surface has one channel, a layout nothing here reads: not decoded for nothing. That of another gray image
-        // is not converted (`hasGrayCurve`).
-        var isGray = probe.hasGrayCurve
+        // A gray JPEG's surface has one channel, a layout nothing here reads: not decoded for nothing.
+        var isGray = false
         if case .jpeg(let scan) = probe.kind { isGray = scan.components == 1 }
         if !isGray, let output = surface(probe, subsample: subsample, pool: pool) { return output }
         return try publicImage(probe, subsample: subsample, pool: pool,

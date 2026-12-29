@@ -48,14 +48,16 @@ final class PhotoExporterTests: XCTestCase {
         return try XCTUnwrap(context.makeImage())
     }
 
-    /// Four greys, from a dark one to a light one, in a gray `space`.
-    private func grays(_ width: Int, _ height: Int, _ space: CFString) throws -> CGImage {
+    /// Four greys, from a dark one to white, in a gray `space`; `clear`: the second and the third half cover.
+    private func grays(_ width: Int, _ height: Int, _ space: CFString, bits: Int = 8, clear: Bool = false) throws -> CGImage {
         let space = try XCTUnwrap(CGColorSpace(name: space))
-        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                              space: space, bitmapInfo: 0))
+        let info = (clear ? CGImageAlphaInfo.premultipliedLast : .none).rawValue
+            | (bits == 16 ? CGBitmapInfo.byteOrder16Little.rawValue : 0)
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: bits, bytesPerRow: 0,
+                                              space: space, bitmapInfo: info))
         let w = width / 2, h = height / 2
-        for (i, gray) in [0.2, 0.4, 0.6, 0.8].enumerated() {
-            context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [gray, 1])))
+        for (i, gray) in [0.2, 0.4, 0.6, 1].enumerated() {
+            context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [gray, clear && [1, 2].contains(i) ? 0.5 : 1])))
             context.fill(CGRect(x: i % 2 * w, y: (1 - i / 2) * h, width: w, height: h))
         }
         return try XCTUnwrap(context.makeImage())
@@ -109,11 +111,15 @@ final class PhotoExporterTests: XCTestCase {
                 try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]))
     }
 
-    /// The sRGB colors in the middle of the quarters: top left, top right, bottom left, bottom right.
-    private func colors(_ image: CGImage) throws -> [[Int]] {
+    /// The sRGB colors in the middle of the quarters: top left, top right, bottom left, bottom right. On black, or on `paper`.
+    private func colors(_ image: CGImage, paper: Bool = false) throws -> [[Int]] {
         let (width, height) = (image.width, image.height)
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                               space: TurboJPEG.sRGB, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        if paper {
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        }
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
         return [(1, 1), (3, 1), (1, 3), (3, 3)].map { x, y in
@@ -214,35 +220,41 @@ final class PhotoExporterTests: XCTestCase {
         }
     }
 
-    /// Those with a curve of their own too, which the fast decoders do not convert.
+    /// Those with a curve of their own too, which the fast decoders do not convert; and white is white, not green, in a HEIC
+    /// of 10 bits.
     func testGrayPhotosHaveTheirTones() throws {
         let pool = PixelBufferPool(device: device)
         for (name, space) in [("1.8", "kCGColorSpaceGenericGray" as CFString), ("2.2", CGColorSpace.genericGrayGamma2_2),
                               ("linear", CGColorSpace.linearGray)] {
-            let photo = try grays(1200, 800, space), expected = try colors(photo)
+            let photo = try grays(1200, 800, space)
             let progressive = [kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: true]]
-            var urls = [try write(photo, "\(name) progressive.jpg", .jpeg, progressive), try write(photo, "\(name).jpg"),
-                        try write(photo, "\(name).png", .png)]
-            if Self.formats.contains("heic") { urls.append(try write(photo, "\(name).heic", .heic)) }
-            for url in urls {
+            let first = try write(photo, "\(name) progressive.jpg", .jpeg, progressive)
+            var files = [(first, photo), (try write(photo, "\(name).jpg"), photo), (try write(photo, "\(name).png", .png), photo)]
+            if Self.formats.contains("heic") {
+                let deep = try grays(1200, 800, space, bits: 16), clear = try grays(1200, 800, space, clear: true)
+                files += [(try write(photo, "\(name).heic", .heic), photo), (try write(deep, "\(name) deep.heic", .heic), deep),
+                          (try write(clear, "\(name) clear.heic", .heic), clear)]
+            }
+            for (url, photo) in files {
                 for recipe in ["size=full", "size=full color=original", "size=700", "size=200"] {
-                    assertSame(try colors(read(export(url, recipe)).image), expected, "\(url.lastPathComponent) \(recipe)")
+                    assertSame(try colors(read(export(url, recipe)).image), try colors(photo, paper: true),
+                               "\(url.lastPathComponent) \(recipe)")
                 }
                 // As the viewer shows them.
                 for tier in [Tier.preview, .screen, .full] {
                     let decoded = try ImageIODecoder().decode(url, tier: tier, targetLongSide: 700, pool: pool)
-                    assertSame(try colors(picture(decoded.pixels)), expected, "\(url.lastPathComponent) \(tier)")
+                    assertSame(try colors(picture(decoded.pixels)), try colors(photo), "\(url.lastPathComponent) \(tier)")
                 }
             }
             // The first picture of a progressive JPEG, while the others are made.
-            let delivered = expectation(description: "the first passes"), url = urls[0], bytes = try Data(contentsOf: url)
-            var first: DecodedImage?
-            let sink = PartialSink(wanted: { true }, deliver: { first = $0; delivered.fulfill() })
+            let delivered = expectation(description: "the first passes"), url = first, bytes = try Data(contentsOf: url)
+            var early: DecodedImage?
+            let sink = PartialSink(wanted: { true }, deliver: { early = $0; delivered.fulfill() })
             let probe = try DecodeProbe(url: url)
             EarlyRendition(sink: sink, url: url, tier: .screen, start: Trace.now())
                 .start(bytes, target: 1200, info: probe.info, tones: probe.hasGrayCurve ? try GrayTones(probe) : nil, pool: pool)
             wait(for: [delivered], timeout: 60)
-            assertSame(try colors(picture(XCTUnwrap(first).pixels)), expected, "\(name), the first passes")
+            assertSame(try colors(picture(XCTUnwrap(early).pixels)), try colors(photo), "\(name), the first passes")
         }
     }
 

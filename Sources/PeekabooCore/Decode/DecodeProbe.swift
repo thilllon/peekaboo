@@ -23,6 +23,7 @@ struct DecodeProbe {
         let hasThumbnailItem: Bool
         let bitDepth: Int
         let nclxMatrix: Int?
+        let isGray: Bool
         let hasGrayCurve: Bool
     }
 
@@ -42,13 +43,15 @@ struct DecodeProbe {
     let bitDepth: Int
     /// HEIF / AVIF: the YCbCr matrix the file declares (`HEIFColour`), nil when it declares none.
     let nclxMatrix: Int?
+    /// The file says that its colors are gray.
+    let isGray: Bool
     /// Gray with a profile of another curve than sRGB's (gamma 1.8, a dot gain): the fast paths hand over its samples as they
     /// are stored, and `GrayTones` converts them. (Core Graphics gives the gamma of 2.2 sRGB's curve.)
     let hasGrayCurve: Bool
 
     var facts: Facts {
         Facts(index: index, kind: kind, info: info, hasThumbnailItem: hasThumbnailItem, bitDepth: bitDepth,
-              nclxMatrix: nclxMatrix, hasGrayCurve: hasGrayCurve)
+              nclxMatrix: nclxMatrix, isGray: isGray, hasGrayCurve: hasGrayCurve)
     }
 
     static let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -66,6 +69,7 @@ struct DecodeProbe {
         hasThumbnailItem = facts.hasThumbnailItem
         bitDepth = facts.bitDepth
         nclxMatrix = facts.nclxMatrix
+        isGray = facts.isGray
         hasGrayCurve = facts.hasGrayCurve
     }
 
@@ -137,8 +141,8 @@ struct DecodeProbe {
             hdrTransfer = CGColorSpaceUsesITUR_2100TF(space)
         }
         self.nclxMatrix = nclxMatrix
-        hasGrayCurve = profile != nil && profile != "Generic Gray Gamma 2.2 Profile"
-            && props[kCGImagePropertyColorModel] as? String == kCGImagePropertyColorModelGray as String
+        isGray = props[kCGImagePropertyColorModel] as? String == kCGImagePropertyColorModelGray as String
+        hasGrayCurve = isGray && !hdrTransfer && profile != nil && profile != "Generic Gray Gamma 2.2 Profile"
         self.kind = kind
         self.hasThumbnailItem = hasThumbnailItem
         info = ImageInfo(pixelWidth: width, pixelHeight: height, orientation: orientation, typeIdentifier: type,
