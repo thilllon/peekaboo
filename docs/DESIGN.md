@@ -828,7 +828,9 @@ viewers score 21–26 dB and alias 10–25× more.
   mark falls between its read and its write, or between them and the undo. Nothing is told photo by photo: `.marked` ends
   the job with the names, which the next folder-wide read takes for unknown (`picksToRead`: writing a tag changes no size,
   date or inode), and its landing is the one change of the marks, the counter and the filtered set; a tag read of one photo that
-  lands before it leaves the marks to it, and a batch of the picks waits for it. With `[rating] xmp` each sidecar is written
+  lands before it leaves the marks to it, and a batch of the picks waits for it (`marksDue`), as a filter begun meanwhile
+  does. A read of the folder that begins while marks are set, undone or redone leaves them out, and an undo or a redo drops
+  the one in flight: either would find some photos before and some after. With `[rating] xmp` each sidecar is written
   in a turn of the sidecar queue (`guarding`), in line with those of single marks, and only then the rescans wait for the end
   and the folder is listed once, as the photos' sidecars may be new.
   Printing (#133, `file.print`, `batch.*:file.print`) is a job that changes nothing: undo and redo do not wait for it,

@@ -1349,14 +1349,18 @@ action is one of these, written as on its own:
 - **Marks for many photos** (`meta.…`) are what the action sets on one: a rating replaces the rating, Reject replaces
   Pick, and every other tag stays. The summary says how many got them, how many had them and what failed (`★★★★ on 35 of
   38 picks · 2 had it already · 1 failed: Cannot tag IMG_0042.jpg: Permission denied · ⌘Z`): a photo whose tags cannot be
-  read or written keeps those it has. They show all at once when the batch ends: on the photos, in the counter and in the
-  [filter](#filters), which ends when it keeps no photo any more. ⌘Z gives every photo back the tags it had, your own
+  read or written keeps those it has. The counter, the [filter](#filters) and the grid's tiles follow all at once when the
+  batch ends; a photo you go to meanwhile shows what its file says by then. A filter that keeps no photo any more ends, and
+  the summary says so (`Flag cleared on 38 picks · ⌘Z · no picks left`). ⌘Z gives every photo back the tags it had, your own
   among them, in their order. A mark you set on one of them meanwhile, or after the batch, came later, so ⌘Z takes that
   back first; what another app changes in the tags between the batch and its undo is replaced by what they were before
-  the batch. Until a photo has its marks you can neither mark it, copy it nor take it away (`Still setting ★★★★ on the
-  picks: wait for it to finish`), and when another job has one of the photos (a move to another disk, say) none is
-  marked. With [`[rating] xmp`](#xmp-ratings) the sidecars of the RAWs among them are written, undone and redone with
-  their photos, and the folder is listed once at the end.
+  the batch. The undo knows the photos by their names, also those you gave them in Peekaboo since: another photo that has
+  come to have the name of one of them gets its tags. Until a photo has its marks you can neither mark it, copy it nor take
+  it away (`Still setting ★★★★ on the picks: wait for it to finish`), and when another job has one of the photos (a move
+  to another disk, say) none is marked. With [`[rating] xmp`](#xmp-ratings) the sidecars of the RAWs among them are
+  written, undone and redone with their photos, and the folder is listed once at the end. A sidecar that says it already is not written, and none is made
+  just to say that a RAW has no rating, label or flag. When only the sidecar of a photo would change and the photo is locked,
+  it is named and its sidecar left. A sidecar that cannot be put back is named, and the next ⌘Z tries it again.
 - **Output into the folder you browse** (`exec:sips … --out {dir}/small-{name}`) is listed once, when the batch ends:
   the folder's rescans wait for it, as they do for every reject moved.
 - A command that fails names the photo in the summary (`1 failed: IMG_0042.jpg: <the end of its error output>`); the
