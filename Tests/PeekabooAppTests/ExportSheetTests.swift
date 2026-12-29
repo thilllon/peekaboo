@@ -251,16 +251,36 @@ final class ExportSheetTests: ViewerTestCase {
         XCTAssertFalse(window.isVisible)
     }
 
+    /// The rows are placed by hand: all of it is in the sheet, nothing lies on anything else, and every label is there in full.
+    func testNothingOverlaps() throws {
+        let form = form(try question(count: 2))
+        let views = form.view.subviews
+        XCTAssertGreaterThan(views.count, 18)
+        for (k, view) in views.enumerated() {
+            let rect = view.alignmentRect(forFrame: view.frame)
+            XCTAssertTrue(form.view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(rect), "\(view)")
+            XCTAssertGreaterThanOrEqual(rect.height, view.intrinsicContentSize.height, "\(view)")
+            if let label = view as? NSTextField, !label.isEditable, !label.isSelectable {
+                XCTAssertGreaterThanOrEqual(rect.width, label.intrinsicContentSize.width, "\(label.stringValue)")
+            }
+            for other in views[(k + 1)...] {
+                XCTAssertFalse(other.alignmentRect(forFrame: other.frame).insetBy(dx: 0.5, dy: 0.5).intersects(rect), "\(view) \(other)")
+            }
+        }
+    }
+
     /// An arrow key moves the quality by one, to its ends.
     func testAnArrowKeyIsOnePercent() throws {
-        let form = form(try question("quality=99"))
-        form.quality.moveRight(nil)
-        XCTAssertEqual(form.recipe?.quality, 100)
-        form.quality.moveUp(nil)
-        XCTAssertEqual(form.recipe?.quality, 100)
-        form.quality.moveLeft(nil)
-        form.quality.moveDown(nil)
-        XCTAssertEqual(form.recipe?.quality, 98)
+        let viewer = try makeViewer(), (alert, form) = try fileActions(viewer).exportSheet(question("quality=98"))
+        alert.layout()
+        XCTAssertTrue(alert.window.makeFirstResponder(form.quality))
+        let up = (kVK_UpArrow, NSUpArrowFunctionKey), right = (kVK_RightArrow, NSRightArrowFunctionKey)
+        let down = (kVK_DownArrow, NSDownArrowFunctionKey), left = (kVK_LeftArrow, NSLeftArrowFunctionKey)
+        for (key, quality) in [(left, 97), (down, 96), (right, 97), (up, 98), (up, 99), (up, 100), (right, 100)] {
+            let character = String(try XCTUnwrap(UnicodeScalar(key.1)))
+            form.quality.keyDown(with: keyDown(viewer, keyCode: key.0, characters: character, modifiers: [.numericPad, .function]))
+            XCTAssertEqual(form.recipe?.quality, quality)
+        }
     }
 
     /// ⌘C in the sheet, which no menu item sends it, copies the action for a key, whole, and the fields take it too.
@@ -462,6 +482,20 @@ final class ExportSheetTests: ViewerTestCase {
         done(viewer)
         XCTAssertEqual(names(folder), urls.map(\.lastPathComponent))
         XCTAssertEqual(names(other[0].deletingLastPathComponent()), ["o00.jpg", "o01.jpg"])
+    }
+
+    /// The photo under the name that another app gave it meanwhile is still the one that the sheet asked about.
+    func testAPhotoRenamedBehindTheSheetIsExported() throws {
+        let viewer = try makeViewer(), url = writeSequence(1, width: 300, height: 200)[0]
+        openAndWait(viewer, [url])
+        viewer.answerExport = { [unowned self] question in
+            try? FileManager.default.moveItem(at: url, to: folder.appendingPathComponent("b.jpg"))
+            XCTAssertTrue(spin(30) { viewer.pipeline.currentFile?.name == "b.jpg" }, "it was not listed")
+            return question.start
+        }
+        viewer.perform(.export(nil))
+        done(viewer)
+        XCTAssertEqual(names(export), ["b.jpg"])
     }
 
     /// Behind the sheet no menu key does anything to the photo (⌘⌫ would trash it); without a window there is no sheet.
