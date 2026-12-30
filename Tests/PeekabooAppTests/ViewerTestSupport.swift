@@ -12,11 +12,16 @@ import XCTest
 /// get nothing done for seconds). A shorter one says how long something must not happen, and is taken as it is.
 func giveUp(after seconds: TimeInterval) -> Date { Date().addingTimeInterval(seconds < 1 ? seconds : max(seconds, 30)) }
 
-/// Runs the main run loop until `condition` holds or `end` has come; returns the condition's last value.
+/// Runs the main run loop until `condition` holds or the time to `end` has passed; returns the condition's last value. A turn
+/// counts for a tenth of a second at most: while the Mac sleeps, or a busy one stops, nothing waited for gets done either.
 func spinMainRunLoop(to end: Date, until condition: () -> Bool = { false }) -> Bool {
+    var last = Date(), left = end.timeIntervalSince(last)
     while !condition() {
-        if Date() >= end { return condition() }
+        if left <= 0 { return condition() }
         RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+        let now = Date()
+        left -= min(now.timeIntervalSince(last), 0.1)
+        last = now
     }
     return true
 }

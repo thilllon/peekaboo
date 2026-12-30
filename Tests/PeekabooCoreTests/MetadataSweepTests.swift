@@ -358,12 +358,13 @@ final class MetadataSweepTests: PipelineTestCase {
         let shown = makeFiles(1)
         var set = makeOthers(3)
         pipeline.setFiles(shown, index: 0)
-        XCTAssertTrue(spin { self.has(pipeline, shown[0], .screen) })
+        XCTAssertTrue(spin { self.has(pipeline, shown[0], .screen) && pipeline.isDecodingDone })
         var handed: [String] = []
         pipeline.onCaptureMetadata = { handed += pipeline.capturedRatings.map(\.url.lastPathComponent) }
         pipeline.sweepMetadata(of: set)
         let deadline = giveUp(after: 10)
         while reads.count < 3, Date() < deadline { usleep(1000) }  // its batches wait for this thread
+        XCTAssertEqual(reads.count, 3)
         let old = set[1].url
         set[1] = set[1].following([old: URL(fileURLWithPath: "/peekaboo-test/renamed.jpg")])
         pipeline.followRenames([set[1].url: old])

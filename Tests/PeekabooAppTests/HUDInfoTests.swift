@@ -307,14 +307,14 @@ final class HUDInfoTests: ViewerTestCase {
         let window = try XCTUnwrap(viewer.window)
         let size = try XCTUnwrap(window.contentView?.bounds.size)
         window.setContentSize(NSSize(width: size.width * 0.6, height: size.height * 0.6))
-        settle(viewer)
-        waitForTheNeighboursLines(viewer)
+        settle(viewer)  // the first step draws the neighbours' lines for the new size
         for (k, action) in [Action.next, .next, .previous].enumerated() {
             step(viewer, action) { what in
                 if k > 0 { XCTAssertEqual(shown(viewer), content(viewer).line, "\(what): the line was not drawn ahead") }
             }
             settle(viewer)
             XCTAssertEqual(content(viewer), viewer.builtHUDContentForTests, "step \(k): the line shown is not the photo's")
+            waitForTheNeighboursLines(viewer)
         }
     }
 

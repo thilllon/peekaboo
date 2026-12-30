@@ -150,6 +150,7 @@ final class MergedFoldersTests: ViewerTestCase {
         spin(1)   // as a watcher's rescans of this open settle
         viewer.perform(.move("keep"))
         XCTAssertTrue(spin(20) { self.hudParts(viewer).first == "A_2.jpg" }, "one folder is left: \(hudParts(viewer))")
+        XCTAssertTrue(spin(5) { viewer.window?.title == "A_2.jpg — 3/4" }, viewer.window?.title ?? "")
         XCTAssertEqual(try rowNames(viewer, count: 4).1.first, "A_0.jpg")
         spin(1)
         viewer.perform(.undo)

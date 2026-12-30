@@ -527,14 +527,18 @@ final class PendingListingTests: ViewerTestCase {
             if movesOn { viewer.perform(.previous) }
             func marks(_ expected: Int, _ when: String) {
                 XCTAssertTrue(spin(20) { !viewer.isListingPendingForTests && !viewer.isRunningFileOperation }, case_)
+                func picks() -> PickSet { property(viewer, "picks")! }
+                func hasStars() -> Bool? {
+                    let line: [URL: String] = property(viewer, "tagSummaries")!
+                    return viewer.pipeline.files.first { $0.name == name }.flatMap { line[$0.url] }?.contains("★★★★")
+                }
+                // The marks are read from the file by the name it is listed by, in the background; and stay so.
+                spin(20) { picks().ratedCount(atLeast: 1) == expected && hasStars() == (expected == 1) }
                 spin(0.5)
-                let picks: PickSet = property(viewer, "picks")!
                 XCTAssertEqual(viewer.pipeline.currentFile?.name, movesOn ? "A.JPG" : name, "\(case_) \(when)")
-                XCTAssertEqual(picks.urls.map(\.lastPathComponent), expected == 0 ? [] : [name], "\(case_) \(when)")
-                XCTAssertEqual(picks.ratedCount(atLeast: 1), expected, "\(case_) \(when)")
-                let line: [URL: String] = property(viewer, "tagSummaries")!
-                let photo = viewer.pipeline.files.first { $0.name == name }
-                XCTAssertEqual(photo.flatMap { line[$0.url] }?.contains("★★★★"), expected == 1, "\(case_) \(when)")
+                XCTAssertEqual(picks().urls.map(\.lastPathComponent), expected == 0 ? [] : [name], "\(case_) \(when)")
+                XCTAssertEqual(picks().ratedCount(atLeast: 1), expected, "\(case_) \(when)")
+                XCTAssertEqual(hasStars(), expected == 1, "\(case_) \(when)")
             }
             marks(1, "once listed")
             viewer.perform(.undo)
