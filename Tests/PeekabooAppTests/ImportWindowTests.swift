@@ -1082,6 +1082,36 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertEqual([there(), there(disk)], [all, all])
     }
 
+    /// To is full early, and no place has everything in the end, as the card has a bad file or somebody stops: Show Photos opens the
+    /// second place all the same, as it did while the rest was copied.
+    func testShowPhotosAtTheEndGoesWhereThePhotosAre() throws {
+        try mac.put("EOS_DIGITAL", (1...6).map { "DCIM/IMG_000\($0).CR3" })
+        let (toml, disk) = try withBackup(), controller = try open(toml), day = "2026-12-26", there = [disk.path + "/" + day]
+        for isStopped in [false, true] {
+            let hold = Hold()
+            defer { hold.release() }
+            mac.willCopy = { copier in
+                copier.reads = { !isStopped && $0.lastPathComponent == "IMG_0004.CR3" ? EIO : 0 }
+                copier.writes = { copy, source in copy.path.contains("/Pictures/") && source.lastPathComponent == "IMG_0002.CR3" ? ENOSPC : 0 }
+                copier.afterFile = { if $0.lastPathComponent == "IMG_0005.CR3" { hold.pass() } }
+            }
+            becomeKey(controller)
+            ready(controller)
+            controller.importButton.performClick(nil)
+            XCTAssertTrue(spin(30) { hold.isReached && controller.isDrawn })
+            controller.tick()
+            controller.showButton.performClick(nil)
+            XCTAssertEqual(opened.popLast()?.map(\.path), there)
+            if isStopped { controller.importButton.performClick(nil) }
+            hold.release()
+            ended(controller)
+            XCTAssertEqual(controller.report?.places.map(\.isWhole), [false, false], "\(isStopped)")
+            controller.showButton.performClick(nil)
+            XCTAssertEqual(opened.popLast()?.map(\.path), there, "stopped: \(isStopped)")
+            for place in [to!, disk] { try FileManager.default.removeItem(at: place.appendingPathComponent(day)) }
+        }
+    }
+
     /// What each disk needs is counted for itself, and together when one disk has both places, which is said as well.
     func testTheSpaceOfTwoPlaces() throws {
         try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"], size: 2_000_000)

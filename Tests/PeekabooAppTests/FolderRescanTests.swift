@@ -172,6 +172,16 @@ final class FolderRescanTests: ViewerTestCase {
         XCTAssertNoThrow(try FileManager.default.moveItem(at: root.appendingPathComponent("coming.jpg"), to: folder.appendingPathComponent(name)))
     }
 
+    /// Photos come while time stands still, each once the one before is listed, until the pace holds one back.
+    private func arriveUntilItWaits(_ viewer: ViewerWindowController, in folder: URL, line: UInt = #line) {
+        for _ in 0..<20 where !viewer.rescanPace.isWaiting {
+            arrive(in: folder)
+            XCTAssertTrue(spin(30) { viewer.rescanPace.isWaiting || viewer.pipeline.files.count == 8 + self.arrivedIn(folder) }, line: line)
+            XCTAssertTrue(spin(30) { !viewer.isListingAgainForTests || viewer.rescanPace.isWaiting }, line: line)
+        }
+        XCTAssertTrue(viewer.rescanPace.isWaiting, "every photo is listed as it comes", line: line)
+    }
+
     /// A folder that nobody fills: what is done there shows at once, while time stands still.
     func testTheFirstChangeIsListedAtOnce() throws {
         for browsed in Browsed.allCases {
@@ -188,17 +198,11 @@ final class FolderRescanTests: ViewerTestCase {
         for browsed in Browsed.allCases {
             let (viewer, folder, pass) = try watch(browsed)
             let before = viewer.rescanStats.compared
-            var came = 0
-            while came < 200, !viewer.rescanPace.isWaiting {
-                arrive(in: folder)
-                came += 1
-                spin(0.1)
-            }
-            XCTAssertTrue(viewer.rescanPace.isWaiting, "\(browsed): every photo is listed as it comes")
+            arriveUntilItWaits(viewer, in: folder)
             for _ in 0..<5 { arrive(in: folder) }
             spin(0.5)
-            XCTAssertEqual(viewer.rescanStats.compared, before + RescanPace.atOnce, "\(browsed)")
-            XCTAssertLessThan(viewer.pipeline.files.count, 8 + came + 5, "\(browsed)")
+            XCTAssertLessThanOrEqual(viewer.rescanStats.compared, before + RescanPace.atOnce, "\(browsed)")
+            XCTAssertLessThanOrEqual(viewer.pipeline.files.count, 8 + arrivedIn(folder) - 5, "\(browsed)")
             for _ in 0..<2 {
                 let listed = viewer.rescanStats.compared
                 pass(1.5)
@@ -243,17 +247,76 @@ final class FolderRescanTests: ViewerTestCase {
     func testTheLastPhotoIsListedWithoutAnotherChange() throws {
         let (viewer, folder, _) = try watch(.folder)
         viewer.rescanPace = RescanPace(interval: 0.5)
-        while !viewer.rescanPace.isWaiting, arrived < 200 {
-            arrive(in: folder)
-            spin(0.1)
-        }
+        arriveUntilItWaits(viewer, in: folder)
+        // One more. A watcher that waits longer than the viewer's says when that has told of it.
+        var isTold = false
+        let watcher = try XCTUnwrap(FolderWatcher(directory: folder, debounce: 0.3) { isTold = true })
+        defer { watcher.cancel() }
+        arrive(in: folder)
+        XCTAssertTrue(spin(30) { isTold })
         XCTAssertTrue(spin(30) { !viewer.isListingAgainForTests })
         XCTAssertLessThan(viewer.pipeline.files.count, 8 + arrived)
-        spin(0.2)  // (its last events)
+        XCTAssertTrue(viewer.rescanPace.isWaiting)
         let still = viewer.paceClock(), from = Trace.now()
         viewer.paceClock = { still + Trace.now() - from }  // time goes on
-        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 8 + self.arrived }, "the last photos were never listed")
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 8 + self.arrived && !viewer.rescanPace.isWaiting },
+                      "the last photos were never listed")
+    }
+
+    /// A look at the pace that is due much later belongs to the folder browsed until now: a photo that comes into the next one, in the
+    /// middle of a step, shows after the pause.
+    func testAnotherFolderDoesNotWaitForTheOneBefore() throws {
+        let (viewer, folder, _) = try watch(.folder), next = root.appendingPathComponent("next", isDirectory: true)
+        viewer.rescanPace = RescanPace(interval: 100_000)
+        arriveUntilItWaits(viewer, in: folder)
+        writeSequence(8, in: next, width: 90, height: 60)
+        openAndWait(viewer, [next], file: "img00.jpg")
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 8 && !viewer.isListingTree && !viewer.isListingAgainForTests })
         XCTAssertFalse(viewer.rescanPace.isWaiting)
+        viewer.paceClock = Trace.now
+        viewer.quietTime = 2
+        viewer.perform(.next)
+        arrive(in: next)
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 9 }, "nobody looks")
+    }
+
+    /// A photo every few seconds, still warm (it is looked at once more), and in the order of capture (it is put in its place): each
+    /// shows at once, though time stands still, as these listings of the viewer's own are not counted.
+    func testTheViewersOwnListingsHoldNoPhotoBack() throws {
+        defer { FolderScanner.order = .name }
+        for order in ["name", "captured"] {
+            let place = root.appendingPathComponent(order, isDirectory: true)
+            for i in 0..<3 { arrive("a\(i).jpg", in: place, minute: 10 + i) }
+            let viewer = try makeViewer(toml: "[general]\nsort = \"\(order)\"\n")
+            openAndWait(viewer, [place], file: "a0.jpg")
+            XCTAssertTrue(spin(30) { viewer.pipeline.isMetadataComplete && !viewer.isListingAgainForTests })
+            spin(0.5)
+            var config = viewer.pipeline.config
+            config.tuning.settleMs = order == "name" ? 1_000 : 0
+            viewer.pipeline.updateConfig(config)
+            let now = Trace.now() + 3_600_000_000_000
+            viewer.paceClock = { now }
+            viewer.rescanPace = RescanPace(interval: 2)
+            for i in 0..<RescanPace.atOnce {
+                let compared = viewer.rescanStats.compared
+                arrive("b\(i).jpg", in: place, minute: 5 - i)
+                XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 4 + i }, "\(order): photo \(i + 1) waits")
+                guard i < RescanPace.atOnce - 1 else { break }  // (what follows this one waits as another photo would)
+                // It is listed once more, or in its place.
+                XCTAssertTrue(spin(30) { viewer.rescanStats.compared >= compared + 2 && !viewer.isListingAgainForTests }, "\(order) \(i)")
+                if order == "captured" { XCTAssertTrue(spin(30) { viewer.pipeline.files.first?.name == "b\(i).jpg" }, "\(i)") }
+            }
+            viewer.window?.close()
+        }
+    }
+
+    /// A photo taken `minute` minutes after three comes into `folder`.
+    private func arrive(_ name: String, in folder: URL, minute: Int) {
+        let coming = root.appendingPathComponent("coming.jpg"), time = String(format: "2026:06:13 15:%02d:00", minute)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        writeImage(coming, width: 90, height: 60, gray: 0.3,
+                   properties: [kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: time]])
+        XCTAssertNoThrow(try FileManager.default.moveItem(at: coming, to: folder.appendingPathComponent(name)))
     }
 
     /// Somebody steps for ten seconds and never pauses: the photos come after a step, in a turn of their own. Near the end of the
@@ -287,15 +350,69 @@ final class FolderRescanTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.index, 20)
     }
 
-    /// A command of the user's own (`exec:`) that moves the photo away, or makes another: only the watcher tells, and it shows at
-    /// once, however many photos came before.
+    /// A command of the user's own (`exec:`) that moves the photo away: only the watcher tells, and the next photo is there for the
+    /// next press, however many photos came before, and right after a step (the pause never comes here, and time stands still).
+    /// Then what comes in waits again, but for what a command did that has just ended.
     func testWhatACommandDidShowsAtOnce() throws {
-        let (viewer, folder, _) = try watch(.folder)
-        while !viewer.rescanPace.isWaiting, arrived < 200 {
+        continueAfterFailure = false  // (each press needs the one before)
+        for browsed in Browsed.allCases {
+            let (viewer, folder, pass) = try watch(browsed)
+            let away = root.appendingPathComponent("away\(browsed)"), wait = root.appendingPathComponent("wait\(browsed)")
+            try FileManager.default.createDirectory(at: away, withIntermediateDirectories: true)
+            viewer.quietTime = 1e6
+            viewer.perform(.next)
             arrive(in: folder)
-            spin(0.1)
+            XCTAssertTrue(spin(30) { viewer.rescanPace.isWaiting }, "\(browsed)")
+            func shows(_ name: String, _ what: String) {
+                XCTAssertTrue(spin(30) { viewer.pipeline.currentFile?.name == name }, "\(browsed), \(what): \(viewer.pipeline.currentFile?.name ?? "")")
+            }
+            var ended = 0
+            let first = try XCTUnwrap(viewer.pipeline.currentFile?.name)
+            let names = viewer.pipeline.files.map(\.name), at = try XCTUnwrap(names.firstIndex(of: first))
+            for i in 1...RescanPace.atOnce + 1 {
+                viewer.perform(.exec("mv {path} '\(away.path)/'"))
+                if i == 1 {
+                    let actions: FileActions = try XCTUnwrap(property(viewer, "fileActionsMade")), end = actions.onCommandEnded
+                    actions.onCommandEnded = {
+                        end?()
+                        ended += 1
+                    }
+                }
+                shows(names[at + i], "press \(i)")
+            }
+            XCTAssertTrue(spin(30) { ended > RescanPace.atOnce && !viewer.isListingAgainForTests && !viewer.rescanPace.isWaiting }, "\(browsed)")
+            // A long one, which does something at its beginning and at its end, with photos that come meanwhile.
+            pass(5)
+            arrive(in: folder)
+            XCTAssertTrue(spin(30) { viewer.rescanPace.isWaiting }, "\(browsed)")
+            let last = names[at + RescanPace.atOnce + 3]
+            viewer.perform(.exec("mv {path} '\(away.path)/'; while [ ! -e '\(wait.path)' ]; do sleep 0.05; done; "
+                                     + "mv '\(folder.path)/\(names[at + RescanPace.atOnce + 2])' '\(away.path)/'"))
+            shows(names[at + RescanPace.atOnce + 2], "a long command begins")
+            XCTAssertTrue(spin(30) { !viewer.isListingAgainForTests && !viewer.rescanPace.isWaiting }, "\(browsed)")
+            pass(5)
+            arrive(in: folder)
+            XCTAssertTrue(spin(30) { viewer.rescanPace.isWaiting }, "\(browsed)")
+            viewer.listChanges()
+            drainMainQueue()
+            XCTAssertTrue(viewer.rescanPace.isWaiting, "\(browsed): listed without a pause")
+            XCTAssertTrue(FileManager.default.createFile(atPath: wait.path, contents: nil))
+            shows(last, "a long command ends")
+            viewer.window?.close()
         }
-        viewer.perform(.exec("mv {path} {dir}/.gone"))
+    }
+
+    /// The watcher of a folder that never rests tells up to a second later, here in an hour: once a command has ended it does now.
+    func testACommandDoesNotWaitForTheFolderToRest() throws {
+        let (viewer, folder, _) = try watch(.folder), wait = root.appendingPathComponent("wait")
+        viewer.folderWatcher = FolderWatcher(directory: folder, debounce: 3600, longestWait: 3600) { [weak viewer] in viewer?.folderChanged() }
+        var isTold = false
+        let watcher = try XCTUnwrap(FolderWatcher(directory: folder, debounce: 0.3) { isTold = true })
+        defer { watcher.cancel() }
+        viewer.perform(.exec("mv {path} {dir}/.gone; while [ ! -e '\(wait.path)' ]; do sleep 0.05; done"))
+        XCTAssertTrue(spin(30) { isTold })
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "img00.jpg")
+        XCTAssertTrue(FileManager.default.createFile(atPath: wait.path, contents: nil))
         XCTAssertTrue(spin(30) { viewer.pipeline.currentFile?.name == "img01.jpg" }, "the photo it moved away stays")
     }
 

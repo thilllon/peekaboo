@@ -152,6 +152,57 @@ final class ArrivingPhotosTests: ViewerTestCase {
         }
     }
 
+    /// The second look belongs to the folder that is open: another one opened meanwhile is not listed for it.
+    func testTheSecondLookEndsWithTheFolder() throws {
+        writeSequence(3, width: 120, height: 80)
+        let viewer = try makeViewer(), next = root.appendingPathComponent("next", isDirectory: true)
+        writeSequence(2, in: next, width: 120, height: 80)
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        waitFor(3, in: viewer)
+        viewer.rescanPace = RescanPace(interval: 0.01)
+        let coming = writeImage(root.appendingPathComponent("coming.jpg"), width: 120, height: 80, gray: 0.3)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(1.5)], ofItemAtPath: coming.path)
+        try FileManager.default.moveItem(at: coming, to: folder.appendingPathComponent("y.jpg"))
+        waitFor(4, in: viewer)
+        let looksAt: Set<String>? = property(viewer, "foldersToLookAt")
+        XCTAssertEqual(looksAt, [folder.path])
+        openAndWait(viewer, [next], file: "img00.jpg")
+        waitFor(2, in: viewer)
+        let compared = viewer.rescanStats.compared
+        spin(viewer.pipeline.config.tuning.settleMs / 1000 + 0.5)
+        XCTAssertEqual(viewer.rescanStats.compared, compared)
+    }
+
+    /// A program writes its picture anew for as long as it runs: the looks at it grow apart. In a folder, and in the second one
+    /// of a set.
+    func testAPictureThatIsWrittenForEverIsLookedAtLess() throws {
+        let urls = writeSequence(3, width: 120, height: 80), other = root.appendingPathComponent("a", isDirectory: true)
+        writeSequence(2, in: other, width: 120, height: 80)
+        for opened in [[folder!], [other, folder!]] {
+            let viewer = try makeViewer()
+            defer { viewer.window?.close() }
+            openAndWait(viewer, opened, file: "img00.jpg")
+            waitFor(opened.count == 1 ? 3 : 5, in: viewer)
+            var config = viewer.pipeline.config
+            config.tuning.settleMs = 20
+            viewer.pipeline.updateConfig(config)
+            viewer.rescanPace = RescanPace(interval: 0.001)
+            var listed = -1, turns = 0
+            XCTAssertTrue(spin(30) {
+                // (A second ahead: a busy Mac may list it late. Later still, and nobody looks any more: it begins again.)
+                let ahead: [FileAttributeKey: Any] = [.modificationDate: Date().addingTimeInterval(1)]
+                try? FileManager.default.setAttributes(ahead, ofItemAtPath: urls[2].path)
+                turns = viewer.rescanStats.compared == listed ? turns + 1 : 0
+                if listed < 0 || turns == 1_000 {
+                    viewer.folderChanged(Array(opened.indices))
+                    turns = 0
+                }
+                listed = viewer.rescanStats.compared
+                return viewer.rescanPace.untilNextLook(settle: 1) >= 4
+            }, "\(opened.count): all looks are as far apart")
+        }
+    }
+
     /// The tags of a folder on a server take longer to read than the next photos to come: a read goes on to its end, and one for
     /// the photos that came meanwhile follows.
     func testTheTagsAreReadToTheEnd() throws {
@@ -198,6 +249,75 @@ final class ArrivingPhotosTests: ViewerTestCase {
         XCTAssertTrue(spin(30) { self.hudLine(viewer).contains("Picks 1") }, hudLine(viewer))
         viewer.perform(.picksOnly)
         XCTAssertEqual(names(viewer), ["a.JPG"])
+        viewer.perform(.picksOnly)
+        // It is rejected, which the JPEG says. Its JPEG goes and is written anew: the RAW alone has what it had, and gives it to no
+        // other JPEG.
+        let jpeg = folder.appendingPathComponent("a.JPG")
+        viewer.perform(.flag("reject"))
+        XCTAssertTrue(spin(30) { FileOperations.isRejected(jpeg) && !viewer.isRunningFileOperation })
+        try FileManager.default.removeItem(at: jpeg)
+        XCTAssertTrue(spin(30) { self.names(viewer).first == "a.CR3" && self.hudLine(viewer).contains("Picks 1") }, hudLine(viewer))
+        arrive("a.JPG")
+        XCTAssertTrue(spin(30) { self.names(viewer).first == "a.JPG" && !self.hudLine(viewer).contains("Picks 1") }, hudLine(viewer))
+        XCTAssertEqual(FileOperations.tags(of: jpeg).names, [], "a mark that was replaced comes back")
+    }
+
+    /// Show Photos of an import brings the viewer back as a click on the Dock icon does, also one that was closed with its image
+    /// list open: the list makes its pictures again.
+    func testShowPhotosBringsAClosedViewerBack() throws {
+        writeSequence(8, width: 90, height: 60)
+        let viewer = try makeViewer()
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        viewer.perform(.next)
+        viewer.perform(.imageList)
+        func panel() -> ImageListPanel? { property(viewer, "imageList") }
+        XCTAssertTrue(spin(30) { panel()?.thumbnails.isPaused == false && viewer.displayedFile?.name == "img01.jpg" })
+        viewer.window?.close()
+        XCTAssertEqual(panel()?.thumbnails.isPaused, true)
+        viewer.open(imported: [folder])
+        XCTAssertEqual(viewer.window?.isVisible, true)
+        XCTAssertEqual(panel()?.thumbnails.isPaused, false, "the list's pictures stay paused")
+        XCTAssertEqual(viewer.displayedFile?.name, "img01.jpg")
+    }
+
+    /// To is browsed itself, as a tree that lists the days: on a photo of the import, Show Photos leaves it as it is, also when the
+    /// tree has not listed the next day yet. On another photo it opens the import's folder, and so it does past the tree's bounds.
+    func testShowPhotosInATree() throws {
+        let days = ["old", "2026-12-26", "2026-12-27"].map { folder.appendingPathComponent($0, isDirectory: true) }
+        writeSequence(3, in: days[0], prefix: "old", width: 90, height: 60)
+        writeSequence(4, in: days[1], prefix: "new", width: 1200, height: 800)
+        let viewer = try makeViewer()
+        func open(_ name: String) {
+            viewer.open([folder])
+            XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 7 && !viewer.isListingTree && !viewer.isListingPendingForTests })
+            viewer.perform(.jump(names(viewer).firstIndex(of: name)! - viewer.pipeline.index))
+            XCTAssertTrue(spin(30) { viewer.displayedFile?.name == name })
+        }
+        open("new02.jpg")
+        viewer.perform(.zoomSet(4))
+        viewer.rescanPace = RescanPace(interval: 2)
+        viewer.quietTime = 1e6  // nothing that comes is listed
+        try FileManager.default.createDirectory(at: days[2], withIntermediateDirectories: true)
+        for folders in [[days[1]], Array(days[1...])] {
+            viewer.open(imported: folders)
+            drainMainQueue()
+            XCTAssertEqual(names(viewer).count, 7, "\(folders.count): opened anew")
+            XCTAssertFalse(viewer.isListingPendingForTests)
+            XCTAssertEqual(viewer.displayedFile?.name, "new02.jpg")
+            XCTAssertEqual(renderer(viewer).effectiveScale, 4)
+        }
+        viewer.quietTime = 0.5
+        open("old01.jpg")
+        viewer.open(imported: [days[1]])
+        XCTAssertTrue(spin(30) { self.names(viewer).count == 4 && viewer.displayedFile?.name == "new00.jpg" }, "\(names(viewer))")
+        writeSequence(1, in: days[2], prefix: "next", width: 90, height: 60)
+        viewer.treeBounds.images = 4
+        viewer.open([folder])
+        XCTAssertTrue(spin(30) { viewer.treeStats.capped && self.names(viewer).count == 4 && !viewer.isListingPendingForTests })
+        viewer.perform(.jump(1))
+        XCTAssertTrue(spin(30) { viewer.displayedFile?.name == "new01.jpg" })
+        viewer.open(imported: Array(days[1...]))
+        XCTAssertTrue(spin(30) { self.names(viewer).last == "next00.jpg" && viewer.displayedFile?.name == "new01.jpg" }, "\(names(viewer))")
     }
 
     /// In the order they were taken: a photo of the second card, taken earlier, goes where it belongs once its time is known, and
@@ -220,7 +340,8 @@ final class ArrivingPhotosTests: ViewerTestCase {
             arrive("c\(i).jpg", at: 20 - i)
             spin(0.2)
         }
-        XCTAssertLessThanOrEqual(viewer.rescanStats.compared, compared + RescanPace.atOnce)
+        // (Each of the first listings at once may be followed by one that puts its photo in place.)
+        XCTAssertLessThanOrEqual(viewer.rescanStats.compared, compared + 2 * RescanPace.atOnce)
         for _ in 0..<4 {
             now += 7_000_000_000
             viewer.listChanges()

@@ -1003,7 +1003,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Importing photos")
         DispatchQueue(label: "peekaboo.import.copy", qos: .utility).async { [weak self] in
             var report = copier.run()
-            let folders = copier.folders(in: report.places.firstIndex { $0.isWhole } ?? 0).filter { access($0.path, F_OK) == 0 }
+            let folders = copier.folders(in: report.places.firstIndex { $0.isWhole }).filter { access($0.path, F_OK) == 0 }
             ProcessInfo.processInfo.endActivity(activity)
             work?.end()
             report.unread = unread
