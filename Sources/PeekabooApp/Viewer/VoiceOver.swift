@@ -47,6 +47,8 @@ final class VoiceOver {
     private var unfinished: (words: String?, awaits: Awaited)?
     /// The toast to say: when it showed and for how long, and the step it led to, if it did (nil: its turn is not over).
     private var toast: (text: String, time: UInt64, seconds: TimeInterval, step: UInt64?)?
+    /// How many photos are selected in the thumbnail grid, to say.
+    private var selection: String?
     private var checkScheduled = false
 
     /// The scene on screen counts as said: VoiceOver reads the window itself when it is turned on.
@@ -73,6 +75,12 @@ final class VoiceOver {
         sceneMayHaveChanged()
     }
 
+    /// `text` says how many photos are selected in the thumbnail grid by now (#115): said after a toast, before the photo.
+    func selectionChanged(_ text: String) {
+        selection = text
+        sceneMayHaveChanged()
+    }
+
     /// The marks of the photo on screen changed in a way the toast does not tell (an undo): it is said once they are read.
     func marksChanged() {
         unfinished = (nil, .marks)
@@ -89,8 +97,9 @@ final class VoiceOver {
         let since = min(sinceStep(), toast.map { Trace.ms(since: $0.time) } ?? .infinity)
         if since < quietMs { return schedule(after: (quietMs - since) / 1000 + 0.005) }
         checkScheduled = false
-        let toast = toast
+        let toast = toast, selection = selection
         self.toast = nil
+        self.selection = nil
         guard let scene = scene() else { return }
         var parts: [String] = []
         if let toast {
@@ -101,6 +110,7 @@ final class VoiceOver {
                 parts.append("Earlier: \(toast.text)")
             }
         }
+        if let selection { parts.append(selection) }
         let before = said, isNew = before.map { !scene.shows(as: $0) } ?? true
         said = scene
         if scene.panes != before?.panes || scene.help != before?.help { post(.layoutChanged) }

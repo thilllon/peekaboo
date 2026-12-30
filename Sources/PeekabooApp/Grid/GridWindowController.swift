@@ -29,6 +29,16 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
     let presentation: Presentation
     let tiles: PhotoTiles
     let toast = Toast()
+    /// How many photos are selected, at the bottom of the page while there are any: the title is cut short in a small window, is
+    /// not there in full screen, and has letters of one size.
+    let count = TextBox(cornerRadius: 8, alpha: 0.8)
+    var selected = 0 {
+        didSet {
+            guard selected != oldValue else { return }
+            showCount()
+            if selected == 0 || oldValue == 0 { makeRoom() }
+        }
+    }
     /// Where a photo is in the browsing set by now; nil: gone.
     var position: (ImageFile) -> Int? = { _ in nil }
     /// It became the window with the keys, and is that no more.
@@ -97,12 +107,14 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         scroll.frame = NSRect(x: 0, y: 1, width: size.width, height: size.height - 1)
         scroll.autoresizingMask = [.width, .height]
         host.addSubview(scroll)
-        toast.box.zPosition = 1
-        host.layer?.addSublayer(toast.box)
+        for box in [toast.box, count.box] {
+            box.zPosition = 1
+            host.layer?.addSublayer(box)
+        }
         window.contentView = host
-        host.onResize = { [weak self] in self?.layOutToast() }
+        host.onResize = { [weak self] in self?.layOutBoxes() }
         host.onNewScale = { [weak self] in
-            self?.layOutToast()
+            self?.layOutBoxes()
             self?.resized()
         }
         // The room for the rows changes with the window, and with a scroller that takes some of it.
@@ -116,7 +128,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
             })
         }
         showFront()
-        layOutToast()
+        layOutBoxes()
     }
 
     // MARK: Showing
@@ -171,6 +183,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         isCovered = false
+        page.keySince = ProcessInfo.processInfo.systemUptime
         onFront?()
     }
 
@@ -183,6 +196,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        page.finishRectangle()
         onClose?()
         tiles.close()
         shownRevision = nil
@@ -190,18 +204,42 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         isCovered = false
     }
 
-    /// The size of the names and the toasts (`[hud] font_size`, #128).
+    /// The size of the names, the toasts and the number selected (`[hud] font_size`, #128).
     var textSize: HUDStyle {
         didSet {
             guard textSize != oldValue else { return }
-            layOutToast()
+            layOutBoxes()
             resized()
         }
     }
 
-    private func layOutToast() {
+    private func layOutBoxes() {
         toast.setScale(scale)
         toast.layout(in: host.bounds.size, top: 0, style: textSize)
+        count.setScale(scale)
+        count.text.string = nil
+        showCount()
+    }
+
+    private func showCount() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        count.box.isHidden = selected == 0
+        guard selected > 0 else { return }
+        let size = host.bounds.size, text = ViewerWindowController.grouped(selected) + " selected"
+        if let shown = count.text.string as? NSAttributedString, shown.length == text.utf16.count {
+            // As wide as the one before, whose box fits: a rectangle that is drawn changes the number with every photo.
+            count.text.string = NSAttributedString(string: text, attributes: shown.attributes(at: 0, effectiveRange: nil))
+            return
+        }
+        count.set(style: textSize, maxWidth: size.width - 20, wraps: false) { style in
+            NSAttributedString(string: text, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: style.scaled(13), weight: .semibold), .foregroundColor: NSColor.white,
+            ])
+        }
+        count.box.frame.origin = CGPoint(x: ((size.width - count.box.bounds.width) / 2).rounded(),
+                                         y: size.height - count.box.bounds.height - 10)
     }
 
     // MARK: Following the viewer
@@ -271,7 +309,6 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         tiles.set(layout: layout, style: .grid(side: Self.side, text: textSize.scaled(1)), scale: scale, isNewSet: isNewSet)
         tiles.setCursor(cursor)
         pause()
-        let height = max(layout.size.height, view.height)
         var y = view.minY
         if let kept {
             y = layout.frame(of: kept.photo).minY - kept.offset
@@ -279,7 +316,9 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
             y = layout.frame(of: cursor).midY - view.height / 2
         }
         // On a whole point: the middle of the window may be between two, which at one pixel a point blurs every name.
-        y = min(max(0, y.rounded()), height - view.height)
+        y = max(0, y.rounded())
+        let height = pageHeight(layout, CGRect(x: 0, y: y, width: view.width, height: view.height))
+        y = min(y, height - view.height)
         isLayingOut = true
         page.setFrameSize(NSSize(width: view.width, height: height))
         clip.scroll(to: NSPoint(x: 0, y: y))
@@ -290,6 +329,29 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         if clip.bounds.width != view.width { return layOut() }
         if scrollPending, let cursor { reveal(cursor) }
     }
+
+    /// The page is as long as its rows, or as what is in view. While photos are selected it ends below the box that says how many,
+    /// or the names of the last row would stay under that; and until somebody scrolls away from there, or the photos would jump.
+    /// Another length is 0.26 M instructions of work: only once the end is a screenful away. (Not where every row is in view: a page a
+    /// little longer may bring a scroller, and rows of fewer photos with it.)
+    private func pageHeight(_ layout: TileLayout, _ view: CGRect) -> CGFloat {
+        let rows = layout.size.height
+        guard rows > view.height else { return view.height }
+        let whole = rows + count.box.bounds.height + 20
+        guard selected > 0 else { return max(rows, min(view.maxY, page.frame.height, whole)) }
+        return page.frame.height == whole || view.maxY > rows - view.height ? whole : rows
+    }
+
+    private func makeRoom() {
+        guard !isLayingOut, shownRevision == latest.revision else { return }  // (else its rows are laid out soon)
+        let height = pageHeight(tiles.layout, scroll.contentView.bounds)
+        guard page.frame.height != height else { return }
+        page.setFrameSize(NSSize(width: page.frame.width, height: height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    /// Whether any of the photo is in view.
+    func shows(_ photo: Int) -> Bool { tiles.layout.frame(of: photo).intersects(scroll.contentView.bounds) }
 
     /// Scrolls by as little as shows the photo's row: none if it is in view.
     private func reveal(_ photo: Int) {
@@ -316,6 +378,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         if shownRevision != latest.revision { return layOut() }
         let view = scroll.contentView.bounds
         tiles.show(view, heading: heading(to: view.minY))
+        makeRoom()
     }
 
     /// The whole rows in view.

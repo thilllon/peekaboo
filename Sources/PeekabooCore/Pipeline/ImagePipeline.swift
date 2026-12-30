@@ -128,7 +128,7 @@ public final class ImagePipeline {
     ///   is that photo at either place.
     /// - Another version under its URL drops it, however it got there: another photo that has the name now, the photo saved
     ///   anew, or written to in place. These look alike: `cp` over a file leaves its ID, and two cards may number their
-    ///   files the same.
+    ///   files the same. Only what Peekaboo knows it made of the photo itself is that photo still (`ownVersions`).
     /// - A rename by the app (`setFiles(renamed:)`) keeps it, also when two photos swap names; by another app it drops it.
     /// - Of a RAW+JPEG pair (#107) the file listed is the one picked. When the other one is listed in its place, the photo
     ///   is dropped, and so is a JPEG that has got a RAW since, or another one than it had (a converter's `IMG_1.DNG` comes
@@ -136,9 +136,21 @@ public final class ImagePipeline {
     ///   replaced under the same name goes unseen here, and an action has to look at that file itself.
     /// - A photo that leaves the set, by a filter too, is dropped, and comes back unselected. Another folder or set
     ///   (`settingAside: false`) starts with nothing selected.
-    public var selection = PhotoSelection() { didSet { selectionRevision &+= 1 } }
+    /// What was selected before can be again (`selectAgain`).
+    public var selection = PhotoSelection() {
+        didSet {
+            selectionRevision &+= 1
+            if selectionChange != .own { selectionHistory.touched(extends: selectionChange == .extension) }
+        }
+    }
     /// Changes whenever `selection` may have: while it is the same, the same positions are selected.
     public private(set) var selectionRevision = 0
+    /// Who changes `selection` now: the user, but for what the pipeline does itself.
+    private var selectionChange = SelectionChange.user
+    private enum SelectionChange { case user, `extension`, own }
+    private var selectionHistory = SelectionHistory()
+    /// What the app and the user's commands made of files: the photo selected before is the one there now. Shared with who writes.
+    public let ownVersions = OwnVersions()
     public private(set) var stats = PipelineStats()
     /// Navigation model (cursor, direction, velocity, A/B toggle).
     public private(set) var navigation = NavModel()
@@ -150,6 +162,9 @@ public final class ImagePipeline {
     public var onDecoded: ((ImageFile, DecodedImage) -> Void)?
     /// Decoding `file` failed (main thread); `RangeUnavailable`: in the range it was switched to alone.
     public var onFailed: ((ImageFile, Error) -> Void)?
+    /// A selected photo turned out to be another version than the one listed, as it was decoded or looked at (main thread,
+    /// halfway through that): it has left `selection` with no listing to tell so.
+    public var onDeselected: (() -> Void)?
     /// `file` is gone, and a rename of the app's (#125) gave its name to another photo, which the next listing shows by it:
     /// until then the name stays the one's that is gone, with the pixels it has, or none, so that who acts on `file` is not
     /// handed the other. Asked on the main thread when `stat` saw another file under the name than the listed one, nothing else.
@@ -547,11 +562,7 @@ public final class ImagePipeline {
         if !renamed.isEmpty { renamedAt = (listedAt, renamedAt.last) }
         if !settingAside { openedAs = renamed }
         rebuildPosition()
-        if settingAside {
-            moveSelection(from: oldFiles, renamed: renamed)
-        } else {
-            selection = PhotoSelection(size: files.count)
-        }
+        moveSelection(from: oldFiles, renamed: renamed, settingAside: settingAside)
         slots = [Slot](repeating: Slot(), count: files.count)
         cachedIndices.removeAll(keepingCapacity: true)
         tierBytes = [0, 0, 0]
@@ -671,8 +682,128 @@ public final class ImagePipeline {
         }
     }
 
-    /// `setFiles`: the selection, made in the set `old`, goes along to `files`.
-    private func moveSelection(from old: [ImageFile], renamed: [URL: URL]) {
+    // MARK: Photos selected before (#115)
+
+    /// So many photos that are not selected any more are worth a word, and the way back to them.
+    public static let manySelected = SelectionHistory.many
+
+    /// What is selected is about to be replaced, or to go: `selectAgain` goes back to it. Returns how many that leads to, when
+    /// they are `manySelected`.
+    @discardableResult
+    public func rememberSelection() -> Int? {
+        defer { freeHistory() }
+        return selectionHistory.remember(selection)
+    }
+
+    /// What `selectAgain` did.
+    public enum SelectedAgain: Equatable {
+        /// `count` photos of the `of` there were are selected; `changed` of the others are other versions of their files now. The
+        /// next call selects `next` others (nil: there is nothing else).
+        case selected(count: Int, of: Int, changed: Int, next: Int?)
+        /// Nothing, or nothing else than what is selected now.
+        case nothingBefore
+        /// The set has none of the photos that were selected before and are not now, or other versions of some.
+        case noneHere(changed: Bool)
+    }
+
+    /// Select the photos selected before, in place of what is: the newest others first, with the next call those before them,
+    /// and round again. Only those of them that the set has, as they were (`selection`); with none, nothing changes.
+    public func selectAgain() -> SelectedAgain {
+        defer { freeHistory() }
+        let (again, photos) = selectionHistory.again(selection, among: files.count, whereIs)
+        if let photos { setSelection(photos) }
+        return again
+    }
+
+    /// The mouse was pressed on the photos, before it changes what is selected; false: what was selected then is not asked for any
+    /// more.
+    public func pressSelection(_ isPressed: Bool = true) {
+        selectionHistory.press(isPressed ? selection : nil)
+        freeHistory()
+    }
+
+    /// Select what was selected as the mouse was pressed, those that the set still has. False when nothing was.
+    @discardableResult
+    public func selectPressed() -> Bool {
+        guard let photos = selectionHistory.atPress(among: files.count, whereIs) else { return false }
+        setSelection(photos)
+        return !photos.isEmpty
+    }
+
+    /// The mouse has made another selection of the one it was pressed on: `selectAgain` goes back to that. `replaces`: in its
+    /// place, not on top of it. Returns how many that leads to, when so many are others now.
+    public func rememberPressed(replaces: Bool) -> Int? {
+        defer { freeHistory() }
+        return selectionHistory.rememberPress(selection, replaces: replaces, among: files.count, whereIs)
+    }
+
+    /// `PhotoSelection.extend(to:)`, after `begin(at:)` when `anchor` is not nil. When it adds many photos to many, or takes many
+    /// back, `selectAgain` goes back to them: returns how many that leads to, once.
+    public func extendSelection(to photo: Int, from anchor: Int? = nil) -> Int? {
+        selectionHistory.extends(selection, begins: anchor != nil)
+        selectionChange = .extension
+        if let anchor { selection.begin(at: anchor) }
+        selection.extend(to: photo)
+        selectionChange = .user
+        defer { freeHistory() }
+        return selectionHistory.extended(selection, among: files.count, whereIs)
+    }
+
+    /// Photos selected left the set as it changed, and are in it now: they are selected again, unless somebody has changed the
+    /// selection since. Returns how many are not, of those that were.
+    @discardableResult
+    public func selectWhatLeft() -> Int {
+        guard let (photos, count) = selectionHistory.back(among: files.count, whereIs) else { return 0 }
+        setSelection(photos)
+        return count - photos.count
+    }
+
+    /// Nothing is selected, nor was anything before: another folder opens.
+    public func forgetSelections() {
+        ownVersions.clear()
+        guard !selectionHistory.isIdle || !selection.isIdle else { return }
+        selectionHistory.forget()
+        setSelection(PhotoSelection(size: files.count))
+        freeHistory()
+    }
+
+    /// How many photos have left the selection, since somebody last changed it, as their files are other versions now.
+    public var deselectedAsChanged: Int { selectionHistory.left?.changed ?? 0 }
+
+    /// The selection becomes `photos`, which the history knows of.
+    private func setSelection(_ photos: PhotoSelection) {
+        selectionChange = .own
+        selection = photos
+        selectionChange = .user
+    }
+
+    /// What the history let go of, freed off the main thread.
+    private func freeHistory() {
+        let dropped = selectionHistory.takeDropped()
+        guard !dropped.isEmpty else { return }
+        releaser.retire(dropped)
+        flushReleases()
+    }
+
+    /// Where the set has `photo`, and whether that is it: listed as it was, or another version of it that the app knows.
+    private func whereIs(_ photo: ImageFile) -> (place: Int, isSame: Bool)? {
+        guard let i = position(of: photo.url, name: photo.name) else { return nil }
+        guard let stamp = FileStamp(files[i]), let was = FileStamp(photo), ownVersions.isSame(was, stamp) else { return (i, false) }
+        // A pair's RAW: gone, or the one it was.
+        let raw = files[i].companions.first(where: ImageFile.isRAW)
+        return (i, raw == nil || raw == photo.companions.first(where: ImageFile.isRAW))
+    }
+
+    /// `setFiles`: the selection, made in the set `old`, goes along to `files`, unless this is another folder or set.
+    private func moveSelection(from old: [ImageFile], renamed: [URL: URL], settingAside: Bool) {
+        let before = selection
+        var changed = 0
+        selectionChange = .own
+        defer {
+            selectionChange = .user
+            selectionHistory.replaced(old, renamed: renamed, before, gone: before.count - selection.count, changed: changed)
+        }
+        guard settingAside else { return selection = PhotoSelection(size: files.count) }
         // Made only where many selected photos with companions meet renames: the URLs as strings, old to new, and the old ones
         // without their endings. They take as long as asking for the RAWs of one photo in 40 by their URLs.
         let isFew = selection.count * 40 < renamed.count
@@ -684,7 +815,7 @@ public final class ImagePipeline {
             // Whether `files[j]`, listed by the name the photo had or was given, is the photo for sure (`selection`). Among
             // renames names have changed hands, so that only the file IDs say whose one is.
             func isThere(_ j: Int) -> Bool {
-                guard let stamp = FileStamp(files[j]), stamp == FileStamp(photo),
+                guard let stamp = FileStamp(files[j]), let was = FileStamp(photo), ownVersions.isSame(was, stamp),
                       renamed.isEmpty || files[j].fileID != 0 && photo.fileID != 0 else { return false }
                 // The RAW of a pair: gone, or the one it was. Nearly always nothing of the pair's name was renamed.
                 let companions = files[j].companions
@@ -706,7 +837,11 @@ public final class ImagePipeline {
             if place.map(isThere) != true, let to = renamed[photo.url] {
                 place = position(of: to, name: to.lastPathComponent)
             }
-            guard let place, isThere(place) else { return nil }
+            guard let place else { return nil }
+            guard isThere(place) else {
+                if before.contains(i) { changed += 1 }
+                return nil
+            }
             shift = place - i
             return place
         }
@@ -770,7 +905,10 @@ public final class ImagePipeline {
         } else {
             rebuildPosition()  // files taken out in place meanwhile: the lookup counts positions, not places
         }
+        selectionHistory.replaced(oldFiles, selection, gone: 0, changed: 0)
+        selectionChange = .own
         selection.moved(count: n) { inverse[$0] }
+        selectionChange = .user
         releaser.retire(oldFiles)
         defer { flushReleases() }
         index = inverse[min(max(index, 0), n - 1)]
@@ -828,7 +966,10 @@ public final class ImagePipeline {
         let file = files.remove(at: i)
         let slot = slots.remove(at: i)
         filesRevision &+= 1
+        selectionHistory.removed(file, at: i, selection.contains(i) ? selection : nil)
+        selectionChange = .own
         selection.removed(at: i)
+        selectionChange = .user
         // Its position leaves the lookup and its name's chain (a name other folders share: a few positions compared).
         if !unlink(file, at: i) { rebuildPosition() }
         if !cachedIndices.isEmpty {
@@ -858,7 +999,10 @@ public final class ImagePipeline {
         let start = files.count
         files.append(contentsOf: added)
         filesRevision &+= 1
+        selectionHistory.appended(added.count)
+        selectionChange = .own
         selection.appended(added.count)
+        selectionChange = .user
         joinEnds()
         // Their stamps are this listing's: a decode or a `stat` from before it is older.
         var slot = Slot()
@@ -1329,6 +1473,7 @@ public final class ImagePipeline {
     /// by now, which is decoded as any.
     public func take(_ turned: FileOperations.Turned) -> Bool {
         followChange(.turned(turned))
+        ownVersions.add([(turned.was, turned.now)])
         guard let i = index(of: turned.url) else {
             // A filter leaves it out: what is kept of it for when it is back is of the version it is now too.
             if let k = setAside.firstIndex(where: { $0.file.url == turned.url }), FileStamp(setAside[k].file) == turned.was {
@@ -1792,7 +1937,7 @@ public final class ImagePipeline {
                 // The listing is stale (the file was written in place since, which raises no directory event), or it
                 // is newer than this decode.
                 guard outcome.stampedAt >= max(listedAt, slots[i].stampedAt) else { stats.wasted += 1; return }
-                guard !isNotItsOwn(stamp, i) else {
+                guard !isNotItsOwn(stamp, i, seenAt: outcome.stampedAt) else {
                     stats.wasted += 1
                     slots[i].deferred |= bit
                     scheduleRecheck(key.url, afterMs: tuning.recheckMs)
@@ -1890,11 +2035,11 @@ public final class ImagePipeline {
     /// after: that takes several renames (#125), each with a listing of its own.
     private func mayBeOfAnotherPhoto(_ outcome: DecodeOutcome) -> Bool { outcome.started < renamedAt.before }
 
-    /// What `stat` saw under the name of file `i` is not to be taken for it now: another photo, whose name it is from the next
-    /// listing on (`isGone`), or what the app is making of it (`isBeingWritten`).
-    private func isNotItsOwn(_ stamp: FileStamp, _ i: Int) -> Bool {
+    /// What `stat` saw at `time` under the name of file `i` is not to be taken for it: another photo, whose name it is from the
+    /// next listing on (`isGone`), or what the app (`isBeingWritten`) or a command (`ownVersions`) was making of it.
+    private func isNotItsOwn(_ stamp: FileStamp, _ i: Int, seenAt time: UInt64) -> Bool {
         files[i].fileID != 0 && stamp.fileID != files[i].fileID && isGone?(files[i]) == true
-            || stamp != FileStamp(files[i]) && isBeingWritten?(files[i]) == true
+            || stamp != FileStamp(files[i]) && (isBeingWritten?(files[i]) == true || ownVersions.isWriting(files[i].url, at: time))
     }
 
     /// The decode began before `redecode(where:)` made its tier stale: it shows the old rendition.
@@ -2002,7 +2147,7 @@ public final class ImagePipeline {
         }
         slots[i].lacksLook = false
         let tuning = config.tuning
-        if isNotItsOwn(observed, i) {
+        if isNotItsOwn(observed, i, seenAt: observedAt) {
             if slots[i].asksForFile { scheduleRecheck(url, afterMs: tuning.recheckMs) }
             return false
         }
@@ -2043,12 +2188,20 @@ public final class ImagePipeline {
     }
 
     /// File `i` is listed as `stat` saw it: another version than the one listed until now, which is what was selected
-    /// (`selection`).
+    /// (`selection`), unless the app knows better.
     private func restamp(_ i: Int, _ stamp: FileStamp, seenAt: UInt64) {
-        selection.replaced(at: i)
+        let wasSelected = selection.contains(i)
+        let isOwn = FileStamp(files[i]).map { ownVersions.isSame($0, stamp) } ?? false
+        if !isOwn {
+            selectionHistory.replaced(files[i], at: i, wasSelected ? selection : nil)
+            selectionChange = .own
+            selection.replaced(at: i)
+            selectionChange = .user
+        }
         files[i] = files[i].restamped(stamp)
         filesRevision &+= 1
         slots[i].stampedAt = seenAt
+        if wasSelected, !isOwn { onDeselected?() }
     }
 
     /// Forget what was decoded from file `j` (it changed on disk); its read-ahead hint and family stay.

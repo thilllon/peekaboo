@@ -212,7 +212,9 @@ public enum ConfigFile {
     /// 31: saving the rotation on screen into the JPEG, `cmd+s` (#126).
     /// 32: the import window's `[import] to` and `folder` and its `cmd+shift+i` (`app.import`, #131).
     /// 33: exporting's `cmd+e` (`file.export`) and `cmd+shift+e` (`batch.picks:file.export`, #127).
-    public static let generation = 33
+    /// 34: the thumbnail grid's selection, `cmd+a`, `cmd+shift+a`, `cmd+opt+i` and `cmd+opt+a` (`select.all`, `select.none`,
+    /// `select.invert`, `select.again`, #115).
+    public static let generation = 34
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

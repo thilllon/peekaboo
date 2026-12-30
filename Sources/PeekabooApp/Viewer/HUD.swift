@@ -137,9 +137,12 @@ final class Toast: TextBox {
         }
     }
 
+    /// How long it still shows; 0 when it does not.
+    var secondsLeft: TimeInterval { max(0, fades.timeIntervalSinceNow) }
+
     /// Shows nothing any more; returns what it said and for how much longer it would have, nil if nothing.
     func takeAway() -> (text: String, seconds: TimeInterval)? {
-        let left = fades.timeIntervalSinceNow
+        let left = secondsLeft
         fades = .distantPast
         generation += 1
         transaction { box.isHidden = true }
@@ -595,6 +598,12 @@ final class HUD {
         toastText = text
         (toastElsewhere?() ?? toast).show(text, seconds: seconds)
         return toastGeneration
+    }
+
+    /// Something came of what the toast shown says: it goes on with `text`. `alone`: what is said when there is none.
+    func addToToast(_ text: String, alone: String) {
+        let left = (toastElsewhere?() ?? toast).secondsLeft
+        showToast(left > 0 && !toastText.isEmpty ? "\(toastText) · \(text)" : alone, seconds: max(left, 2.5))
     }
 
     /// The window of `other` closes: what it says is said here for as long as was left.

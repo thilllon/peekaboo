@@ -88,6 +88,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private lazy var fileActions: FileActions = {
         let actions = FileActions { [weak self] in self?.configStore.config ?? .default }
         fileActionsMade = actions
+        actions.versions = pipeline.ownVersions
         // Work that finishes later (exec:, open-with, make-default) still updates the list and shows its toast.
         actions.onLateResult = { [weak self] result in
             guard let self else { return }
@@ -661,6 +662,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         hud.onNeedsFrame = { [weak self] in self?.overlayChanged() }
         pipeline.onDecoded = { [weak self] file, image in self?.decoded(image, for: file) }
         pipeline.onFailed = { [weak self] file, error in self?.failed(file, error) }
+        pipeline.onDeselected = { [weak self] in
+            DispatchQueue.main.async { if let self, self.gridOpen { self.syncGrid() } }
+        }
         pipeline.isGone = { FileActions.gone($0) != nil }
         pipeline.isBeingWritten = { [weak self] in self?.fileActionsMade?.writing == $0.url }
         // A batch of capture times and ratings (at most every 0.5 s while the sweep reads, #168): the ratings it found
@@ -886,6 +890,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             fileActions.renamesTaken()
         }
         forgetPicks(replacingFiles: true)
+        forgetSelection()
         // Another set: in name order until the sweep has read its capture times (#119).
         setCaptureTimes(false)
         listingPending = true
@@ -1331,6 +1336,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 failures[files[index].url] = failures.removeValue(forKey: previous.url)
             }
             replaceFiles(files, index: index, heading: listing.tree?.continues == true ? 1 : nil, renamed: renamed)
+            pipeline.selectWhatLeft()  // among the first images of a slow folder
             keepShown(renamed)
         }
         if singleFile, let url = urls.first { showsPair(ofRAW: url.lastPathComponent) }
@@ -2391,6 +2397,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let file = pipeline.files[index]
         photo.name = displayName(of: file)
         var parts = [positionInWords(of: file, at: index)]
+        if gridInFront, pipeline.selection.contains(index) { parts.insert("selected", at: 0) }
         if let bursts = burstsAsMade, bursts.state(of: index) == .timed {
             let place = bursts.number(of: index)
             if place.count > 1 { parts.append("\(place.number) of \(place.count) in its burst") }
@@ -2403,9 +2410,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return photo
     }
 
+    /// `5,000`
+    static func grouped(_ n: Int) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
+
     /// The info line's position of `file`, photo `index` of the set, in words: `42 of 5,000`, `3 of 40 in Yellow`.
     private func positionInWords(of file: ImageFile, at index: Int) -> String {
-        func number(_ n: Int) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
+        let number = Self.grouped
         if listingPending { return "still listing the folder" }
         if filter != nil, !matches(file) { return filter == .picks ? "not a pick" : "filtered out" }
         let count = refusedListing == nil && (filter == nil || filterKnown) ? pipeline.files.count : nil
@@ -2958,6 +2968,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             func endFilter(_ alone: String) {
                 let left = nothingLeft
                 clearFilter(toast: nil)
+                if beganBefore { pipeline.selectWhatLeft() }
                 hud.showToast(summary.map { "\($0.text) · \(left)" } ?? alone, seconds: summary?.seconds ?? 1.2)
             }
             if filter == .picks, picks.isEmpty { return endFilter("No picks in \(place)") }
@@ -2967,6 +2978,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             } else if !refreshFilteredSet(unlessEmpty: true) {
                 return endFilter("No photos in \(place) match \(filterName)")
             }
+            // Before the marks were known it left out photos that it keeps: those that were selected are again.
+            if beganBefore { sayDeselected(pipeline.selectWhatLeft(), "the filter leaves them out") }
         }
         // The cull counter's counts may have changed without the picks.
         updateHUD()
@@ -3015,7 +3028,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard let toggled = (filter ?? BrowseFilter()).toggling(criterion) else { return }
             next = toggled.isEmpty ? nil : toggled
         }
+        let selected = pipeline.selection.count
         if let next { setFilter(next) } else { clearFilter(toast: "All photos: \(allFiles.count)") }
+        // The photos it leaves out are not selected any more, nor once it is off again (`select.again` has them all). Which they
+        // are is not known before the tags are.
+        if !filterAwaitsMarks { sayDeselected(selected - pipeline.selection.count, "the filter leaves them out") }
     }
 
     /// Browse only the photos `next` keeps (from every photo, or from another filter). The photo on screen stays either
@@ -3111,7 +3128,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let set = picks.subset(of: allFiles, by: filter, keeping: current)
         let isEmpty = set.files.count < 2 && !set.files.contains(where: matches)
         guard set.files != pipeline.files, !(isEmpty && unlessEmpty) else { return !isEmpty }
+        let selected = pipeline.selection.count
         pipeline.setFiles(set.files, index: set.kept ?? 0)
+        sayDeselected(selected - pipeline.selection.count, "the filter leaves them out")
         reorderPanes()  // another pane's photo may have left, and nothing else presents
         prepareNewNeighbours()
         updateHUD()
@@ -3265,22 +3284,28 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                           pipeline: pipeline, window: window) { [uiState] in uiState.setPrintLayout(several, $0) }
     }
 
+    /// So many photos selected open in another app without a question.
+    private static let opensUnasked = 20
+
     /// `batch.picks:<action>` / `batch.filtered:<action>` (#124): `action` (`Action.isBatchable`) on every photo of the
-    /// browsing set flagged Pick, or that the filter keeps, in its order, in the background with progress toasts and a
+    /// browsing set flagged Pick, that the filter keeps or that is selected in the thumbnail grid (`batch.selected:`, #115; a
+    /// key of the grid means that too, `onSelection`), in its order, in the background with progress toasts and a
     /// summary; Esc stops it before its next photo. A copy is the picks' copy (`file.copy_picks`); a trash (after a
     /// confirmation that says how many) or a move takes the photos out of the browsing set at once and is one undo, as
-    /// the rejects' are; an open with hands every photo to the app at once; an `exec:` runs once per photo, each waited
-    /// for, `{index}` and `{count}` counting among them; an export (#127) makes a new file of each, not turned as on screen, and is
-    /// one undo; a rating, a label or a flag (#115) asks nothing, is one undo, and shows
-    /// on all of them at once when it ends. The folder's rescans wait for a trash, a move or an `exec:` to end, which lists the
-    /// folder once. The photos are those the viewer knows (the folder's tag read and every mark since).
+    /// the rejects' are; an open with hands every photo to the app at once (of many selected, after a question); an `exec:` runs
+    /// once per photo, each waited for, `{index}` and `{count}` counting among them; an export (#127) makes a new file of each,
+    /// not turned as on screen, and is one undo; a rating, a label or a flag (#115) asks nothing, is one undo, and shows on all of
+    /// them at once when it ends. The folder's rescans wait for a trash, a move or an `exec:` to end, which lists the folder once.
+    /// The picks and the filter's photos are those the viewer knows (the folder's tag read and every mark since); of those
+    /// selected, one whose file is another by its turn, but for what an `exec:` made of it, is left alone (`FileActions.Noun.check`).
     private func runBatch(_ scope: Action.BatchScope, _ action: Action) {
-        guard config.ratingStorage == .finderTags else {
-            refuse("Picks and filters are off ([rating] storage = \"none\")")
+        guard config.ratingStorage == .finderTags || scope == .selected && !action.marks else {
+            refuse("\(scope == .selected ? "Ratings" : "Picks and filters") are off ([rating] storage = \"none\")")
             return
         }
         guard let file = pipeline.currentFile else { return }
-        let kept: BrowseFilter
+        /// What the filter of `scope` keeps; nil: the selection.
+        let kept: BrowseFilter?
         let photos: FileActions.Noun
         switch scope {
         case .picks:
@@ -3293,9 +3318,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             kept = filter
             photos = filter == .picks ? .picks : .photos
+        case .selected:
+            guard !pipeline.selection.isEmpty else {
+                refuse(gridOpen ? "Nothing is selected in the thumbnail grid" : whereToSelect)
+                return
+            }
+            kept = nil
+            photos = .selected
         }
-        guard !listingPending, marksKnown else {
-            refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
+        guard !listingPending, kept == nil || marksKnown else {
+            refuse(kept == nil ? stillReading
+                   : "Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
         guard listsPresentNames() else { return }
@@ -3303,12 +3336,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             refuse(busy)
             return
         }
-        let files = browsing(kept)
+        let files = kept.map(browsing) ?? selectedPhotos()
         guard !files.isEmpty else {
             refuse(scope == .picks ? "No picks: P picks the photo on screen" : "No photo matches \(filterName)")
             return
         }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
+        let which = kept == .picks ? "flagged Pick" : kept == nil ? "selected in the grid" : "that \(filterName) keeps"
         switch action {
         case .move, .trash, .rename:
             if let still = stillHeld(files) { return refuse(still) }  // before it asks
@@ -3319,7 +3353,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         switch action {
         case .copy(let target):
-            copy(kept == .picks ? .picks : .filtered(kept), count: files.count, to: target)
+            copy(kept.map { .filtered($0) } ?? .selected(files), count: files.count, to: target)
         case .move(let target):
             let (chosen, refusal) = fileActions.batchDestination(target, count: files.count, of: photos, context: context)
             guard let chosen else {
@@ -3328,12 +3362,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             handle(fileActions.removeAll(files, to: chosen, photos: photos))
         case .trash:
             let place = spansFolders ? "these folders" : "this folder"
-            let which = kept == .picks ? "flagged Pick" : "that \(filterName) keeps"
             guard confirm("Move \(photos.counted(files.count)) to the Trash?",
                           "Every photo of \(place) \(which) goes to the Trash. Undo (⌘Z) puts them all back.",
                           "Move to Trash") else { return refuse(nil) }
             handle(fileActions.removeAll(files, to: .trash, photos: photos))
         case .openWith(let app):
+            // A key of the grid, perhaps after ⌘A: nothing takes back thousands of files handed to an app.
+            if kept == nil, files.count > Self.opensUnasked, let name = fileActions.appName(app) {
+                guard confirm("Open \(photos.counted(files.count)) in \(name)?",
+                              "Every photo \(which) opens at once.", "Open") else { return refuse(nil) }
+            }
             handle(fileActions.openWith(app, files.map(\.url), photos: photos))
         case .exec(let template):
             handle(fileActions.execAll(template, on: files, photos: photos))
@@ -3347,7 +3385,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 guard let self else { return }
                 // From the start, as a rename; the filter may have been changed behind the sheet too.
                 guard open == self.openGeneration else { return self.refuse("Nothing exported: a folder was opened first") }
-                guard scope == .picks || self.filter == kept else { return self.refuse("Nothing exported: the filter was changed first") }
+                guard kept != nil || self.isSelected(files.map(\.url)) else {
+                    return self.refuse("Nothing exported: other photos are selected now")
+                }
+                guard scope != .filtered || self.filter == kept else { return self.refuse("Nothing exported: the filter was changed first") }
                 self.runBatch(scope, .export(recipe))
             }
         case .export(let recipe?):
@@ -3372,6 +3413,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 guard let self else { return }
                 // From the start: a sheet stays up while the folder changes. The photos of an open since are not those it named.
                 guard open == self.openGeneration else { return self.refuse("Nothing renamed: a folder was opened first") }
+                guard kept != nil || self.isSelected(files.map(\.url)) else {
+                    return self.refuse("Nothing renamed: other photos are selected now")
+                }
                 self.runBatch(scope, .rename(text))
             }
         default:
@@ -3563,8 +3607,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // A photo opened by the name a batch had given it: the set lists it by that one from now on.
         if let file = unlistedFile, FileActions.isNewName(file.url) { unlistedFile = nil }
         let taken = fileActions.renamesTaken()
-        // The photo the first command is about (#134), by the name it has now.
+        // The photo the first command is about (#134), or those selected, by the names they have now.
         if let photo = commands.first?.photo, let now = taken[photo] { commands[0].photo = now }
+        if commands.first?.selected.isEmpty == false, !taken.isEmpty {
+            commands[0].selected = commands[0].selected.map { taken[$0] ?? $0 }
+        }
         guard !landedRenames.isEmpty else { return [:] }
         let landed = landedRenames
         landedRenames = []
@@ -3977,17 +4024,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Copy `photos` (`count` of them, as far as the viewer knows) to the target's folder. The copy reads the tags again
-    /// first (another app may have changed them) and hands that read back: the counter and the filter follow it.
+    /// first (another app may have changed them) and hands that read back: the counter and the filter follow it. Photos chosen by
+    /// hand (`exact`) need no tag.
     private func copy(_ photos: FileActions.CopiedPhotos, count: Int, to target: String) {
         guard let file = pipeline.currentFile else { return }
+        let exact = photos.exact
         // Not none of them by the marks before those a batch has just written.
-        guard !listingPending, picksKnown, marksKnown || count > 0 else {
+        guard !listingPending, exact != nil || picksKnown && (marksKnown || count > 0) else {
             refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
         guard listsPresentNames() else { return }
-        guard !awaitsListing(browsing(photos.filter)) else { return refuse(stillReading) }
-        if fileActions.busyBatch == nil, let still = fileActions.stillParts(browsing(photos.filter)) { return refuse(still) }
+        guard !awaitsListing(exact ?? browsing(photos.filter)) else { return refuse(stillReading) }
+        if fileActions.busyBatch == nil, let still = fileActions.stillParts(exact ?? browsing(photos.filter)) { return refuse(still) }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
         // What it asks about: a folder opened while the question is up (from Finder, by a script) is another matter.
         let asked = (open: openGeneration, listing: browsingSet, picks: picks, incomplete: outdatedPhotos)
@@ -4003,8 +4052,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // The copies are the copy's, not photos of the tree to cull (#120): before they are written.
         noteDestination(folder, made: made)
-        guard asked.open == openGeneration else {
-            return handle(fileActions.copy(photos, of: asked.listing, count: count, to: folder, known: asked.picks,
+        guard asked.open == openGeneration, exact == nil else {
+            return handle(fileActions.copy(photos, of: exact ?? asked.listing, count: count, to: folder, known: asked.picks,
                                            incomplete: asked.incomplete) { Retired.release($0) })
         }
         // The copy's read is the folder's newest: it replaces a read in flight, and what changes while it runs keeps
@@ -4203,7 +4252,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             case .pending:
                 return true
             case .unbound:
-                return false
+                return extendSelection(with: chord, isRepeat: true)
             }
         }
         return press(chord, context: context, keyCode: event.keyCode)
@@ -4247,23 +4296,38 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return true
         case .unbound:
             pendingChords.removeAll()
+            return extendSelection(with: chord, isRepeat: false)
+        }
+    }
+
+    /// Shift with a key that goes to another photo, in the thumbnail grid (#115): the photos from the border to there are selected.
+    /// Where the keymap has nothing for the key with Shift, and one such action for it without. True when it did.
+    private func extendSelection(with chord: KeyChord, isRepeat: Bool) -> Bool {
+        guard gridInFront, chord.modifiers.contains(.shift) else { return false }
+        let plain = KeyChord(key: chord.key, modifiers: chord.modifiers.subtracting(.shift))
+        guard case .actions(let actions) = config.keymap.resolve([plain], context: keyContext), actions.count == 1, actions[0].moves else {
             return false
         }
+        run(actions, chord: plain, extending: true, isRepeat: isRepeat)
+        return true
     }
 
     /// The layer of the keymap the keys are looked up in: a zoom is the picture's, not the thumbnail grid's.
     private var keyContext: KeyContext { renderer.isZoomedBeyondFit && !gridInFront ? .zoomed : .normal }
 
     /// Run what a key, a menu item or a script asks for, as the window in front means it: in the thumbnail grid a step goes
-    /// the way its key points (`chord`), and what is about the picture is done in the viewer, which comes forward. The list
-    /// ends at a mark, a copy, a move, a delete or a Trash that is refused as the photo's companions are not known yet (#217), or
-    /// as the photo is on its way (#244) or its rotation is being saved (#126), and at an action that asks in a sheet, whose answer
-    /// is for what is on screen then.
-    func run(_ actions: [Action], chord: KeyChord? = nil, isRepeat: Bool = false) {
+    /// the way its key points (`chord`), what is about the picture is done in the viewer, which comes forward, and what is done
+    /// to photos is done to those selected (`onSelection`). The list ends at a mark, a copy, a move, a delete or a Trash that is
+    /// refused as the photo's companions are not known yet (#217), or as the photo is on its way (#244) or its rotation is being
+    /// saved (#126), and at an action that asks in a sheet, whose answer is for what is on screen then. `extending`: a key that
+    /// moves, with Shift.
+    func run(_ asked: [Action], chord: KeyChord? = nil, extending: Bool = false, isRepeat: Bool = false) {
+        if asked != [.escape], grid?.page.endRectangle() == true { rectangleEnded() }  // it is about what the rectangle holds now
+        guard let actions = onSelection(asked) else { return }
         for action in actions {
             let waits = waitsForCompanions(action) != nil
             if gridInFront {
-                performInGrid(action, chord: actions.count == 1 ? chord : nil, isRepeat: isRepeat)
+                performInGrid(action, chord: actions.count == 1 ? chord : nil, extending: extending, isRepeat: isRepeat)
             } else {
                 perform(action, isRepeat: isRepeat)
             }
@@ -4515,6 +4579,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .trashRejects: removeRejects(to: nil)
         case .moveRejects(let target): removeRejects(to: target)
         case .batch(let scope, let action): runBatch(scope, action)
+        case .selectAll, .selectNone, .selectInvert, .selectAgain: select(action)
         case .rename(let template): rename(as: template)
         case .export(let recipe): export(recipe)
         case .saveRotation: saveRotation()
@@ -4644,6 +4709,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let action: Action
         /// The photo to zoom in on.
         let url: URL?
+        /// A burst step with Shift in the thumbnail grid: the selection goes along.
+        var extends = false
         private var work: FileActions.Work?
 
         init(_ action: Action, of url: URL? = nil, for work: FileActions.Work?) {
@@ -4681,7 +4748,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// A command that waits for its turn.
     private struct Command {
         /// nil: a list of what `filter` keeps, which changes nothing.
-        let action: Action?
+        var action: Action?
         let filter: BrowseFilter?
         /// When it stops waiting.
         let end: Date
@@ -4690,6 +4757,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let done: (CommandAnswer) -> Void
         /// The photo on screen when its turn came, once that is known (`seePhoto`); by its present name (`takeRenames`).
         var photo: URL?
+        /// The photos selected then, if it is done to these; by their present names too.
+        var selected: [URL] = []
         var sawPhoto = false
 
         /// The app's own actions are about nothing that is open.
@@ -4795,7 +4864,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func seePhoto() {
         guard commands.first?.sawPhoto == false, !listingPending, pendingBurstStep == nil else { return }
         commands[0].photo = pipeline.currentFile?.url
+        commands[0].selected = selected(for: commands[0].action)
         commands[0].sawPhoto = true
+    }
+
+    /// The photos that `action` would be done to as those selected in the grid, now (`scoped`).
+    private func selected(for action: Action?) -> [URL] {
+        guard let action, case .batch(.selected, _) = scoped(action) else { return [] }
+        return selectedPhotos().map(\.url)
     }
 
     /// The next look at the commands. A timer, not the main queue, which stands still while a question an action asks is
@@ -4811,7 +4887,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The names it gives are looked up in the turn it runs in, by `refusal(of:)` and then by the action: the same config.
     private func runCommand() {
         seePhoto()
-        guard let command = commands.first else { return }
+        guard var command = commands.first else { return }
+        // In the grid with photos selected it means what its key would, and is held to the rules of that.
+        if let action = command.action { command.action = scoped(action) }
         if command.action == nil, slideshow?.shuffled != nil { stopSlideshow(toast: nil) }  // the set is in another order
         var refusal: String?
         if let why = command.action.flatMap({ self.refusal(of: $0) }) {
@@ -4826,6 +4904,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else if let missing = missing(for: command) {
             guard Date() >= command.end else { return runCommands(in: 0.02) }
             refusal = missing
+        } else if command.sawPhoto, !Self.areSame(command.selected, selected(for: command.action)) {
+            refusal = "Other photos were selected first: nothing done"
         }
         commands.removeFirst()
         if !commands.isEmpty { runCommands(in: 0) }  // first: this one may ask, and they are answered meanwhile
@@ -4896,7 +4976,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// them in it, and so does an export whose names count them.
     private func needsMetadata(_ command: Command) -> Bool {
         let kept: BrowseFilter?
-        switch command.action {
+        switch command.action.map(scoped) {
         case nil:
             if sortsByCapture { return true }
             kept = command.filter
@@ -5100,6 +5180,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let photos = result.listedHalfway, !isListing, let changed = result.changed {
             listAgain(folders(of: [changed]), for: ListedHalfway(photos: photos, folders: changed))
         }
+        // What was not done to a photo that is selected may be as its file is another than the one listed, which nothing told of
+        // (it was written in place, far from the photo on screen): the folder is listed again, and it is not selected any more.
+        if late, result.ending != .done, !pipeline.selection.isEmpty { rescanFolder() }
         resumeHeldRescans()
         // The cull can stop here: say so when this action brought the picks to the target, from either side.
         let target = config.cullTarget
@@ -6340,13 +6423,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         tiles.marks = { [weak self] file in self?.picks.marks(of: file) ?? CullMarks() }
         let grid = GridWindowController(tiles: tiles, beside: window, textSize: hud.style, presentation: presentation)
         grid.position = { [weak self] file in self?.pipeline.index(of: file.url, name: file.name) }
-        grid.page.onClick = { [weak self] point in
-            guard let self, let file = self.grid?.tiles.photo(at: point) else { return nil }
-            self.select(file)
-            return file
+        tiles.isSelected = { [weak self] in self?.pipeline.selection.contains($0) ?? false }
+        grid.page.onPress = { [weak self] in self?.gridPressed(at: $0, $1) }
+        grid.page.onClick = { [weak self] in
+            guard let self else { return }
+            let chosen = self.chosen
+            self.clearSelection()
+            self.chosen = chosen  // the photo clicked
         }
+        grid.page.onRectangle = { [weak self] in self?.select(in: $0, begins: $1) }
+        grid.page.onRectangleEnd = { [weak self] in self?.rectangleEnded() }
         grid.page.onDoubleClick = { [weak self] file in
             guard let self, self.pipeline.currentFile == file else { return }  // gone since the first click
+            // A look at one of the photos selected: the first click let them go.
+            if self.putBackPressed() { _ = self.grid?.toast.takeAway() }
             self.bringViewerForward()
         }
         grid.page.photoInWords = { [weak self] in
@@ -6363,6 +6453,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // The last toast ("Moved to Trash", and what undoes it) is in the grid if that is in front.
             if self.gridInFront, let toast = self.grid?.toast { self.hud.takeOver(toast) }
             self.gridInFront = false
+            self.clearSelection()  // (said in the viewer)
+            self.pipeline.pressSelection(false)
             self.gridOpen = false
             self.holdThumbnails(self.isClosed || self.isDecodingCurrent)
         }
@@ -6377,10 +6469,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func syncGrid() {
         holdThumbnails(isClosed || isDecodingCurrent)
         grid?.follow(revision: pipeline.filesRevision, cursor: pipeline.index, step: steps)
+        if grid?.page.isDrawing == true { takeEnclosed() }  // photos came or went under the rectangle
+        selectionMayHaveChanged()
     }
 
-    /// The grid's title names the folder and says where in it the photo on screen is. Set as rarely as the viewer's own title
-    /// (`titleMayHaveChanged`).
+    /// The grid's title names the folder and says where in it the photo on screen is, and how many are selected. Set as rarely as
+    /// the viewer's own title (`titleMayHaveChanged`), and once the selection rests.
     private func titleGrid() {
         guard gridOpen, let window = grid?.window else { return }
         var title = currentFolder?.lastPathComponent ?? "Peekaboo"
@@ -6388,18 +6482,26 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let others = set.tree == nil ? set.folderCount - 1 : 0
             title = first.lastPathComponent + (others > 0 ? " and \(others) more" : "")
         }
-        let subtitle = pipeline.currentFile.map { positionInWords(of: $0, at: pipeline.index) } ?? "No photos"
+        let selected = pipeline.selection.count
+        let subtitle = (pipeline.currentFile.map { positionInWords(of: $0, at: pipeline.index) } ?? "No photos")
+            + (selected > 0 ? " · \(Self.grouped(selected)) selected" : "")
         if window.title != title { window.title = title }
         if window.subtitle != subtitle { window.subtitle = subtitle }
     }
 
     /// `run`, with the grid in front.
-    private func performInGrid(_ action: Action, chord: KeyChord?, isRepeat: Bool) {
+    private func performInGrid(_ action: Action, chord: KeyChord?, extending: Bool, isRepeat: Bool) {
         switch action {
-        case .next, .previous: stepInGrid(action, chord: chord, isRepeat: isRepeat)
+        case _ where action.moves:
+            followedBySelection(extending) {
+                // With Shift never round the end (`[general] wrap`): everything between would be selected.
+                if extending, pipeline.index == (action == .next ? pipeline.files.count - 1 : action == .previous ? 0 : nil) { return }
+                stepInGrid(action, chord: chord, isRepeat: isRepeat)
+            }
         case .grid: bringViewerForward()
         case .escape:
-            if fileActions.stopBatch() { hud.showToast("Stopping…") } else { grid?.close() }
+            if grid?.page.endRectangle() == true { return cancelRectangle() }
+            if fileActions.stopBatch() { hud.showToast("Stopping…") } else if !clearSelection() { grid?.close() }
         case .close: grid?.window?.performClose(nil)
         default:
             if action.concernsPicture {
@@ -6413,9 +6515,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `nav.next` or `nav.previous` goes the way its key points, where the photos are in rows: the way the key pans a photo
     /// zoomed in, if it does (the arrows, vim's h j k l), else its arrow; page up and page down go by the rows in view. Any
-    /// other key goes to the next or the previous photo.
+    /// other key goes to the next or the previous photo, and any other move is the viewer's.
     private func stepInGrid(_ action: Action, chord: KeyChord?, isRepeat: Bool) {
-        guard let chord, let grid else { return perform(action, isRepeat: isRepeat) }
+        guard action == .next || action == .previous, let chord, let grid else { return perform(action, isRepeat: isRepeat) }
         var way = Action.Direction(rawValue: chord.key), rows = 1
         if case .actions(let pans) = config.keymap.resolve([chord], context: .zoomed), case .pan(let direction)? = pans.first {
             way = direction
@@ -6435,6 +6537,296 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 return
             }
             perform(.jump(target - index), isRepeat: isRepeat)
+        }
+    }
+
+    // MARK: Selection in the grid (#115)
+
+    /// In the set's order.
+    private func selectedPhotos() -> [ImageFile] {
+        let files = pipeline.files  // (for this turn alone: `ImagePipeline.filesRevision`)
+        var photos: [ImageFile] = []
+        photos.reserveCapacity(pipeline.selection.count)
+        pipeline.selection.forEach { photos.append(files[$0]) }
+        return photos
+    }
+
+    /// `photos` are those selected now, in whatever order: a rename may have given them another.
+    private func isSelected(_ photos: [URL]) -> Bool { Self.areSame(photos, selectedPhotos().map(\.url)) }
+
+    private static func areSame(_ some: [URL], _ others: [URL]) -> Bool {
+        some == others || some.count == others.count && Set(some) == Set(others)
+    }
+
+    /// The photos in the rectangle that is drawn, of the set of `revision`.
+    private var enclosed: (rectangle: CGRect, photos: [Range<Int>], revision: Int) = (.zero, [], 0)
+    /// The photo the last click with ⌘ or Shift, or key with Shift, came to. With another one on screen since (a step in the
+    /// viewer), or none, the next Shift starts from that.
+    private var selectedLast: ImageFile?
+    /// The photo that a click or a key in the grid put the border on, until photos selected are let go: it looks chosen.
+    private var chosen: ImageFile?
+    /// The selection the grid shows (`ImagePipeline.selectionRevision`), how often it changed, the number VoiceOver was told, and
+    /// that of the photos that a toast said are not selected any more as they changed.
+    private var shownSelection = 0, selectionChanges = 0, saidSelection = 0, saidChanged = 0
+
+    /// `actions` as the window in front means them: in the grid with photos selected, what is done to photos is done to all of
+    /// these (`batch.selected:`), never to the one with the border alone. The photos stay selected, so nothing that goes to another
+    /// photo comes with it (auto-advance). Nil when it is refused, and said: what works on one photo only, and a key with several
+    /// actions, of which the first would keep the others from running. (Internal for tests, which open no Finder and leave the
+    /// clipboard.)
+    func onSelection(_ actions: [Action]) -> [Action]? {
+        guard gridInFront, !pipeline.selection.isEmpty else { return actions }
+        func refused(_ actions: [Action], _ why: String) -> [Action]? {
+            let titles = actions.map { KeyLabels.title($0).replacingOccurrences(of: "…", with: "") }
+            refuse(titles.joined(separator: " + ") + ": " + why, seconds: 2.5)
+            return nil
+        }
+        let count = pipeline.selection.count, isShown = count == 1 && pipeline.selection.contains(pipeline.index)
+        if !isShown, let action = actions.first(where: Self.takesOnePhoto) {
+            return refused([action], count == 1 ? "another photo is selected than the one with the border"
+                           : "one photo at a time, and \(Self.grouped(count)) are selected")
+        }
+        let taking = actions.filter(\.isBatchable)
+        guard taking.count < 2 else { return refused(taking, "one at a time while photos are selected") }
+        guard !taking.isEmpty else { return actions }
+        return actions.compactMap { $0.moves ? nil : scoped($0) }
+    }
+
+    /// `action` on the photos selected, if it is done to photos and the grid is in front with some selected.
+    private func scoped(_ action: Action) -> Action {
+        gridInFront && !pipeline.selection.isEmpty && action.isBatchable ? .batch(.selected, action) : action
+    }
+
+    /// What is done to one photo and never to many.
+    private static func takesOnePhoto(_ action: Action) -> Bool {
+        switch action {
+        case .delete, .saveRotation, .share, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .syncClock: return true
+        default: return false
+        }
+    }
+
+    /// `select.all`, `select.none`, `select.invert`, `select.again`: in the grid alone, where it shows what is selected.
+    private func select(_ action: Action) {
+        guard gridInFront else { return refuse(whereToSelect, seconds: 2.5) }
+        switch action {
+        case .selectNone:
+            if !clearSelection() { refuse("Nothing is selected") }
+            return
+        case .selectAgain:
+            selectAgain()
+        default:
+            guard !listingPending, treeListing == nil else {
+                return refuse("Still listing the \(spansFolders || treeListing != nil ? "folders" : "folder")")
+            }
+            guard action == .selectInvert || pipeline.selection.count < pipeline.files.count else { return }
+            let before = pipeline.rememberSelection()
+            if action == .selectInvert { pipeline.selection.invert() } else { pipeline.selection.selectAll() }
+            sayWayBack(before)
+        }
+        selectedLast = nil
+        selectionMayHaveChanged()
+    }
+
+    /// `select.again`: one selection further back with each press.
+    private func selectAgain() {
+        let isEmpty = pipeline.selection.isEmpty
+        switch pipeline.selectAgain() {
+        case .nothingBefore: refuse(isEmpty ? "Nothing was selected before" : "Nothing else was selected before")
+        case .noneHere(let changed):
+            refuse(changed ? "The \(isEmpty ? "photos" : "others") selected before have changed since"
+                   : isEmpty ? "None of the photos selected before is here" : "The others selected before are not here", seconds: 2.5)
+        case .selected(let count, let of, let changed, let next):
+            let others = of - count
+            var text = (others > 0 ? "\(Self.grouped(count)) of \(Self.grouped(of))" : Self.photos(count)) + " selected again"
+            if others > 0 {
+                text += changed == 0 ? ": the others are not here" : changed == others ? ": the others have changed since"
+                    : ": \(Self.grouped(changed)) of the others have changed since"
+            }
+            if let next {
+                text += " · \(key(.selectAgain, "Edit › Select Again")) once more: \(Self.grouped(next)) \(next == 1 ? "other" : "others")"
+            }
+            if others > 0 || next != nil { hud.showToast(text, seconds: 2.5) }
+        }
+    }
+
+    private static func photos(_ count: Int) -> String { "\(grouped(count)) \(count == 1 ? "photo" : "photos")" }
+
+    /// So many photos selected before (nil: too few to say) are not any more, or not they alone.
+    private func sayWayBack(_ count: Int?) {
+        guard let count else { return }
+        hud.showToast("\(key(.selectAgain, "Edit › Select Again")) goes back to the \(Self.grouped(count)) photos selected before",
+                      seconds: 2.5)
+    }
+
+    /// `count` photos are not selected any more, with none said to be let go: `why`.
+    private func sayDeselected(_ count: Int, _ why: String) {
+        guard count >= ImagePipeline.manySelected else { return }
+        hud.addToToast("\(Self.grouped(count)) not selected any more", alone: "\(Self.photos(count)) not selected any more: \(why)")
+    }
+
+    private var whereToSelect: String { key(.grid, "View › Thumbnail Grid") + " opens the thumbnail grid: photos are selected there" }
+
+    /// The key of `action`, or where it is in the menus.
+    private func key(_ action: Action, _ menu: String) -> String {
+        KeyLabels.menuChord(for: action, in: config.keymap).map { KeyLabels.label($0) } ?? menu
+    }
+
+    /// Lets go of every photo selected; false when there is none.
+    @discardableResult
+    private func clearSelection() -> Bool {
+        chosen = nil
+        let count = pipeline.selection.count
+        guard count > 0 else {
+            if pipeline.selection.anchor != nil { pipeline.selection.clear() }  // the next one starts anew
+            return false
+        }
+        pipeline.rememberSelection()
+        pipeline.selection.clear()
+        if count >= ImagePipeline.manySelected {
+            let again = (gridInFront ? "" : key(.grid, "View › Thumbnail Grid") + ", then ") + key(.selectAgain, "Edit › Select Again")
+            hud.showToast("\(Self.photos(count)) deselected · \(again) selects them again", seconds: 2.5)
+            saidSelection = 0
+        }
+        selectionMayHaveChanged()
+        return true
+    }
+
+    /// Another folder opens: nothing of this one is selected, nor was.
+    private func forgetSelection() {
+        pipeline.forgetSelections()
+        (selectedLast, chosen) = (nil, nil)
+    }
+
+    /// `step` goes to another photo in the grid: with Shift (`extends`) the photos up to there are selected, from the anchor or
+    /// the photo with the border on; without, those that are selected are let go, unless there is nowhere to go.
+    private func followedBySelection(_ extends: Bool, _ step: () -> Void) {
+        guard gridInFront else { return step() }
+        let before = steps, start = extends ? extensionStart : nil
+        step()
+        if extends {
+            pendingBurstStep?.extends = true  // (it goes there once the bursts are known)
+            extendSelection(from: start)
+        } else if steps != before {
+            clearSelection()
+            chosen = pipeline.currentFile
+        }
+    }
+
+    /// What an extension goes on from: the anchor, or the photo with the border if it `begins` there. Asked before that moves.
+    private typealias ExtensionStart = (photo: ImageFile, place: Int, begins: Bool)
+    private var extensionStart: ExtensionStart? {
+        if let anchor = pipeline.selection.anchor, selectedLast == pipeline.currentFile {
+            return (pipeline.files[anchor], anchor, false)
+        }
+        return pipeline.currentFile.map { ($0, pipeline.index, true) }
+    }
+
+    /// To the photo on screen.
+    private func extendSelection(from start: ExtensionStart?) {
+        var anchor: Int?
+        if let start, start.begins || pipeline.selection.anchor == nil {
+            // A photo that a filter no longer keeps leaves the set as the border leaves it: from where it was, then.
+            anchor = pipeline.index(of: start.photo.url, name: start.photo.name)
+                ?? (pipeline.index >= start.place ? start.place : start.place - 1)
+        }
+        sayWayBack(pipeline.extendSelection(to: pipeline.index, from: anchor))
+        selectedLast = pipeline.currentFile
+        selectionMayHaveChanged()
+    }
+
+    /// The mouse was pressed in the grid: the photo there shows, and ⌘ takes it into the selection or out of it, Shift takes all
+    /// up to it. What a press without them lets go it lets go once it proves a click, not a drag.
+    private func gridPressed(at point: CGPoint, _ press: GridPage.Press) -> ImageFile? {
+        let before = pipeline.currentFile, start = press == .shift ? extensionStart : nil, photo = grid?.tiles.photo(at: point)
+        let wasInView = grid?.shows(pipeline.index) == true
+        if let photo { select(photo) }
+        pipeline.pressSelection()
+        if press == .plain { chosen = photo }
+        guard let photo, press != .plain, let place = pipeline.index(of: photo.url, name: photo.name) else { return photo }
+        if press == .shift {
+            extendSelection(from: start)
+            return photo
+        }
+        // The first one takes the photo with the border along if the user went there in the grid and sees it.
+        if pipeline.selection.isEmpty, pipeline.selection.anchor == nil, let before, before == chosen, before != photo, wasInView,
+           let i = pipeline.index(of: before.url, name: before.name) {
+            pipeline.selection.toggle(i)
+        }
+        pipeline.selection.toggle(place)
+        selectedLast = photo
+        selectionMayHaveChanged()
+        return photo
+    }
+
+    /// The selection is as it was when the mouse was pressed; the next Shift starts from the photo on screen. False when none was.
+    @discardableResult
+    private func putBackPressed() -> Bool {
+        let isSelected = pipeline.selectPressed()
+        selectionMayHaveChanged()
+        return isSelected
+    }
+
+    /// The rectangle drawn in the grid, in points of its page: its photos are selected on their own, with Shift too, or with ⌘
+    /// the other way round than they were.
+    private func select(in rectangle: CGRect, begins: Bool) {
+        if begins {
+            putBackPressed()
+            if grid?.page.press == .plain { pipeline.selection.clear() }
+            pipeline.selection.begin(at: nil)
+            enclosed.revision = -1
+        }
+        enclosed.rectangle = rectangle
+        takeEnclosed()
+    }
+
+    /// The rectangle holds other photos than before, or the set has others in their places.
+    private func takeEnclosed() {
+        guard let grid else { return }
+        let photos = grid.tiles.layout.ranges(in: enclosed.rectangle)
+        guard photos != enclosed.photos || enclosed.revision != pipeline.filesRevision else { return }
+        (enclosed.photos, enclosed.revision) = (photos, pipeline.filesRevision)
+        pipeline.selection.take(photos, toggling: grid.page.press == .command)
+        selectionMayHaveChanged()
+    }
+
+    private func rectangleEnded() {
+        sayWayBack(pipeline.rememberPressed(replaces: grid?.page.press == .plain))
+        titleSelection()
+    }
+
+    /// Escape while it is drawn.
+    private func cancelRectangle() {
+        putBackPressed()
+        titleSelection()
+    }
+
+    /// Show the selection as it is by now, however it changed: its number in this turn, the photos in the next, and, once it rests,
+    /// the title.
+    private func selectionMayHaveChanged() {
+        guard shownSelection != pipeline.selectionRevision else { return }
+        shownSelection = pipeline.selectionRevision
+        let count = pipeline.selection.count
+        guard gridOpen, let grid, count > 0 || grid.selected > 0 else { return }
+        grid.selected = count
+        grid.tiles.marksChanged()
+        titleSelection()
+    }
+
+    /// Setting a title costs the main thread 2–4 ms: 0.15 s after the last change, and never while a rectangle is drawn. VoiceOver
+    /// says the number then, and a toast that photos changed on disk are not selected any more, as nothing else shows why.
+    private func titleSelection() {
+        selectionChanges &+= 1
+        let change = selectionChanges
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, change == self.selectionChanges, self.gridOpen, self.grid?.page.isDrawing != true else { return }
+            self.titleGrid()
+            let changed = self.pipeline.deselectedAsChanged
+            if changed != self.saidChanged { self.sayDeselected(changed, "their files have changed") }
+            self.saidChanged = changed
+            let count = self.pipeline.selection.count
+            guard count != self.saidSelection else { return }
+            self.saidSelection = count
+            self.voiceOver?.selectionChanged(count == 0 ? "Nothing selected" : "\(Self.grouped(count)) selected")
         }
     }
 
@@ -8120,10 +8512,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if let step = pendingBurstStep {
             land(step) {
                 pendingBurstStep = nil
-                switch step.action {
-                case .next: self.step(by: 1, isRepeat: false)
-                case .previous: self.step(by: -1, isRepeat: false)
-                default: goToBurst(forward: step.action == .nextBurst, isRepeat: false)
+                followedBySelection(step.extends) {
+                    switch step.action {
+                    case .next: self.step(by: 1, isRepeat: false)
+                    case .previous: self.step(by: -1, isRepeat: false)
+                    default: goToBurst(forward: step.action == .nextBurst, isRepeat: false)
+                    }
                 }
             }
             seePhoto()

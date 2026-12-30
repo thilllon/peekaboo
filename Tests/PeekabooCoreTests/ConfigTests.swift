@@ -235,6 +235,9 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(errors("[keys]\n\"rihgt\" = \"nav.next\"\n"), ["config.toml:2: \"rihgt\": unknown key \"rihgt\""])
         XCTAssertEqual(errors("[keys]\n\"1\" = \"batch.pick:file.trash\"\n"),
                        ["config.toml:2: unknown action \"batch.pick:file.trash\" (did you mean \"batch.picks\"?)"])
+        XCTAssertEqual(errors("[keys]\n\"1\" = \"batch.select:file.trash\"\n\"2\" = \"select.non\"\n"),
+                       ["config.toml:2: unknown action \"batch.select:file.trash\" (did you mean \"batch.selected\"?)",
+                        "config.toml:3: unknown action \"select.non\" (did you mean \"select.none\"?)"])
         XCTAssertEqual(errors("[keys]\n\"1\" = [\"none\", \"nav.next\"]\n"), ["config.toml:2: \"none\" cannot be part of an action list"])
     }
 

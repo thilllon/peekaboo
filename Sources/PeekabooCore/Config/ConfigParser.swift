@@ -439,7 +439,7 @@ extension Action {
     /// ` (did you mean "nav.next"?)` for near misses of parameterless ids.
     public static func suggestion(for id: String) -> String {
         let name = id.split(separator: ":").first.map(String.init) ?? id
-        if name == "batch.picks" || name == "batch.filtered" {
+        if batchScope(of: name) != nil {
             let action = String(id.dropFirst(name.count + 1))
             if action.hasPrefix("file.rename:") || action.hasPrefix("file.export:") { return suggestion(for: action) }
             return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename, "
@@ -461,7 +461,7 @@ extension Action {
         }
         let known = simpleIDs + ["nav.jump", "zoom.set", "pan.edge", "file.move", "file.copy", "file.copy_picks",
                                  "file.copy_filtered", "file.move_rejects", "file.open_with", "view.filter",
-                                 "meta.rate", "meta.label", "meta.flag", "exec", "batch.picks", "batch.filtered"]
+                                 "meta.rate", "meta.label", "meta.flag", "exec"] + BatchScope.allCases.map { "batch.\($0)" }
         if known.contains(name) { return " (check its argument)" }
         // A name that much longer than every id is near none, and may be a whole text another app sent (#134).
         guard name.count <= (known.lazy.map(\.count).max() ?? 0) + farthest else { return "" }

@@ -289,6 +289,14 @@ public struct Keymap: Sendable, Equatable {
                 // Export every pick (#127), beside the photo's cmd+e: generation 33.
                 n(.batch(.picks, .export(nil)), "cmd+shift+e").since(33),
             ]),
+            // The selection of the thumbnail grid (#115), on every app's keys for all and none: generation 34, so a full file of 1
+            // to 33 gets them once.
+            DefaultGroup(title: "Selection (in the thumbnail grid)", bindings: [
+                n(.selectAll, "cmd+a").since(34),
+                n(.selectNone, "cmd+shift+a").since(34),
+                n(.selectInvert, "cmd+opt+i").since(34),
+                n(.selectAgain, "cmd+opt+a").since(34),
+            ]),
             DefaultGroup(title: "App", bindings: [
                 n(.config, "cmd+,"),
                 n(.help, "?", "cmd+/"),

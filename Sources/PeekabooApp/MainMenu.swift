@@ -71,6 +71,7 @@ enum MainMenu {
         main.addItem(submenu("Edit", [
             item(.undo), item(.redo), .separator(),
             item(.copyImage), item(.copyPath), item(.copyName), .separator(),
+            item(.selectAll), item(.selectNone), item(.selectInvert), item(.selectAgain), .separator(),
             submenu("Rating", (0...5).map { item(.rate($0)) }),
             submenu("Label", Action.labels.map { item(.label($0)) }),
             submenu("Flag", ["pick", "reject", "none"].map { item(.flag($0)) }),

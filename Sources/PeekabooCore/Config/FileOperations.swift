@@ -360,6 +360,10 @@ public final class FileOperations {
         }
 
         func now(_ id: UInt64, on device: Int64) -> UInt64? { files[id]?.first { $0.was.device == device }?.now.inode }
+
+        var versions: [(was: FileStamp, now: FileStamp)] {
+            files.values.joined().map { (FileStamp($0.was), FileStamp($0.now)) }
+        }
     }
 
     /// The disks that the files of a change are on, by where each is really mounted (a share can be some folders below
@@ -1280,6 +1284,8 @@ public final class FileOperations {
         /// The photos a rename split (`Split`): the files of each that kept the name they got.
         fileprivate var stuck: [Entry] = []
         fileprivate var files = NewFiles()
+        /// The files it gave back as new ones, copied from another disk: they are what each was (`OwnVersions`).
+        public var newVersions: [(was: FileStamp, now: FileStamp)] { files.versions }
         /// A rename's: what else there is to say, as `Batch.notes`.
         public private(set) var notes: [String] = []
         fileprivate var isUndo = true
@@ -2255,10 +2261,11 @@ public final class FileOperations {
     /// Rename each of `renames` with its companions, one after another, as `rename(_:)` does, and return what it did as
     /// one batch (not recorded: `record(_:)` it on the owning thread). Check `renameConflict` first, with the same `folders`:
     /// this renames what it can, never over another item, and leaves a photo that fails as it is, companions included. A
-    /// photo whose name does not change is skipped. Thread-safe: run it off the main thread; `stop` and `progress` as
+    /// photo whose name does not change is skipped. Thread-safe: run it off the main thread; `check`, `stop` and `progress` as
     /// `trashAll`'s.
-    public static func renameAll(_ renames: [Rename], in folders: StemIndex = StemIndex(), stop: () -> Bool = { false },
-                                 guarding: RenameGuard = { $0 { _, _ in } }, progress: (Int) -> Void = { _ in }) -> Batch {
+    public static func renameAll(_ renames: [Rename], in folders: StemIndex = StemIndex(), check: (Int) throws -> Void = { _ in },
+                                 stop: () -> Bool = { false }, guarding: RenameGuard = { $0 { _, _ in } },
+                                 progress: (Int) -> Void = { _ in }) -> Batch {
         var batch = Batch()
         batch.parts.reserveCapacity(renames.count)
         for (i, rename) in renames.enumerated() {
@@ -2269,6 +2276,12 @@ public final class FileOperations {
             defer { progress(i + 1) }
             guard rename.name != rename.url.lastPathComponent else {
                 batch.skipped += 1
+                continue
+            }
+            do {
+                try check(i)
+            } catch {
+                batch.failures.append("\(error)")
                 continue
             }
             guarding { report in
@@ -2539,12 +2552,15 @@ public final class FileOperations {
     /// Move each of `urls` to the Trash, one after another, as `trash(_:)` does, and return what it did as one batch (not
     /// recorded: `record(_:)` it on the owning thread). `companions` (by file, or empty): each file's companions go with
     /// it (#107), as `trash(_:companions:)` takes them. `skipping` is asked right before each file that is still there:
-    /// true leaves it as it is (it no longer is what the batch is for); one that is gone fails as such. Thread-safe: run it
-    /// off the main thread; `progress` gets the number of files done after each one, on the calling thread. `stop` is
-    /// asked before each file: true ends the batch there, leaving the rest as they are (`Batch.stopped`).
+    /// true leaves it as it is (it no longer is what the batch is for); one that is gone fails as such, and so does the `i`th if
+    /// `check(i)` throws (`requireAsListed`). Thread-safe: run it off the main thread; `progress` gets the number of files done
+    /// after each one, on the calling thread. `stop` is asked before each file: true ends the batch there, leaving the rest as
+    /// they are (`Batch.stopped`).
     public static func trashAll(_ urls: [URL], companions: [[URL]] = [], skipping: (URL) -> Bool = { _ in false },
-                                stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in }) -> Batch {
-        batch(urls, companions: companions, in: StemIndex(), skipping: skipping, stop: stop, progress: progress) { file, _ in
+                                check: (Int) throws -> Void = { _ in }, stop: () -> Bool = { false },
+                                progress: (Int) -> Void = { _ in }) -> Batch {
+        batch(urls, companions: companions, in: StemIndex(), skipping: skipping, check: check, stop: stop, progress: progress) {
+            file, _ in
             try performTrash(file)
         }
     }
@@ -2553,10 +2569,10 @@ public final class FileOperations {
     /// does (a taken name becomes "name 2.ext"; across volumes, the original goes once its copy is complete), with its
     /// `companions`, and return what it did as one batch, as `trashAll` does.
     public static func moveAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: (URL) -> URL,
-                               skipping: (URL) -> Bool = { _ in false }, stop: () -> Bool = { false },
-                               progress: (Int) -> Void = { _ in }) -> Batch {
+                               skipping: (URL) -> Bool = { _ in false }, check: (Int) throws -> Void = { _ in },
+                               stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in }) -> Batch {
         let folders = StemIndex()
-        return batch(urls, companions: companions, in: folders, skipping: skipping, stop: stop, progress: progress, photoName: {
+        return batch(urls, companions: companions, in: folders, skipping: skipping, check: check, stop: stop, progress: progress, photoName: {
             freeName(for: $0.name, companions: $1.map(\.name), in: folder($0.url), folders)
         }) { file, name in
             try transfer(file, toFolder: folder(file.url), mode: .move, as: name, in: folders)
@@ -2566,7 +2582,7 @@ public final class FileOperations {
     /// `work(file, name)` done to each of `urls`, then to its companions (`name`: the one to give it, nil for the file's
     /// own; `photoName` gives each file's, from its companions).
     private static func batch(_ urls: [URL], companions: [[URL]], in folders: StemIndex, skipping: (URL) -> Bool,
-                              stop: () -> Bool, progress: (Int) -> Void,
+                              check: (Int) throws -> Void, stop: () -> Bool, progress: (Int) -> Void,
                               photoName: (_ photo: Item, _ companions: [Item]) -> String? = { _, _ in nil },
                               _ work: (_ file: Item, _ name: String?) throws -> Entry) -> Batch {
         var batch = Batch()
@@ -2586,6 +2602,7 @@ public final class FileOperations {
             }
             do {
                 let photo = try photo ?? requireItem(url)
+                try check(i)
                 let (together, gone) = present(i < companions.count ? companions[i] : [])
                 let done = try work(photo, photoName(photo, together))
                 if case .trashed = done.change {} else { batch.failures += gone }  // else they are where they were going
@@ -2630,8 +2647,8 @@ public final class FileOperations {
     /// `holdsCopy`) is skipped, so copying the same set again adds only what is new. `companions` (by file, or empty):
     /// each file's companions are copied with it (#107), under the name it got. Not recorded: `record(_:)` its
     /// `batch` on the owning thread. Thread-safe: run it off the main thread; `progress` gets the number of files done
-    /// after each one, on the calling thread. `stop` is asked before each file: true ends the copy there.
-    public static func copyAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: URL,
+    /// after each one, on the calling thread. `stop` is asked before each file: true ends the copy there. `check` as `trashAll`'s.
+    public static func copyAll(_ urls: [URL], companions: [[URL]] = [], toFolder folder: URL, check: (Int) throws -> Void = { _ in },
                                stop: () -> Bool = { false }, progress: (Int) -> Void = { _ in }) -> BatchCopy {
         var result = BatchCopy()
         let usual = folder.standardizedFileURL, folders = StemIndex()
@@ -2643,6 +2660,7 @@ public final class FileOperations {
             defer { progress(i + 1) }
             do {
                 let photo = try requireItem(url)
+                try check(i)
                 if isSameDirectory(usual, url.deletingLastPathComponent()) || holdsCopy(of: photo, in: usual, folders) {
                     result.alreadyThere += 1
                     continue
@@ -2673,7 +2691,7 @@ public final class FileOperations {
     /// One that cannot be written is told, and its photo stays marked. When only the sidecar differs it alone is written, but not
     /// if the photo's tags could not be (it is locked): that photo is named, as a mark on it alone would be refused.
     public static func tagAll(_ files: [ImageFile], sidecar property: XMPSidecar.Edit.Property? = nil, star: String = "★",
-                              stop: () -> Bool = { false }, guarding: RenameGuard = { $0 { _, _ in } },
+                              check: (Int) throws -> Void = { _ in }, stop: () -> Bool = { false }, guarding: RenameGuard = { $0 { _, _ in } },
                               progress: (Int) -> Void = { _ in }, change: (Tags) -> Tags) -> Batch {
         var batch = Batch()
         batch.parts.reserveCapacity(files.count)
@@ -2685,6 +2703,7 @@ public final class FileOperations {
             defer { progress(i + 1) }
             do {
                 _ = try requireItem(file.url)
+                try check(i)
                 let before = try readTags(of: file.url), after = change(before), isChange = !before.isSame(as: after)
                 if isChange { try replace(before, with: after, of: file.url) }
                 var entry = Entry(change: .tagged(file.url, before: before, after: isChange ? after : before), stamp: nil)
@@ -3455,6 +3474,14 @@ public final class FileOperations {
                          fileID: ok ? UInt64(st.st_ino) : 0)
     }
 
+    /// Throws for a photo whose file is no more the one that was listed as `file` (`FileStamp`): another one has its name by now,
+    /// or it was written to since, but for what `versions` knows. One that is gone, or that no listing has seen, passes: what is
+    /// done to it says so.
+    public static func requireAsListed(_ file: ImageFile, _ versions: OwnVersions) throws {
+        guard let listed = FileStamp(file), let now = FileStamp.read(file.url), !versions.isSame(listed, now) else { return }
+        throw Failure("\(file.name) was changed or replaced since it was selected: left as it is")
+    }
+
     // MARK: Finder tags
 
     /// English Finder label names by label number; the app passes the localized ones.
@@ -4052,8 +4079,10 @@ public final class FileOperations {
     /// place among them (1-based) and `{count}` their number, so that `exec:sips -Z 2048 {path} --out
     /// ~/Desktop/{index}-{name}` numbers the outputs (#124). `stop` is asked before each file; `running` gets each command's
     /// process while it runs and nil after it, so that a stop can `terminate` it (a command that failed once `stop` said
-    /// so counts as stopped); `progress` gets the number of files done after each one.
-    public static func execAll(_ template: String, files: [URL], stop: () -> Bool = { false },
+    /// so counts as stopped); `progress` gets the number of files done after each one. `check` as `trashAll`'s. What a command
+    /// makes of its file goes to `versions`.
+    public static func execAll(_ template: String, files: [URL], versions: OwnVersions = OwnVersions(),
+                               check: (Int) throws -> Void = { _ in }, stop: () -> Bool = { false },
                                running: (Process?) -> Void = { _ in },
                                progress: (Int) -> Void = { _ in }) -> ExecBatch {
         let command = execCommand(template)
@@ -4063,8 +4092,17 @@ public final class FileOperations {
                 result.stopped = files.count - i
                 break
             }
-            let (status, stderr) = runAndWait(command, environment: execEnvironment(file: file, index: i, count: files.count),
-                                              qos: .utility, started: running)
+            do {
+                try check(i)
+            } catch {
+                result.failures.append("\(error)")
+                progress(i + 1)
+                continue
+            }
+            let (status, stderr) = versions.follow(file) {
+                runAndWait(command, environment: execEnvironment(file: file, index: i, count: files.count), qos: .utility,
+                           started: running)
+            }
             running(nil)
             if status != 0, stop() {
                 result.stopped = files.count - i
