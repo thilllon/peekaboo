@@ -793,6 +793,63 @@ final class ImportCopierTests: ImportTestCase {
         XCTAssertEqual(all[3].secondsLeft, 0)
     }
 
+    /// What can be looked at while the rest arrives: the folders that have a photo, not those with a clip or a sidecar alone, in
+    /// the order of the plan, though the second day's photos come first here.
+    func testTheFoldersWithPhotosSoFar() throws {
+        try write("CARD/DCIM/100CANON/C0001.MP4", at: noon)
+        try write("CARD/DCIM/100CANON/IMG_0002.CR3", at: noon + 5)
+        try write("CARD/DCIM/100CANON/IMG_0003.CR3", at: noon + 9)
+        try write("SECOND/DCIM/100CANON/IMG_0004.XMP", at: noon + 86_400)
+        try write("SECOND/DCIM/100CANON/IMG_0005.JPG", at: noon + 86_405)
+        let seen = OSAllocatedUnfairLock(initialState: [[String]]()), days = [day, "2026-12-27"]
+        let second = DispatchSemaphore(value: 0)
+        func names(_ copier: ImportCopier, in place: Int? = nil) -> [String] { copier.folders(in: place).map(\.lastPathComponent) }
+        var copier: ImportCopier?
+        copy(try plan(["CARD", "SECOND"])) { made in
+            copier = made
+            XCTAssertEqual(made.folders(), [])
+            made.lane = { $0.name == "CARD" ? 0 : 1 }
+            made.reads = { source in
+                if source.path.contains("/CARD/") { second.wait(); second.signal() }
+                return 0
+            }
+            made.afterFile = { [unowned made] source in
+                seen.withLock { $0.append([source.lastPathComponent] + names(made)) }
+                if source.lastPathComponent == "IMG_0005.JPG" { second.signal() }
+            }
+        }
+        XCTAssertEqual(seen.withLock { $0 }, [["IMG_0004.XMP"], ["IMG_0005.JPG", days[1]], ["C0001.MP4", days[1]], ["IMG_0002.CR3"] + days,
+                                              ["IMG_0003.CR3"] + days])
+        XCTAssertEqual(copier?.folders(), days.map { to.appendingPathComponent($0, isDirectory: true) })
+        // Without a folder of their own they go to To itself.
+        copy(try plan(["CARD"], folder: "")) { copier = $0 }
+        XCTAssertEqual(copier?.folders(), [to])
+    }
+
+    /// With two places To shows them, the second one once To takes nothing more; what a place had before counts as well.
+    func testTheFoldersOfThePlaceThatHasThePhotos() throws {
+        try shoot(3)
+        let backup = try addBackup(), here = to.appendingPathComponent(day, isDirectory: true)
+        let there = backup.appendingPathComponent(day, isDirectory: true), seen = OSAllocatedUnfairLock(initialState: [[URL]]())
+        func look(_ copier: ImportCopier) {
+            copier.afterFile = { [unowned copier] _ in let now = copier.folders(); seen.withLock { $0.append(now) } }
+        }
+        var copier: ImportCopier?
+        copy(try plan(["CARD"], onto: [to, backup])) {
+            look($0)
+            $0.writes = { copy, source in copy.path.contains("/Pictures/") && source.lastPathComponent == "IMG_0002.CR3" ? ENOSPC : 0 }
+            copier = $0
+        }
+        XCTAssertEqual(seen.withLock { $0 }, [[here], [there], [there]])
+        XCTAssertEqual([copier?.folders(in: 0), copier?.folders(in: 1)], [[here], [there]])
+        // The photos are in To, and only the second place lacks them.
+        try copy(plan(["CARD"], onto: [to, backup]))
+        try FileManager.default.removeItem(at: there)
+        seen.withLock { $0 = [] }
+        copy(try plan(["CARD"], onto: [to, backup])) { look($0) }
+        XCTAssertEqual(seen.withLock { $0 }, [[here], [here], [here]])
+    }
+
     func testAFileWithoutAByteAndOneWithoutAnExtensionAreCopied() throws {
         try write("\(folder)/EMPTY.JPG", Data())
         try write("\(folder)/README", Data([7]))
