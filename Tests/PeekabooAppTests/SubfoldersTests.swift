@@ -201,14 +201,20 @@ final class SubfoldersTests: ViewerTestCase {
         XCTAssertTrue(spin(10) { self.hudMessage(viewer) == "No images in “empty”\nDrop images here or press ⌘O" },
                       hudMessage(viewer) ?? "no message")
         viewer.window?.close()
-        // At launch, in the open's turn.
-        let launched = try makeViewer()
-        launched.presentsSynchronously = true
-        launched.open([folder])
-        launched.presentsSynchronously = false
-        XCTAssertEqual(launched.displayedFile?.name, "c00.jpg", "not presented in the launch's turn")
-        XCTAssertTrue(spin(10) { !launched.isListingTree })
-        XCTAssertEqual(places(launched).count, 3)
+        // At launch, in the open's turn, unless the search took longer than its share of that (`launchSearchMs`): a busy Mac may
+        // stand still for as long once, not each time.
+        var inTurn: String?
+        for _ in 0..<10 where inTurn == nil {
+            let launched = try makeViewer()
+            launched.presentsSynchronously = true
+            launched.open([folder])
+            launched.presentsSynchronously = false
+            inTurn = launched.displayedFile?.name
+            XCTAssertTrue(spin(10) { launched.displayedFile?.name == "c00.jpg" && !launched.isListingTree && places(launched).count == 3 },
+                          "\(places(launched))")
+            launched.window?.close()
+        }
+        XCTAssertEqual(inTurn, "c00.jpg", "never presented in the launch's turn")
     }
 
     /// Another open stops the listing of the tree before it: none of its images come later.

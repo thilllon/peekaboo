@@ -648,11 +648,18 @@ final class ImportWindowTests: ViewerTestCase {
         let viewer = try makeViewer()
         openAndWait(viewer, [folder], file: "img00.jpg")
         let controller = try open()
-        let hold = Hold()
-        mac.willCopy = { $0.afterFile = { _ in hold.pass() } }
+        let start = Hold(), hold = Hold()
+        mac.willCopy = { copier in
+            copier.reads = { _ in
+                start.pass()
+                return 0
+            }
+            copier.afterFile = { _ in hold.pass() }
+        }
         controller.importButton.performClick(nil)
         XCTAssertTrue(spin(30) { controller.isImporting && controller.isDrawn })
         isQuiet = false
+        start.release()  // what was drawn is from before the first file
         XCTAssertTrue(spin(30) { hold.isReached })
         let before = controller.status.stringValue
         XCTAssertTrue(before.hasPrefix("0 of 2 files · "), before)
