@@ -553,6 +553,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// last navigation, so that nothing of it lands in a skim or between two quick steps (internal for tests).
     var pauseDelay: TimeInterval = 2
     var quietTime: TimeInterval = 0.5
+    /// When what the watchers report is listed (`folderChanged`; internal for tests, as its clock is).
+    var rescanPace: RescanPace
+    var paceClock = Trace.now
+    private var paceCheckScheduled = false
 
     // Full screen and chrome
     private var instantFullscreen: (frame: NSRect, style: NSWindow.StyleMask)?
@@ -607,6 +611,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         self.uiState = uiState ?? (presentation == .headless ? .inMemory() : .standard)
         self.resumeStore = resumeStore
         self.thumbnailMaker = thumbnailMaker
+        rescanPace = RescanPace(interval: presentation == .headless ? 0 : 2)
         imageListOpen = self.uiState.isImageListOpen()
         NSWindow.allowsAutomaticWindowTabbing = false
         let window = ViewerWindow(
@@ -673,7 +678,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard let self else { return }
             self.takeCapturedRatings()
             if self.burstsWanted { self.makeBursts() }
-            if self.sortsByCapture { self.orderByCapture() }
+            if self.sortsByCapture { self.orderByCapture(again: FolderScanner.captures != nil) }
         }
         // In compare mode a pan key moves each pane by its own share (the panes follow the selected one).
         motion.viewport = { [weak self] in
@@ -1932,6 +1937,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             Trace.log(String(format: "nav main thread: pipeline %.3f  present %.3f  hud %.3f ms",
                              Double(t1 &- navigationStart) / 1e6, Double(t2 &- t1) / 1e6, Double(t3 &- t2) / 1e6))
         }
+        if rescanPace.isWaiting { listAfterStep() }
     }
 
     private func armLoadingIndicator(for file: ImageFile) {
@@ -4534,6 +4540,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     fileActions.perform(action, context: FileActionContext(
                         file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow))
                 }
+                if case .exec = action { rescanPace.startOver() }  // only the folder's watcher tells what the command did
                 return
             }
             switch action {
@@ -7170,8 +7177,45 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         folderWatchers = [:]
         treeWatcher = nil
         if folderWatcher?.directory == folder { return }
-        folderWatcher = FolderWatcher(directory: folder) { [weak self] in self?.rescanFolder() }
+        folderWatcher = FolderWatcher(directory: folder) { [weak self] in self?.folderChanged() }
         if folderWatcher == nil { Trace.log("cannot watch \(folder.lastPathComponent)") }
+    }
+
+    /// A watcher reports a change of the folder, of folders of the set (`items`) or of the tree (`treeChanges`): it is listed when
+    /// `rescanPace` says so. What asks for a listing itself (`rescanFolder`, `rescanSet`) gets it at once.
+    private func folderChanged(_ items: [Int] = []) {
+        setRescans.formUnion(items)
+        rescanPace.changed(at: paceClock())
+        listChanges()
+    }
+
+    /// Lists what waits, or looks again when it may be listed (internal for tests).
+    func listChanges() {
+        let now = paceClock()
+        let pause = quietTime - pipeline.navigation.msSinceNav(now: now) / 1000
+        guard let wait = rescanPace.wait(at: now, pause: pause) else { return }
+        guard wait > 0 else { return listChangesNow() }
+        guard !paceCheckScheduled else { return }
+        paceCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait + 0.005) { [weak self] in
+            self?.paceCheckScheduled = false
+            self?.listChanges()
+        }
+    }
+
+    private func listChangesNow() {
+        rescanPace.begins(at: paceClock())
+        if case .set = browseSource { rescanSet([]) } else { rescanFolder() }
+    }
+
+    /// The user steps, and changes wait for a pause: after so many steps, or before the last photo, they are listed without one,
+    /// in a turn of its own once this step is on its way to the screen.
+    private func listAfterStep() {
+        let left = pipeline.navigation.direction > 0 ? pipeline.files.count - 1 - pipeline.index : pipeline.index
+        guard rescanPace.isDueAfterStep(at: paceClock(), photosLeft: left) else { return }
+        DispatchQueue.main.async { [weak self] in
+            if let self, self.rescanPace.isWaiting { self.listChangesNow() }
+        }
     }
 
     /// What a rescan's listing is compared with, taken on the main thread as it begins; the browsing set itself goes to
@@ -7238,6 +7282,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         rescanInFlight = true
+        rescanPace.covered()
         let base = rescanBase()
         // The photo on screen, under its new name when the app renamed it (#125).
         let renames = FileActions.renamesInFlight
@@ -7738,7 +7783,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 Trace.log("watching \(Self.maximumWatchedFolders) of \(set.folders.count) folders")
                 return
             }
-            folderWatchers[k] = FolderWatcher(directory: url) { [weak self] in self?.rescanSet([k]) }
+            folderWatchers[k] = FolderWatcher(directory: url) { [weak self] in self?.folderChanged([k]) }
             if folderWatchers[k] == nil { Trace.log("cannot watch \(url.lastPathComponent)") }
         }
     }
@@ -7790,6 +7835,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setReorders = false
         guard !batch.isEmpty || !back.isEmpty || always || reorders else { return }
         rescanInFlight = true
+        rescanPace.covered()
         let base = rescanBase()
         let shown = Self.following(renames, base.shown)
         let snapshot = browsingSnapshot
@@ -8133,6 +8179,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setRescans = []  // folders of the set before, by item
         setFilesBack = []
         setReorders = false
+        rescanPace = RescanPace(interval: rescanPace.interval)
     }
 
     /// The event a tree's watcher starts from: the one its listing began at.
@@ -8161,7 +8208,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The tree's watcher: the entries of these folders changed (nil: any folder may have).
     private func treeChanged(_ paths: Set<String>?) {
         if let paths { treeChanges?.formUnion(paths) } else { treeChanges = nil }
-        rescanSet([])
+        folderChanged()
     }
 
     /// The folders of the tree whose entries changed (`treeChanges`), as items of `set`: each one the set holds, and for
@@ -8402,12 +8449,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// tier, and takes nothing when the order is the same. Batches while the sweep reads change nothing: an order of the
     /// photos read so far would put those before the photo on screen, not read yet, after the others. Folders to merge into
     /// one timeline (#205) are sorted as they are: none is listed again.
-    private func orderByCapture() {
+    /// `again`: the set was in this order, and photos came: they get their places as they came, when `rescanPace` says so.
+    private func orderByCapture(again: Bool = false) {
         guard pipeline.isMetadataComplete, !listingPending else { return }
         setCaptureTimes(true)
-        guard config.mergeFolders, case .set = browseSource else { return rescanFolder() }
-        setReorders = true
-        rescanSet([])
+        guard case .set(let set) = browseSource else { return again ? folderChanged() : rescanFolder() }
+        if config.mergeFolders {
+            setReorders = true
+            if again { folderChanged() } else { rescanSet([]) }
+        } else if again { folderChanged(set.folders.map(\.item)) } else { rescanFolder() }
     }
 
     /// The capture times the listings arrange by (`FolderScanner.captures`): the sweep's index with the clocks' offsets, or

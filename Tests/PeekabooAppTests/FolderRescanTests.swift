@@ -137,6 +137,160 @@ final class FolderRescanTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.navigation.lastNav, pressed)
     }
 
+    // MARK: Another app fills the folder (#131)
+
+    /// What is browsed while photos arrive: one folder, two opened together, or one with a subfolder.
+    private enum Browsed: CaseIterable { case folder, set, tree }
+
+    /// A viewer on eight photos of `browsed`, with the pace that a viewer on screen has and a clock that the test sets, and the
+    /// folder that is filled. Any step was long ago.
+    private func watch(_ browsed: Browsed) throws -> (viewer: ViewerWindowController, folder: URL, pass: (TimeInterval) -> Void) {
+        let place = root.appendingPathComponent("\(browsed)", isDirectory: true)
+        let card = browsed == .folder ? place : place.appendingPathComponent("Card", isDirectory: true)
+        writeSequence(4, in: browsed == .set ? place.appendingPathComponent("Before", isDirectory: true) : place)
+        writeSequence(4, in: card, prefix: "img1")
+        let viewer = try makeViewer()
+        openAndWait(viewer, browsed == .set ? [place.appendingPathComponent("Before", isDirectory: true), card] : [place], file: "img00.jpg")
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 8 && !viewer.isListingTree })
+        spin(0.3)  // (the tree's events of the photos just written)
+        var now = Trace.now() + 3_600_000_000_000
+        viewer.paceClock = { now }
+        viewer.rescanPace = RescanPace(interval: 2)
+        return (viewer, card, { now += UInt64($0 * 1e9) })
+    }
+
+    private var arrived = 0
+    /// Another photo comes in, under its name at once.
+    private func arrive(in folder: URL) {
+        arrived += 1
+        writeImage(root.appendingPathComponent("coming.jpg"), width: 90, height: 60, gray: 0.3)
+        let name = String(format: "img2%03d.jpg", arrived)
+        XCTAssertNoThrow(try FileManager.default.moveItem(at: root.appendingPathComponent("coming.jpg"), to: folder.appendingPathComponent(name)))
+    }
+
+    /// A folder that nobody fills: what is done there shows at once, while time stands still.
+    func testTheFirstChangeIsListedAtOnce() throws {
+        for browsed in Browsed.allCases {
+            let (viewer, folder, _) = try watch(browsed)
+            arrive(in: folder)
+            XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 9 }, "\(browsed): the first photo waits")
+            viewer.window?.close()
+        }
+    }
+
+    /// Photos keep coming while time stands still: the listings stop after the first ones. After two seconds there is one, with
+    /// all that came, and none for what comes after it until two more have passed.
+    func testAFolderThatKeepsChangingIsListedEveryTwoSeconds() throws {
+        for browsed in Browsed.allCases {
+            let (viewer, folder, pass) = try watch(browsed)
+            let before = viewer.rescanStats.compared
+            var came = 0
+            while came < 200, !viewer.rescanPace.isWaiting {
+                arrive(in: folder)
+                came += 1
+                spin(0.1)
+            }
+            XCTAssertTrue(viewer.rescanPace.isWaiting, "\(browsed): every photo is listed as it comes")
+            for _ in 0..<5 { arrive(in: folder) }
+            spin(0.5)
+            XCTAssertEqual(viewer.rescanStats.compared, before + RescanPace.atOnce, "\(browsed)")
+            XCTAssertLessThan(viewer.pipeline.files.count, 8 + came + 5, "\(browsed)")
+            for _ in 0..<2 {
+                let listed = viewer.rescanStats.compared
+                pass(1.5)
+                viewer.listChanges()
+                XCTAssertFalse(viewer.isListingAgainForTests, "\(browsed): before two seconds have passed")
+                pass(0.6)
+                viewer.listChanges()
+                XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 8 + self.arrivedIn(folder) }, "\(browsed)")
+                XCTAssertEqual(viewer.rescanStats.compared, listed + 1, "\(browsed): one listing for them all")
+                arrive(in: folder)
+                XCTAssertTrue(spin(30) { viewer.rescanPace.isWaiting }, "\(browsed)")
+            }
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, "img00.jpg", "\(browsed)")
+            viewer.window?.close()
+        }
+    }
+
+    private func arrivedIn(_ folder: URL) -> Int {
+        ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix("img2") }.count
+    }
+
+    /// A change that comes while somebody steps is listed once they pause, the first one too.
+    func testAListingWaitsForAPauseOfTheViewer() throws {
+        for browsed in Browsed.allCases {
+            let (viewer, folder, _) = try watch(browsed)
+            let compared = viewer.rescanStats.compared
+            viewer.quietTime = 1e6  // the last step was just now
+            arrive(in: folder)
+            XCTAssertTrue(spin(30) { viewer.rescanPace.isWaiting }, "\(browsed)")
+            viewer.listChanges()
+            drainMainQueue()
+            XCTAssertFalse(viewer.isListingAgainForTests, "\(browsed): listed while somebody steps")
+            XCTAssertEqual(viewer.rescanStats.compared, compared, "\(browsed)")
+            viewer.quietTime = 0.5
+            viewer.listChanges()
+            XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 9 }, "\(browsed)")
+            viewer.window?.close()
+        }
+    }
+
+    /// The viewer looks again by itself when the time has come: nothing else reminds it of the last photo.
+    func testTheLastPhotoIsListedWithoutAnotherChange() throws {
+        let (viewer, folder, _) = try watch(.folder)
+        viewer.paceClock = Trace.now
+        viewer.rescanPace = RescanPace(interval: 0.2)
+        for _ in 0..<30 {
+            arrive(in: folder)
+            spin(0.06)
+        }
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 38 }, "the last photos were never listed")
+        XCTAssertFalse(viewer.rescanPace.isWaiting)
+    }
+
+    /// Somebody steps for ten seconds and never pauses: the photos come after a step, in a turn of their own. Near the end of the
+    /// set they come with the first step there.
+    func testSomebodyWhoNeverPausesGetsThePhotosAfterAStep() throws {
+        writeSequence(30, width: 90, height: 60)
+        let viewer = try makeViewer()
+        openAndWait(viewer, [folder], file: "img00.jpg")
+        var now = Trace.now() + 3_600_000_000_000
+        viewer.paceClock = { now }
+        viewer.rescanPace = RescanPace(interval: 2)
+        viewer.quietTime = 1e6
+        func comes(_ count: Int, after steps: Int, _ what: String) {
+            arrive(in: folder)
+            XCTAssertTrue(spin(30) { viewer.rescanPace.isWaiting }, what)
+            for _ in 1..<max(steps, 1) {
+                viewer.perform(.next)
+                drainMainQueue()
+                XCTAssertTrue(viewer.rescanPace.isWaiting, "\(what): listed at photo \(viewer.pipeline.index + 1)")
+            }
+            if steps == 1 { now += 10_000_000_000 }
+            viewer.perform(.next)
+            XCTAssertTrue(viewer.rescanPace.isWaiting, "\(what): the step itself pays for the listing")
+            XCTAssertTrue(spin(30) { viewer.pipeline.files.count == count }, what)
+        }
+        comes(31, after: 1, "ten seconds")
+        now += 10_000_000_000
+        viewer.perform(.jump(17))  // twelve photos follow
+        drainMainQueue()
+        comes(32, after: 2, "near the end")
+        XCTAssertEqual(viewer.pipeline.index, 20)
+    }
+
+    /// A command of the user's own (`exec:`) that moves the photo away, or makes another: only the watcher tells, and it shows at
+    /// once, however many photos came before.
+    func testWhatACommandDidShowsAtOnce() throws {
+        let (viewer, folder, _) = try watch(.folder)
+        while !viewer.rescanPace.isWaiting, arrived < 200 {
+            arrive(in: folder)
+            spin(0.1)
+        }
+        viewer.perform(.exec("mv {path} {dir}/.gone"))
+        XCTAssertTrue(spin(30) { viewer.pipeline.currentFile?.name == "img01.jpg" }, "the photo it moved away stays")
+    }
+
     /// A listing that started before a file action must not put the moved file back into the browsing set.
     func testFileMovedWhileTheFolderIsListedStaysOut() throws {
         let viewer = try makeViewer()
