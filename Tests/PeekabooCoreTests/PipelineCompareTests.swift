@@ -40,11 +40,12 @@ final class PipelineCompareTests: PipelineTestCase {
 
     /// With `full`, the compared photos' full tiers decode after the current photo's, in their order, as many as the
     /// full-tier budget holds with it (4000×3000 each here: 48 MB; the budget holds three); the rest only once there is
-    /// room. Without it, none.
+    /// room. Without it, none. One hardware lane: on two, the second decode may be seen to start before the first.
     func testFullTiersOfComparedPhotosStayWithinTheBudget() {
         let decoder = FakeDecoder()
         let pipeline = makePipeline(decoder) { config in
             config.fullBudget = 150 << 20
+            config.hardwareLanes = 1
         }
         let files = makeFiles(20)
         pipeline.setFiles(files, index: 4)
@@ -60,9 +61,7 @@ final class PipelineCompareTests: PipelineTestCase {
             && self.has(pipeline, files[6], .full) })
         spin(for: 0.3)
         XCTAssertFalse(has(pipeline, files[7], .full), "beyond the budget: 4 × 48 MB > 150 MB")
-        let full = decoder.calls(.full).map(\.url)
-        XCTAssertEqual(full.first, files[4].url, "the current photo's full tier first")
-        XCTAssertFalse(full.contains(files[7].url))
+        XCTAssertEqual(decoder.calls(.full).map(\.url), files[4...6].map(\.url), "the current photo's full tier first")
         XCTAssertTrue(spin { pipeline.queuedDecodes == 0 })
     }
 
