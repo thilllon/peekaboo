@@ -1,0 +1,226 @@
+import AppKit
+import XCTest
+@testable import PeekabooApp
+@testable import PeekabooCore
+@testable import PeekabooRender
+
+/// What is looked at while photos arrive in the folder on screen (#131): the photo, its zoom, the marks, the selection and the
+/// filter stay as they are, and the set grows around them. When the listings come is `FolderRescanTests`'.
+final class ArrivingPhotosTests: ViewerTestCase {
+    override func tearDown() {
+        super.tearDown()
+        FolderScanner.order = .name
+    }
+
+    private func names(_ viewer: ViewerWindowController) -> [String] { viewer.pipeline.files.map(\.name) }
+
+    private func hudLine(_ viewer: ViewerWindowController) -> String {
+        let content: HUDContent? = property(hud(viewer), "content")
+        return content?.line ?? ""
+    }
+
+    /// A photo comes in under its name, taken `minutes` after three.
+    private func arrive(_ names: String..., at minutes: Int? = nil) {
+        for name in names {
+            let coming = root.appendingPathComponent("coming")
+            let time = minutes.map { [kCGImagePropertyExifDateTimeOriginal: String(format: "2026:06:13 15:%02d:00", $0)] }
+            writeImage(coming, width: 1200, height: 800, gray: 0.3, properties: time.map { [kCGImagePropertyExifDictionary: $0] })
+            XCTAssertNoThrow(try FileManager.default.moveItem(at: coming, to: folder.appendingPathComponent(name)))
+        }
+    }
+
+    private func waitFor(_ count: Int, in viewer: ViewerWindowController, line: UInt = #line) {
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == count && !viewer.isListingAgainForTests }, "\(names(viewer))", line: line)
+        drainMainQueue(line: line)
+    }
+
+    /// Zoomed into the third of ten photos, three picked, one of them selected in the grid: others come before it and after it, in
+    /// the folder and then in the picks-only view, which takes none of them.
+    func testWhatIsLookedAtStays() throws {
+        let urls = writeSequence(10)
+        for i in [1, 2, 7] { try FileOperations.write(FileOperations.flag("pick", in: FileOperations.Tags()), to: urls[i]) }
+        guard FileOperations.isPicked(urls[1]) else { throw XCTSkip("volume does not store Finder tags") }
+        let viewer = try makeViewer()
+        openAndWait(viewer, [urls[2]])
+        XCTAssertTrue(spin(30) { self.hudLine(viewer).contains("Picks 3") }, hudLine(viewer))
+        viewer.perform(.zoomSet(4))
+        viewer.perform(.pan(.right))
+        viewer.pipeline.selection.toggle(1)
+        viewer.pipeline.selection.toggle(2)
+        spin(0.5)
+        let view = renderer(viewer), center: SIMD2<Double> = try XCTUnwrap(property(view, "center"))
+        let shown = viewer.displayedFile, steps: UInt64 = try XCTUnwrap(property(viewer, "steps"))
+        func selected() -> [String] {
+            var photos: [String] = []
+            viewer.pipeline.selection.forEach { photos.append(viewer.pipeline.files[$0].name) }
+            return photos
+        }
+        func check(_ position: String, selected names: [String], line: UInt = #line) {
+            XCTAssertEqual(viewer.displayedFile, shown, line: line)
+            XCTAssertEqual(viewer.pipeline.currentFile, shown, line: line)
+            XCTAssertTrue(hudLine(viewer).contains(position), hudLine(viewer), line: line)
+            XCTAssertTrue(hudLine(viewer).contains("Picks 3"), hudLine(viewer), line: line)
+            XCTAssertEqual(view.effectiveScale, 4, line: line)
+            XCTAssertEqual(property(view, "center"), center, line: line)
+            XCTAssertEqual(selected(), names, line: line)
+            XCTAssertEqual(property(viewer, "steps"), steps, "a step nobody made", line: line)
+        }
+        check("3/10", selected: ["img01.jpg", "img02.jpg"])
+        arrive("a.jpg", "img02b.jpg", "z.jpg")
+        waitFor(13, in: viewer)
+        check("4/13", selected: ["img01.jpg", "img02.jpg"])
+        viewer.perform(.picksOnly)
+        XCTAssertEqual(names(viewer), ["img01.jpg", "img02.jpg", "img07.jpg"])
+        let compared = viewer.rescanStats.changed
+        arrive("b.jpg", "y.jpg")
+        XCTAssertTrue(spin(30) { viewer.rescanStats.changed > compared && !viewer.isListingAgainForTests })
+        drainMainQueue()
+        XCTAssertEqual(names(viewer), ["img01.jpg", "img02.jpg", "img07.jpg"])
+        XCTAssertTrue(viewer.isPicksOnly)
+        XCTAssertEqual(view.effectiveScale, 4)
+        viewer.perform(.picksOnly)
+        waitFor(15, in: viewer)
+        check("5/15", selected: ["img01.jpg", "img02.jpg"])
+        // All of them, in the grid, are those there are, not those that come.
+        viewer.run([.grid])
+        defer { viewer.grid?.window?.close() }
+        viewer.run([.selectAll])
+        let all = names(viewer)
+        arrive("c.jpg")
+        waitFor(16, in: viewer)
+        check("6/16", selected: all)
+    }
+
+    /// The last photo of the set is not the last any more: the one that came is decoded ahead, and the next step goes to it, also
+    /// where it went to the first one until then.
+    func testTheLastPhotoIsNotTheLastAnyMore() throws {
+        for wrap in [false, true] {
+            let urls = writeSequence(8, prefix: wrap ? "zw" : "w")
+            let viewer = try makeViewer(toml: "[general]\nwrap = \(wrap)\n")
+            openAndWait(viewer, [urls[7]])
+            let count = viewer.pipeline.files.count
+            if !wrap {
+                viewer.perform(.next)
+                XCTAssertEqual(toastText(viewer), "Last image")
+            }
+            arrive(wrap ? "zz.jpg" : "z.jpg")
+            waitFor(count + 1, in: viewer)
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, urls[7].lastPathComponent)
+            let new = try XCTUnwrap(viewer.pipeline.files.last)
+            XCTAssertTrue(spin(30) { viewer.pipeline.cachedTiers(for: new).contains(.screen) }, "it is not decoded ahead")
+            viewer.perform(.next)
+            XCTAssertEqual(viewer.displayedFile, new)
+            XCTAssertEqual(viewer.shownTierForTests, .screen)
+            viewer.window?.close()
+        }
+    }
+
+    /// Another app writes a photo under its name from the start, and a listing comes while it is at it: once it is through, its
+    /// capture time and its picture are those of the whole photo, though nothing else happens in the folder.
+    func testAPhotoListedHalfwayComesRight() throws {
+        let urls = writeSequence(3, width: 120, height: 80)
+        arrive("whole.jpg", at: 7)
+        let data = try Data(contentsOf: folder.appendingPathComponent("whole.jpg")), url = folder.appendingPathComponent("zz.jpg")
+        let viewer = try makeViewer()
+        openAndWait(viewer, [urls[0]])
+        var config = viewer.pipeline.config
+        config.tuning.settleMs = 6_000  // (a busy Mac may take seconds to list it)
+        viewer.pipeline.updateConfig(config)
+        viewer.rescanPace = RescanPace(interval: 0.1)
+        viewer.perform(.grid)
+        let grid = try XCTUnwrap(viewer.grid)
+        defer { grid.window?.close() }
+        try data.prefix(150).write(to: url)
+        waitFor(5, in: viewer)
+        XCTAssertTrue(spin(30) { viewer.pipeline.isMetadataComplete })
+        XCTAssertNil(viewer.pipeline.captureIndex.metadata(of: viewer.pipeline.files[4])?.time)
+        let end = try FileHandle(forWritingTo: url)
+        try end.seekToEnd()
+        try end.write(contentsOf: data.dropFirst(150))
+        try end.close()
+        XCTAssertTrue(spin(30) {
+            let file = viewer.pipeline.files[4]
+            return viewer.pipeline.captureIndex.metadata(of: file)?.time != nil && grid.tiles.loader.picture(of: file) != nil
+        }, "it stays the part of a photo that was listed")
+        XCTAssertEqual(viewer.pipeline.files[4].byteSize, Int64(data.count))
+    }
+
+    /// The tags of a folder on a server take longer to read than the next photos to come: a read goes on to its end, and one for
+    /// the photos that came meanwhile follows.
+    func testTheTagsAreReadToTheEnd() throws {
+        let urls = writeSequence(4), held = DispatchQueue(label: "arriving-photos-tests.tags")
+        try FileOperations.write(FileOperations.flag("pick", in: FileOperations.Tags()), to: urls[3])
+        guard FileOperations.isPicked(urls[3]) else { throw XCTSkip("volume does not store Finder tags") }
+        let viewer = try makeViewer()
+        held.suspend()
+        var isHeld = true
+        defer { if isHeld { held.resume() } }
+        viewer.picksReadQueue = held
+        openAndWait(viewer, [urls[0]])
+        drainMainQueue()
+        let generation: Int? = property(viewer, "picksReadGeneration")
+        for i in 1...3 {
+            arrive("new\(i).jpg")
+            try FileOperations.write(FileOperations.flag("pick", in: FileOperations.Tags()), to: folder.appendingPathComponent("new\(i).jpg"))
+            waitFor(4 + i, in: viewer)
+        }
+        XCTAssertEqual(property(viewer, "picksReadGeneration"), generation, "each listing begins the read anew")
+        held.resume()
+        isHeld = false
+        XCTAssertTrue(spin(30) { self.hudLine(viewer).contains("Picks 4") }, hudLine(viewer))
+        XCTAssertEqual(property(viewer, "picksReadGeneration"), generation.map { $0 + 1 }, "one read more, for all that came")
+    }
+
+    /// Two cards, the RAWs on one and the JPEGs on the other: the RAW on screen is marked before its JPEG is there. Then the two are
+    /// one photo, the same one on screen, and it has the mark.
+    func testARAWWhoseJPEGComesLater() throws {
+        writeSequence(2)
+        let raw = folder.appendingPathComponent("a.CR3")
+        try Data("raw".utf8).write(to: raw)
+        let viewer = try makeViewer()
+        viewer.open([folder])
+        XCTAssertTrue(spin(30) { viewer.pipeline.currentFile?.name == "a.CR3" && viewer.pipeline.files.count == 3 })
+        viewer.perform(.flag("pick"))
+        XCTAssertTrue(spin(30) { FileOperations.isPicked(raw) || self.toastText(viewer)?.contains("Cannot") == true })
+        guard FileOperations.isPicked(raw) else { throw XCTSkip("volume does not store Finder tags") }
+        XCTAssertTrue(spin(30) { self.hudLine(viewer).contains("Picks 1") }, hudLine(viewer))
+        arrive("a.JPG")
+        XCTAssertTrue(spin(30) { viewer.pipeline.currentFile?.name == "a.JPG" }, "\(names(viewer))")
+        XCTAssertEqual(names(viewer), ["a.JPG", "img00.jpg", "img01.jpg"])
+        XCTAssertTrue(spin(30) { FileOperations.isPicked(self.folder.appendingPathComponent("a.JPG")) }, "the mark is lost")
+        XCTAssertTrue(spin(30) { self.hudLine(viewer).contains("Picks 1") }, hudLine(viewer))
+        viewer.perform(.picksOnly)
+        XCTAssertEqual(names(viewer), ["a.JPG"])
+    }
+
+    /// In the order they were taken: a photo of the second card, taken earlier, goes where it belongs once its time is known, and
+    /// the photo on screen stays. While photos keep coming the set is not sorted for each of them.
+    func testInCaptureOrder() throws {
+        for (i, name) in ["b0.jpg", "b1.jpg", "b2.jpg"].enumerated() { arrive(name, at: 10 + i) }
+        let viewer = try makeViewer(toml: "[general]\nsort = \"captured\"\n")
+        openAndWait(viewer, [folder.appendingPathComponent("b1.jpg")])
+        // (The order it opens with settles: `CaptureOrderTests`.)
+        XCTAssertTrue(spin(30) { viewer.pipeline.isMetadataComplete && FolderScanner.captures != nil && !viewer.isListingAgainForTests })
+        spin(0.5)
+        var now = Trace.now() + 3_600_000_000_000
+        viewer.paceClock = { now }
+        viewer.rescanPace = RescanPace(interval: 2)
+        arrive("z.jpg", at: 5)
+        XCTAssertTrue(spin(30) { self.names(viewer) == ["z.jpg", "b0.jpg", "b1.jpg", "b2.jpg"] }, "\(names(viewer))")
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "b1.jpg")
+        let compared = viewer.rescanStats.compared
+        for i in 0..<8 {
+            arrive("c\(i).jpg", at: 20 - i)
+            spin(0.2)
+        }
+        XCTAssertLessThanOrEqual(viewer.rescanStats.compared, compared + RescanPace.atOnce)
+        for _ in 0..<4 {
+            now += 7_000_000_000
+            viewer.listChanges()
+            spin(0.5)
+        }
+        let order = ["z.jpg", "b0.jpg", "b1.jpg", "b2.jpg"] + (0..<8).reversed().map { "c\($0).jpg" }
+        XCTAssertTrue(spin(30) { self.names(viewer) == order }, "\(names(viewer))")
+        XCTAssertEqual(viewer.displayedFile?.name, "b1.jpg")
+    }
+}

@@ -340,6 +340,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var picksForgottenBatches: [NamedFiles] = []
     /// Drops the result of a folder-wide read that a newer listing (or another folder) replaced.
     private var picksReadGeneration = 0
+    /// The read of the folder's tags begun last by `readPicks`, and the one that another is to follow (`readNewPicks`).
+    private var picksRead = 0
+    private var picksReadToFollow = 0
     /// The generation of the toast that shows the progress of copying the picks: a newer toast (another action's)
     /// stops the progress toasts, so they never hide what the user did meanwhile.
     private var progressToast: Int?
@@ -2801,6 +2804,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let listing = browsingSet
         picksReadGeneration &+= 1
         let generation = picksReadGeneration
+        picksRead = generation
         let previous = picksListing
         let known = picks
         let forgotten = picksForgotten
@@ -2835,6 +2839,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 }
             }
         }
+    }
+
+    /// Photos came, or went: `readPicks`, once the read that runs has landed. Thousands of photos on a server take longer to read
+    /// than the next ones to come, and each read would begin where the one it replaced began.
+    private func readNewPicks() {
+        guard picks.isReading, picksRead == picksReadGeneration else { return readPicks() }
+        picksReadToFollow = picksRead
     }
 
     /// The rating `file` carries itself (`[rating] xmp`, #108) when it has no Finder tag rating: `★★★ XMP` from a RAW's
@@ -3002,11 +3013,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // Every line drawn ahead, those of the photos passed too, shows the marks before, and no count may say so.
             neighbourInfo.removeAll(keepingCapacity: true)
         }
+        if !read.given.isEmpty {
+            for url in read.given { tags[url] = nil }
+            neighbourInfo.removeAll(keepingCapacity: true)
+        }
         let beganBefore = filterAwaitsMarks
         filterAwaitsMarks = beganBefore && marksDue
         // The lines of the photo on screen and of its neighbours show their tags too.
         defer {
-            if isMarked {
+            if picksReadToFollow == picksReadGeneration { readPicks() }
+            if isMarked || !read.given.isEmpty {
                 if let file = pipeline.currentFile { loadTags(for: file) }
                 if !pipeline.isSkimming { prepareNeighbourInfo() }
             }
@@ -7265,14 +7281,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let revision: Int
         let unlisted: ImageFile?
         let shown: ImageFile?
-        /// A photo written later may still be written (`lookAgain`).
-        let settled: TimeInterval
+        /// When it began, by the wall clock: photos written just before may not be whole (`lookAgain`).
+        let time: TimeInterval
     }
 
     private func rescanBase() -> RescanBase {
         RescanBase(generation: openGeneration, epoch: listingEpoch, revision: pipeline.filesRevision,
                    unlisted: Self.following(FileActions.renamesInFlight, unlistedFile), shown: pipeline.currentFile,
-                   settled: Date().timeIntervalSince1970 - pipeline.config.tuning.settleMs / 1000)
+                   time: Date().timeIntervalSince1970)
     }
 
     /// The browsing set for the listing thread: the pipeline's files, or while a filter is on every file and the
@@ -7330,6 +7346,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let refused = refusedListing != nil  // a folder that was refused lists now: its set, whatever it holds
         let config = self.config
         let made = madeFolders
+        let settle = pipeline.config.tuning.settleMs / 1000
         // A folder opened with its subfolders that browses as one folder (#120): it becomes a tree once it has a
         // subfolder the tree lists (an import made one). One refused until now that has such subfolders opens again
         // once it lists: its subfolders are listed as at any open (first images first, its position).
@@ -7365,7 +7382,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 rescan = Rescan(set: [], browsing: kept, in: BrowseSet(items: [.folder(folder)]), unlisted: base.unlisted,
                                 shown: shown, always: !kept.isEmpty)
             }
-            let result = RescanHandover(rescan), written = rescan?.folders(writtenAfter: base.settled) ?? []
+            let result = RescanHandover(rescan), written = rescan?.folders(writtenWithin: settle, now: base.time) ?? []
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()
@@ -7476,7 +7493,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if let without = rescan.withoutUnlisted { outcome = without }
         }
         guard case .changed(let files, let place) = outcome else {
-            if joined || looked { readPicks() }  // decoded meanwhile, it has the size and date listed: no new set
+            if joined || looked { readNewPicks() }  // decoded meanwhile, it has the size and date listed: no new set
             return false
         }
         if files.isEmpty {
@@ -7530,8 +7547,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         presentCurrent()
         updateHUD()
         if let ended { hud.showToast(ended) }
-        // New files (a rename gives a file a new name) may carry tags: read them.
-        readPicks()
+        // New files may carry tags: read them. A rename gives files new names, and a batch other marks: a read that runs has the
+        // old ones.
+        if renamed.isEmpty, picksToRead.isEmpty { readNewPicks() } else { readPicks() }
         Trace.log("folder rescanned: \(files.count) files")
         return true
     }
@@ -7885,6 +7903,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // What a tree leaves out, worked out on the listing's thread (a walk of the keymap).
         let config = self.config
         let made = madeFolders
+        let settle = pipeline.config.tuning.settleMs / 1000
         DispatchQueue.global(qos: .utility).async { [weak self] in
             // Files of the set opened on their own that the app renamed: no folder listing shows them either.
             let (set, renamed) = set.following(renames)
@@ -7949,7 +7968,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: shown, always: always, merges: merges)
             } ?? Rescan(set: listed.map { ($0.item, $0.result.map(\.files)) }, browsing: browsing, in: set,
                         unlisted: base.unlisted, shown: shown, renamed: !renamed.isEmpty, always: always, merges: merges)
-            let result = RescanHandover(rescan), written = rescan.folders(writtenAfter: base.settled)
+            let result = RescanHandover(rescan), written = rescan.folders(writtenWithin: settle, now: base.time)
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()

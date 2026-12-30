@@ -3806,7 +3806,7 @@ public final class FileOperations {
     /// now) keeps what is known of it while its size, modification time and inode are the same (writing a tag changes
     /// none of them). The others are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can
     /// drop the tags) and the `unknown` ones (a file moved out of the folder may come back), so a new listing of the
-    /// folder reads only what changed. One that is not found keeps what is known too, and an `unknown` one that is
+    /// folder reads only what changed. A JPEG that came to a RAW of the read before gets that one's tags (`copyTags`). One that is not found keeps what is known too, and an `unknown` one that is
     /// the same the rating found in the file itself, of which the tags say nothing. `sidecars`: the camera RAWs' XMP sidecar
     /// ratings too (`[rating] xmp`, #108); `place` as in `marks(of:star:sidecars:place:)`. Thread-safe; call it
     /// off the main thread.
@@ -3834,6 +3834,7 @@ public final class FileOperations {
             }
         }
         let read = marksFound(of: unread, star: star.first ?? "★", sidecars: sidecars, place: place)
+        var given: Set<URL> = []
         for (file, tags) in zip(unread, read) {
             // Asked by the name it was looked for: by now it may be back at the one listed.
             guard var marks = tags else {
@@ -3844,13 +3845,24 @@ public final class FileOperations {
             if isTheSame(file) {
                 let before = known.marks(of: file)
                 if !before.fromSidecar { marks = marks.keepingFileRating(of: before) }
+            } else if let raw = file.pairedRAW, before[raw] != nil, copyTags(of: raw, to: file.url) {
+                marks = known.marks(of: raw).keepingFileRating(of: marks)
+                given.insert(file.url)
             }
             guard marks.isEmpty else { found.append((file, marks)); continue }
             // None on a file that is not there now (its share hung up right after a rename, #125) says nothing of it.
             let before = known.marks(of: file)
             if !before.isEmpty, access(place(file.url).path, F_OK) != 0 { found.append((file, before)) }
         }
-        return PicksRead(marks: PickSet(read: found), listing: listing, read: unread.count)
+        return PicksRead(marks: PickSet(read: found), listing: listing, read: unread.count, given: given)
+    }
+
+    /// A camera RAW was a photo of its own until its JPEG came, from the other card (#131), and the pair (#107) has the JPEG's
+    /// tags: a JPEG that comes without any gets those of the RAW. False when there is nothing to give, or it has its own.
+    private static func copyTags(of raw: URL, to jpeg: URL) -> Bool {
+        let tags = tags(of: raw)
+        guard !tags.names.isEmpty, tagEntries(atPath: jpeg.path) == nil else { return false }
+        return (try? write(tags, to: jpeg)) != nil
     }
 
     /// Write the tag attribute the way Finder does (so colour tags show their colour), then the label number, unless the file

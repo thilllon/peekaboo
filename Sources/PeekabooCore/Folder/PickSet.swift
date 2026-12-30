@@ -9,11 +9,15 @@ public struct PicksRead: Sendable, Equatable {
     public var listing: [ImageFile]
     /// How many files the read looked at (the others were known from an earlier read).
     public var read: Int
+    /// The JPEGs that got the tags of their RAWs (`FileOperations.copyTags`): what else was read of them meanwhile may be from
+    /// before.
+    public var given: Set<URL>
 
-    public init(marks: PickSet, listing: [ImageFile], read: Int) {
+    public init(marks: PickSet, listing: [ImageFile], read: Int, given: Set<URL> = []) {
         self.marks = marks
         self.listing = listing
         self.read = read
+        self.given = given
     }
 
     /// The picked files of the listing.
@@ -173,7 +177,7 @@ public struct PickSet: Equatable, Sendable {
     public mutating func finishRead(_ read: PicksRead) {
         let changed = changedDuringRead ?? [:]
         self = read.marks
-        for (url, change) in changed {
+        for (url, change) in changed where !(read.given.contains(url) && change.marks?.isEmpty == true) {
             apply(url, change.name, change.marks?.keepingFileRating(of: marks(url, change.name)) ?? CullMarks())
         }
         changedDuringRead = nil

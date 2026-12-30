@@ -173,6 +173,28 @@ final class PicksTests: XCTestCase {
         XCTAssertEqual(FileOperations.readPicks(of: [renamed], previous: fourth.listing, known: known).picks, [])
     }
 
+    /// A RAW that has marks becomes a pair as its JPEG comes (#131): the pair has them, and the JPEG's own tags are the RAW's. A
+    /// JPEG that has tags keeps them, and one that was there before gets none (pairs turned on meanwhile).
+    func testAPairKeepsTheMarksOfItsRAW() throws {
+        let raws = try ["a", "b", "c", "d"].map { try make("shoot/\($0).CR3") }, c = try make("shoot/c.JPG")
+        for raw in raws { try tag(raw, ["Pick\n0", "★★★\n0", "Red\n6"]) }
+        let known = FileOperations.readPicks(of: raws.map(file) + [file(c)])
+        XCTAssertEqual(known.picks, Set(raws))
+        let a = try make("shoot/a.JPG"), b = try make("shoot/b.JPG")
+        try tag(b, ["Reject\n0"])
+        let pairs = zip([a, b, c], raws).map { file($0).with(companions: [$1.lastPathComponent]) }
+        let read = FileOperations.readPicks(of: pairs + [file(raws[3])], previous: known.listing, known: known.marks)
+        XCTAssertEqual(read.read, 2)
+        XCTAssertEqual(read.given, [a])
+        XCTAssertEqual(pairs.map { read.marks.marks(of: $0) },
+                       [CullMarks(pick: true, rating: 3, labels: ColorLabels(number: 6)), CullMarks(reject: true), CullMarks()])
+        XCTAssertEqual(FileOperations.tags(of: a), FileOperations.tags(of: raws[0]))
+        XCTAssertEqual(read.picks, [a, raws[3]])
+        // Opened again, nothing is known of the RAWs: their tags alone say nothing.
+        try tag(a, [])
+        XCTAssertEqual(FileOperations.readPicks(of: pairs).picks, [])
+    }
+
     /// A file is looked for by its listed name right after a rename took that away, and the rename is told only then: not found
     /// is no file without tags (#264), though it is known by now where it is.
     func testAFileLookedForAsARenameTakesItKeepsWhatIsKnown() throws {
