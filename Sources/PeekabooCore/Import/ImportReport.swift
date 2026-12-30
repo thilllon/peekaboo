@@ -12,6 +12,11 @@ public struct ImportReport: Sendable {
     /// The same with those that Stop left: what the next import of the same files has to bring.
     public internal(set) var left = 0
     public internal(set) var seconds = 0.0
+    /// How many files To had before and lacks now, which it did not get again (`ImportPlan.before`), and what To is called.
+    public internal(set) var before = 0
+    public internal(set) var to = ""
+    /// Import Anyway was pressed.
+    var isAnyway = false
     /// The files that were not copied, each with the reason: `EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`. Those
     /// that one of two places alone did not get are in `places`.
     public internal(set) var failures: [String] = []
@@ -94,8 +99,9 @@ public struct ImportReport: Sendable {
     public var text: String {
         if let refused { return refused }
         var lines: [String] = []
+        let button = isAnyway ? Self.anyway : "Import"
         if isStopped {
-            lines.append("Stopped: \(copied.formatted()) of \(Self.files(total)) copied and checked. Import goes on where it stopped.")
+            lines.append("Stopped: \(copied.formatted()) of \(Self.files(total)) copied and checked. \(button) goes on where it stopped.")
         } else {
             let whole = whole, destination = destination
             // (A file that one place alone did not get does not count as copied.)
@@ -104,12 +110,14 @@ public struct ImportReport: Sendable {
                 ? ": " + whole.map { "\($0.got.formatted()) to \($0.name)" }.joined(separator: ", ") : ""
             lines.append("\(Self.files(count)) copied\(destination) and checked in \(Self.duration(seconds))\(each).")
         }
+        // (In the first line, which is what stays of an import when the window shows the next card.)
+        if before > 0 { lines[0] += " \(Self.before(before, to)), and \(before == 1 ? "was" : "were") not copied there again." }
         for end in ended {
             lines.append("\(end.name) \(end.reason): \(Self.files(end.files)) \(end.files == 1 ? "is" : "are") not "
                 + (end.folder.map { "in \($0)." } ?? "on it."))
         }
         for card in gone {
-            lines.append("\(card.source) was taken out: \(Self.files(card.files)) not copied. Put it back and press Import: what is there "
+            lines.append("\(card.source) was taken out: \(Self.files(card.files)) not copied. Put it back and press \(button): what is there "
                 + "already is skipped.")
         }
         for (failures, place) in [(failures, "")] + places.map({ ($0.failures, " to \($0.name)") }) where !failures.isEmpty {
@@ -123,6 +131,16 @@ public struct ImportReport: Sendable {
             lines += unread
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// The button that copies also what To had before.
+    public static let anyway = "Import Anyway"
+
+    /// `84 files were imported into Pictures before, but are not found there any more`. That is all that is known: nobody may take them
+    /// for being there, or anywhere.
+    public static func before(_ count: Int, _ to: String) -> String {
+        let (were, are) = count == 1 ? ("was", "is") : ("were", "are")
+        return "\(files(count)) \(were) imported into \(to) before, but \(are) not found there any more"
     }
 
     /// `1 file`, `2,226 files`.

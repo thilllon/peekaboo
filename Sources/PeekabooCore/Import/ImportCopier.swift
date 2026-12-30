@@ -23,7 +23,10 @@ public final class ImportCopier: @unchecked Sendable {
     }
 
     public let plan: ImportPlan
+    /// Is told of each file that has its name, once its disk was told to keep it.
+    private let record: ImportRecord?
     private let pieceSize: Int
+    private let isForSecond: Bool
     /// Made by `run`, before its lanes: that looks at their disks.
     private var destinations: [Destination] = []
     private let state: OSAllocatedUnfairLock<State>
@@ -43,11 +46,15 @@ public final class ImportCopier: @unchecked Sendable {
     var afterFile: ((_ source: URL) -> Void)?
     /// The lane of a source instead of its disk's.
     var lane: ((ImportSource) -> Int)?
+    /// How long, in ms, what a disk got waits until the disk is told to keep it: what a crash takes from the record.
+    var keepsAfter = 60_000.0
 
     /// `pieceSize`: what is read at a time.
-    public init(_ plan: ImportPlan, pieceSize: Int = 8 << 20) {
+    public init(_ plan: ImportPlan, record: ImportRecord? = nil, pieceSize: Int = 8 << 20) {
         self.plan = plan
+        self.record = record
         self.pieceSize = pieceSize
+        isForSecond = !plan.items.isEmpty && plan.items.allSatisfy(\.isGone)
         state = OSAllocatedUnfairLock(initialState: State(destinations: plan.request.destinations.count))
     }
 
@@ -126,7 +133,8 @@ public final class ImportCopier: @unchecked Sendable {
     /// since.
     public func folders(in place: Int? = nil) -> [URL] {
         state.withLock { state in
-            let n = place ?? state.toLookAt, root = plan.request.destinations[n]
+            // (Not in To when it neither gets nor has any, as it had them all before.)
+            let n = isForSecond ? 1 : place ?? state.toLookAt, root = plan.request.destinations[n]
             return state.folders.filter { state.photos[n][$0] != nil }.map {
                 $0.isEmpty ? root : root.appendingPathComponent($0, isDirectory: true)
             }
@@ -140,7 +148,7 @@ public final class ImportCopier: @unchecked Sendable {
     public func run() -> ImportReport {
         let started = Trace.now()
         destinations = zip(plan.request.destinations, plan.places).map {
-            Destination($0, $1, isOnly: plan.places.count == 1, wentWithItsDisk: wentWithItsDisk)
+            Destination($0, $1, isOnly: plan.places.count == 1, record: record, wentWithItsDisk: wentWithItsDisk, flushes: flushes)
         }
         var seen: Set<String> = []
         let folders = plan.items.map(\.folder).filter { seen.insert($0).inserted }
@@ -168,9 +176,10 @@ public final class ImportCopier: @unchecked Sendable {
         }
         group.wait()
         let gone = state.withLock { $0.ends.map { $0?.isGone == true } }
-        let notes = zip(destinations, gone).map { [flushes] in $0.end(isKnownGone: $1, flushes) }
+        let notes = zip(destinations, gone).map { $0.end(isKnownGone: $1) }
         return state.withLock { state in
             state.report.notes += notes.compactMap { $0 }
+            (state.report.before, state.report.to, state.report.isAnyway) = (plan.before, plan.places[0].folder, plan.request.isAnyway)
             // (What Stop left is not missing, unless there was no place for it any more.)
             let isLeft = state.isStopped && state.ends.contains { $0 == nil }
             state.report.missing = (isLeft ? state.through : plan.items.count) - state.whole
@@ -211,7 +220,9 @@ public final class ImportCopier: @unchecked Sendable {
         private static let workName = ".peekaboo-import"
         private let work: String
         private let isBusy: String
+        private let record: ImportRecord?
         private let wentWithItsDisk: ((URL) -> Bool)?
+        private let flushes: ((URL) -> Int32)?
         /// `root`, open while the import runs. Folders are made by it: once the disk is gone, a path could lead to another one.
         private var top: Int32 = -1
         /// The file `lock` in the working folder, held while the import runs.
@@ -222,6 +233,9 @@ public final class ImportCopier: @unchecked Sendable {
             var isEmpty = true
             /// Why something may not be kept.
             var error: Int32 = 0
+            /// The files that got their names since the disk was last told to keep what it has, at `kept`.
+            var named: [ImportRecord.Entry] = []
+            var kept = Trace.now()
 
             /// `code`: the error of a flush. (Servers and some disks flush files and no folders.)
             mutating func flushed(_ code: Int32) { if code != 0, !cannotFlush.contains(code) { error = code } }
@@ -234,10 +248,13 @@ public final class ImportCopier: @unchecked Sendable {
         }
         private let changed = OSAllocatedUnfairLock(initialState: Changed())
 
-        init(_ root: URL, _ place: ImportPlan.Place, isOnly: Bool, wentWithItsDisk: ((URL) -> Bool)?) {
+        init(_ root: URL, _ place: ImportPlan.Place, isOnly: Bool, record: ImportRecord?, wentWithItsDisk: ((URL) -> Bool)?,
+             flushes: ((URL) -> Int32)?) {
             self.root = root
             self.place = place
+            self.record = record
             self.wentWithItsDisk = wentWithItsDisk
+            self.flushes = flushes
             isBusy = "Another Peekaboo is importing into \(isOnly ? "this folder" : place.name)."
             work = root.path + "/" + Self.workName
         }
@@ -303,16 +320,10 @@ public final class ImportCopier: @unchecked Sendable {
 
         /// Has the disk keep what it got and takes the working folder away. What may not have been kept is said, but for a folder
         /// whose end the report has already (`isKnownGone`).
-        func end(isKnownGone: Bool = false, _ flushes: ((URL) -> Int32)? = nil) -> String? {
+        func end(isKnownGone: Bool = false) -> String? {
             defer { for file in [lock, top] where file >= 0 { close(file) } }
             guard lock >= 0 else { return nil }
-            let (isEmpty, error) = changed.withLock { [lock, isThere] changed in
-                for inode in Array(changed.folders.keys) { changed.flush(inode) }
-                if isThere, !changed.isEmpty {
-                    changed.flushed(flush(lock, F_FULLFSYNC, flushes?(URL(fileURLWithPath: work + "/lock", isDirectory: false))))
-                }
-                return (changed.isEmpty, changed.error)
-            }
+            let (isEmpty, error) = keep()
             // (By the open folder, which somebody may have moved.)
             unlinkat(top, Self.workName + "/lock", 0)
             unlinkat(top, Self.workName, AT_REMOVEDIR)
@@ -323,6 +334,34 @@ public final class ImportCopier: @unchecked Sendable {
                 return "\(gone.name) \(gone.reason) before everything was written to it. Import again to see what is missing."
             }
             return error == 0 ? nil : "\(place.disk) may not have kept everything: \(reason(error)). Import again to see what is missing."
+        }
+
+        /// Has the disk keep what it got, and then has the record know it. Not before: a power cut could take a photo whose name is in the
+        /// record already, and no import would bring it again. (One that is there and not in the record may come once more.)
+        @discardableResult
+        private func keep() -> (isEmpty: Bool, error: Int32) {
+            let (isEmpty, error, named) = changed.withLock { changed -> (Bool, Int32, [ImportRecord.Entry]) in
+                for inode in Array(changed.folders.keys) { changed.flush(inode) }
+                if isThere, !changed.isEmpty {
+                    changed.flushed(flush(lock, F_FULLFSYNC, flushes?(URL(fileURLWithPath: work + "/lock", isDirectory: false))))
+                }
+                changed.kept = Trace.now()
+                guard changed.error == 0, isThere else { return (changed.isEmpty, changed.error, []) }
+                defer { changed.named = [] }
+                return (changed.isEmpty, 0, changed.named)
+            }
+            if !named.isEmpty { record?.add(named) }
+            return (isEmpty, error)
+        }
+
+        /// `file` has its name; it is for the record, at the latest `limit` ms from now.
+        func got(_ file: ImageFile, _ content: UInt64, keepsAfter limit: Double) {
+            guard let id = place.id else { return }
+            let isDue = changed.withLock { changed in
+                changed.named.append(.init(file: ImportRecord.key(file, in: id), content: content))
+                return Trace.ms(since: changed.kept) >= limit
+            }
+            if isDue { keep() }
         }
 
         /// The folder at `path` got something that the disk is to keep. It is flushed at the end, or when many are open.
@@ -445,6 +484,8 @@ public final class ImportCopier: @unchecked Sendable {
         private var at = -1
         private var copies: [Copy] = []
         private var hash = SHA256()
+        /// What the record keeps of it.
+        private var sample: ImportRecord.Sample?
         private var problems: [Int: String] = [:]
         private var before: Int64 = 0, within: Int64 = 0
         /// By source, files that could not be read since the last one that could: a card that was pulled fails like a bad file until
@@ -546,7 +587,10 @@ public final class ImportCopier: @unchecked Sendable {
         private func take(_ piece: Piece) {
             guard !copier.isOver else { return dropCopies() }
             if piece.item != at { begin(piece) }
-            timed(\.hashing) { hash.update(bufferPointer: piece.data) }
+            timed(\.hashing) {
+                hash.update(bufferPointer: piece.data)
+                sample?.add(piece.data, at: within)
+            }
             timed(\.writing) { copies.removeAll { !write(piece, to: $0) } }
             within += Int64(piece.count)
             let done = before + within
@@ -562,6 +606,7 @@ public final class ImportCopier: @unchecked Sendable {
             at = piece.item
             within = 0
             hash = SHA256()
+            sample = copier.record == nil ? nil : .init(of: item(at).file)
             problems = [:]
             let takes = copier.state.withLock { [number] state in
                 if state.lanes[number].mark == nil { state.lanes[number].mark = (Trace.now(), 0) }
@@ -650,7 +695,7 @@ public final class ImportCopier: @unchecked Sendable {
                 return
             }
             if let files = unread.removeValue(forKey: item.source) { ended(files, of: item.source) }
-            let digest = hash.finalize(), isPhoto = FolderScanner.isSupported(name: item.name)
+            let digest = hash.finalize(), isPhoto = FolderScanner.isSupported(name: item.name), content = sample?.content
             var placed = 0
             while let copy = copies.popLast() {
                 let n = copy.destination, place = copier.destinations[n].place
@@ -665,6 +710,7 @@ public final class ImportCopier: @unchecked Sendable {
                         let onto = copier.destinations.count > 1 ? " to \(place.name)" : ""
                         state.report.notes.append("\(title): copied\(onto) without its Finder tags (\(reason(withoutAttributes)))")
                     }
+                    if let content { timed(\.flushing) { copier.destinations[n].got(item.file, content, keepsAfter: copier.keepsAfter) } }
                 case .stopped: return drop(copy)
                 case .different:
                     drop(copy)
@@ -678,7 +724,9 @@ public final class ImportCopier: @unchecked Sendable {
             copier.state.withLock { [problems, placed] state in
                 state.through += 1
                 if isWhole { state.whole += 1 }
-                for n in item.needs.indices where isPhoto && !item.needs[n] { state.photos[n][item.folder, default: 0] += 1 }
+                for n in item.needs.indices where isPhoto && !item.needs[n] && !(n == 0 && item.isGone) {
+                    state.photos[n][item.folder, default: 0] += 1
+                }
                 for (n, problem) in problems {
                     if state.failures.count > 1 { state.failures[n].append("\(title): \(problem)") } else {
                         state.report.failures.append("\(title): \(problem)")
