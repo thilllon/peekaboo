@@ -201,7 +201,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⌘C · ⌥⌘C · ⇧⌘R · `e` | copy image · copy path · reveal in Finder · open in editor |
 | ⌘E · ⇧⌘E | export the photo · every pick as a JPEG or HEIC: size, quality, metadata, folder and name in one sheet |
 | ⌘P · ⇧⌘P | print the photo · every pick, on contact sheets or one a page, or save them as a PDF |
-| ⇧⌘S · ⌥-drag · right-click | share sheet (File › Share All Picks… shares every pick) · drag the photo out into Finder or another app · file actions and marks |
+| ⇧⌘S · ⌥-drag · right-click | share sheet (File › Share All Picks… shares every pick) · drag the photo out into Finder or another app · file actions and marks. In the grid a plain drag takes out all the photos selected, and ⇧⌘S, ⌘C, ⌥⌘C and ⇧⌘R are for them all |
 
 Every binding is configurable, and swipes, clicks and mouse buttons can be bound like keys (`swipe_left`, `mouse4`;
 none is by default); the full table is in [docs/CONFIG.md](docs/CONFIG.md#default-keymap).

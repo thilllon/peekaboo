@@ -768,8 +768,9 @@ built the first time you open it, never at launch, and lets go of its thumbnails
 Photos selected in the grid have a lighter ground, and how many there are stands at the bottom of the grid and in its title
 (`1,240 of 5,000 · 12 selected`). While any are, the keys and menus of the grid mean **all of these and no other photo**: `x`
 rejects them, `3` rates them, `cmd+backspace` asks and moves them to the Trash, `m`, `c`, `f2` and `cmd+e` move, copy, rename and
-export them, each with one ⌘Z. `e`, `cmd+p` and an `exec:` key take them too, and nothing takes those back. It is the action's
-[batch](#batches), `batch.selected:<action>`, which a key can also name.
+export them, each with one ⌘Z. `e`, `cmd+p` and an `exec:` key take them too, and nothing takes those back. `cmd+c`,
+`cmd+opt+c`, `cmd+shift+r`, `cmd+shift+s` and `shift+e` [copy, show in Finder, share and open](#several-photos-at-once) them all,
+and so does a drag out of the grid. It is the action's [batch](#batches), `batch.selected:<action>`, which a key can also name.
 
 | What you do | What is selected then |
 |---|---|
@@ -783,7 +784,7 @@ export them, each with one ⌘Z. `e`, `cmd+p` and an `exec:` key take them too, 
 | ⇧ and such a key | everything on the way as well. Not where `[keys]` or the built-in keymap has something else for the key with ⇧: `shift+space` goes back |
 | `select.all` (`cmd+a`), `select.none` (`cmd+shift+a`), `select.invert` (`cmd+opt+i`) | every photo browsed, none, those that were not |
 | `esc` | as before the rectangle while you draw one; else, when no batch runs, none |
-| drag from a photo, double-click it, click to bring the window forward | as before |
+| drag from a photo, which takes it [out to another app](#several-photos-at-once), or all those selected if it is one of them; double-click it, click to bring the window forward | as before |
 | a [filter](#filters), a photo moved away, trashed, or saved anew by another app | those that are still there; a toast counts the others, but for those moved or trashed, when they are ten or more |
 | an `exec:` that writes to them, a rotation saved | as before |
 | another order, a rename, marks | as before |
@@ -799,18 +800,19 @@ export them, each with one ⌘Z. `e`, `cmd+p` and an `exec:` key take them too, 
   it, with its rotation saved, and when ⌘Z brings it back from another disk. When another app writes to it, a command started from
   the viewer, or one that goes on in the background once it has ended, it is not selected any more, and a toast counts them when
   they are ten or more.
-- **One photo at a time**: `file.delete`, `file.share`, `file.reveal`, `file.copy_image`, `file.copy_path`, `file.copy_name`,
-  `file.open_with_chooser`, `file.save_rotation` and `view.sync_clock` are refused while several photos are selected, or another
-  one than the one with the border. So is a key whose list does two things to photos. What goes to another photo after a mark
-  (`nav.next`, a jump, the next burst or folder) is left out. `view.filter:same` goes by the photo with the border.
-- `file.open_with:<app>` on more than 20 photos asks first.
+- **One photo at a time**: `file.delete`, `file.save_rotation` and `view.sync_clock` are refused while several photos are
+  selected, or another one than the one with the border. So is a key whose list does two things to photos. What goes to another
+  photo after a mark (`nav.next`, a jump, the next burst or folder) is left out. `view.filter:same` goes by the photo with the
+  border.
+- `file.open_with:<app>` and `file.open_with_chooser` on more than 20 photos ask first, and so does `file.reveal` on photos in
+  more than five folders.
 - `shift+s` and `shift+d` put two photos or more that are selected [side by side](#compare), and step through them alone. They
   stay selected.
 - `batch.picks:…`, `batch.filtered:…`, `file.trash_rejects` and the other ids that name their photos themselves mean those, and in the viewer
   every key means the photo on screen, whatever is selected in the grid behind it.
 - A photo whose file another app has replaced or written to since is left as it is, and the summary names it (`1 failed:
-  IMG_0042.jpg was changed or replaced since it was selected: left as it is`). Open With and a print take the file as it is by
-  then. Of a [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) this is so of the JPEG: another RAW under the same name goes unnoticed.
+  IMG_0042.jpg was changed or replaced since it was selected: left as it is`). A print takes the file as it is by then. Of a
+  [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) this is so of the JPEG: another RAW under the same name goes unnoticed.
 - While a folder is still being listed you can select among its first photos, which stay selected as the rest comes in;
   `select.all` and `select.invert` are refused until all of them are listed.
 
@@ -1418,6 +1420,7 @@ action is one of these, written as on its own:
 | `file.move:<target>` | to a slot, a path, `ask` or `last`; a relative one (`./_out`) is a folder next to each photo |
 | `file.copy:<target>` | the same as `file.copy_picks` / `file.copy_filtered`: never replacing a file, skipping copies made before |
 | `file.open_with:<app>` | in one app, all at once |
+| `file.share`, `file.reveal`, `file.copy_image`, `file.copy_path`, `file.copy_name`, `file.open_with_chooser` | `batch.selected:` alone: [given to other apps](#several-photos-at-once), without a change to any file |
 | `file.rename`, `file.rename:<template>` | one [rename](#rename) template for every photo, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
 | `file.export`, `file.export:<recipe>` | a JPEG or a HEIC of it, as an [export](#export) of one photo makes, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
 | `file.print` | one print, on contact sheets or a photo a page, on paper or as a PDF (see [print](#print)) |
@@ -1778,7 +1781,8 @@ loaded at launch.
 `file.open_with:<app>` looks the argument up in `[apps]` first, then treats it as a path (if it contains
 `/`), a bundle id (`com.apple.Preview`), or an app name (`Pixelmator Pro`, searched in `/Applications`,
 `/System/Applications` and `~/Applications`). `file.open_with_chooser` (`shift+e`) lists the apps that
-can open the file. A [command of another app](#shortcuts-applescript-and-the-command-line) names one under `[apps]` only.
+can open the file, or [every one](#several-photos-at-once) of those selected in the thumbnail grid. A
+[command of another app](#shortcuts-applescript-and-the-command-line) names one under `[apps]` only.
 
 ### Share, drag out and the context menu
 
@@ -1788,13 +1792,35 @@ can open the file. A [command of another app](#shortcuts-applescript-and-the-com
   Peekaboo knows them (the folder's read and every mark since).
 - **Drag out**: ⌥-drag the photo out of the window into Finder, Mail or any app that takes files: it drags the file (a
   copy; the photo stays in the folder), wherever the image is and whatever its zoom. A plain drag still pans a zoomed
-  photo or moves the window. A drag back onto the window opens nothing.
+  photo or moves the window. A drag back onto the window opens nothing. In the [thumbnail grid](#several-photos-at-once) a plain
+  drag does it, as nothing else is dragged there.
 - **Context menu**: a right-click (or control-click) on the viewer, below the title bar, lists Open With…, Reveal in
   Finder, Share…, Print…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, Export…, the rating, label and flag (the
   photo's own checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
   compare mode it is about the pane under the pointer, which it selects.
 
 The share picker and the menu are made when you ask for them: nothing of them is built at launch or as you browse.
+
+#### Several photos at once
+
+With photos [selected](#selecting-in-the-grid) in the thumbnail grid in front, these are about all of them, in the order they
+are browsed. Of a [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) the JPEG goes, as from the viewer, and never a sidecar.
+
+| | Other apps get |
+|---|---|
+| `file.copy_image` | the files: Finder pastes them all, Mail and Notes attach them, a plain text gets their paths. One photo alone also gives its pixels, as in the viewer |
+| `file.copy_path`, `file.copy_name` | the paths or the names, one a line; one that has a line break in itself is left out, and named |
+| `file.reveal` | a Finder window for each folder, with its photos selected; it asks first when they are in more than five |
+| `file.share` | the files, in the macOS share sheet |
+| `file.open_with_chooser` | the files, in one app of those that open every kind of file among them; it asks before it opens more than 20 |
+| a drag from one of them | the files. The photo you pull lies on top of up to four of the others, and macOS shows how many there are |
+
+- A drag from a photo that is not selected takes that one alone. No drag changes what is selected. Escape ends it.
+- Other apps get copies, whichever key you hold: none can move or delete your photos through a drag. Dropped on a window of
+  Peekaboo it does nothing.
+- What was changed, replaced or deleted since you selected it is not given to anyone, and the toast names it: `Copied 38 of 40
+  photos · 2 failed: IMG_0042.jpg is no longer there (+1 more)`.
+- What you copied stays on the pasteboard when Peekaboo quits.
 
 ### Print
 

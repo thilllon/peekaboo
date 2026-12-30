@@ -119,11 +119,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             actions.confirmDelete = { [weak self] message, informative in
                 self?.confirm(message, informative, "Delete") ?? false
             }
+            // Nor writes over the user's pasteboard: it has one of this process.
+            actions.pasteboard = { NSPasteboard(name: NSPasteboard.Name("Peekaboo-headless-\(getpid())")) }
             // Nor opens another app: a test sees what would open (`openedInApp`).
             actions.openFiles = { [weak self] urls, app, completion in
                 self?.openedInApp?(urls, app)
                 completion(nil)
             }
+            // Nor asks for one in a menu (a test gives `pickApp` its answer), nor shows files in Finder.
+            actions.pickApp = { _, _ in nil }
+            actions.revealFiles = { _ in }
             // Nor the rename sheet: a test answers it (`answerRename`), else it is cancelled.
             actions.askRename = { [weak self] question, _, answer in answer(self?.answerRename?(question)) }
             // Nor the export sheet, likewise (`answerExport`).
@@ -2544,6 +2549,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let controller = MetadataWindowController(uiState: uiState, presentation: presentation)
             // Its close button too.
             controller.onClose = { [weak self] in self?.metadataOpen = false }
+            controller.listView.onCopy = { [weak self] in self?.fileActions.copyString($0) }
             metadataWindow = controller
         }
         metadataOpen = true
@@ -3362,8 +3368,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                           pipeline: pipeline, window: window) { [uiState] in uiState.setPrintLayout(several, $0) }
     }
 
-    /// So many photos selected open in another app without a question.
-    private static let opensUnasked = 20
+    /// So many photos selected open in another app without a question, and are shown in so many windows of Finder.
+    private static let opensUnasked = 20, revealsUnasked = 5
 
     /// `batch.picks:<action>` / `batch.filtered:<action>` (#124): `action` (`Action.isBatchable`) on every photo of the
     /// browsing set flagged Pick, that the filter keeps or that is selected in the thumbnail grid (`batch.selected:`, #115; a
@@ -3373,9 +3379,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// the rejects' are; an open with hands every photo to the app at once (of many selected, after a question); an `exec:` runs
     /// once per photo, each waited for, `{index}` and `{count}` counting among them; an export (#127) makes a new file of each,
     /// not turned as on screen, and is one undo; a rating, a label or a flag (#115) asks nothing, is one undo, and shows on all of
-    /// them at once when it ends. The folder's rescans wait for a trash, a move or an `exec:` to end, which lists the folder once.
-    /// The picks and the filter's photos are those the viewer knows (the folder's tag read and every mark since); of those
-    /// selected, one whose file is another by its turn, but for what an `exec:` made of it, is left alone (`FileActions.Noun.check`).
+    /// them at once when it ends. Those selected can also be shared, shown in Finder, copied and opened in an app chosen in a menu
+    /// (`Action.handsOut`), which changes no file: a batch may run meanwhile, unless it renames. The folder's rescans wait for a
+    /// trash, a move or an `exec:` to end, which lists the folder once. The picks and the filter's photos are those the viewer knows
+    /// (the folder's tag read and every mark since); of those selected, one whose file is another by its turn, but for what an
+    /// `exec:` made of it, is left alone (`FileActions.Noun.check`).
     private func runBatch(_ scope: Action.BatchScope, _ action: Action) {
         guard config.ratingStorage == .finderTags || scope == .selected && !action.marks else {
             refuse("\(scope == .selected ? "Ratings" : "Picks and filters") are off ([rating] storage = \"none\")")
@@ -3410,7 +3418,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard listsPresentNames() else { return }
-        if let busy = fileActions.busyBatch {
+        if let busy = action.handsOut ? fileActions.busyRename : fileActions.busyBatch {
             refuse(busy)
             return
         }
@@ -3429,6 +3437,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if let still = fileActions.stillParts(files) ?? (awaitsListing(files) ? stillReading : nil) { return refuse(still) }
         default: break
         }
+        /// A key of the grid, perhaps after ⌘A: nothing takes back thousands of files handed to an app.
+        func opens(in app: String) -> Bool {
+            kept != nil || files.count <= Self.opensUnasked
+                || confirm("Open \(photos.counted(files.count)) in \(app)?", "Every photo \(which) opens at once.", "Open")
+        }
         switch action {
         case .copy(let target):
             copy(kept.map { .filtered($0) } ?? .selected(files), count: files.count, to: target)
@@ -3445,12 +3458,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                           "Move to Trash") else { return refuse(nil) }
             handle(fileActions.removeAll(files, to: .trash, photos: photos))
         case .openWith(let app):
-            // A key of the grid, perhaps after ⌘A: nothing takes back thousands of files handed to an app.
-            if kept == nil, files.count > Self.opensUnasked, let name = fileActions.appName(app) {
-                guard confirm("Open \(photos.counted(files.count)) in \(name)?",
-                              "Every photo \(which) opens at once.", "Open") else { return refuse(nil) }
+            if let name = fileActions.appName(app), !opens(in: name) { return refuse(nil) }
+            handle(fileActions.openWith(app, files, photos: photos))
+        case .share:
+            fileActions.handOut(files) { [weak self] _, urls in
+                self?.presentSharePicker(urls, at: nil)
+                return FileActionResult(toast: urls.count == files.count ? nil : "Sharing \(photos.counted(urls.count, of: files.count))")
             }
-            handle(fileActions.openWith(app, files.map(\.url), photos: photos))
+        case .reveal, .copyImage, .copyPath, .copyName, .openWithChooser:
+            if action == .reveal {
+                let folders = FileActions.folders(of: files).count
+                guard folders <= Self.revealsUnasked
+                    || confirm("Show \(photos.counted(files.count)) in \(folders) Finder windows?",
+                               "Finder opens a window for each folder they are in.", "Show in Finder") else { return refuse(nil) }
+            }
+            fileActions.handOut(action, files, in: frontWindow, opens: opens)
         case .exec(let template):
             handle(fileActions.execAll(template, on: files, photos: photos))
         case .print:
@@ -4012,17 +4034,21 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             refuse("Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
             return
         }
-        guard listsPresentNames() else { return }
-        if let busy = fileActions.busyRename {
-            refuse(busy)
-            return
-        }
+        guard handsOutNames() else { return }
         let shared = browsing(flagged: .picks)
         guard !shared.isEmpty else {
             refuse("No picks: P picks the photo on screen")
             return
         }
         presentSharePicker(shared.map(\.url), at: nil)
+    }
+
+    /// Files can go to other apps by the names they are listed by; false, and said, while a rename is under way.
+    private func handsOutNames() -> Bool {
+        guard listsPresentNames() else { return false }
+        guard let busy = fileActions.busyRename else { return true }
+        refuse(busy)
+        return false
     }
 
     private func presentSharePicker(_ urls: [URL], at point: CGPoint?) {
@@ -6577,6 +6603,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             self.clearSelection()
             self.chosen = chosen  // the photo clicked
         }
+        grid.page.onPull = { [weak self] in self?.dragOut($0) }
         grid.page.onRectangle = { [weak self] in self?.select(in: $0, begins: $1) }
         grid.page.onRectangleEnd = { [weak self] in self?.rectangleEnded() }
         grid.page.onDoubleClick = { [weak self] file in
@@ -6646,6 +6673,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
         case .grid: bringViewerForward()
         case .escape:
+            if grid?.page.endPull() == true { return }
             if grid?.page.endRectangle() == true { return cancelRectangle() }
             if fileActions.stopBatch() { hud.showToast("Stopping…") } else if !clearSelection() { grid?.close() }
         case .close: grid?.window?.performClose(nil)
@@ -6721,8 +6749,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `actions` as the window in front means them: in the grid with photos selected, what is done to photos is done to all of
     /// these (`batch.selected:`), never to the one with the border alone. The photos stay selected, so nothing that goes to another
     /// photo comes with it (auto-advance). Nil when it is refused, and said: what works on one photo only, and a key with several
-    /// actions, of which the first would keep the others from running. (Internal for tests, which open no Finder and leave the
-    /// clipboard.)
+    /// actions, of which the first would keep the others from running. (Internal for tests.)
     func onSelection(_ actions: [Action]) -> [Action]? {
         guard gridInFront, !pipeline.selection.isEmpty else { return actions }
         func refused(_ actions: [Action], _ why: String) -> [Action]? {
@@ -6735,7 +6762,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return refused([action], count == 1 ? "another photo is selected than the one with the border"
                            : "one photo at a time, and \(Self.grouped(count)) are selected")
         }
-        let taking = actions.filter(\.isBatchable)
+        let taking = actions.filter { $0.runs(on: .selected) }
         guard taking.count < 2 else { return refused(taking, "one at a time while photos are selected") }
         guard !taking.isEmpty else { return actions }
         return actions.compactMap { $0.moves ? nil : scoped($0) }
@@ -6743,13 +6770,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `action` on the photos selected, if it is done to photos and the grid is in front with some selected.
     private func scoped(_ action: Action) -> Action {
-        gridInFront && !pipeline.selection.isEmpty && action.isBatchable ? .batch(.selected, action) : action
+        gridInFront && !pipeline.selection.isEmpty && action.runs(on: .selected) ? .batch(.selected, action) : action
     }
 
     /// What is done to one photo and never to many.
     private static func takesOnePhoto(_ action: Action) -> Bool {
         switch action {
-        case .delete, .saveRotation, .share, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .syncClock: return true
+        case .delete, .saveRotation, .syncClock: return true
         default: return false
         }
     }
@@ -6905,6 +6932,32 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         selectedLast = photo
         selectionMayHaveChanged()
         return photo
+    }
+
+    /// `photo` is pulled out of the grid: it goes to another app, with all the others selected if it is one of them. If it is not it
+    /// goes alone, and they stay selected: a drag, which may miss, changes no selection.
+    private func dragOut(_ photo: ImageFile) {
+        guard let grid, handsOutNames() else { return }
+        let isSelected = pipeline.index(of: photo.url, name: photo.name).map(pipeline.selection.contains) == true
+        let files = isSelected ? selectedPhotos() : [photo]
+        // Of those that come along the ones in view, whose pictures are there.
+        var under = [photo]
+        for (file, _) in grid.tiles.photosInView where isSelected && under.count < min(DragPile.most, files.count) {
+            guard file != photo, let place = pipeline.index(of: file.url, name: file.name) else { continue }
+            if pipeline.selection.contains(place) { under.append(file) }
+        }
+        let sheets = min(DragPile.most, files.count), scale = grid.window?.backingScaleFactor ?? 2
+        let pictures = under.map(grid.tiles.loader.picture) + Array(repeating: nil, count: sheets - under.count)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let pile = DragPile.draw(pictures, scale: scale)
+            DispatchQueue.main.async {
+                self?.fileActions.handOut(files) { _, urls in
+                    guard grid.page.dragOut(urls, pile) else { return .dismissed }
+                    return FileActionResult(toast: urls.count == files.count ? nil
+                                            : "Dragging \(FileActions.Noun.selected.counted(urls.count, of: files.count))")
+                }
+            }
+        }
     }
 
     /// The selection is as it was when the mouse was pressed; the next Shift starts from the photo on screen. False when none was.

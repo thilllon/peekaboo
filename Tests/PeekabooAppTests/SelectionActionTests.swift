@@ -122,9 +122,7 @@ final class SelectionActionTests: GridMouseCase {
             asked.append(message)
             return false
         }
-        // Not run: they would open the Finder, or take the clipboard, were they not refused.
-        let actions: [Action] = [.delete, .share, .reveal, .copyPath, .copyName, .copyImage, .openWithChooser, .saveRotation,
-                                 .syncClock]
+        let actions: [Action] = [.delete, .saveRotation, .syncClock]
         select(grid, [2, 5, 7])
         for action in actions {
             hud(viewer).showToast("")
@@ -197,6 +195,7 @@ final class SelectionActionTests: GridMouseCase {
         var opened: [[String]] = []
         viewer.openedInApp = { urls, _ in opened.append(urls.map(\.lastPathComponent)) }
         viewer.run([.openWith("/System/Applications/Preview.app")])
+        XCTAssertTrue(spin(30) { !opened.isEmpty })
         XCTAssertEqual(opened, [photos])
 
         _ = run(viewer, [.exec("echo {index} of {count} {name} >> {dir}/../ran")])
@@ -228,6 +227,7 @@ final class SelectionActionTests: GridMouseCase {
         click(grid, 0)
         click(grid, 19, .shift)
         viewer.run([open])
+        XCTAssertTrue(spin(30) { !opened.isEmpty })
         XCTAssertEqual(asked, [])
         XCTAssertEqual(opened, [20])
         viewer.run([.selectAll])
@@ -236,6 +236,7 @@ final class SelectionActionTests: GridMouseCase {
         XCTAssertEqual(opened, [20])
         answer = true
         viewer.run([open])
+        XCTAssertTrue(spin(30) { opened.count == 2 })
         XCTAssertEqual(opened, [20, 24])
     }
 

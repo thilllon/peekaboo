@@ -83,7 +83,10 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         if presentation == .interactive { window.setFrameAutosaveName(Self.frameAutosaveName) }
         window.delegate = self
         buildContent(in: window)
-        if presentation == .headless { observers.append(window.keepOffScreen()) }
+        if presentation == .headless {
+            observers.append(window.keepOffScreen())
+            page.beginDragOut = { _, _ in }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
@@ -197,6 +200,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         page.finishRectangle()
+        page.endPull()
         onClose?()
         tiles.close()
         shownRevision = nil

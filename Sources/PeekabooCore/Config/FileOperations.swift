@@ -3547,11 +3547,15 @@ public final class FileOperations {
     }
 
     /// Throws for a photo whose file is no more the one that was listed as `file` (`FileStamp`): another one has its name by now,
-    /// or it was written to since, but for what `versions` knows. One that is gone, or that no listing has seen, passes: what is
-    /// done to it says so.
-    public static func requireAsListed(_ file: ImageFile, _ versions: OwnVersions) throws {
-        guard let listed = FileStamp(file), let now = FileStamp.read(file.url), !versions.isSame(listed, now) else { return }
-        throw Failure("\(file.name) was changed or replaced since it was selected: left as it is")
+    /// or it was written to since, but for what `versions` knows. One that no listing has seen passes, and so does one that is
+    /// gone: what is done to it says so. When that is another app's to do (`isHandedOut`), this one does.
+    public static func requireAsListed(_ file: ImageFile, _ versions: OwnVersions, isHandedOut: Bool = false) throws {
+        guard let now = FileStamp.read(file.url) else {
+            if isHandedOut { throw Failure("\(file.name) is no longer there") }
+            return
+        }
+        guard let listed = FileStamp(file), !versions.isSame(listed, now) else { return }
+        throw Failure("\(file.name) was changed or replaced since it was selected" + (isHandedOut ? "" : ": left as it is"))
     }
 
     // MARK: Finder tags

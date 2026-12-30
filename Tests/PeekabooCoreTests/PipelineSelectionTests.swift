@@ -579,6 +579,14 @@ final class PipelineSelectionTests: PipelineTestCase {
         XCTAssertThrowsError(try FileOperations.requireAsListed(files[1], versions))
         try append(2)
         XCTAssertThrowsError(try FileOperations.requireAsListed(files[2], versions))
+        // One that is gone is told by what is done to it, unless another app is to do that.
+        try FileManager.default.removeItem(at: files[0].url)
+        XCTAssertNoThrow(try FileOperations.requireAsListed(files[0], versions))
+        XCTAssertThrowsError(try FileOperations.requireAsListed(files[0], versions, isHandedOut: true)) {
+            XCTAssertEqual("\($0)", "0.jpg is no longer there")
+        }
+        XCTAssertNoThrow(try FileOperations.requireAsListed(ImageFile(url: files[1].url, name: "1.jpg", byteSize: 0, modified: 0, fileID: 0),
+                                                            versions, isHandedOut: true), "opened before its folder was listed")
     }
 
     /// What a command is making of a file is no version yet, seen while it runs, whether that is told before its end or after: the

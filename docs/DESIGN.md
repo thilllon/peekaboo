@@ -1340,6 +1340,19 @@ viewers score 21–26 dB and alias 10–25× more.
     key's actions into `batch.selected:` ones in one place, for keys, menus and commands alike, so that no action can fall
     through to the photo with the border. A batch holds the photos as they were listed when the key was pressed and compares
     each one's size, date and file ID with the file at its turn (`requireAsListed`, a `stat`).
+  - *Handing out* (`Action.handsOut`, `FileActions.handOut`). What goes to other apps is compared the same way on a queue of its
+    own, all of it before anything goes, so the main thread neither waits for a drive nor gives a file that is another one by
+    then. The last copy asked for counts, and what another app copied meanwhile. The apps of Open With… are asked for by kind of file.
+  - *Many files on a pasteboard* (`FilePromise`, a copy and a drag alike). To write 5,000 file URLs takes 360 ms of CPU, and a
+    drag writes them as it begins. Promised they take 30 ms (500: 4 ms), but may not stay so: another process that asks for them is
+    answered one at a time, and the system gave up at 73 of 5,000. So they are given right after, through the pasteboard's own
+    items, a millisecond in a turn of the main queue (500 in 70 ms, 5,000 in 0.8 s), until something else is copied.
+    Not on another thread: AppKit guards no pasteboard, and one that gave them put files on a newer copy or crashed the process, on
+    slow cores alone. Nor by a timer, which macOS slows down for an app behind others. Up to ten are written as they are, like one.
+  - *Drag out.* The page tells the window that a photo is pulled (4 points, nothing held down) and begins the drag when it is known
+    what goes, a millisecond or so later, from the newest event of the mouse; let go before that, nothing happens. The picture
+    (`DragPile`) is one image for all, drawn on another thread from the thumbnails the tiles show; AppKit draws the number. The
+    mask is a copy for others and nothing within the app.
   - *The way back* (`select.again`) is a ring of eight selections (`SelectionHistory`, the pipeline's): letting go of 100,000
     photos keeps 12 KB of bits. The bits alone, moved along with the set as the selection is, for as long as the set is the
     pipeline's own array: a second reference to that would make a photo that leaves it in place, as a step off one that the

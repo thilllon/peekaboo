@@ -119,7 +119,8 @@ public enum Action: Hashable, Sendable {
     /// filter's result (`batch.filtered:<id>`) or of the grid's selection (`batch.selected:<id>`, #115), in its order, in the
     /// background (#124): `file.trash`,
     /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.export` (#127), `file.print`,
-    /// `exec:<command>`, or a rating, a label or a flag for all of them (#115; `Action.isBatchable`).
+    /// `exec:<command>`, or a rating, a label or a flag for all of them (#115; `Action.isBatchable`). Of the grid's selection also
+    /// what hands files to other apps (`Action.handsOut`).
     indirect case batch(BatchScope, Action)
     // meta (stored as Finder tags)
     case rate(Int)
@@ -234,9 +235,8 @@ public enum Action: Hashable, Sendable {
             guard ["pick", "reject", "none"].contains(arg) else { return nil }
             self = .flag(arg)
         default:
-            guard !inBatch, let scope = Action.batchScope(of: name), let action = Action(id: arg, inBatch: true), action.isBatchable else {
-                return nil
-            }
+            guard !inBatch, let scope = Action.batchScope(of: name), let action = Action(id: arg, inBatch: true),
+                  action.runs(on: scope) else { return nil }
             self = .batch(scope, action)
         }
     }
@@ -307,6 +307,18 @@ public enum Action: Hashable, Sendable {
         default: return marks
         }
     }
+
+    /// Gives other apps the photo on screen, or all those selected in the thumbnail grid (`batch.selected:`, #115), and changes no
+    /// file: the share picker, Finder, the pasteboard, the menu of apps.
+    public var handsOut: Bool {
+        switch self {
+        case .share, .reveal, .copyImage, .copyPath, .copyName, .openWithChooser: return true
+        default: return false
+        }
+    }
+
+    /// It can be done to many photos, to those of `scope`.
+    public func runs(on scope: BatchScope) -> Bool { isBatchable || scope == .selected && handsOut }
 
     /// The destination a move, a copy or an export names (a slot, a path, `ask` or `last`), a batch's too: what the config
     /// checks.

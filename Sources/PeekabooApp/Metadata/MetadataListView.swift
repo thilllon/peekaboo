@@ -25,6 +25,8 @@ final class MetadataListView: NSView {
     private var mapView: NSView?
     /// A header was clicked: the title of its section.
     var onToggle: ((String) -> Void)?
+    /// A field is to be copied.
+    var onCopy: ((String) -> Void)?
 
     override var isFlipped: Bool { true }
 
@@ -149,8 +151,6 @@ final class MetadataListView: NSView {
     }
 
     @objc private func copyText(_ item: NSMenuItem) {
-        guard let text = item.representedObject as? String else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        if let text = item.representedObject as? String { onCopy?(text) }
     }
 }
