@@ -557,6 +557,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     var rescanPace: RescanPace
     var paceClock = Trace.now
     private var paceCheckScheduled = false
+    /// The next listing is one of `lookAgain`.
+    private var looksAgain = false
 
     // Full screen and chrome
     private var instantFullscreen: (frame: NSRect, style: NSWindow.StyleMask)?
@@ -7237,6 +7239,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
 
+    /// A listing brought photos into `folders` that were written less than `settleMs` before: when it caught one halfway, nothing
+    /// tells of its end (no folder changes with it), and its capture time and its small picture would stay those of a part. So
+    /// the folders count as changed once more when that time has passed.
+    private func lookAgain(at folders: Set<String>) {
+        guard !folders.isEmpty, rescanPace.interval > 0 else { return }
+        let generation = openGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + pipeline.config.tuning.settleMs / 1000) { [weak self] in
+            guard let self, generation == self.openGeneration else { return }
+            self.looksAgain = true
+            guard case .set(let set) = self.browseSource else { return self.folderChanged() }
+            self.folderChanged(folders.compactMap(set.folderItem(atPath:)))
+        }
+    }
+
     /// What a rescan's listing is compared with, taken on the main thread as it begins; the browsing set itself goes to
     /// the listing thread as array references (`browsingSnapshot`, O(1)), never back. Another session or a file action
     /// since (each bumps `listingEpoch`) makes the result stale. Anything else that changes the set changes only stamps
@@ -7249,11 +7265,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let revision: Int
         let unlisted: ImageFile?
         let shown: ImageFile?
+        /// A photo written later may still be written (`lookAgain`).
+        let settled: TimeInterval
     }
 
     private func rescanBase() -> RescanBase {
         RescanBase(generation: openGeneration, epoch: listingEpoch, revision: pipeline.filesRevision,
-                   unlisted: Self.following(FileActions.renamesInFlight, unlistedFile), shown: pipeline.currentFile)
+                   unlisted: Self.following(FileActions.renamesInFlight, unlistedFile), shown: pipeline.currentFile,
+                   settled: Date().timeIntervalSince1970 - pipeline.config.tuning.settleMs / 1000)
     }
 
     /// The browsing set for the listing thread: the pipeline's files, or while a filter is on every file and the
@@ -7346,12 +7365,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 rescan = Rescan(set: [], browsing: kept, in: BrowseSet(items: [.folder(folder)]), unlisted: base.unlisted,
                                 shown: shown, always: !kept.isEmpty)
             }
-            let result = RescanHandover(rescan)
+            let result = RescanHandover(rescan), written = rescan?.folders(writtenAfter: base.settled) ?? []
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()
                 guard base.generation == self.openGeneration else { return self.take(result, since: started) { _ in nil } }
                 self.rescanInFlight = false
+                self.lookAgain(at: written)
                 if reopens, self.refusedListing != nil {
                     self.rescanQueued = false
                     // Closed meanwhile (#154), minimized or hidden: `open` would order the window in, so nothing
@@ -7449,12 +7469,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let opened = unlistedFile
         // Opened before its folder listed it: nothing but this listing asks for its tags and its metadata.
         let joined = opened != nil && rescan.listsUnlisted
+        let looked = looksAgain
+        looksAgain = false
         if let unlisted = opened, rescan.listsUnlisted || unlisted != Self.following(renamed, current) {
             unlistedFile = nil  // listed now, or the user moved on: it leaves the set with this listing
             if let without = rescan.withoutUnlisted { outcome = without }
         }
         guard case .changed(let files, let place) = outcome else {
-            if joined { readPicks() }  // decoded meanwhile, it has the size and date listed: no new set
+            if joined || looked { readPicks() }  // decoded meanwhile, it has the size and date listed: no new set
             return false
         }
         if files.isEmpty {
@@ -7927,12 +7949,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 Rescan(tree: $0, browsing: browsing, unlisted: base.unlisted, shown: shown, always: always, merges: merges)
             } ?? Rescan(set: listed.map { ($0.item, $0.result.map(\.files)) }, browsing: browsing, in: set,
                         unlisted: base.unlisted, shown: shown, renamed: !renamed.isEmpty, always: always, merges: merges)
-            let result = RescanHandover(rescan)
+            let result = RescanHandover(rescan), written = rescan.folders(writtenAfter: base.settled)
             DispatchQueue.main.async {
                 guard let self else { return }
                 let started = Trace.now()
                 guard base.generation == self.openGeneration else { return self.take(result, since: started) { _ in nil } }
                 self.rescanInFlight = false
+                self.lookAgain(at: written)
                 // The folders not listed again keep their files as the set had them when the listing began: once the
                 // pipeline has restamped one since (or the filtered set changed), those are stale too. So is an order made
                 // before the last capture time arrived or the setting changed: the folders merge in one change (#205).
