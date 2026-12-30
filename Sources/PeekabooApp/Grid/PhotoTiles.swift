@@ -19,6 +19,8 @@ final class PhotoTiles {
     /// What a photo is called and its badge: asked for once in a set.
     var describe: (ImageFile) -> (name: String, badge: TileCell.Badge) = { ($0.name, .none) }
     var marks: (ImageFile) -> CullMarks = { _ in CullMarks() }
+    /// Whether the photo at a position of `files` is selected.
+    var isSelected: (Int) -> Bool = { _ in false }
     let loader: ThumbnailLoader
 
     private(set) var layout = TileLayout.grid(count: 0, side: 1, width: 0)
@@ -59,7 +61,7 @@ final class PhotoTiles {
     /// What may have changed since the tiles were made.
     private struct Change: OptionSet {
         let rawValue: Int
-        /// Other photos, or other names; how a tile is painted; marks; the pictures of the tiles in `landed`.
+        /// Other photos, or other names; how a tile is painted; marks and what is selected; the pictures of the tiles in `landed`.
         static let photos = Change(rawValue: 1), painter = Change(rawValue: 2), marks = Change(rawValue: 4),
                    pictures = Change(rawValue: 8)
     }
@@ -160,7 +162,7 @@ final class PhotoTiles {
         border.isHidden = false
     }
 
-    /// Marks changed: the tiles they are on are painted again, once in the next turn however much did.
+    /// Marks changed, or the selection: the tiles they are on are painted again, once in the next turn however much did.
     func marksChanged() { needsUpdate(.marks) }
 
     /// Nothing is painted: nobody sees the tiles, or `files` are others by now than the layout is made for. What changed
@@ -299,11 +301,12 @@ final class PhotoTiles {
         let known = isNewSet || tile.files.count != photos.count ? nil : tile.cells
         if known == nil { tile.files = Array(set[photos]) }
         stats.cells += photos.count
+        let first = index * layout.perTile
         return tile.files.enumerated().map { column, file in
             let (name, badge) = known.map { ($0[column].name, $0[column].badge) } ?? describe(file)
             let picture = loader.picture(of: file)
             return TileCell(name: name, picture: picture, isUnreadable: picture == nil && loader.isUnreadable(file),
-                            badge: badge, marks: marks(file))
+                            badge: badge, marks: marks(file), isSelected: isSelected(first + column))
         }
     }
 

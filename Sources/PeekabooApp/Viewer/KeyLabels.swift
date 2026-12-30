@@ -186,7 +186,12 @@ enum KeyLabels {
         case .export(let recipe): return recipe.map { "Export: \($0)" } ?? "Export…"
         case .saveRotation: return "Save Rotation"
         case .print: return "Print…"
-        case .batch(let scope, let action): return (scope == .picks ? "All Picks: " : "Filtered Photos: ") + title(action)
+        case .batch(let scope, let action):
+            return (scope == .picks ? "All Picks: " : scope == .filtered ? "Filtered Photos: " : "Selected Photos: ") + title(action)
+        case .selectAll: return "Select All"
+        case .selectNone: return "Select None"
+        case .selectInvert: return "Invert Selection"
+        case .selectAgain: return "Select Again"
         case .rate(let n): return n == 0 ? "Clear Rating" : "Rate " + String(repeating: "★", count: n)
         case .label(let c): return c == "none" ? "Clear Label" : "Label \(c.capitalized)"
         case .flag(let f): return f == "none" ? "Clear Flag" : f.capitalized
@@ -240,7 +245,7 @@ enum KeyLabels {
              .rename, .export, .saveRotation, .print:
             return 4
         case .rate, .label, .flag, .autoAdvance, .picksOnly, .bursts, .copyPicks, .sharePicks, .filter, .copyFiltered, .trashRejects,
-             .moveRejects, .batch:
+             .moveRejects, .batch, .selectAll, .selectNone, .selectInvert, .selectAgain:
             return 5
         default: return 6
         }

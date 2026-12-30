@@ -39,6 +39,24 @@ public struct PhotoSelection: Sendable {
         }
     }
 
+    /// The same photos, as if they had been selected in one go: without an anchor, and what begins next is on top of them all.
+    var bare: PhotoSelection {
+        var selection = PhotoSelection(size: size)
+        (selection.words, selection.count) = (words, count)
+        return selection
+    }
+
+    /// The same photos of the same set are selected.
+    func hasSame(as other: PhotoSelection) -> Bool { count == other.count && words == other.words }
+
+    /// How many of its photos are not selected in `other`, of the same set.
+    func count(without other: PhotoSelection) -> Int {
+        if isEmpty || other.isEmpty { return count }
+        var count = 0
+        for w in words.indices { count += (words[w] & ~other.words[w]).nonzeroBitCount }
+        return count
+    }
+
     // MARK: Selecting (positions the set does not have are ignored)
 
     /// Add `photo`, or take it out; what follows starts from it.
@@ -97,7 +115,7 @@ public struct PhotoSelection: Sendable {
 
     // MARK: The set changed (`ImagePipeline`): one test while there is nothing to move
 
-    /// The set has `count` photos now, and the one at `i` is at `to(i)`, or not in it any more (nil).
+    /// The set has `count` photos now, and the one at `i` is at `to(i)`, or not in it any more (nil). Asked once for each photo.
     mutating func moved(count: Int, _ to: (Int) -> Int?) {
         size = count
         guard !isIdle else { return }
@@ -105,17 +123,27 @@ public struct PhotoSelection: Sendable {
         let selected = words.isEmpty ? none : words, begun = base.isEmpty ? none : base
         words = blank
         base = blank
+        var from = anchor
         for w in none.indices {
             var left = selected[w] | begun[w]
             while left != 0 {
-                let bit = left & (0 &- left)
+                let bit = left & (0 &- left), old = w * 64 + bit.trailingZeroBitCount, new = to(old)
                 left ^= bit
-                guard let photo = to(w * 64 + bit.trailingZeroBitCount) else { continue }
+                if old == from { (anchor, from) = (new, nil) }
+                guard let photo = new else { continue }
                 if selected[w] & bit != 0 { words[photo / 64] |= Self.bit(photo) }
                 if begun[w] & bit != 0 { base[photo / 64] |= Self.bit(photo) }
             }
         }
-        anchor = anchor.flatMap(to)
+        if let from { anchor = to(from) }
+        settle()
+    }
+
+    /// Photos of the set that were selected before are again.
+    mutating func insert(_ photos: [Int]) {
+        guard !photos.isEmpty else { return }
+        if words.isEmpty { words = blank }
+        for photo in photos { words[photo / 64] |= Self.bit(photo) }
         settle()
     }
 

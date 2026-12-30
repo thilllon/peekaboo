@@ -87,6 +87,7 @@ value it lists is the one in effect.
 | 31 | `"file.save_rotation" = "cmd+s"`, the key that [saves the rotation](#save-the-rotation) on screen into the JPEG |
 | 32 | `[import]` `to = "~/Pictures"` and `folder = "{date}"`, and `"app.import" = "cmd+shift+i"`: where the [import window](#import) copies cards to, and its key |
 | 33 | `"file.export" = "cmd+e"` and `"batch.picks:file.export" = "cmd+shift+e"`, the keys of [exporting](#export) |
+| 34 | `"select.all" = "cmd+a"`, `"select.none" = "cmd+shift+a"`, `"select.invert" = "cmd+opt+i"` and `"select.again" = "cmd+opt+a"`, the keys of the [selection in the thumbnail grid](#selecting-in-the-grid) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -749,13 +750,62 @@ is when the photos around it change: the photo with the border, or the first one
 - A click shows the photo in the viewer behind; a double click brings the viewer forward. So do `shift+t` and every
   action about the picture itself: zoom, pan, full screen, the overlays, rotation and saving it, compare, the
   slideshow.
-- Marks, moves, renames, the Trash and everything else act on the photo with the border, as in the viewer. Toasts show in
-  the window in front.
-- `esc` closes the grid. In the viewer it goes back to an open grid where it would close the window. `cmd+w` closes the
-  window in front, and closing the viewer closes the grid.
+- Marks, moves, renames, the Trash and everything else act on the photo with the border, as in the viewer, or on the photos
+  you [selected](#selecting-in-the-grid). Toasts show in the window in front.
+- `esc` lets go of the selection, then closes the grid. In the viewer it goes back to an open grid where it would close the
+  window. `cmd+w` closes the window in front, and closing the viewer closes the grid.
 
-The names, marks and toasts follow `[hud] font_size` (the names up to twice their size). The grid is built the first time
-you open it, never at launch, and lets go of its thumbnails when it closes.
+The names, marks, toasts and the number selected follow `[hud] font_size` (the names up to twice their size). The grid is
+built the first time you open it, never at launch, and lets go of its thumbnails when it closes.
+
+#### Selecting in the grid
+
+Photos selected in the grid have a lighter ground, and how many there are stands at the bottom of the grid and in its title
+(`1,240 of 5,000 · 12 selected`). While any are, the keys and menus of the grid mean **all of these and no other photo**: `x`
+rejects them, `3` rates them, `cmd+backspace` asks and moves them to the Trash, `m`, `c`, `f2` and `cmd+e` move, copy, rename and
+export them, each with one ⌘Z. `e`, `cmd+p` and an `exec:` key take them too, and nothing takes those back. It is the action's
+[batch](#batches), `batch.selected:<action>`, which a key can also name.
+
+| What you do | What is selected then |
+|---|---|
+| click a photo | none; the photo gets the border |
+| ⌘-click a photo | it as well, or not any more. The first one takes the photo with the border along, if a click or a key in the grid put it there and you see it |
+| ⇧-click a photo | everything from the photo you clicked last (or the one with the border) to it as well; a second ⇧-click goes from the same photo |
+| drag from the ground between or beside the photos | what the rectangle touches, alone. The page scrolls on at its edges |
+| ⇧-drag, ⌘-drag, from anywhere | what the rectangle touches as well; with ⌘ those that were selected are not any more |
+| click the ground | none |
+| an arrow, Home, End or another key that goes to a photo | none, unless there is nowhere to go |
+| ⇧ and such a key | everything on the way as well. Not where `[keys]` or the built-in keymap has something else for the key with ⇧: `shift+space` goes back |
+| `select.all` (`cmd+a`), `select.none` (`cmd+shift+a`), `select.invert` (`cmd+opt+i`) | every photo browsed, none, those that were not |
+| `esc` | as before the rectangle while you draw one; else, when no batch runs, none |
+| drag from a photo, double-click it, click to bring the window forward | as before |
+| a [filter](#filters), a photo moved away, trashed, or saved anew by another app | those that are still there; a toast counts the others, but for those moved or trashed, when they are ten or more |
+| an `exec:` that writes to them, a rotation saved | as before |
+| another order, a rename, marks | as before |
+| closing the grid, opening something else | none |
+
+- **The way back**: `select.again` (`cmd+opt+a`, Edit › Select Again) selects the photos again that were selected before they
+  were let go, others took their place, or some left what you browse. When ten or more go at once, or `select.all`, a rectangle
+  or a ⇧ too far makes something else of them, a toast says so with the key. Again, it goes one selection further back, and after
+  the oldest to the newest; the toast says how many photos come next. It has the last eight selections of ten photos or more,
+  as long as the folder is open, a closed grid included; one of fewer photos only while there is none of so many. Of their
+  photos it finds those you browse now: turn a filter off first.
+- **A photo is the same photo** under the name a rename in Peekaboo gave it, after an `exec:` run on the photos selected wrote to
+  it, with its rotation saved, and when ⌘Z brings it back from another disk. When another app writes to it, a command started from
+  the viewer, or one that goes on in the background once it has ended, it is not selected any more, and a toast counts them when
+  they are ten or more.
+- **One photo at a time**: `file.delete`, `file.share`, `file.reveal`, `file.copy_image`, `file.copy_path`, `file.copy_name`,
+  `file.open_with_chooser`, `file.save_rotation` and `view.sync_clock` are refused while several photos are selected, or another
+  one than the one with the border. So is a key whose list does two things to photos. What goes to another photo after a mark
+  (`nav.next`, a jump, the next burst or folder) is left out. `view.filter:same` goes by the photo with the border.
+- `file.open_with:<app>` on more than 20 photos asks first.
+- `batch.picks:…`, `batch.filtered:…`, `file.trash_rejects` and the other ids that name their photos themselves mean those, and in the viewer
+  every key means the photo on screen, whatever is selected in the grid behind it.
+- A photo whose file another app has replaced or written to since is left as it is, and the summary names it (`1 failed:
+  IMG_0042.jpg was changed or replaced since it was selected: left as it is`). Open With and a print take the file as it is by
+  then. Of a [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) this is so of the JPEG: another RAW under the same name goes unnoticed.
+- While a folder is still being listed you can select among its first photos, which stay selected as the rest comes in;
+  `select.all` and `select.invert` are refused until all of them are listed.
 
 #### Compare
 
@@ -838,7 +888,7 @@ pin.
 | `file.save_rotation` | write the rotation and flips on screen into the photo's JPEG without recompressing it (see [save the rotation](#save-the-rotation)); undoable |
 | `file.export`, `file.export:<recipe>` | a JPEG or a HEIC of the photo on screen, smaller and without the location if you like: as a sheet asks, or as a recipe says without asking: `file.export:size=2048 to=./Web` (see [export](#export)); undoable |
 | `file.print` | the print panel for the photo on screen, on paper or as a PDF (see [print](#print)) |
-| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.export`, `file.print`, `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
+| `batch.picks:<action>`, `batch.filtered:<action>`, `batch.selected:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.export`, `file.print`, `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` or `exec:<command>` on every pick, every photo the [filter](#filters) keeps or every photo selected in the [thumbnail grid](#selecting-in-the-grid), in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text, the name [letter for letter](#move-and-copy) |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -846,6 +896,16 @@ pin.
 | `file.open_with_chooser` | pick from the apps that can open the file |
 | `file.share` | the photo on screen to the macOS share sheet (Mail, Messages, AirDrop, Photos…; see [share](#share-drag-out-and-the-context-menu)) |
 | `file.share_picks` | every photo of the folder flagged Pick to the share sheet, in its order |
+
+### Selection
+
+In the [thumbnail grid](#selecting-in-the-grid); with the viewer in front they only say which key opens it.
+
+| Id | Does |
+|---|---|
+| `select.all`, `select.none` | select every photo browsed / none |
+| `select.invert` | select the photos that are not selected, in place of those that are |
+| `select.again` | select the photos again that were selected before they were let go; again, those before them |
 
 ### Metadata (Finder tags)
 
@@ -864,7 +924,7 @@ pin.
 | `app.config` | open the [Settings window](#the-settings-window) |
 | `app.config_file` | create the config file if needed and open it in your editor |
 | `app.reload_config` | re-read the config file now |
-| `app.escape` | stop the [batch](#batches) or the [print](#print) that runs, else close an overlay, else leave full screen, else go back to an open [thumbnail grid](#navigation-and-view), else close the window; with the grid in front, stop the batch, else close the grid |
+| `app.escape` | stop the [batch](#batches) or the [print](#print) that runs, else close an overlay, else leave full screen, else go back to an open [thumbnail grid](#navigation-and-view), else close the window; with the grid in front, end the rectangle being drawn, else stop the batch, else let go of the [selection](#selecting-in-the-grid), else close the grid |
 | `app.close` | close the window (Peekaboo stays running, so the next open is instant) and the [thumbnail grid](#navigation-and-view) with it; with the grid in front, close the grid alone |
 | `app.quit`, `app.open` | quit / open files |
 | `app.import` | open the [import window](#import), which copies photos from cards into a folder |
@@ -936,6 +996,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `batch.picks:file.rename` | `shift+f2` |
 | `batch.picks:file.print` | `cmd+shift+p` |
 | `batch.picks:file.export` | `cmd+shift+e` |
+| `select.all` / `select.none` / `select.invert` / `select.again` | `cmd+a` / `cmd+shift+a` / `cmd+opt+i` / `cmd+opt+a` ([thumbnail grid](#selecting-in-the-grid)) |
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
 | `app.close` | `cmd+w` `q` |
@@ -1326,7 +1387,8 @@ photo may have by then: after an undo of a [rename](#rename), say.
 ### Batches
 
 `batch.picks:<action>` runs one action on every photo of the folder flagged Pick, `batch.filtered:<action>` on every photo
-the [filter](#filters) keeps, in the folder's order, in the background, with a progress toast and a summary. The
+the [filter](#filters) keeps, `batch.selected:<action>` on every photo selected in the [thumbnail grid](#selecting-in-the-grid)
+(as the action's own key does there), in the folder's order, in the background, with a progress toast and a summary. The
 action is one of these, written as on its own:
 
 | Action | On every photo |
@@ -1379,7 +1441,7 @@ action is one of these, written as on its own:
   the folder's rescans wait for it, as they do for every reject moved.
 - A command that fails names the photo in the summary (`1 failed: IMG_0042.jpg: <the end of its error output>`); the
   others still run. The photos are those Peekaboo knows (the folder's tag read and every mark since), as for the
-  rejects. Only one batch runs at a time.
+  rejects; of the selection, those selected as you press the key. Only one batch runs at a time.
 
 ### Rename
 
@@ -1622,6 +1684,7 @@ peekaboo --list rating:4,label:red | while IFS= read -r photo; do sips -Z 2048 "
 | export every pick, or every photo of a filter | `run action "batch.picks:file.export:size=2048 to=<slot>"`, `"batch.filtered:…"`: nothing is asked, and the answer comes once the last one is there (`Exported 37 picks to Album · 52 MB · ⌘Z`, or `All 37 picks are already in Album`); an error that names them when some could not be made |
 | rate, label or flag the photo on screen | `run action "meta.rate:5"`, `"meta.label:red"`, `"meta.flag:pick"` |
 | the same for every pick, or every photo of a filter | `run action "batch.picks:meta.rate:4"`, `"batch.filtered:meta.label:red"`: nothing is asked, and the answer comes once the last photo has it (`★★★★ on 35 picks · 2 had it already · ⌘Z`) |
+| the same for the photos selected in the [thumbnail grid](#selecting-in-the-grid) | `run action "batch.selected:meta.rate:3"` while the grid is open. With it in front `run action "meta.rate:3"` means them too, as the key does; `"select.all"` selects every photo |
 | anything else that has a key | `run action "<id>"`: the ids of [Actions](#actions) |
 | the picks of a folder that is not open | no Peekaboo needed, they are Finder tags: `mdfind -onlyin <folder> 'kMDItemUserTags == "Pick"'` |
 | a key of Peekaboo that runs a shortcut | `exec:shortcuts run "<name>" -i {path}` ([exec](#exec-commands)) |
@@ -1639,7 +1702,9 @@ sheet shows; what you choose in it is between you and it.
 | an unknown id | an error: `Unknown action "nav.nxt" (did you mean "nav.next"?)` |
 | nothing open, an empty folder, the window closed | `No image is open`; for a folder that is not there or cannot be read, the reason the window shows |
 | a photo that cannot be opened | its file can be moved, copied, rated; a zoom or a rotation is an error with the reason |
-| you opened a folder, or went to another photo, before it could run | `A folder was opened first: nothing done`, `Another photo came on screen first: nothing done` |
+| you opened a folder, went to another photo, or selected others, before it could run | `A folder was opened first: nothing done`, `Another photo came on screen first: nothing done`, `Other photos were selected first: nothing done` |
+| `select.…` with the viewer in front, `batch.selected:…` without a grid | an error: `⇧T opens the thumbnail grid: photos are selected there` |
+| what takes [one photo](#selecting-in-the-grid), with several selected in the grid in front | an error: `Delete Immediately: one photo at a time, and 3 are selected` |
 | an undo or redo that waited for a [rename](#rename) or for a [photo on its way](#move-and-copy), when you did something else first, the change before it failed, or a minute went by | `Another action came first: nothing done`, `The change before it failed: nothing done`, `Still copying IMG_0042.JPG to NAS · ⌘Z again undoes the change before it` |
 | `exec:` | an error: a script has a shell of its own |
 | `file.print`, in a batch too | an error: macOS's print panel prints with Return, which you may be typing for something else when it comes. Press ⌘P or ⇧⌘P in Peekaboo, or print the files of `list photos` in the script itself |
@@ -1661,7 +1726,8 @@ sheet shows; what you choose in it is between you and it.
   two minutes unless `with timeout` says otherwise (`--run` waits a day); the batch goes on, and stopping the script does not
   stop it.
 - **Which photo**: an action on the photo on screen (`file.trash`, `meta.rate:5`) means the one that is there when its turn
-  comes, once the folder is listed, by the name it has then; a batch and a list, the folder that was open when they were sent.
+  comes, once the folder is listed, by the name it has then; a batch and a list, the folder that was open when they were sent. With the thumbnail grid in front and photos selected there it
+  means these: the Trash, which takes one photo without a question, then asks.
 - **Questions** (`file.delete`, a batch to the Trash, `file.rename`, `ask`, `app.open`) are asked as for a key, but
   Return does not answer the alert of one that deletes or trashes, nor the sheet of a rename, and the folders in the
   picker of `ask` have no keys, since you may be typing something else when it comes: click, or Escape for no. The
@@ -1713,7 +1779,8 @@ The share picker and the menu are made when you ask for them: nothing of them is
 
 `file.print` (`cmd+p`, File › Print…) prints the photo on screen, `batch.picks:file.print` (`cmd+shift+p`, File › All Picks:
 Print…) every pick and `batch.filtered:file.print` every photo the [filter](#filters) keeps, in the order they are browsed,
-on contact sheets or one a page. macOS's print panel opens on the window with its preview, printers, paper and pages; its
+on contact sheets or one a page. With photos [selected](#selecting-in-the-grid) in the thumbnail grid in front, `cmd+p` prints
+these. macOS's print panel opens on the window with its preview, printers, paper and pages; its
 **PDF** menu saves them as a PDF, or opens them in Preview, instead. Its section **Photos** says how they lie on a page:
 
 - **On a page**: 1 to 12 *columns* and *rows* of equal cells over all that the printer can print on. The first time, several

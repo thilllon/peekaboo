@@ -112,8 +112,12 @@ public enum Action: Hashable, Sendable {
     /// Print the photo on screen (#133), or as a batch (`batch.picks:file.print`) every photo, one a page, on paper or as a
     /// PDF: in the print panel, a sheet on the window, whose PDF menu saves one.
     case print
-    /// Run a file action or an `exec:` template on every photo of the browsing set flagged Pick (`batch.picks:<id>`) or
-    /// of the filter's result (`batch.filtered:<id>`), in its order, in the background (#124): `file.trash`,
+    /// The selection of the thumbnail grid (#115): every photo of the browsing set, none, those that are not selected in place of
+    /// those that are, and the photos that were selected before something took them all out at once, or let others in.
+    case selectAll, selectNone, selectInvert, selectAgain
+    /// Run a file action or an `exec:` template on every photo of the browsing set flagged Pick (`batch.picks:<id>`), of the
+    /// filter's result (`batch.filtered:<id>`) or of the grid's selection (`batch.selected:<id>`, #115), in its order, in the
+    /// background (#124): `file.trash`,
     /// `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.export` (#127), `file.print`,
     /// `exec:<command>`, or a rating, a label or a flag for all of them (#115; `Action.isBatchable`).
     indirect case batch(BatchScope, Action)
@@ -135,8 +139,8 @@ public enum Action: Hashable, Sendable {
     case none
 
     public enum Direction: String, Sendable, CaseIterable { case left, right, up, down }
-    /// The photos a batch runs on: the picks, or the photos the filter keeps.
-    public enum BatchScope: String, Sendable, CaseIterable { case picks, filtered }
+    /// The photos a batch runs on: the picks, the photos the filter keeps, or those selected in the thumbnail grid.
+    public enum BatchScope: String, Sendable, CaseIterable { case picks, filtered, selected }
     public enum Edge: String, Sendable, CaseIterable { case left, right, top, bottom }
 
     private static let simple: [String: Action] = [
@@ -160,6 +164,7 @@ public enum Action: Hashable, Sendable {
         "view.histogram": .histogram, "view.clipping": .clipping, "view.focus_peaking": .focusPeaking,
         "view.exposure_boost": .exposureBoost,
         "view.metadata": .metadata,
+        "select.all": .selectAll, "select.none": .selectNone, "select.invert": .selectInvert, "select.again": .selectAgain,
         "meta.auto_advance": .autoAdvance,
         "file.trash": .trash, "file.delete": .delete, "file.reveal": .reveal, "file.copy_path": .copyPath,
         "file.copy_name": .copyName, "file.copy_image": .copyImage, "file.open_with_chooser": .openWithChooser,
@@ -228,11 +233,17 @@ public enum Action: Hashable, Sendable {
         case "meta.flag":
             guard ["pick", "reject", "none"].contains(arg) else { return nil }
             self = .flag(arg)
-        case "batch.picks", "batch.filtered":
-            guard !inBatch, let action = Action(id: arg, inBatch: true), action.isBatchable else { return nil }
-            self = .batch(name == "batch.picks" ? .picks : .filtered, action)
-        default: return nil
+        default:
+            guard !inBatch, let scope = Action.batchScope(of: name), let action = Action(id: arg, inBatch: true), action.isBatchable else {
+                return nil
+            }
+            self = .batch(scope, action)
         }
+    }
+
+    /// The scope of the batch ids that begin with `name`: `batch.picks`, `batch.filtered`, `batch.selected`.
+    static func batchScope(of name: String) -> BatchScope? {
+        name.hasPrefix("batch.") ? BatchScope(rawValue: String(name.dropFirst(6))) : nil
     }
 
     /// `raw` starts or ends with what `trimmingCharacters(in: .whitespaces)` removes.
@@ -288,7 +299,7 @@ public enum Action: Hashable, Sendable {
         return String(id.prefix { $0 != "." && $0 != ":" })
     }
 
-    /// What `batch.picks:` and `batch.filtered:` can run on many photos: a trash, a move, a copy, an open with, a rename, an
+    /// What `batch.picks:`, `batch.filtered:` and `batch.selected:` can run on many photos: a trash, a move, a copy, an open with, a rename, an
     /// export, a print, an `exec:`, a rating, a label or a flag.
     public var isBatchable: Bool {
         switch self {
@@ -314,6 +325,15 @@ public enum Action: Hashable, Sendable {
     public var marks: Bool {
         switch self {
         case .rate, .label, .flag: return true
+        default: return false
+        }
+    }
+
+    /// Goes to another photo of the browsing set: in the thumbnail grid, with Shift, it takes the photos on the way into the
+    /// selection (#115).
+    public var moves: Bool {
+        switch self {
+        case .next, .previous, .first, .last, .jump, .nextFolder, .previousFolder, .nextBurst, .previousBurst: return true
         default: return false
         }
     }

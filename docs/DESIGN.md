@@ -1273,7 +1273,7 @@ viewers score 21–26 dB and alias 10–25× more.
 - Thumbnail grid (`view.grid`, `shift+t`, #115): a window of its own (`GridWindowController`), made the first time it is
   opened. It has no set, position or marks: it reads the viewer's (`pipeline.files` when it needs them, `filesRevision`,
   `pipeline.index`), and a key or a click there moves the viewer. So nothing done in it can be about another photo than the
-  one with the border. A click names the photo that the tile shows, and is looked up by its path in the set of now.
+  one with the border, or those selected. A click names the photo that the tile shows, and is looked up by its path in the set of now.
   - *Rows.* A layer for each row of photos (`PhotoTiles`), its contents one opaque BGRA `IOSurface` with a Display P3 tag,
     painted by `TilePainter`. There are layers for the rows in view, two the way it goes and one behind, whatever the
     number of photos, and a scrolled frame that brings no row into view does nothing but move the clip view. Rows ahead
@@ -1291,6 +1291,24 @@ viewers score 21–26 dB and alias 10–25× more.
     screen, or the first photo in view that is still there when the border is not in view. Then, and when it opens,
     the page lands on a whole point: at one pixel a point, the middle of the window can be between two, which would blur
     every name.
+  - *Selection.* A bit per position (`PhotoSelection`, owned by the pipeline, which moves it with the set). The window decides
+    what a gesture does to it, the page (`GridPage`) only what the gesture is, by the views' own mouse events: no loop of its
+    own waits for the button, so decodes, folder events and commands go on while a rectangle is drawn. A press moves the
+    border at once and lets nothing go; that a click does, when the button comes up where it went down. `onSelection` turns a
+    key's actions into `batch.selected:` ones in one place, for keys, menus and commands alike, so that no action can fall
+    through to the photo with the border. A batch holds the photos as they were listed when the key was pressed and compares
+    each one's size, date and file ID with the file at its turn (`requireAsListed`, a `stat`).
+  - *The way back* (`select.again`) is a ring of eight selections (`SelectionHistory`, the pipeline's): letting go of 100,000
+    photos keeps 12 KB of bits. The bits alone, moved along with the set as the selection is, for as long as the set is the
+    pipeline's own array: a second reference to that would make a photo that leaves it in place, as a step off one that the
+    filter no longer keeps does, copy it all. Only a set that was replaced is held by the bits made in it, and the photos are
+    looked up in the present one, by the names the app has given them since, when they are asked for.
+  - *Whose version.* `OwnVersions` knows what the app and the commands of a batch made of files, one version (size, date, file
+    ID) to the next: a photo that was selected as the one is selected as the other. What is seen of a file while its command
+    runs is no version of it.
+  - *The number selected* is a box in the grid, set in the turn of the key: a title costs 2–4 ms, is cut short in a small
+    window and is not there in full screen. The title follows 0.15 s after the last change, never while a rectangle is drawn,
+    and VoiceOver says the number then.
   - *Scroll view.* It starts one point below the title bar: touching it, every scrolled frame costs 0.74 instead of 0.37 M
     instructions, for the bar follows what scrolls under it. `prepareContent(in:)` hands AppKit the visible part alone,
     or it draws ahead by itself.

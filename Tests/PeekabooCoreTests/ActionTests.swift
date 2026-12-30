@@ -127,8 +127,31 @@ final class ActionTests: XCTestCase {
         for actions in others { XCTAssertEqual(Action.inDirectionOfTravel(actions, direction: -1), actions, "\(actions)") }
     }
 
-    /// A batch (#124): a file action, an `exec:` or a mark (#115) on every pick (`batch.picks:`) or every photo the filter keeps
-    /// (`batch.filtered:`). Only the actions that make sense on many photos; the inner id parses as on its own.
+    /// The selection of the thumbnail grid (#115): its actions, and a batch of what is selected. What goes to another photo, which
+    /// Shift extends the selection with, is every `nav.` action and nothing else.
+    func testSelectionIDs() {
+        for (id, action) in [("select.all", Action.selectAll), ("select.none", .selectNone), ("select.invert", .selectInvert),
+                             ("select.again", .selectAgain)] {
+            XCTAssertEqual(Action(id: id), action)
+            XCTAssertEqual(action.id, id)
+            XCTAssertEqual(action.namespace, "select")
+            XCTAssertFalse(action.isBatchable, id)
+            XCTAssertFalse(action.concernsPicture, "\(id) is the grid's")
+        }
+        for id in Action.simpleIDs + ["nav.jump:3", "zoom.set:2", "file.move:keep", "meta.rate:3", "pan.edge:left"] {
+            XCTAssertEqual(Action(id: id)?.moves, id.hasPrefix("nav."), id)
+        }
+        XCTAssertEqual(Action(id: "batch.selected:file.move:keep"), .batch(.selected, .move("keep")))
+        XCTAssertEqual(Action.batch(.selected, .move("keep")).target, "keep")
+        for bad in ["select", "select.", "select.all:1", "select.photos", "batch.selected", "batch.selected:", "batch.selected:select.all",
+                    "batch.selected:file.delete", "batch.selected:batch.selected:file.trash", "batch.:file.trash", "batch:file.trash"] {
+            XCTAssertNil(Action(id: bad), bad)
+        }
+    }
+
+    /// A batch (#124): a file action, an `exec:` or a mark (#115) on every pick (`batch.picks:`), every photo the filter keeps
+    /// (`batch.filtered:`) or every one selected (`batch.selected:`). Only the actions that make sense on many photos; the inner id
+    /// parses as on its own.
     func testBatchIDs() {
         XCTAssertEqual(Action(id: "batch.picks:file.trash"), .batch(.picks, .trash))
         XCTAssertEqual(Action(id: "batch.filtered:file.move:./_out"), .batch(.filtered, .move("./_out")))
@@ -138,7 +161,8 @@ final class ActionTests: XCTestCase {
         for action in [Action.batch(.picks, .copy("ask")), .batch(.filtered, .exec("a {index}:{count}")),
                        .batch(.filtered, .trash), .batch(.picks, .move("last")), .batch(.picks, .print), .batch(.picks, .rate(4)),
                        .batch(.filtered, .rate(0)), .batch(.filtered, .label("red")), .batch(.picks, .label("none")),
-                       .batch(.filtered, .flag("pick")), .batch(.picks, .flag("none"))] {
+                       .batch(.filtered, .flag("pick")), .batch(.picks, .flag("none")), .batch(.selected, .trash),
+                       .batch(.selected, .flag("reject")), .batch(.selected, .export("size=2048"))] {
             XCTAssertEqual(Action(id: action.id), action, action.id)
             XCTAssertEqual(action.namespace, "batch")
         }

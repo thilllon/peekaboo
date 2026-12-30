@@ -584,6 +584,9 @@ final class FileActions {
         return taken.renames
     }
 
+    /// What the files are that commands wrote to and undos brought back (the viewer's: `ImagePipeline.ownVersions`).
+    var versions = OwnVersions()
+
     /// A rename runs (#125), of one photo or of a batch, its undo and its redo included.
     private var isRenaming = false { didSet { if isRenaming { onRenameBegins?() } } }
     /// The photo whose rotation is being saved in its file (#126), taken back or saved again. One flag when nothing runs.
@@ -1117,6 +1120,7 @@ final class FileActions {
                 if renames { actions.isRenaming = false }
                 defer { actions.ended(followed) }
                 actions.renamesLanded(result.renames, since: since)
+                actions.versions.add(result.newVersions)
                 do {
                     let change = try actions.operations.finish(slow, with: result)
                     var finished = actions.describe(change, undo: slow.isUndo)
@@ -1214,6 +1218,7 @@ final class FileActions {
                 if isRenames { actions.isRenaming = false }
                 defer { actions.ended(followed) }
                 actions.renamesLanded(result.renames, since: since)
+                actions.versions.add(result.newVersions)
                 // A batch never throws: what it did is the change returned, and why each other file failed is listed.
                 let change = (try? actions.operations.finish(slow, with: result)) ?? .batch([])
                 guard case .batch(let done) = change else { return }
@@ -1760,10 +1765,12 @@ final class FileActions {
 
     // MARK: Copy all picks, or the photos the filter keeps
 
-    /// What a copy of several photos copies: the picks (`file.copy_picks`) or the photos the filter keeps
-    /// (`file.copy_filtered`), and what its toasts call them.
+    /// What a copy of several photos copies: the picks (`file.copy_picks`), the photos the filter keeps (`file.copy_filtered`) or
+    /// those selected in the thumbnail grid (`batch.selected:file.copy`), and what its toasts call them.
     struct CopiedPhotos {
         let filter: BrowseFilter
+        /// These and no others, whatever their marks are: no tag is read.
+        var exact: [ImageFile]?
         /// `pick` / `photo`, and the plural.
         let one: String
         let many: String
@@ -1782,6 +1789,11 @@ final class FileActions {
             return CopiedPhotos(filter: filter, one: "photo", many: "photos",
                                 noneYet: "Nothing to copy: no photo matches \(filter.name)",
                                 noneNow: "no photo of the folder matches \(filter.name) now")
+        }
+
+        /// The photos selected in the grid. (There are some: `runBatch`.)
+        static func selected(_ files: [ImageFile]) -> CopiedPhotos {
+            CopiedPhotos(filter: BrowseFilter(), exact: files, one: "photo", many: "photos", noneYet: "", noneNow: "")
         }
     }
 
@@ -1968,7 +1980,7 @@ final class FileActions {
     /// While a rename runs (`busyBatch`): why the picks are not handed out, some under names they lose a moment later.
     var busyRename: String? { isRenaming ? busyBatch : nil }
 
-    /// `file.copy_picks:<target>` / `file.copy_filtered:<target>`: the folder to copy the browsing set's `count` picks
+    /// `file.copy_picks:<target>`, `file.copy_filtered:<target>` and a batch's copy: the folder to copy the browsing set's `count` picks
     /// (or `photos`) to (`ask`: the picker, headed "Copy 37 Picks to…"), or why there is none.
     func copyDestination(_ target: String, count: Int, of photos: CopiedPhotos, context: FileActionContext) -> Destination {
         if let busyBatch { return .none(.failed(busyBatch)) }
@@ -1988,7 +2000,8 @@ final class FileActions {
     /// With `[rating] xmp` (#108) the read takes the RAW sidecars' ratings too, and the ratings the files carry from
     /// `known` (the viewer's marks: the metadata sweep found them), so that a rating filter copies what it shows.
     /// `incomplete`: the photos that `listing` may have without their RAW or a sidecar. Nothing is copied when that read finds
-    /// one of these, or one that is still on its way.
+    /// one of these, or one that is still on its way. Photos chosen by hand (`CopiedPhotos.exact`) are `listing`: no tag is read,
+    /// and one whose file is another by its turn is left alone (`requireAsListed`).
     func copy(_ photos: CopiedPhotos, of listing: [ImageFile], count: Int, to folder: URL, known: PickSet,
               incomplete: [ListedHalfway] = [], onRead: @escaping (PicksRead) -> Void) -> FileActionResult {
         lastDestination = folder
@@ -2008,31 +2021,41 @@ final class FileActions {
         let star = config().starCharacter
         let sidecars = config().ratingXMP
         let filter = photos.filter
-        // Until its own read says which photos it copies, those the viewer knows of.
-        let isToCopy = { (url: URL) in filter.matches(known.marks(of: url)) }
+        // Until its own read says which photos it copies, those the viewer knows of. (Asked for by an undo that goes past it alone.)
+        lazy var exact = photos.exact.map { Set($0.map(\.url)) }
+        let isToCopy = { (url: URL) in exact?.contains(url) ?? filter.matches(known.marks(of: url)) }
         let place = operations.begin { url in job.isCopying { $0.photo(at: url) } ?? isToCopy(url) }
         // The changes recorded while it copies (a photo flagged meanwhile) stay above its own: they came after it.
         let mayCopy = mayCopy(into: folder)
         let operation = begins(InFlight(job.busy, at: place, to: folder, holds: { file, parted in
             job.isCopying { $0.photo(of: file, parted: parted) } ?? (!parted && isToCopy(file.url))
         }, halfway: changed, photos: job.copied, holdsListings: false, progress: job))
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [versions] in
             changed.lookUp()
-            // One that another app has just renamed or taken away stays among them, and the summary names it.
-            var read = FileOperations.readPicks(of: listing, known: known, star: star, sidecars: sidecars)
-            if sidecars { read.marks.takeFileRatings(from: known) }
-            let chosen = read.marks.filter(listing, by: filter)
+            let chosen: [ImageFile]
+            if let exact = photos.exact {
+                chosen = exact
+            } else {
+                // One that another app has just renamed or taken away stays among them, and the summary names it.
+                var read = FileOperations.readPicks(of: listing, known: known, star: star, sidecars: sidecars)
+                if sidecars { read.marks.takeFileRatings(from: known) }
+                chosen = read.marks.filter(listing, by: filter)
+                DispatchQueue.main.async { [read] in onRead.call(read) }
+            }
             job.setTotal(chosen.count)
             job.setChosen(PhotosOnTheWay { chosen.map { PhotosOnTheWay.Photo($0, to: folder) } })
-            DispatchQueue.main.async { onRead.call(read) }
             var result = FileOperations.BatchCopy(), refusal: Error?
             do {
                 try mayCopy?(chosen)
                 if incomplete.contains(where: { $0.has(oneOf: chosen) }) {
                     throw FileOperations.Failure(Self.stillReading)
                 }
-                result = FileOperations.copyAll(chosen.map(\.url), companions: chosen.map(\.companionURLs),
-                                                toFolder: folder, stop: { job.isCancelled }) { job.setDone($0) }
+                result = FileOperations.copyAll(chosen.map(\.url), companions: chosen.map(\.companionURLs), toFolder: folder,
+                                                check: {
+                                                    guard photos.exact != nil else { return }
+                                                    try FileOperations.requireAsListed(chosen[$0], versions)
+                                                },
+                                                stop: { job.isCancelled }) { job.setDone($0) }
             } catch { refusal = error }
             DispatchQueue.main.async {
                 job.timer?.invalidate()
@@ -2109,12 +2132,21 @@ final class FileActions {
     struct Noun: Equatable {
         let one: String
         let many: String
+        /// Each was picked for what it shows: one whose file is another by its turn is left alone, and named (`check`).
+        var asListed = false
 
         static let rejects = Noun(one: "reject", many: "rejects")
         static let picks = Noun(one: "pick", many: "picks")
         static let photos = Noun(one: "photo", many: "photos")
+        /// Those selected in the thumbnail grid (#115).
+        static let selected = Noun(one: "photo", many: "photos", asListed: true)
 
         func counted(_ count: Int) -> String { "\(count) \(count == 1 ? one : many)" }
+
+        /// Throws for one of `files` that is not to be touched any more: asked when its turn comes.
+        func check(_ files: [ImageFile], _ versions: OwnVersions) -> (Int) throws -> Void {
+            { if asListed { try FileOperations.requireAsListed(files[$0], versions) } }
+        }
     }
 
     /// Where every reject (or every photo of a `batch.*:file.trash` or `file.move`) goes: the Trash, a folder (the
@@ -2256,7 +2288,7 @@ final class FileActions {
         let checksRejects = photos == .rejects
         let work = work
         work.begin()
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [versions] in
             onTheWay.find()
             changed.lookUp()
             from.lookUp()
@@ -2265,10 +2297,12 @@ final class FileActions {
             let folders = BatchFolders(destination, slots: slots)
             let batch: FileOperations.Batch
             if case .trash = destination {
-                batch = FileOperations.trashAll(urls, companions: companions, skipping: skipping, stop: stop) { job.setDone($0) }
+                batch = FileOperations.trashAll(urls, companions: companions, skipping: skipping,
+                                                check: photos.check(rejects, versions),
+                                                stop: stop) { job.setDone($0) }
             } else {
                 batch = FileOperations.moveAll(urls, companions: companions, toFolder: { folders.folder(for: $0) },
-                                               skipping: skipping, stop: stop) { job.setDone($0) }
+                                               skipping: skipping, check: photos.check(rejects, versions), stop: stop) { job.setDone($0) }
             }
             work.end()
             let destinations = folders.used
@@ -2475,10 +2509,11 @@ final class FileActions {
                                         holdsListings: sidecars, progress: job, marks: true))
         let work = work
         work.begin()
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [versions] in
             onTheWay.find()
             changed?.lookUp()
             let batch = FileOperations.tagAll(files, sidecar: sidecars ? marking.property : nil, star: star,
+                                              check: photos.check(files, versions),
                                               stop: { job.isCancelled || work.isStopping }, guarding: Self.guarding,
                                               progress: { job.setDone($0) }, change: marking.change)
             work.end()
@@ -2705,6 +2740,13 @@ final class FileActions {
         return open(urls.map(Self.current), with: app, photos: photos)
     }
 
+    /// The app that `file.open_with:<spec>` opens, as macOS names it; nil: there is none.
+    func appName(_ spec: String) -> String? { appURL(for: spec).map(Self.name) }
+
+    private static func name(of app: URL) -> String {
+        FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")
+    }
+
     /// Opens `urls` in `app`; the error, if any, on an arbitrary queue. Tests stand in for it: they never open an app.
     var openFiles: (_ urls: [URL], _ app: URL, _ completion: @escaping @Sendable (Error?) -> Void) -> Void = { urls, app, completion in
         NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
@@ -2713,7 +2755,7 @@ final class FileActions {
     }
 
     private func open(_ urls: [URL], with app: URL, photos: Noun? = nil) -> FileActionResult {
-        let name = FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")
+        let name = Self.name(of: app)
         let owner = WeakFileActions(self)
         let work = followed
         work?.begins()
@@ -2733,7 +2775,7 @@ final class FileActions {
         let menu = NSMenu(title: "Open With")
         menu.autoenablesItems = false
         for (n, app) in apps.prefix(30).enumerated() {
-            let title = FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")
+            let title = Self.name(of: app)
             let item = menu.addItem(withTitle: title, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
             let icon = NSWorkspace.shared.icon(forFile: app.path)
             icon.size = NSSize(width: 16, height: 16)
@@ -2801,8 +2843,9 @@ final class FileActions {
         let owner = WeakFileActions(self)
         let started = Trace.now()
         Trace.log("exec batch: \(FileOperations.execCommand(template)) on \(total) files")
-        DispatchQueue.global(qos: .utility).async {
-            let result = FileOperations.execAll(template, files: urls, stop: { job.isCancelled },
+        DispatchQueue.global(qos: .utility).async { [versions] in
+            let result = FileOperations.execAll(template, files: urls, versions: versions,
+                                                check: photos.check(files, versions), stop: { job.isCancelled },
                                                 running: { job.setRunning($0) }) { job.setDone($0) }
             DispatchQueue.main.async {
                 job.timer?.invalidate()
@@ -3130,7 +3173,7 @@ final class FileActions {
                                         progress: job, exports: true))
         let work = work
         work.begin()
-        Self.exports.async {
+        Self.exports.async { [versions] in
             let started = Trace.now()
             // macOS slows down an app that shows no window (App Nap), and the user may do something else meanwhile.
             let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Exporting photos")
@@ -3151,7 +3194,8 @@ final class FileActions {
                 }
                 result = FileOperations.exportAll(files.map(\.url), toFolder: { batch.folders.folder(for: $0) }, in: batch.names,
                                                   stop: stop, progress: { job.setDone($0) }) { i in
-                    try Self.made(batch.photos[i], fileID: batch.fileIDs[i], by: exporter) {
+                    try noun.check(files, versions)(i)
+                    return try Self.made(batch.photos[i], fileID: batch.fileIDs[i], by: exporter) {
                         try recipe.fileName(for: files[i], index: i, count: total, capture: captures.metadata(of: files[i]))
                     }
                 }
@@ -3265,7 +3309,7 @@ final class FileActions {
         isRenaming = true
         let work = work
         work.begin()
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [versions] in
             let stop = { job.isCancelled || work.isStopping }
             changed.lookUp()
             var refusal: String?
@@ -3277,7 +3321,8 @@ final class FileActions {
                         refusal = conflict.message + (conflict.count > 1 ? " (+\(conflict.count - 1) more)" : "")
                             + (template.numbers ? "" : " · {index} numbers them")
                     } else {
-                        batch = FileOperations.renameAll(renames, in: folders, stop: stop, guarding: Self.guarding) { job.setDone($0) }
+                        batch = FileOperations.renameAll(renames, in: folders, check: photos.check(files, versions), stop: stop,
+                                                         guarding: Self.guarding) { job.setDone($0) }
                     }
                 }
             } catch {
