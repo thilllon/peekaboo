@@ -74,6 +74,7 @@ mise run deps      # static libjpeg-turbo and libwebp for the deployment target 
 | `defaults delete com.thilllon.Peekaboo PeekabooResumePositions` | every folder opens at its first image again: forgets the photo each folder was left on (`[view] resume`; the self-test and `PEEKABOO_ACTIONS` runs neither resume nor remember) |
 | `defaults delete com.thilllon.Peekaboo PeekabooPrintLayoutSeveral` (`…One`) | the next print of several photos (of one) starts with the first layout again instead of the last print's: several are 4 by 5 with their names, one is whole on its page without a caption |
 | `defaults delete com.thilllon.Peekaboo PeekabooExportRecipe` | the export sheet starts with the first answers again instead of the last export's: JPEG, full size, quality 85, sRGB, no location, `Export` next to each photo, `{stem}` |
+| `defaults delete com.thilllon.Peekaboo PeekabooImportBackup` | ticking the import's second place asks for the folder again, instead of taking the one that was unticked last (config.toml has only the ticked one) |
 | `defaults delete com.thilllon.Peekaboo PeekabooFolderAccessRequested` | Peekaboo.app's next launch from Finder, the Dock or `open -a` lists Desktop, Documents and Downloads again; a run of its executable from a shell never does, because macOS would ask for the terminal (traced, with Peekaboo quit first: `open --env PEEKABOO_TRACE=1 --stderr <file> -a build/Peekaboo.app`). macOS prompts only for a folder it has no answer for: `tccutil reset SystemPolicyDownloadsFolder com.thilllon.Peekaboo`, likewise `…DesktopFolder`, `…DocumentsFolder` |
 | `peekaboo-bench decode / pipeline [--cold] [--metadata] [--export] / render [--png DIR]` | regression benches (corpus from `PEEKABOO_CORPUS`, built by `mise run corpus`); `pipeline --metadata` runs the metadata sweep (#168) along the traces (with `--corpus` a large folder): compare its hit rate and main-thread time with a run without it; `pipeline --export` does the same while a batch of exports (#127) runs beside them, one photo after another at 2,048 px |
 | `peekaboo-bench anim [file …]` | headless animation playback: on-screen duration vs declared delay, late frames, decode per frame, memory |
@@ -90,7 +91,7 @@ mise run deps      # static libjpeg-turbo and libwebp for the deployment target 
 - `Sources/PeekabooCore` — decoding, tiered cache, prefetch scheduler, folder model,
   config/keymap, update verification and install (`Update/`), the thumbnail grid's layout and painter (`Grid/`: rows of
   cells drawn into IOSurfaces on any thread), the layout and the pictures of a print's pages (`Print/`), imports from cards
-  (`Import/`: what a source holds, the plan, the copier and its report). No AppKit. Shared
+  (`Import/`: what a source holds, the disks photos go to, the plan, the copier and its report). No AppKit. Shared
   contract types live in `Sources/PeekabooCore/Model`.
 - `Sources/CPeekabooDecode` — own C decoders where ImageIO is slow: PNG (system zlib) and the
   first-pass rendition of progressive JPEGs (libjpeg-turbo's libjpeg API, headers from `.deps/`). They parse
@@ -247,7 +248,7 @@ never show one (`InstallAlertTests` builds each alert without running it). To tr
   main.swift (which tests never run) starts an installation, a headless app delegate never ejects, and tests of that
   flow fake the `Installation`, `DiskImageUpdate` and `DiskImageEjector` hooks, answering the install questions
   themselves. They never look for cards: `AppDelegate.importHooks` asks nothing headless, and a test
-  of an import (`ImportMac`) makes its cards from folders. They never print, nor show the print panel: `FileActions.runPrint` stops a test's process, and
+  of an import (`ImportMac`) makes its cards and disks from folders. They never print, nor show the print panel: `FileActions.runPrint` stops a test's process, and
   `PrintTests.savePDF` alone runs a print, to a file in the test's folder.
 - Prefer Apple frameworks (ImageIO, Metal, Accelerate) and static C libraries over new
   dependencies.

@@ -31,7 +31,7 @@ public struct ImportPlan: Sendable {
     /// What the import window shows.
     public struct Request: Equatable, Sendable {
         public var sources: [ImportSource]
-        /// To, and later a second place for the same photos.
+        /// To, and a second place for the same photos when there is to be one.
         public var destinations: [URL]
         public var folder: ImportFolder
 
@@ -54,8 +54,24 @@ public struct ImportPlan: Sendable {
         public let needs: [Bool]
     }
 
-    /// The disk of one or more destinations.
+    /// A folder that photos are copied to.
+    public struct Place: Equatable, Sendable {
+        /// The folder's name. Where there are two, what tells them apart: the names of their disks, or, when one has both, the
+        /// ends of their paths.
+        public let name: String
+        /// What its disk and its folder are called, each told apart from the other place's.
+        public let disk: String
+        let folder: String
+        /// How many files it lacks.
+        public let needs: Int
+        /// The folder itself: another one at its path, or none, means that its disk is gone or that somebody moved it.
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    /// The free space of one or more destinations.
     public struct Space: Equatable, Sendable {
+        /// Its volumes.
         public let volume: String
         /// What the import takes there, and what it can take.
         public let needed: Int64
@@ -86,7 +102,12 @@ public struct ImportPlan: Sendable {
     public let example: String?
     /// By source.
     public let counts: [Count]
+    /// By destination.
+    public let places: [Place]
+    /// By disk: destinations that share their space are one.
     public let spaces: [Space]
+    /// Whether two destinations lie on one drive, also as two volumes of it; nil when nothing tells, and for one.
+    public let isOneDisk: Bool?
 
     /// Of all items.
     public let bytes: Int64
@@ -94,12 +115,16 @@ public struct ImportPlan: Sendable {
     /// The plan for `files`, what each source holds. A file is there already when its folder has one of its name (or
     /// `IMG_0042 2.CR3`), size and time; only when those cannot tell are the first and last 64 KB of both read, once for the
     /// life of `compared`. nil once `isStopped` says so. Throws `Refused` and `RenameTemplate.Invalid`. Reads the disks: never on the
-    /// main thread.
-    public static func make(_ request: Request, files: [[ImageFile]], compared: inout [Pair: Bool],
-                            isStopped: () -> Bool = { false }) throws -> ImportPlan? {
+    /// main thread. `disk` tells of the disks of the destinations, and `mounts` is where those that come and go are mounted.
+    public static func make(_ request: Request, files: [[ImageFile]], compared: inout [Pair: Bool], mounts: String = "/Volumes/",
+                            disk: (URL) -> ImportDisk? = { ImportDisk(folder: $0) }, isStopped: () -> Bool = { false }) throws -> ImportPlan? {
         try ImportSource.withoutAccessTimes {
-            try check(request)
-            var planner = Planner(request: request, compared: compared)
+            let found = try check(request, mounts, disk), folders = ImportSource.ends(of: request.destinations.map(\.path))
+            var disks = found.map(\.disk)
+            for (d, name) in names(of: disks, folders).enumerated() { disks[d].name = name }
+            // (One disk has both: the folders tell them apart.)
+            let names = disks.count > 1 && disks[0].name != disks[1].name ? disks.map(\.name) : folders
+            var planner = Planner(request: request, places: names, compared: compared)
             defer { compared = planner.compared }
             let named = files.map { $0.map(Named.init) }
             for list in named { planner.vague.formUnion(vagueSizes(list)) }
@@ -115,59 +140,99 @@ public struct ImportPlan: Sendable {
                 counts: files.enumerated().map { n, list in
                     Count(files: list.count, bytes: list.reduce(0) { $0 + $1.byteSize }, new: items.count { $0.source == n })
                 },
-                spaces: spaces(for: items, in: request.destinations), bytes: items.reduce(0) { $0 + $1.file.byteSize })
+                places: found.enumerated().map { d, found in
+                    Place(name: names[d], disk: disks[d].name, folder: folders[d], needs: items.count { $0.needs[d] },
+                          device: found.device, inode: found.inode)
+                },
+                spaces: spaces(for: items, on: disks), isOneDisk: disks.count == 2 ? areOne(disks[0], disks[1]) : nil,
+                bytes: items.reduce(0) { $0 + $1.file.byteSize })
         }
     }
 
     // MARK: Where to
 
-    /// Each destination is a folder that may be written into, outside the sources. One that is missing is never made: that could
-    /// fill the wrong disk.
-    private static func check(_ request: Request) throws {
-        for to in request.destinations {
+    /// Each destination is a folder that may be written into, outside the sources, and two lie outside each other. One that is
+    /// missing is never made: that could fill the wrong disk. What is wrong with the second place is said with what to do, as the
+    /// first one is still there.
+    private static func check(_ request: Request, _ mounts: String,
+                              _ disk: (URL) -> ImportDisk?) throws -> [(disk: ImportDisk, device: dev_t, inode: ino_t)] {
+        var first: ImportDisk?
+        return try request.destinations.enumerated().map { d, to in
             let name = to.lastPathComponent
-            var st = stat()
-            guard stat(to.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else {
-                throw Refused(description: "\(name) is not there. Its disk may not be connected.")
+            // (Before the disk: so this is the folder on that disk, or none that is there later.)
+            var own = stat(), link = stat()
+            let isThere = stat(to.path, &own) == 0
+            if isThere, own.st_mode & S_IFMT != S_IFDIR {
+                throw d > 0 ? second("\(name) is no folder") : Refused(description: "\(name) is no folder.")
             }
-            try checkIsOutside(to, request.sources)
-            guard access(to.path, W_OK) == 0 else { throw Refused(description: "Peekaboo may not write into \(name).") }
+            guard isThere, let found = disk(to) else {
+                let away = "\(name) is not there. Its disk may not be connected"
+                guard d > 0 else { throw Refused(description: away + ".") }
+                guard let start = to.path.range(of: mounts, options: [.anchored, .caseInsensitive]) else {
+                    // (Something is there: a link that leads to a disk.)
+                    throw second(lstat(to.path, &link) == 0 ? away : "\(name) is not there")
+                }
+                let volume = String(to.path[start.upperBound...].prefix { $0 != "/" })
+                if disk(URL(fileURLWithPath: mounts + volume, isDirectory: true)) != nil { throw second("\(name) is not there") }
+                throw Refused(description: "\(volume) is not connected. Connect it, choose another folder, or untick it.")
+            }
+            if d > 0 {
+                let first = request.destinations[0]
+                switch (ImportSource.isFolder(to, in: first), ImportSource.isFolder(first, in: to)) {
+                case (true, true): throw second("The second place is the same folder as To")
+                case (true, false): throw second("The second place is inside To")
+                case (false, true): throw second("To is inside the second place")
+                case (false, false): break
+                }
+            }
+            try checkIsOutside(to, d, request.sources)
+            if let first, found.isReadOnly {
+                throw second("\(names(of: [first, found], ImportSource.ends(of: request.destinations.map(\.path)))[1]) can only be read")
+            }
+            guard access(to.path, W_OK) == 0 else {
+                throw d > 0 ? second("Peekaboo may not write into \(name)") : Refused(description: "Peekaboo may not write into \(name).")
+            }
+            first = first ?? found
+            return (found, own.st_dev, own.st_ino)
         }
     }
 
-    private static func checkIsOutside(_ folder: URL, _ sources: [ImportSource]) throws {
+    private static func second(_ problem: String) -> Refused {
+        Refused(description: problem + ". Choose another folder, or untick it.")
+    }
+
+    private static func checkIsOutside(_ folder: URL, _ d: Int, _ sources: [ImportSource]) throws {
         guard !sources.contains(where: { $0.holds(folder) }) else {
-            throw Refused(description: "Choose a folder outside the ones the photos come from.")
+            throw d > 0 ? second("The second place is inside a folder the photos come from")
+                : Refused(description: "Choose a folder outside the ones the photos come from.")
         }
     }
 
-    /// The disks of `destinations`: what `items` take there, in whole blocks, and what is free.
-    private static func spaces(for items: [Item], in destinations: [URL]) -> [Space] {
-        var spaces: [(device: dev_t, space: Space)] = []
-        for (d, to) in destinations.enumerated() {
-            var st = stat(), volume = statfs()
-            guard stat(to.path, &st) == 0, statfs(to.path, &volume) == 0 else { continue }
-            let block = max(1, Int64(volume.f_bsize))
-            let needed = items.reduce(Int64(0)) { $1.needs[d] ? $0 + ($1.file.byteSize + block - 1) / block * block : $0 }
-            if let n = spaces.firstIndex(where: { $0.device == st.st_dev }) {
+    /// What the disks of two destinations are called: their names, or of two disks of one name (a pair of one model) the folders,
+    /// as the names say of neither which one is full.
+    private static func names(of disks: [ImportDisk], _ folders: [String]) -> [String] {
+        disks.count > 1 && disks[0].name == disks[1].name && disks[0].pool != disks[1].pool ? folders : disks.map(\.name)
+    }
+
+    private static func areOne(_ a: ImportDisk, _ b: ImportDisk) -> Bool? {
+        if a.pool == b.pool { return true }
+        return a.drives.isEmpty || b.drives.isEmpty ? nil : !a.drives.isDisjoint(with: b.drives)
+    }
+
+    /// What `items` take on the disks of the destinations, in whole blocks, and what is free there.
+    private static func spaces(for items: [Item], on disks: [ImportDisk]) -> [Space] {
+        var spaces: [(pool: String, space: Space)] = []
+        for (d, disk) in disks.enumerated() {
+            let needed = items.reduce(Int64(0)) { $1.needs[d] ? $0 + ($1.file.byteSize + disk.block - 1) / disk.block * disk.block : $0 }
+            if let n = spaces.firstIndex(where: { $0.pool == disk.pool }) {
                 let known = spaces[n].space
-                spaces[n].space = Space(volume: known.volume, needed: known.needed + needed, free: known.free)
-                continue
+                spaces[n].space = Space(volume: known.volume == disk.name ? disk.name : "\(known.volume) and \(disk.name)",
+                                        needed: known.needed + needed, free: min(known.free, disk.free))
+            } else {
+                spaces.append((disk.pool, Space(volume: disk.name, needed: needed, free: disk.free)))
             }
-            let values = try? to.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-            var free = Int64(volume.f_bavail) * Int64(volume.f_bsize)
-            // What macOS can make free (only the startup disk has a number here), less the room it needs itself.
-            if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
-                free = max(0, max(free, important) - 1_000_000_000)
-            }
-            spaces.append((st.st_dev, Space(volume: volumeName(of: to), needed: needed, free: free)))
         }
         return spaces.map(\.space)
-    }
-
-    /// The name of the disk that `folder` is on, as Finder shows it.
-    static func volumeName(of folder: URL) -> String {
-        (try? folder.resourceValues(forKeys: [.volumeLocalizedNameKey]))?.volumeLocalizedName ?? folder.lastPathComponent
     }
 
     // MARK: Names
@@ -262,6 +327,8 @@ public struct ImportPlan: Sendable {
 
     private struct Planner {
         let request: Request
+        /// What each destination is called.
+        private let places: [String]
         var compared: [Pair: Bool]
         var vague: Set<Int64> = []
         var items: [Item] = []
@@ -273,8 +340,9 @@ public struct ImportPlan: Sendable {
         private var folders: [Int: [Int: String]] = [:]
         private let zone = TimeZone.current
 
-        init(request: Request, compared: [Pair: Bool]) {
+        init(request: Request, places: [String], compared: [Pair: Bool]) {
             self.request = request
+            self.places = places
             self.compared = compared
         }
 
@@ -289,16 +357,22 @@ public struct ImportPlan: Sendable {
 
         /// What the folder `folder` of each destination holds.
         private mutating func list(_ folder: String) throws -> [Stems] {
-            try request.destinations.map { to in
+            var before: stat?
+            return try request.destinations.enumerated().map { d, to in
                 let url = folder.isEmpty ? to : to.appendingPathComponent(folder, isDirectory: true)
                 var stems = Stems(), info = stat(), own = stat()
                 // Nothing is ever written into a source, by whatever way To or a folder in it leads there.
-                try ImportPlan.checkIsOutside(url, request.sources)
+                try ImportPlan.checkIsOutside(url, d, request.sources)
                 if stat(url.path, &info) != 0 {
                     if errno == ENOENT { return stems }
                 } else if stat(to.path, &own) == 0, info.st_dev != own.st_dev {
                     throw Refused(description: "\(url.lastPathComponent) is on another disk than \(to.lastPathComponent): choose it instead.")
                 }
+                // A link in one place leads into the other: a photo there would count as two copies.
+                if let before, before.st_dev == info.st_dev, before.st_ino == info.st_ino {
+                    throw ImportPlan.second("\(url.lastPathComponent) is one folder in both places")
+                }
+                before = info
                 var entries: FolderScanner.FolderEntries?
                 let files: [ImageFile], names: [String]
                 do {
@@ -306,7 +380,8 @@ public struct ImportPlan: Sendable {
                         ?? FolderScanner.listWithFileManager(url, entries: &entries, links: false)
                     names = try FileManager.default.contentsOfDirectory(atPath: url.path)
                 } catch {
-                    throw Refused(description: "Cannot look into \(url.lastPathComponent): \(FileOperations.reason(error))")
+                    let place = places.count > 1 ? " on \(places[d])" : ""
+                    throw Refused(description: "Cannot look into \(url.lastPathComponent)\(place): \(FileOperations.reason(error))")
                 }
                 let named = files.map(Named.init)
                 vague.formUnion(ImportPlan.vagueSizes(named))
@@ -330,7 +405,7 @@ public struct ImportPlan: Sendable {
             return same
         }
 
-        /// Gives what the destinations lack of `shot` one stem, which nothing there has but its own files.
+        /// Gives what the destinations lack of `shot` a stem that nothing there has but its own files.
         mutating func add(_ shot: [Named], from source: Int) throws {
             guard let time = shot.map(\.file.modified).min() else { return }
             let folder = try folder(for: time, from: source), key = FileOperations.folded(folder)
@@ -345,29 +420,42 @@ public struct ImportPlan: Sendable {
                 return shot.contains { file in others[file.extKey].map { isCopy(file.file, $0) } ?? false }
             }
             let used = [1] + Set(there.flatMap { $0.numbers[stemKey] ?? [] }).sorted()
-            let lacks = there.indices.map { d in
-                shot.filter { file in
-                    !used.contains { n in
-                        guard let other = there[d].files[keyed(n)]?[file.extKey] else { return false }
-                        return isCopy(file.file, other) || file.isSidecar && holds(d, n)  // the sidecar of a photo that is there stays
-                    }
+            /// What the place `d` has of the photo `file` under the number `n`; the sidecar of a photo that is there stays as it is.
+            func has(_ d: Int, _ n: Int, _ file: Named) -> Bool {
+                guard let other = there[d].files[keyed(n)]?[file.extKey] else { return false }
+                return isCopy(file.file, other) || file.isSidecar && holds(d, n)
+            }
+            let lacks = there.indices.map { d in shot.filter { file in !used.contains { has(d, $0, file) } } }
+            func isLacking(_ file: Named, _ d: Int) -> Bool { lacks[d].contains { $0.extKey == file.extKey } }
+            let new = shot.filter { file in there.indices.contains { isLacking(file, $0) } }
+            guard !new.isEmpty else { return }
+            /// The number `n` fits `files` where nothing that is lacking finds its name taken, and what is there is this shot's, or its
+            /// partner's from another card (the JPEG of its RAW). Also in a place that lacks less, so that a name is one photo's in both.
+            func fits(_ n: Int, _ files: [Named]) -> Bool {
+                let key = keyed(n)
+                return there.indices.allSatisfy { d in
+                    let others = there[d].files[key]
+                    func isAnothers(_ file: Named) -> Bool { others?[file.extKey].map { !file.isSidecar && !isCopy(file.file, $0) } ?? false }
+                    guard files.allSatisfy({ isLacking($0, d) ? !there[d].isTaken(key, $0.extKey) : !isAnothers($0) }) else { return false }
+                    guard let others, !holds(d, n) else { return true }
+                    return !lacks[d].isEmpty && others.values.contains { abs($0.modified - time) <= 3 } && !shot.contains(where: isAnothers)
                 }
             }
-            guard lacks.contains(where: { !$0.isEmpty }) else { return }
-            /// A number fits where nothing that is lacking finds its name taken, and what is there is this shot's, or its partner's
-            /// from another card (the JPEG of its RAW).
-            func fits(_ n: Int) -> Bool {
-                there.indices.allSatisfy { d in
-                    let key = keyed(n)
-                    guard !lacks[d].contains(where: { there[d].isTaken(key, $0.extKey) }) else { return false }
-                    guard !lacks[d].isEmpty, let others = there[d].files[key] else { return true }
-                    return holds(d, n) || others.values.contains { abs($0.modified - time) <= 3 }
+            // What one place has keeps that name in the other, where it fits: so does a RAW whose JPEG was edited there since, and comes
+            // from the card again with a number. The others share one. (Most shots are new everywhere.)
+            var own: [Int?] = [], rest = new
+            if lacks.contains(where: { $0.count < shot.count }) {
+                own = new.map { file in
+                    there.indices.allSatisfy { isLacking(file, $0) } ? nil
+                        : used.first { n in there.indices.contains { has($0, n, file) } && fits(n, [file]) }
                 }
+                rest = zip(new, own).filter { $1 == nil }.map(\.0)
             }
-            let number = used.first { n in there.indices.contains { holds($0, n) } && fits(n) } ?? (1...).first(where: fits)!
-            for file in shot {
-                let needs = lacks.map { $0.contains { $0.extKey == file.extKey } }
-                guard needs.contains(true) else { continue }
+            let shared = rest.isEmpty ? 1 : used.first { n in there.indices.contains { holds($0, n) } && fits(n, rest) }
+                ?? (1...).first { fits($0, rest) }!
+            for (index, file) in new.enumerated() {
+                let number = own.isEmpty ? shared : own[index] ?? shared
+                let needs = there.indices.map { isLacking(file, $0) }
                 items.append(Item(source: source, file: file.file, folder: folder,
                                   name: file.name(number == 1 ? file.stem : "\(file.stem) \(number)"), needs: needs))
                 for d in needs.indices where needs[d] { there[d].add(file.file, keyed(number), file.extKey) }

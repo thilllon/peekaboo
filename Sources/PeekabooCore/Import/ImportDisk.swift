@@ -1,0 +1,71 @@
+import Darwin
+import Foundation
+import IOKit
+
+/// The disk that a folder is on which photos are copied to (#131), as macOS knows it: nothing on it is read.
+public struct ImportDisk: Equatable, Sendable {
+    /// Its name, as Finder shows it.
+    public var name: String
+    /// The same for volumes that share their free space: those of one APFS container.
+    public var pool: String
+    /// What an import can take there, in blocks of `block` bytes.
+    public var free: Int64
+    public var block: Int64
+    public var isReadOnly: Bool
+    /// The drives it lies on, by their numbers in the I/O registry. Empty when nothing tells: a network volume, and a disk image,
+    /// whose file may be on any disk.
+    public var drives: Set<UInt64>
+
+    public init(name: String, pool: String, free: Int64, block: Int64 = 4096, isReadOnly: Bool = false, drives: Set<UInt64> = []) {
+        (self.name, self.pool, self.free, self.block, self.isReadOnly, self.drives) = (name, pool, free, block, isReadOnly, drives)
+    }
+
+    /// Of the folder at `folder`. nil when there is none, or when the disk that its path names is not connected: the folder where
+    /// a disk is mounted (in `mounts`) can stay behind on the startup disk, and photos copied into that would fill the wrong one.
+    /// Asks the volume (0.5–1 ms): never on the main thread.
+    public init?(folder: URL, mounts: String = "/Volumes/") {
+        var st = stat(), volume = statfs()
+        guard stat(folder.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, statfs(folder.path, &volume) == 0,
+              let resolved = realpath(folder.path, nil) else { return nil }
+        defer { Darwin.free(resolved) }
+        func text<T>(_ field: T) -> String { withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } }
+        guard !String(cString: resolved).hasPrefix(mounts) || text(volume.f_mntonname).hasPrefix(mounts) else { return nil }
+        let values = try? folder.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeAvailableCapacityForImportantUsageKey])
+        name = values?.volumeLocalizedName ?? folder.lastPathComponent
+        let device = text(volume.f_mntfromname).split(separator: "/").last.map(String.init) ?? ""  // disk3s5
+        let container = device.hasPrefix("disk") ? device.dropFirst(4).prefix(while: \.isNumber) : ""
+        pool = text(volume.f_fstypename) == "apfs" && !container.isEmpty ? "disk\(container)" : "\(st.st_dev)"
+        block = max(1, Int64(volume.f_bsize))
+        free = Int64(volume.f_bavail) * Int64(volume.f_bsize)
+        // What macOS can make free (only the startup disk has a number here), less the room it needs itself.
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            free = max(0, max(free, important) - 1_000_000_000)
+        }
+        isReadOnly = volume.f_flags & UInt32(MNT_RDONLY) != 0
+        drives = Self.drives(of: device)
+    }
+
+    /// What the disk `device` lies on: two volumes, partitions or APFS containers of one drive share it.
+    private static func drives(of device: String) -> Set<UInt64> {
+        let media = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, device))
+        guard media != 0 else { return [] }
+        defer { IOObjectRelease(media) }
+        var above: io_iterator_t = 0
+        let options = IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+        guard IORegistryEntryCreateIterator(media, kIOServicePlane, options, &above) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(above) }
+        var drives: Set<UInt64> = []
+        while case let entry = IOIteratorNext(above), entry != 0 {
+            defer { IOObjectRelease(entry) }
+            guard IOObjectConformsTo(entry, "IOBlockStorageDevice") != 0 else { continue }
+            let kind = IORegistryEntryCreateCFProperty(entry, "Protocol Characteristics" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? [String: Any]
+            var id: UInt64 = 0
+            // (A disk image is a drive too, a virtual one.)
+            guard kind?["Physical Interconnect"] as? String != "Virtual Interface",
+                  IORegistryEntryGetRegistryEntryID(entry, &id) == KERN_SUCCESS else { return [] }
+            drives.insert(id)
+        }
+        return drives
+    }
+}

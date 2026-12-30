@@ -187,10 +187,14 @@ private struct ConfigReader {
             case "slideshow.interval": if let v = number(entry, 0.5...3600) { config.slideshowInterval = v }
             case "slideshow.loop": if let v = bool(entry) { config.slideshowLoop = v }
             case "slideshow.shuffle": if let v = bool(entry) { config.slideshowShuffle = v }
-            case "import.to":
+            case "import.to", "import.backup":
                 guard let v = string(entry) else { break }
-                if v.hasPrefix("/") || v == "~" || v.hasPrefix("~/") { config.importTo = v } else {
-                    fail(entry, "import.to must be the path of a folder, e.g. \"~/Pictures\"")
+                let isBackup = name == "import.backup"
+                if v.hasPrefix("/") || v == "~" || v.hasPrefix("~/") || isBackup && v.isEmpty {
+                    if isBackup { config.importBackup = v } else { config.importTo = v }
+                } else {
+                    fail(entry, isBackup ? "import.backup must be the path of a folder, e.g. \"/Volumes/Backup\", or \"\" for none"
+                        : "import.to must be the path of a folder, e.g. \"~/Pictures\"")
                 }
             case "import.folder": if let v = string(entry) { config.importFolder = v }
             case "keymap.defaults": if let v = bool(entry) { config.keymapDefaults = v }

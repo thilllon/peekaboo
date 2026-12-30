@@ -237,8 +237,247 @@ final class ImportPlanTests: ImportTestCase {
         XCTAssertEqual(two.spaces.map(\.needed), [6 * Int64(volume.f_bsize)], "two folders of one disk share its space")
         XCTAssertGreaterThan(one.spaces[0].free, 0)
         XCTAssertFalse(one.spaces[0].volume.isEmpty)
+        XCTAssertEqual(two.places.map(\.name), ["Pictures", "Backup"], "one disk has both: the folders tell them apart")
+        XCTAssertEqual([one.isOneDisk, two.isOneDisk], [nil, true])
         XCTAssertTrue(ImportPlan.Space(volume: "", needed: 5, free: 5).isEnough)
         XCTAssertFalse(ImportPlan.Space(volume: "", needed: 6, free: 5).isEnough)
+        // Two disks, then what the second one may be instead.
+        let backup = try addBackup(), made = disk
+        let apart = try plan(["CARD"], onto: [to, backup])
+        XCTAssertEqual(apart.spaces, [.init(volume: "Macintosh HD", needed: 3 * 4_096, free: 1_000_000),
+                                      .init(volume: "Backup", needed: 3 * 512, free: 2_000_000)])
+        XCTAssertEqual(apart.places.map(\.name), ["Macintosh HD", "Backup"])
+        XCTAssertEqual(apart.isOneDisk, false)
+        func second(_ change: @escaping (inout ImportDisk) -> Void) throws -> ImportPlan {
+            disk = { folder in
+                guard var found = made(folder), found.name == "Backup" else { return made(folder) }
+                change(&found)
+                return found
+            }
+            return try plan(["CARD"], onto: [to, backup])
+        }
+        let container = try second { ($0.pool, $0.free) = ("disk3", 1_000_000) }
+        XCTAssertEqual(container.spaces, [.init(volume: "Macintosh HD and Backup", needed: 3 * 4_096 + 3 * 512, free: 1_000_000)],
+                       "two volumes of one APFS container share its space")
+        XCTAssertEqual(container.isOneDisk, true)
+        let partition = try second { $0.drives = [1] }
+        XCTAssertEqual(partition.isOneDisk, true, "two partitions of one drive")
+        XCTAssertEqual(partition.spaces.count, 2)
+        XCTAssertNil(try second { $0.drives = [] }.isOneDisk, "a server, a disk image: nothing says where it is")
+        XCTAssertEqual(try second { ($0.name, $0.pool) = ("Macintosh HD", "disk3") }.spaces.map(\.volume), ["Macintosh HD"], "one disk")
+    }
+
+    /// Two disks of one name, as a pair of one model has when it is new, are told apart by their folders, whatever is said of one.
+    func testTwoDisksOfOneNameAreToldApart() throws {
+        for n in 1...2 { try write("CARD/DCIM/100CANON/IMG_000\(n).CR3") }
+        let backup = try addBackup(), made = disk
+        var isReadOnly = false
+        disk = { folder in
+            made(folder).map { .init(name: "Untitled", pool: $0.pool, free: $0.free, block: $0.block, isReadOnly: isReadOnly, drives: $0.drives) }
+        }
+        let plan = try plan(["CARD"], onto: [to, backup])
+        XCTAssertEqual(plan.places.map(\.name), ["Pictures", "Backup"])
+        XCTAssertEqual(plan.spaces.map(\.volume), ["Pictures", "Backup"])
+        XCTAssertEqual(plan.isOneDisk, false)
+        let report = copy(plan) { copier in
+            copier.writes = { copy, _ in copy.path.contains("/Backup/") ? ENOSPC : 0 }
+            copier.afterFile = { [unowned copier] _ in XCTAssertEqual(copier.progress.ended, ["Backup is full"]) }
+        }
+        XCTAssertEqual(report.text, "2 files copied to Pictures and checked in 1 s.\nBackup is full: 2 files are not on it.")
+        let unkept = copy(try self.plan(["CARD"], onto: [to, backup])) { $0.flushes = { $0.lastPathComponent == "lock" ? EIO : 0 } }
+        XCTAssertEqual(unkept.notes, ["Backup may not have kept everything: Input/output error. Import again to see what is missing."])
+        isReadOnly = true
+        XCTAssertThrowsError(try self.plan(["CARD"], onto: [to, backup])) {
+            XCTAssertEqual("\($0)", "Backup can only be read. Choose another folder, or untick it.")
+        }
+    }
+
+    /// One name is one photo's in both places, whatever each has already.
+    func testTheBackupHasTheSameNames() throws {
+        let backup = try addBackup()
+        for (camera, count) in [("A", 1_000), ("B", 2_000)] {
+            try write("\(camera)/DCIM/100CANON/IMG_0042.CR3", Self.random(count), at: noon + Double(count))
+        }
+        let first = try plan(["A", "B"], onto: [to, backup])
+        XCTAssertEqual(names(first), ["\(day)/IMG_0042.CR3", "\(day)/IMG_0042 2.CR3"])
+        XCTAssertEqual(first.items.map(\.needs), [[true, true], [true, true]])
+        XCTAssertEqual(first.places.map(\.needs), [2, 2])
+        // Another photo has the name in the backup only.
+        try write("Backup/\(day)/IMG_0042.CR3")
+        XCTAssertEqual(names(try plan(["A"], onto: [to, backup])), ["\(day)/IMG_0042 2.CR3"])
+    }
+
+    /// The backup was added later, or was full: it gets what it lacks, under the names that To has.
+    func testAFileMissingOnlyFromTheBackupIsCopiedThere() throws {
+        let backup = try addBackup()
+        try write("CARD/DCIM/100CANON/IMG_0042.CR3")
+        try write("CARD/DCIM/100CANON/IMG_0042.JPG")
+        try write("Pictures/\(day)/IMG_0042.CR3", at: noon + 500)
+        copy(try plan(["CARD"]))
+        XCTAssertEqual(try plan(["CARD"]).items.count, 0)
+        let late = try plan(["CARD"], onto: [to, backup])
+        XCTAssertEqual(names(late).sorted(), ["\(day)/IMG_0042 2.CR3", "\(day)/IMG_0042 2.JPG"])
+        XCTAssertEqual(late.items.map(\.needs), [[false, true], [false, true]])
+        XCTAssertEqual(late.counts.map(\.new), [2], "what one place lacks is new")
+        XCTAssertEqual(late.places.map(\.needs), [0, 2])
+        XCTAssertEqual(late.spaces.map(\.needed), [0, 12 * 512])
+        XCTAssertTrue(copy(late).isAllWell)
+        XCTAssertEqual(try plan(["CARD"], onto: [to, backup]).items.count, 0)
+        // A photo that somebody deleted from To comes from the card again, under the name that the backup has.
+        try FileManager.default.removeItem(at: to.appendingPathComponent("\(day)/IMG_0042 2.CR3"))
+        try FileManager.default.removeItem(at: to.appendingPathComponent("\(day)/IMG_0042.CR3"))
+        let culled = try plan(["CARD"], onto: [to, backup])
+        XCTAssertEqual(names(culled), ["\(day)/IMG_0042 2.CR3"])
+        XCTAssertEqual(culled.items.map(\.needs), [[true, false]])
+        // Where the number that To has is another photo's in the backup, neither that one nor any other of To's is taken.
+        try FileManager.default.removeItem(at: backup)
+        copy(culled)
+        try write("Pictures/\(day)/IMG_0042.CR3", at: noon + 500)
+        try write("Backup/\(day)/IMG_0042 2.CR3", at: noon + 900)
+        XCTAssertEqual(names(try plan(["CARD"], onto: [to, backup])).sorted(), ["\(day)/IMG_0042 3.CR3", "\(day)/IMG_0042 3.JPG"])
+    }
+
+    /// RAW and sidecar keep the names that To has in a backup that is added later, also when the JPEG was edited in To since (a
+    /// rotation saved, a crop) and comes from the card again with a number.
+    func testAnEditedJPEGDoesNotRenameItsRAWInTheBackup() throws {
+        let backup = try addBackup(), raw = try write("CARD/DCIM/100CANON/IMG_0042.CR3")
+        try write("CARD/DCIM/100CANON/IMG_0042.JPG")
+        try write("CARD/DCIM/100CANON/IMG_0042.xmp")
+        copy(try plan(["CARD"]))
+        try write("Pictures/\(day)/IMG_0042.JPG", at: noon + 5_000)
+        let late = try plan(["CARD"], onto: [to, backup]), expected = ["IMG_0042.CR3", "IMG_0042 2.JPG", "IMG_0042.xmp"].map { "\(day)/\($0)" }
+        XCTAssertEqual(names(late), expected)
+        XCTAssertEqual(late.items.map(\.needs), [[false, true], [true, true], [false, true]])
+        XCTAssertTrue(copy(late).isAllWell)
+        XCTAssertEqual(try data("Backup/\(day)/IMG_0042.CR3"), try Data(contentsOf: raw))
+        XCTAssertEqual(try plan(["CARD"], onto: [to, backup]).items.count, 0)
+        // Another backup, now that To has the JPEG under a number.
+        let again = root.appendingPathComponent("Backup 2", isDirectory: true)
+        try FileManager.default.createDirectory(at: again, withIntermediateDirectories: true)
+        XCTAssertEqual(names(try plan(["CARD"], onto: [to, again])), expected)
+        // The RAW does not go beside another photo's JPEG, though its own name is free there.
+        try write("Backup 2/\(day)/IMG_0042.JPG", at: noon + 1)
+        XCTAssertEqual(names(try plan(["CARD"], onto: [to, again])),
+                       ["IMG_0042 2.CR3", "IMG_0042 2.JPG", "IMG_0042 2.xmp"].map { "\(day)/\($0)" })
+        // Nor the sidecar beside another RAW, when its own is there under a number.
+        for name in ["Backup 2/\(day)", "Pictures/\(day)/IMG_0042.JPG", "Pictures/\(day)/IMG_0042 2.JPG", "CARD/DCIM/100CANON/IMG_0042.JPG"] {
+            try FileManager.default.removeItem(at: root.appendingPathComponent(name))
+        }
+        try write("Backup 2/\(day)/IMG_0042.CR3", at: noon + 1)
+        try write("Backup 2/\(day)/IMG_0042 2.CR3", Data(contentsOf: raw))
+        XCTAssertEqual(names(try plan(["CARD"], onto: [to, again])), ["\(day)/IMG_0042 2.xmp"])
+    }
+
+    /// No name is given in one place that is another photo's in the other, whichever of them lacks the file.
+    func testANameIsOnePhotosInBothPlaces() throws {
+        let backup = try addBackup(), jpeg = try write("CARD/DCIM/100CANON/IMG_0042.JPG")
+        // To has the photo as 2, which is another one in the backup, and a RAW that is not its own as IMG_0042.
+        try write("Pictures/\(day)/IMG_0042 2.JPG", Data(contentsOf: jpeg))
+        try write("Pictures/\(day)/IMG_0042.CR3", at: noon + 500)
+        try write("Backup/\(day)/IMG_0042 2.JPG", at: noon + 900)
+        XCTAssertEqual(names(try plan(["CARD"], onto: [to, backup])), ["\(day)/IMG_0042 3.JPG"])
+        // It lacks the RAW, whose number is taken there; as IMG_0042 it has a JPEG of the same second.
+        for name in ["Pictures/\(day)/IMG_0042.CR3", "Backup/\(day)/IMG_0042 2.JPG"] {
+            try FileManager.default.removeItem(at: root.appendingPathComponent(name))
+        }
+        try write("CARD/DCIM/100CANON/IMG_0042.CR3")
+        try write("Pictures/\(day)/IMG_0042 2.CR3", at: noon + 500)
+        try write("Pictures/\(day)/IMG_0042.JPG", at: noon + 1)
+        let plan = try plan(["CARD"], onto: [to, backup])
+        XCTAssertEqual(names(plan), ["\(day)/IMG_0042 3.CR3", "\(day)/IMG_0042 2.JPG"])
+        XCTAssertEqual(plan.items.map(\.needs), [[true, true], [false, true]])
+        // It has the RAW as 3, which is another one in the backup: 2 is the JPEG's there, and another RAW's.
+        try write("Pictures/\(day)/IMG_0042 3.CR3", data("CARD/DCIM/100CANON/IMG_0042.CR3"))
+        try write("Backup/\(day)/IMG_0042 3.CR3", at: noon + 900)
+        let late = try self.plan(["CARD"], onto: [to, backup])
+        XCTAssertEqual(names(late), ["\(day)/IMG_0042 4.CR3", "\(day)/IMG_0042 2.JPG"])
+        XCTAssertEqual(late.items.map(\.needs), [[false, true], [false, true]])
+    }
+
+    /// What a second place cannot be, and what to do then. Nothing is made anywhere.
+    func testASecondPlaceThatIsNoneIsRefused() throws {
+        let backup = try addBackup(), made = disk, fm = FileManager.default
+        try write("CARD/DCIM/100CANON/IMG_0001.JPG")
+        func refusal(_ second: URL, to first: URL? = nil, folder: String = "{date}", of names: [String] = ["CARD"]) -> String? {
+            do { _ = try plan(names, folder: folder, onto: [first ?? to, second]) } catch { return "\(error)" }
+            return nil
+        }
+        func at(_ path: String) -> URL { root.appendingPathComponent(path, isDirectory: true) }
+        let other = " Choose another folder, or untick it."
+        XCTAssertNil(refusal(backup))
+        // Its disk is not connected, also when the folder it was mounted on stayed.
+        XCTAssertEqual(refusal(at("Archive/Shoots")), "Archive is not connected. Connect it, choose another folder, or untick it.")
+        disk = { $0.path.contains("/Backup") ? nil : made($0) }
+        XCTAssertEqual(refusal(backup), "Backup is not connected. Connect it, choose another folder, or untick it.")
+        XCTAssertEqual(refusal(to, to: backup), "Backup is not there. Its disk may not be connected.")
+        disk = made
+        XCTAssertEqual(refusal(at("Backup/Shoots")), "Shoots is not there." + other)
+        XCTAssertEqual(refusal(URL(fileURLWithPath: "/no/such/Shoots")), "Shoots is not there." + other)
+        // What is there and no folder: a file, and a link to a folder on a disk, which says so.
+        let file = try write("file.txt"), link = at("Dangling"), elsewhere = FileManager.default.temporaryDirectory
+        XCTAssertEqual(refusal(file), "file.txt is no folder." + other)
+        XCTAssertEqual(refusal(backup, to: file), "file.txt is no folder.")
+        try fm.createSymbolicLink(at: link, withDestinationURL: at("Archive/Shoots"))
+        XCTAssertEqual(refusal(link), "Dangling is not connected. Connect it, choose another folder, or untick it.")
+        let outside = elsewhere.appendingPathComponent("peekaboo-link-\(UUID().uuidString)", isDirectory: false)
+        try fm.createSymbolicLink(at: outside, withDestinationURL: at("Archive/Shoots"))
+        defer { unlink(outside.path) }
+        XCTAssertEqual(refusal(outside), "\(outside.lastPathComponent) is not there. Its disk may not be connected." + other)
+        XCTAssertFalse(fm.fileExists(atPath: at("Archive").path))
+        XCTAssertFalse(fm.fileExists(atPath: at("Backup/Shoots").path))
+        // To itself, in it or around it, by whatever path.
+        try fm.createDirectory(at: at("Pictures/Caf\u{e9}"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: at("link"), withDestinationURL: to)
+        let same = "The second place is the same folder as To." + other
+        XCTAssertEqual(refusal(to), same)
+        XCTAssertEqual(refusal(at("link")), same)
+        XCTAssertEqual(refusal(at("Pictures/Cafe\u{301}"), to: at("Pictures/Caf\u{e9}")), same)
+        for path in ["Pictures/Caf\u{e9}", "link/Cafe\u{301}"] {
+            XCTAssertEqual(refusal(at(path)), "The second place is inside To." + other, path)
+            XCTAssertEqual(refusal(to, to: at(path)), "To is inside the second place." + other, path)
+        }
+        if fm.fileExists(atPath: at("PICTURES").path) {  // (Not on a disk that minds letter case.)
+            XCTAssertEqual(refusal(at("PICTURES")), same)
+            XCTAssertEqual(refusal(at("PICTURES/caf\u{e9}")), "The second place is inside To." + other)
+        }
+        // Where the photos come from; a folder of the second place may be one of them.
+        XCTAssertEqual(refusal(at("CARD/DCIM")), "The second place is inside a folder the photos come from." + other)
+        try write("Backup/Old/IMG_0002.JPG")
+        XCTAssertNil(refusal(backup, of: ["Backup/Old"]))
+        XCTAssertEqual(refusal(backup, folder: "Old", of: ["Backup/Old"]), "The second place is inside a folder the photos come from." + other)
+        // One folder of a day in both, through a link.
+        try fm.createDirectory(at: at("Pictures/\(day)"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: at("Backup/\(day)"), withDestinationURL: at("Pictures/\(day)"))
+        XCTAssertEqual(refusal(backup), "\(day) is one folder in both places." + other)
+        try fm.removeItem(at: at("Backup/\(day)"))
+        try write("Backup/file", Data())
+        XCTAssertEqual(refusal(backup, folder: "file"), "Cannot look into file on Backup: Not a directory")
+        disk = { folder in
+            guard var found = made(folder) else { return nil }
+            found.isReadOnly = found.name == "Backup"
+            return found
+        }
+        XCTAssertEqual(refusal(backup), "Backup can only be read." + other)
+        disk = made
+        try XCTSkipIf(geteuid() == 0, "root may write everywhere")
+        chmod(backup.path, 0o555)
+        XCTAssertEqual(refusal(backup), "Peekaboo may not write into Backup." + other)
+    }
+
+    /// The folder where a disk is mounted can stay when the disk is gone: photos copied into it would fill the startup disk.
+    func testTheFolderOfADiskThatIsAwayIsNoDisk() throws {
+        let folder = try addBackup(), mounts = try XCTUnwrap(realpath(root.path, nil))
+        defer { free(mounts) }
+        let there = try XCTUnwrap(ImportDisk(folder: folder))
+        XCTAssertFalse(there.name.isEmpty)
+        XCTAssertGreaterThan(there.free, 0)
+        XCTAssertGreaterThan(there.block, 0)
+        XCTAssertFalse(there.isReadOnly)
+        XCTAssertEqual(ImportDisk(folder: to)?.pool, there.pool)
+        XCTAssertEqual(ImportDisk(folder: to)?.drives, there.drives)
+        XCTAssertNil(ImportDisk(folder: folder, mounts: String(cString: mounts) + "/"))
+        XCTAssertNil(ImportDisk(folder: folder.appendingPathComponent("none")))
+        XCTAssertNil(ImportDisk(folder: try write("file")))
     }
 
     func testAPlanStopsWhenItIsAsked() throws {
@@ -306,6 +545,85 @@ final class ImportPlanTests: ImportTestCase {
             }
             try FileManager.default.removeItem(at: root.appendingPathComponent("\(round)"))
         }
+    }
+
+    /// Imports into two places, whatever happens: the second one is added later, a disk is full or can only be read from some file on,
+    /// or fails at the last flush, files cannot be read, somebody stops it, deletes photos or edits them. When the window says that
+    /// both have everything, both do, and one name is one photo's in both.
+    func testBothPlacesAreNamedOnlyWhenBothHaveEverything() throws {
+        var generator = SplitMix(seed: UInt64(ProcessInfo.processInfo.environment["PEEKABOO_IMPORT_SEED"] ?? "") ?? 131)
+        var said = 0, unsaid = 0
+        for round in 0..<(Int(ProcessInfo.processInfo.environment["PEEKABOO_IMPORT_SHOOTS"] ?? "") ?? 40) {
+            let backup = try addBackup(), here = try XCTUnwrap(to), cards = ["\(round)/A", "\(round)/B"]
+            var photos: [String: [Data]] = [:]
+            for card in cards {
+                for n in 1...Int.random(in: 2...5, using: &generator) {
+                    let time = noon + Double(Int.random(in: 0..<20, using: &generator))
+                    for ext in [["CR3"], ["JPG"], ["CR3", "JPG"]].randomElement(using: &generator)! {
+                        let size = Bool.random(using: &generator) ? 500 : Int.random(in: 100..<900, using: &generator)
+                        let content = Data((0..<size).map { _ in UInt8.random(in: 0...255, using: &generator) })
+                        try write("\(card)/DCIM/100CANON/IMG_\(n).\(ext)", content, at: time)
+                        photos[card, default: []].append(content)
+                    }
+                }
+            }
+            func whole(_ folder: URL) -> [String: Data] { contents(folder).compactMapValues { $0 } }
+            func assertBoth(_ cards: [String], _ what: String) {
+                let places = [whole(here), whole(backup)].map { Set($0.values) }
+                for photo in cards.flatMap({ photos[$0]! }) {
+                    XCTAssertTrue(places.allSatisfy { $0.contains(photo) }, "shoot \(round): \(what)")
+                }
+            }
+            var isAlone = true, edited: Set<String> = []
+            for _ in 0..<6 {
+                let some = cards.filter { _ in Int.random(in: 0..<4, using: &generator) > 0 }
+                guard !some.isEmpty else { continue }
+                // (Later, To alone would give its names without a look at the backup's.)
+                isAlone = isAlone && Bool.random(using: &generator)
+                let plan = try plan(some, onto: isAlone ? [here] : [here, backup]), count = plan.items.count
+                if count == 0, !isAlone { assertBoth(some, "everything is there already") }
+                let trouble = Int.random(in: 0..<8, using: &generator), at = Int.random(in: 0...count, using: &generator)
+                let begun = OSAllocatedUnfairLock(initialState: Set<String>()), bad = Bool.random(using: &generator) ? "/Backup/" : "/Pictures/"
+                func isAfter(_ source: URL) -> Bool { begun.withLock { $0.insert(source.path); return $0.count > at } }
+                let report = copy(plan) { copier in
+                    copier.writes = { copy, source in
+                        guard isAfter(source), copy.path.contains(bad) else { return 0 }
+                        return [0: ENOSPC, 1: EROFS, 2: EFBIG][trouble] ?? 0
+                    }
+                    copier.flushes = { trouble == 5 && $0.lastPathComponent == "lock" && $0.path.contains(bad) ? EIO : 0 }
+                    copier.reads = { trouble == 3 && isAfter($0) ? EIO : 0 }
+                    copier.afterFile = { if trouble == 4, isAfter($0) { copier.stop() } }
+                }
+                let places = [whole(here), whole(backup)]
+                if Int.random(in: 0..<4, using: &generator) == 0,
+                   let name = places[0].keys.filter({ $0.hasSuffix("JPG") }).sorted().randomElement(using: &generator) {
+                    try write("Pictures/\(name)", Data("edited in \(round)".utf8), at: noon + 5_000)
+                    edited.insert(name)
+                }
+                guard !isAlone else { continue }
+                let text = report.text
+                if text.contains(" to 2 ") || text.contains(" to Macintosh HD, ") || report.isAllWell {
+                    said += 1
+                    XCTAssertFalse(trouble == 5 && plan.places[bad == "/Backup/" ? 1 : 0].needs > 0, "shoot \(round): \(text)")
+                    for photo in some.flatMap({ photos[$0]! }) {
+                        XCTAssertTrue(places.allSatisfy { $0.values.contains(photo) }, "shoot \(round): \(text)")
+                    }
+                } else { unsaid += 1 }
+                for (name, content) in places[0] where places[1][name] != nil && !edited.contains(name) {
+                    XCTAssertTrue(places[1][name] == content, "shoot \(round): \(name) is two photos")
+                }
+                if Bool.random(using: &generator), let culled = places[0].keys.sorted().randomElement(using: &generator) {
+                    try FileManager.default.removeItem(at: here.appendingPathComponent(culled))
+                }
+            }
+            for folder in [here, backup, root.appendingPathComponent("\(round)")] {
+                for item in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                    try FileManager.default.removeItem(at: item)
+                }
+            }
+        }
+        XCTAssertGreaterThan(said, 5)
+        XCTAssertGreaterThan(unsaid, 5)
     }
 
     private struct SplitMix: RandomNumberGenerator {

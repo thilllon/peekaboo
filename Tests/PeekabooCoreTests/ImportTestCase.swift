@@ -6,6 +6,8 @@ class ImportTestCase: XCTestCase {
     private(set) var root: URL!
     /// The folder photos go to.
     private(set) var to: URL!
+    /// The disk of a folder of the test: the real one, unless `addBackup` made two up.
+    var disk: (URL) -> ImportDisk? = { ImportDisk(folder: $0) }
     /// Noon of 26 December 2026 here.
     let noon = DateComponents(calendar: .current, year: 2026, month: 12, day: 26, hour: 12).date!.timeIntervalSince1970
 
@@ -70,15 +72,34 @@ class ImportTestCase: XCTestCase {
         let sources = try names.map(source)
         let files = try sources.map { try XCTUnwrap($0.list()).files }
         let request = ImportPlan.Request(sources: sources, destinations: destinations ?? [to], folder: try ImportFolder(folder))
-        let plan = try ImportPlan.make(request, files: files, compared: &compared)
+        let plan = try ImportPlan.make(request, files: files, compared: &compared, mounts: root.path + "/", disk: disk)
         return try XCTUnwrap(plan)
+    }
+
+    /// The name of the disk that `folder` is on.
+    func disk(of folder: URL) -> String { ImportDisk(folder: folder)?.name ?? "" }
+
+    /// The folder `Backup`, as if it were the disk of that name, and To on Macintosh HD: two drives.
+    func addBackup() throws -> URL {
+        let backup = root.appendingPathComponent("Backup", isDirectory: true)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+        disk = { [root] folder in
+            guard ImportDisk(folder: folder) != nil else { return nil }
+            return folder.path.hasPrefix(root!.path + "/Backup")
+                ? ImportDisk(name: "Backup", pool: "disk7", free: 2_000_000, block: 512, drives: [2])
+                : ImportDisk(name: "Macintosh HD", pool: "disk3", free: 1_000_000, drives: [1])
+        }
+        return backup
     }
 
     @discardableResult
     func copy(_ plan: ImportPlan, pieceSize: Int = 64 << 10, _ prepare: (ImportCopier) -> Void = { _ in }) -> ImportReport {
         let copier = ImportCopier(plan, pieceSize: pieceSize)
+        copier.wentWithItsDisk = { _ in true }  // a folder that a test moves is a disk that is taken out
         prepare(copier)
-        return copier.run()
+        var report = copier.run()
+        report.seconds = 1  // for the texts: however long this Mac took
+        return report
     }
 
     /// Everything under `folder`, hidden files too: the content by the path inside it, nil for a folder.

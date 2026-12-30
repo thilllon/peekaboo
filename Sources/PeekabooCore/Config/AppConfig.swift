@@ -101,6 +101,8 @@ public struct AppConfig: Sendable, Equatable {
     public var importTo = "~/Pictures"
     /// `import.folder`: the folder it makes there (`ImportFolder`); empty: none.
     public var importFolder = "{date}"
+    /// `import.backup`: a second folder that every photo is copied to; empty: none.
+    public var importBackup = ""
     /// `decode.hdr`: decode gain-map photos and PQ / HLG images to HDR (10–15× the SDR cost). `PEEKABOO_HDR=1` turns it
     /// on whatever this says.
     public var decodeHDR = false

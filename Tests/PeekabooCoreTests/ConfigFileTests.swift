@@ -104,6 +104,7 @@ final class ConfigFileTests: XCTestCase {
         changed.updates = AppConfig.Updates(check: false, autoInstall: false)
         changed.importTo = "/Volumes/Shoots/2026"
         changed.importFolder = ""
+        changed.importBackup = "/Volumes/Backup/2026"
         changed.vimKeys = true
         let read = try AppConfig(toml: ConfigFile.text(settings: changed))
         var expected = changed
@@ -1622,10 +1623,11 @@ final class ConfigFileTests: XCTestCase {
     /// the generation before has the key and the defaults at once and gets them once, the table at the end of the file and the
     /// key at the end of `[keys]`, with the vim layer on or off. A line of the file's own on the key is kept.
     func testAFileOfTheGenerationBeforeGetsTheImport() throws {
+        // (The second place came later: the test below.)
         let settings = ConfigFile.settings.filter { $0.table == "import" }
-        XCTAssertEqual(settings.map(\.key), ["to", "folder"])
+        XCTAssertEqual(settings.map(\.key), ["to", "folder", "backup"])
         let generation = settings[0].generation
-        XCTAssertEqual(settings.map(\.generation), [generation, generation])
+        XCTAssertEqual(settings[1].generation, generation)
         XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.importPhotos] }.map(\.generation), [generation])
         let table = "\n[import]\n" + settings.map { ConfigFile.commented("\($0.key) = \($0.value(.default).tomlText)", $0.comment) }
             .joined(separator: "\n") + "\n"
@@ -1655,6 +1657,33 @@ final class ConfigFileTests: XCTestCase {
             XCTAssertThrowsError(try AppConfig(toml: "[import]\n\(wrong)\n"), wrong)
         }
         XCTAssertEqual(try AppConfig(toml: "[import]\nto = \"/Volumes/Shoots\"\nfolder = \"\"\n").importFolder, "")
+    }
+
+    /// The generation of the import's second place, `[import] backup` (#131): a full file of the generation before has none at once
+    /// and gets the line once, at the end of `[import]`; one that names a second place already keeps it.
+    func testAFileOfTheGenerationBeforeGetsTheSecondPlace() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["import", "backup"] }), generation = setting.generation
+        XCTAssertEqual(setting.value(.default), .string(""))
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("backup"))
+        let mine = before.replacingOccurrences(of: "to = \"~/Pictures\" ", with: "to = \"/Volumes/Shoots\" ")
+        XCTAssertNotEqual(mine, before)
+        XCTAssertEqual(try AppConfig(toml: mine).importBackup, "")
+        let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(mine))
+        XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+        XCTAssertTrue(upgraded.contains("\n" + ConfigFile.commented("backup = \"\"", setting.comment) + "\n"), upgraded)
+        XCTAssertEqual(try AppConfig(toml: upgraded).importTo, "/Volumes/Shoots")
+        XCTAssertEqual(try AppConfig(toml: upgraded).importBackup, "")
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        let own = before.replacingOccurrences(of: "\n[import]\n", with: "\n[import]\nbackup = \"/Volumes/Backup\"\n")
+        XCTAssertNotEqual(own, before)
+        XCTAssertEqual(try AppConfig(toml: try XCTUnwrap(ConfigStore.upgraded(own)).0).importBackup, "/Volumes/Backup")
+        for right in ["", "~", "~/Backup", "/Volumes/Backup"] {
+            XCTAssertEqual(try AppConfig(toml: "[import]\nbackup = \"\(right)\"\n").importBackup, right)
+        }
+        for wrong in ["\"Backup\"", "\"./Backup\"", "true"] {
+            XCTAssertThrowsError(try AppConfig(toml: "[import]\nbackup = \(wrong)\n"), wrong)
+        }
     }
 
     // MARK: Upgrading the files of earlier versions

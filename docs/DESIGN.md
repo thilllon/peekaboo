@@ -948,18 +948,36 @@ viewers score 21–26 dB and alias 10–25× more.
   ahead, and a worker that hashes and writes them into `.peekaboo-import` in the destination. The copy is flushed
   (`F_BARRIERFSYNC`), read back from the disk and compared with the hash of what was read, and only then gets its name by an
   exclusive rename (`FileOperations.renameExclusively`: on exFAT and FAT under the lock that every operation of Peekaboo's
-  takes there); the folders that got something are kept open for their own flush at the end (`fsync`, at most 16 at a time:
-  one renamed in Finder meanwhile is flushed too), and a full flush (`F_FULLFSYNC`) ends the import; what fails there, or a
-  destination that is gone by then, is in the report. A lock on a file in that folder keeps a second import out, and only
-  who holds it clears what a crash left. A file whose size or time changed while it was read, a copy that differs and a name
-  taken meanwhile are failures by name; a card that is gone, or a disk that is gone or full, ends its part of the import.
-  Reads leave the access times on the card alone. A quit asks, stops the import and waits for it in `FileActions.FileWork`,
-  and a restart into an update asks before its installer starts; a press on Import that still waits for a listing counts as
-  an import for both. The main thread has the labels and numbers: the lists of files and the plan are made, and freed, on
-  the threads that work on them, and the text of the report is made there, so that no turn of it grows with the number of
-  photos (showing a report does with the files it names). What changes is drawn once, in a turn of its own, only the
-  controls that say something else, never while somebody steps through photos (`isQuiet`) nor while the window is closed; so
-  is the progress, twice a second (0.3 ms).
+  takes there), in folders made relative to the destination, which is kept open: once a disk is gone its path can lead to an
+  empty folder on the startup disk; the folders that got something are kept open for their own flush at the end (`fsync`, at
+  most 16 at a time: one renamed in Finder meanwhile is flushed too), and a full flush (`F_FULLFSYNC`) ends the import; what
+  fails there, or a destination that is gone once it is done, is in the report. `fsync` stands in for either flush only where the
+  file system has none (`ENOTSUP` and the like): after an error of the disk it can say that all is well. The open folder also
+  tells a destination that somebody moved or renamed, which it still names and out of which it takes what has no name yet, from
+  one that went with its disk. A lock on a file in `.peekaboo-import` keeps a second import out, and only who holds it clears
+  what a crash left. A file whose size or time
+  changed while it was read, a copy that differs and a name taken meanwhile are failures by name; a card that is gone, or a
+  disk that is gone or full, ends its part of the import. Reads leave the access times on the card alone.
+  Of two destinations the plan says for each file which one lacks it, and gives it one name for both: the one it has in the other
+  place, unless that is another photo's here (a RAW keeps its name in a backup that is added after its JPEG was edited), while
+  what neither has of a shot shares one number. The worker that hashes a piece
+  writes it to both, one after the other, so a second disk costs its writing, flushing and reading back, and no second read of
+  the card. `ImportDisk` says what a destination is on (`statfs`, and the I/O registry's drives: 0.5 to 1 ms each, on the
+  import's queue, with every plan): the volumes of one APFS container are one space, two volumes of one drive are one disk, a
+  server's and a disk image's drive is not known. A folder under `/Volumes` whose own volume is not the one there is none: it
+  stayed on the startup disk when the disk went. The plan refuses what is no second place with what to do, and the copier begins
+  only when both folders are still the ones of the plan (device and inode); one that ends then ends alone. The report says by
+  destination what it needed and got (`ImportReport.places`), and the sentence that names both, or two disks, is made from that
+  alone: every file on both, no part of a card unread, and both disks flushed without an error. The window says of a card
+  what is new only by a plan for the places and the folder that it shows, and tells an import from what came after it: it
+  knows the cards and places which that one was about, and takes a card that is mounted there again, and every one once the
+  window was closed, for another card. A quit asks, stops the import and waits for it in
+  `FileActions.FileWork`, and a restart into an update asks before its installer starts; a press on Import that still waits
+  for a listing counts as an import for both. The main thread has the labels and numbers: the lists of files and the plan are
+  made, and freed, on the threads that work on them, and the text of the report is made there, so that no turn of it grows
+  with the number of photos (showing a report does with the files it names). What changes is drawn once, in a turn of its
+  own, only the controls that say something else, never while somebody steps through photos (`isQuiet`) nor while the window
+  is closed; so is the progress, twice a second (0.3 ms).
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the

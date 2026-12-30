@@ -58,7 +58,7 @@ final class ImportCopierTests: ImportTestCase {
         photos["\(day)/IMG_0002.CR3"] = nil
         assertWhole(photos)
         XCTAssertEqual(report.copied, 2)
-        let volume = ImportPlan.volumeName(of: to)
+        let volume = disk(of: to)
         XCTAssertEqual(report.failures, ["\(folder)/IMG_0002.CR3: the copy on \(volume) was not the same"])
         XCTAssertTrue(copy(try plan(["CARD"])).isAllWell, "the next import brings it")
     }
@@ -130,7 +130,7 @@ final class ImportCopierTests: ImportTestCase {
             $0.reads = { source in _ = read.withLock { $0.insert(source.lastPathComponent) }; return 0 }
         }
         assertWhole(photos.filter { $0.key < "\(day)/IMG_0003.CR3" })
-        XCTAssertEqual(report.ended, [.init(name: ImportPlan.volumeName(of: to), reason: "is full", files: 7)])
+        XCTAssertEqual(report.ended, [.init(name: disk(of: to), reason: "is full", files: 7)])
         XCTAssertEqual(report.failures, [])
         XCTAssertLessThan(read.withLock { $0.count }, 9, "nothing more is read than the pieces under way")
         // A file that is too large for the disk ends nothing.
@@ -139,18 +139,328 @@ final class ImportCopierTests: ImportTestCase {
         XCTAssertEqual(other.copied, 6)
     }
 
-    func testAFullSecondDiskDoesNotStopTheFirst() throws {
-        let photos = try shoot(5), second = root.appendingPathComponent("Backup", isDirectory: true)
-        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
-        let report = copy(try plan(["CARD"], onto: [to, second])) {
-            $0.writes = { copy, source in copy.path.contains("/Backup/") && source.lastPathComponent == "IMG_0004.CR3" ? ENOSPC : 0 }
+    /// Both disks get every file from one read of it.
+    func testOneReadFeedsBothDisks() throws {
+        let photos = try shoot(5), backup = try addBackup(), reads = OSAllocatedUnfairLock(initialState: [String: Int]())
+        func count(_ source: URL) -> Int32 {
+            reads.withLock { $0[source.lastPathComponent, default: 0] += 1 }
+            return 0
         }
-        assertWhole(photos)
-        assertFiles(second, photos.filter { $0.key < "\(day)/IMG_0004.CR3" })
+        XCTAssertTrue(copy(try plan(["CARD"], folder: "one")) { $0.reads = count }.isAllWell)
+        let alone = reads.withLock { reads in
+            defer { reads = [:] }
+            return reads
+        }
+        let report = copy(try plan(["CARD"], onto: [to, backup])) { $0.reads = count }
+        XCTAssertEqual(reads.withLock { $0 }, alone)
+        assertFiles(to, photos.merging(photos.mapKeys { $0.replacingOccurrences(of: day, with: "one") }) { a, _ in a })
+        assertFiles(backup, photos)
+        XCTAssertTrue(report.isAllWell)
         XCTAssertEqual(report.copied, 5)
-        XCTAssertEqual(report.ended.map(\.files), [2])
+        XCTAssertEqual(report.bytes, 500_015, "each file counts once")
+        XCTAssertEqual(report.text, "5 files copied to 2 disks and checked in 1 s.")
+        // Not known to be two disks: not said.
+        let made = disk
+        disk = { made($0).map { .init(name: $0.name, pool: $0.pool, free: $0.free) } }
+        XCTAssertEqual(copy(try plan(["CARD"], folder: "two", onto: [to, backup])).text, "5 files copied to 2 places and checked in 1 s.")
+    }
+
+    /// One disk is full, can only be read or is taken out: the other one gets everything, and which has what is said.
+    func testOneDiskThatEndsDoesNotStopTheOther() throws {
+        let photos = try shoot(5), backup = try addBackup(), here = try XCTUnwrap(to), away = root.appendingPathComponent("away")
+        for (bad, good, names) in [(backup, here, ["Backup", "Macintosh HD"]), (here, backup, ["Macintosh HD", "Backup"])] {
+            for (code, reason) in [(ENOSPC, "is full"), (EROFS, "can only be read"), (ENXIO, "was taken out")] {
+                let read = OSAllocatedUnfairLock(initialState: Set<String>()), ended = OSAllocatedUnfairLock(initialState: [[String]]())
+                let report = copy(try plan(["CARD"], onto: [here, backup])) { copier in
+                    copier.reads = { source in _ = read.withLock { $0.insert(source.lastPathComponent) }; return 0 }
+                    copier.writes = { copy, source in
+                        guard copy.path.contains("/\(bad.lastPathComponent)/"), source.lastPathComponent == "IMG_0004.CR3" else { return 0 }
+                        if code == ENXIO { try? FileManager.default.moveItem(at: bad, to: away) }
+                        return code
+                    }
+                    copier.afterFile = { [unowned copier] _ in let now = copier.progress.ended; ended.withLock { $0.append(now) } }
+                }
+                if code == ENXIO { try FileManager.default.moveItem(at: away, to: bad) }
+                assertFiles(good, photos, "\(bad.lastPathComponent) \(reason)")
+                XCTAssertEqual(contents(bad).compactMapValues { $0 }.keys.filter { !$0.hasPrefix(".") }.sorted(),
+                               photos.keys.sorted().filter { $0 < "\(day)/IMG_0004.CR3" })
+                XCTAssertEqual(report.text, "5 files copied to \(names[1]) and checked in 1 s.\n\(names[0]) \(reason): 2 files are not on it.")
+                XCTAssertEqual(report.missing, 2)
+                XCTAssertFalse(report.isAllWell)
+                XCTAssertEqual(ended.withLock { $0 }, [[], [], [], ["\(names[0]) \(reason)"], ["\(names[0]) \(reason)"]], "said at once")
+                XCTAssertEqual(read.withLock { $0.count }, 5)
+                // The next import brings only what it lacks, and reads nothing for a disk that takes nothing.
+                let rest = try plan(["CARD"], onto: [here, backup])
+                XCTAssertEqual(rest.items.map(\.needs), Array(repeating: [bad == here, bad == backup], count: 2))
+                read.withLock { $0 = [] }
+                let again = copy(rest, pieceSize: 256 << 10) {
+                    $0.reads = { source in _ = read.withLock { $0.insert(source.lastPathComponent) }; return 0 }
+                    $0.writes = { _, _ in ENOSPC }
+                }
+                XCTAssertEqual(again.text, "0 files copied and checked in 1 s.\n\(names[0]) is full: 2 files are not on it.")
+                let last = copy(rest)
+                XCTAssertEqual(last.text, "2 files copied to \(names[0]) and checked in 1 s.")
+                XCTAssertTrue(last.isAllWell)
+                assertFiles(bad, photos)
+                for folder in [here, backup] {
+                    for item in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                        try FileManager.default.removeItem(at: item)
+                    }
+                }
+            }
+        }
+    }
+
+    /// A file that only a disk which takes nothing more lacks is not read; it counts as passed.
+    func testNothingIsReadForADiskThatIsFull() throws {
+        try shoot(9)
+        let backup = try addBackup(), read = OSAllocatedUnfairLock(initialState: Set<String>())
+        copy(try plan(["CARD"]))
+        try FileManager.default.removeItem(at: to.appendingPathComponent("\(day)/IMG_0009.CR3"))
+        let copier = ImportCopier(try plan(["CARD"], onto: [to, backup]), pieceSize: 256 << 10)
+        copier.reads = { source in _ = read.withLock { $0.insert(source.lastPathComponent) }; return 0 }
+        copier.writes = { copy, _ in copy.path.contains("/Backup/") ? ENOSPC : 0 }
+        var report = copier.run()
+        report.seconds = 1  // for the text
+        let files = read.withLock { $0 }
+        XCTAssertTrue(files.contains("IMG_0009.CR3"), "To lacks it")
+        XCTAssertLessThan(files.count, 9)
+        XCTAssertEqual(report.text, "1 file copied to Macintosh HD and checked in 1 s.\nBackup is full: 9 files are not on it.")
+        XCTAssertEqual(copier.progress.bytes, copier.plan.bytes)
+    }
+
+    /// What one place alone did not get is said with that place.
+    func testAFileThatOnePlaceDidNotGetIsNamedWithIt() throws {
+        try shoot(3)
+        let backup = try addBackup()
+        let report = copy(try plan(["CARD"], onto: [to, backup])) {
+            $0.reads = { $0.lastPathComponent == "IMG_0001.CR3" ? EIO : 0 }
+            $0.writes = { copy, source in copy.path.contains("/Backup/") && source.lastPathComponent == "IMG_0002.CR3" ? EFBIG : 0 }
+        }
+        XCTAssertEqual(report.text, """
+            1 file copied and checked in 1 s.
+            1 file was not copied:
+            \(folder)/IMG_0001.CR3: Input/output error
+            1 file was not copied to Backup:
+            \(folder)/IMG_0002.CR3: File too large
+            """)
         XCTAssertEqual(report.missing, 2)
-        XCTAssertEqual(try plan(["CARD"], onto: [to, second]).items.map(\.needs), [[false, true], [false, true]], "only what it lacks")
+        // To has all of them then.
+        let next = copy(try plan(["CARD"], onto: [to, backup])) {
+            $0.writes = { copy, source in copy.path.contains("/Backup/") && source.lastPathComponent == "IMG_0002.CR3" ? EFBIG : 0 }
+        }
+        XCTAssertEqual(next.text, """
+            1 file copied to Macintosh HD and checked in 1 s.
+            1 file was not copied to Backup:
+            \(folder)/IMG_0002.CR3: File too large
+            """)
+    }
+
+    /// Both places have everything, but not all of it came now; and what could not be looked at is on neither.
+    func testWhatEachPlaceGotIsSaid() throws {
+        try shoot(3)
+        let backup = try addBackup()
+        copy(try plan(["CARD"]))
+        try shoot(1, first: 7)
+        let mixed = copy(try plan(["CARD"], onto: [to, backup]))
+        XCTAssertEqual(mixed.text, "4 files copied and checked in 1 s: 1 to Macintosh HD, 4 to Backup.")
+        XCTAssertTrue(mixed.isAllWell)
+        try shoot(1, first: 8)
+        var both = copy(try plan(["CARD"], onto: [to, backup]))
+        XCTAssertEqual(both.destination, " to 2 disks")
+        both.unread = ["CARD/DCIM/101CANON: Input/output error"]
+        XCTAssertFalse(both.isAllWell)
+        XCTAssertEqual(both.text, """
+            1 file copied and checked in 1 s.
+            This could not be read, and nothing of it was copied:
+            CARD/DCIM/101CANON: Input/output error
+            """)
+        // Stop: nothing is said of either.
+        try shoot(1, first: 9)
+        try shoot(1, on: "OTHER", first: 1)
+        let stopped = copy(try plan(["CARD", "OTHER"], onto: [to, backup])) { copier in copier.afterFile = { _ in copier.stop() } }
+        XCTAssertEqual(stopped.text, "Stopped: 1 of 2 files copied and checked. Import goes on where it stopped.")
+        XCTAssertEqual(stopped.destination, "")
+    }
+
+    /// One disk has both places: the folder says which one lacks files.
+    func testAFullDiskWithBothPlacesNamesTheFolder() throws {
+        try shoot(3)
+        let backup = root.appendingPathComponent("Backup", isDirectory: true)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+        let plan = try plan(["CARD"], onto: [to, backup])
+        let report = copy(plan) {
+            $0.writes = { copy, source in copy.path.contains("/Backup/") && source.lastPathComponent > "IMG_0002" ? ENOSPC : 0 }
+        }
+        XCTAssertEqual(report.text, "3 files copied to Pictures and checked in 1 s.\n\(disk(of: to)) is full: 2 files are not in Backup.")
+        XCTAssertEqual(copy(try self.plan(["CARD"], onto: [to, backup])).text, "2 files copied to Backup and checked in 1 s.")
+        XCTAssertEqual(copy(try self.plan(["CARD"], folder: "x", onto: [to, backup])).text, "3 files copied to 2 places and checked in 1 s.")
+    }
+
+    /// A disk that may not have kept what it got does not have everything.
+    func testADiskThatMayNotHaveKeptEverythingIsNotNamed() throws {
+        try XCTSkipIf(geteuid() == 0, "root may open everything")
+        let photos = try shoot(2), backup = try addBackup(), day = day
+        let report = copy(try plan(["CARD"], onto: [to, backup])) {
+            $0.beforeNaming = { if $0.path.contains("/Backup/") { chmod($0.path, 0o300) } }
+        }
+        chmod(backup.appendingPathComponent(day).path, 0o755)
+        XCTAssertEqual(report.text, "2 files copied to Macintosh HD and checked in 1 s.\n"
+            + "Backup may not have kept everything: Permission denied. Import again to see what is missing.")
+        assertFiles(to, photos)
+        assertFiles(backup, photos)
+        // The same when it is taken out with the last file.
+        let away = root.appendingPathComponent("away")
+        let gone = copy(try plan(["CARD"], folder: "x", onto: [to, backup])) {
+            $0.afterFile = { if $0.lastPathComponent == "IMG_0002.CR3" { try? FileManager.default.moveItem(at: backup, to: away) } }
+        }
+        XCTAssertEqual(gone.text, "2 files copied to Macintosh HD and checked in 1 s.\n"
+            + "Backup was taken out before everything was written to it. Import again to see what is missing.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    /// The disk of the backup answers the last flush with an error, or goes while it flushes, when the bar is full already: then it
+    /// is not said to have everything. Only where there is no such flush does a lesser one do.
+    func testALastFlushThatFailsIsSaid() throws {
+        let photos = try shoot(2), backup = try addBackup(), away = root.appendingPathComponent("away")
+        var folder = 0
+        func text(_ flushes: @escaping (URL) -> Int32) throws -> String {
+            folder += 1
+            return copy(try plan(["CARD"], folder: "\(folder)", onto: [to, backup])) {
+                $0.flushes = { $0.path.hasPrefix(backup.path + "/") && $0.lastPathComponent == "lock" ? flushes($0) : 0 }
+            }.text
+        }
+        let both = "2 files copied to 2 disks and checked in 1 s.", one = "2 files copied to Macintosh HD and checked in 1 s.\n"
+        XCTAssertEqual(try text { _ in 0 }, both)
+        for code in [ENOTSUP, EINVAL, ENOTTY] { XCTAssertEqual(try text { _ in code }, both, "a server") }
+        XCTAssertEqual(try text { _ in EIO },
+                       one + "Backup may not have kept everything: Input/output error. Import again to see what is missing.")
+        for code in [ENXIO, 0] {
+            XCTAssertEqual(try text { _ in
+                try? FileManager.default.moveItem(at: backup, to: away)
+                return code
+            }, one + "Backup was taken out before everything was written to it. Import again to see what is missing.")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+            try FileManager.default.moveItem(at: away, to: backup)
+        }
+        assertFiles(to, Dictionary(uniqueKeysWithValues: (1...folder).flatMap { n in
+            photos.map { ($0.key.replacingOccurrences(of: day, with: "\(n)"), $0.value) }
+        }))
+    }
+
+    /// A copy that its disk did not keep gets no name.
+    func testACopyThatIsNotFlushedIsNamed() throws {
+        let photos = try shoot(2), backup = try addBackup()
+        for (code, isKept) in [(EIO, false), (ENOTSUP, true)] {
+            let report = copy(try plan(["CARD"], folder: "\(code)", onto: [to, backup])) {
+                $0.flushes = { $0.path.hasPrefix(backup.path + "/") && $0.lastPathComponent != "lock" ? code : 0 }
+            }
+            XCTAssertEqual(report.text, isKept ? "2 files copied to 2 disks and checked in 1 s." : """
+                2 files copied to Macintosh HD and checked in 1 s.
+                2 files were not copied to Backup:
+                \(folder)/IMG_0001.CR3: Input/output error
+                \(folder)/IMG_0002.CR3: Input/output error
+                """)
+        }
+        assertFiles(backup, photos.mapKeys { $0.replacingOccurrences(of: day, with: "\(ENOTSUP)") })
+    }
+
+    /// Two cards are copied as the disk goes, and the folder where it was mounted stays: nothing is left in it, also when one card's
+    /// folder is still in the other's as that one takes its own away.
+    func testNoFolderIsMadeWhereADiskWas() throws {
+        try shoot(1, on: "A")
+        try shoot(1, on: "B")
+        let here = try XCTUnwrap(to), away = root.appendingPathComponent("away")
+        let begun = DispatchSemaphore(value: 0), first = DispatchSemaphore(value: 0), second = DispatchSemaphore(value: 0)
+        let end = DispatchSemaphore(value: 0)
+        let report = copy(try plan(["A", "B"], folder: "{year}/{card}")) {
+            $0.lane = { $0.name == "A" ? 0 : 1 }
+            $0.afterWriting = { _, source in
+                guard source.path.contains("/A/") else {
+                    begun.signal()
+                    return first.wait()
+                }
+                begun.wait()  // a card that begins without the folder ends at once
+                try? FileManager.default.moveItem(at: here, to: away)
+                try? FileManager.default.createDirectory(at: here, withIntermediateDirectories: false)
+            }
+            $0.beforeNaming = { folder in
+                if folder.lastPathComponent == "A" { first.signal(); second.wait() } else { second.signal(); end.wait() }
+            }
+            $0.afterFile = { if $0.path.contains("/A/") { first.signal(); end.signal() } else { second.signal() } }
+        }
+        XCTAssertEqual(contents(here).keys.sorted(), [])
+        XCTAssertEqual(contents(away).keys.filter { ["A", "B"].contains(($0 as NSString).lastPathComponent) }, [], "nor in the folder itself")
+        XCTAssertEqual(report.text, "0 files copied and checked in 1 s.\nPictures was taken out: 2 files are not on it.")
+    }
+
+    /// A folder that somebody moves or renames meanwhile is called by its name: the startup disk is not taken out.
+    func testAFolderThatIsMovedIsNoDiskThatIsTakenOut() throws {
+        try shoot(3)
+        let backup = try addBackup(), here = try XCTUnwrap(to), away = root.appendingPathComponent("away")
+        for (name, text) in [("IMG_0001.CR3", "3 files copied to Backup and checked in 1 s.\nPictures was moved or renamed: 2 files are not in it."),
+                             ("IMG_0003.CR3", "3 files copied to Backup and checked in 1 s.\nPictures was moved or renamed before everything "
+                                 + "was written to it. Import again to see what is missing.")] {
+            let report = copy(try plan(["CARD"], onto: [here, backup])) {
+                $0.wentWithItsDisk = nil
+                $0.afterFile = { if $0.lastPathComponent == name { try? FileManager.default.moveItem(at: here, to: away) } }
+            }
+            XCTAssertEqual(report.text, text)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: away.path + "/.peekaboo-import"), "nothing half done stays in it")
+            try FileManager.default.moveItem(at: away, to: here)
+            for place in [here, backup] { try FileManager.default.removeItem(at: place.appendingPathComponent(day)) }
+        }
+        // In the middle of a file.
+        let half = copy(try plan(["CARD"], onto: [here, backup])) {
+            $0.wentWithItsDisk = nil
+            $0.afterWriting = { if $1.lastPathComponent == "IMG_0002.CR3" { try? FileManager.default.moveItem(at: here, to: away) } }
+        }
+        XCTAssertEqual(half.text, "3 files copied to Backup and checked in 1 s.\nPictures was moved or renamed: 2 files are not in it.")
+        XCTAssertEqual(contents(away).keys.sorted(), [day, day + "/IMG_0001.CR3"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: away.path + "/.peekaboo-import"))
+        try FileManager.default.moveItem(at: away, to: here)
+        for place in [here, backup] { try FileManager.default.removeItem(at: place.appendingPathComponent(day)) }
+        let plan = try plan(["CARD"], onto: [here, backup])
+        try FileManager.default.moveItem(at: here, to: away)
+        XCTAssertEqual(copy(plan).text, "Pictures is not there. Its disk may not be connected.")
+        assertFiles(backup, [:])
+    }
+
+    /// Nothing is copied to one disk while the other one is not there.
+    func testNothingBeginsWithoutBothDisks() throws {
+        try shoot(2)
+        let backup = try addBackup(), away = root.appendingPathComponent("away"), plan = try plan(["CARD"], onto: [to, backup])
+        try FileManager.default.moveItem(at: backup, to: away)
+        XCTAssertEqual(copy(plan).text, "Backup is not there. Its disk may not be connected.")
+        // Another folder at its path, as one that stayed on the startup disk.
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+        XCTAssertEqual(copy(plan).text, "Backup is not there. Its disk may not be connected.")
+        XCTAssertEqual(contents(backup).count, 0)
+        assertWhole([:], "nor is anything made in To")
+        // Somebody else's import runs there.
+        try FileManager.default.removeItem(at: backup)
+        try FileManager.default.moveItem(at: away, to: backup)
+        let others = try self.plan(["CARD"], onto: [backup])
+        copy(others) {
+            $0.afterWriting = { [self] _, _ in XCTAssertEqual(copy(plan).text, "Another Peekaboo is importing into Backup.") }
+        }
+        assertWhole([:])
+    }
+
+    /// When a disk ends, how long the rest takes is counted anew: that disk may have been the slow one.
+    func testTheSpeedIsCountedAnewWhenADiskEnds() throws {
+        try shoot(4)
+        let backup = try addBackup(), copier = ImportCopier(try plan(["CARD"], onto: [backup, to]), pieceSize: 64 << 10)
+        let seen = OSAllocatedUnfairLock(initialState: [Bool]())
+        copier.writes = { [unowned copier] copy, source in
+            guard source.lastPathComponent == "IMG_0003.CR3" else { return 0 }
+            // (The second disk is written to after the first.)
+            seen.withLock { $0.append(copier.progress.secondsLeft != nil) }
+            return copy.path.contains("/Backup/") ? ENOSPC : 0
+        }
+        _ = copier.run()
+        XCTAssertEqual(Array(seen.withLock { $0 }.prefix(2)), [true, false])
+        XCTAssertEqual(copier.progress.bytes, copier.plan.bytes)
     }
 
     func testADiskTakenOutEndsTheImportAndIsNeverMadeAgain() throws {
@@ -165,7 +475,7 @@ final class ImportCopierTests: ImportTestCase {
         XCTAssertEqual(report.notes, [], "said once")
         // Its disk is back: what the import had to leave there goes with the next one.
         try FileManager.default.moveItem(at: away, to: here)
-        XCTAssertTrue(isThere(".peekaboo-import"))
+        try write("Pictures/.peekaboo-import/\(UUID().uuidString)")
         XCTAssertTrue(copy(try plan(["CARD"])).isAllWell)
         XCTAssertFalse(isThere(".peekaboo-import"))
     }
@@ -190,7 +500,7 @@ final class ImportCopierTests: ImportTestCase {
         let report = copy(try plan(["CARD"])) { $0.beforeNaming = { chmod($0.path, 0o300) } }
         chmod(here.appendingPathComponent(day).path, 0o755)
         XCTAssertEqual(report.copied, 2)
-        XCTAssertEqual(report.notes, ["\(ImportPlan.volumeName(of: to)) may not have kept everything: Permission denied. "
+        XCTAssertEqual(report.notes, ["\(disk(of: to)) may not have kept everything: Permission denied. "
             + "Import again to see what is missing."])
         assertWhole(photos)
         try FileManager.default.removeItem(at: here.appendingPathComponent(day))
