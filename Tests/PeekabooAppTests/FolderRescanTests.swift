@@ -153,6 +153,10 @@ final class FolderRescanTests: ViewerTestCase {
         openAndWait(viewer, browsed == .set ? [place.appendingPathComponent("Before", isDirectory: true), card] : [place], file: "img00.jpg")
         XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 8 && !viewer.isListingTree })
         spin(0.3)  // (the tree's events of the photos just written)
+        // (Photos written just now are looked at once more: `ArrivingPhotosTests`.)
+        var config = viewer.pipeline.config
+        config.tuning.settleMs = 0
+        viewer.pipeline.updateConfig(config)
         var now = Trace.now() + 3_600_000_000_000
         viewer.paceClock = { now }
         viewer.rescanPace = RescanPace(interval: 2)
