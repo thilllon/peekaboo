@@ -803,7 +803,7 @@ final class ImportCopierTests: ImportTestCase {
         try write("SECOND/DCIM/100CANON/IMG_0005.JPG", at: noon + 86_405)
         let seen = OSAllocatedUnfairLock(initialState: [[String]]()), days = [day, "2026-12-27"]
         let second = DispatchSemaphore(value: 0)
-        func names(_ copier: ImportCopier, in place: Int? = nil) -> [String] { copier.folders(in: place).map(\.lastPathComponent) }
+        @Sendable func names(_ copier: ImportCopier, in place: Int? = nil) -> [String] { copier.folders(in: place).map(\.lastPathComponent) }
         var copier: ImportCopier?
         copy(try plan(["CARD", "SECOND"])) { made in
             copier = made

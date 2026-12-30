@@ -3806,10 +3806,10 @@ public final class FileOperations {
     /// now) keeps what is known of it while its size, modification time and inode are the same (writing a tag changes
     /// none of them). The others are read (`marks(of:star:)`): new files, files another app rewrote (an editor's save can
     /// drop the tags) and the `unknown` ones (a file moved out of the folder may come back), so a new listing of the
-    /// folder reads only what changed. A JPEG that came to a RAW of the read before gets that one's tags (`copyTags`). One that is not found keeps what is known too, and an `unknown` one that is
-    /// the same the rating found in the file itself, of which the tags say nothing. `sidecars`: the camera RAWs' XMP sidecar
-    /// ratings too (`[rating] xmp`, #108); `place` as in `marks(of:star:sidecars:place:)`. Thread-safe; call it
-    /// off the main thread.
+    /// folder reads only what changed. One that is not found keeps what is known too, and an `unknown` one that is
+    /// the same the rating found in the file itself, of which the tags say nothing. A JPEG that came to a RAW of the read
+    /// before gets that one's tags (`copyTags`). `sidecars`: the camera RAWs' XMP sidecar ratings too (`[rating] xmp`,
+    /// #108); `place` as in `marks(of:star:sidecars:place:)`. Thread-safe; call it off the main thread.
     public static func readPicks(of listing: [ImageFile], previous: [ImageFile] = [], known: PickSet = PickSet(),
                                  unknown: Set<URL> = [], star: String = "★", sidecars: Bool = false,
                                  place: @Sendable (URL) -> URL = { $0 }) -> PicksRead {
