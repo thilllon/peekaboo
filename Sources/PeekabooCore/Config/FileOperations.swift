@@ -125,6 +125,10 @@ public final class FileOperations {
     nonisolated(unsafe) static var beforeExporting: ((_ url: URL) -> Void)?
     /// Tests: the folder below which other disks are mounted, for a disk image of a test's own (`Disks`).
     nonisolated(unsafe) static var mounts = "/Volumes/"
+    /// Tests: when the disks that a change is on are noted (`Disks`): `soon` after it, on another thread; `late`, when they are
+    /// asked for and not before, as on a busy Mac (#281); `atOnce`, before anything else happens.
+    nonisolated(unsafe) static var disksAreNoted = DiskNotes.soon
+    enum DiskNotes { case soon, late, atOnce }
     /// Tests: false renames as on a volume without exclusive renames.
     nonisolated(unsafe) static var renamesExclusively = true
 
@@ -378,6 +382,8 @@ public final class FileOperations {
             /// By folder of the change, where its disk is mounted.
             var folders: [String: String] = [:]
             var identities: [String: String?] = [:]
+            /// The folders of the change that were gone by then, their disk too: which one that was is not known (#281).
+            var gone: [String] = []
             /// By folder of the change, its URL with the letters it has (`folderURL`).
             var spelled: [String: URL] = [:]
         }
@@ -389,7 +395,11 @@ public final class FileOperations {
         init?(of entry: Entry) {
             guard entry.isBatch || entry.places(undo: false).contains(where: Self.isNoted) else { return nil }
             found = OSAllocatedUnfairLock(initialState: Found(entry: entry))
-            DispatchQueue.global(qos: .utility).async { _ = self.read() }
+            switch FileOperations.disksAreNoted {
+            case .soon: DispatchQueue.global(qos: .utility).async { _ = self.read() }
+            case .late: break
+            case .atOnce: _ = read()
+            }
         }
 
         private func read() -> Found {
@@ -405,8 +415,12 @@ public final class FileOperations {
                               Self.isNoted(place) else { continue }
                         let url = place.deletingLastPathComponent(), folder = url.path
                         found.spelled[folder] = FileOperations.asStored(url)
-                        guard folder.hasPrefix(FileOperations.mounts),
-                              let disk = FileOperations.mountPoint(of: folder) else { continue }
+                        guard folder.hasPrefix(FileOperations.mounts) else { continue }
+                        // A card can be out by now, and the folder with it.
+                        guard let disk = FileOperations.mountPoint(of: folder) ?? Self.disk(above: folder) else {
+                            found.gone.append(folder)
+                            continue
+                        }
                         found.folders[folder] = disk
                         if found.identities[disk] == nil {
                             found.identities[disk] = .some(ResumePositions.uuid(ofVolumeAt: disk))
@@ -418,7 +432,7 @@ public final class FileOperations {
         }
 
         /// Why the disk of each folder of the change is not there now, for those of which it is not: one look at each disk, for
-        /// a change of thousands of files too.
+        /// a change of thousands of files too, and at each folder that was gone by the time the disks were noted.
         func missing() -> [String: String] {
             let found = read()
             var missing: [String: String] = [:]
@@ -430,7 +444,34 @@ public final class FileOperations {
                     missing[disk] = "the disk \(name) that is connected is another one"
                 }
             }
-            return missing.isEmpty ? missing : found.folders.compactMapValues { missing[$0] }
+            var away = missing.isEmpty ? missing : found.folders.compactMapValues { missing[$0] }
+            for folder in found.gone where FileOperations.mountPoint(of: folder) == nil && Self.disk(above: folder) == nil {
+                let name = folder.utf8.dropFirst(FileOperations.mounts.utf8.count).prefix { $0 != UInt8(ascii: "/") }
+                away[folder] = "the disk \(String(decoding: name, as: UTF8.self)) is not connected"
+            }
+            return away
+        }
+
+        /// Where the disk is mounted that `folder`, which is not there, would be on: that of the nearest folder above it that is
+        /// there. nil when nothing is mounted there below `/Volumes`; a link there can lead to the startup disk, which is.
+        private static func disk(above folder: String) -> String? {
+            let mounts = FileOperations.mounts
+            var path = folder[...]
+            while let end = path.utf8.lastIndex(of: UInt8(ascii: "/")),
+                  path.utf8.distance(from: path.startIndex, to: end) >= mounts.utf8.count {
+                path = path[..<end]
+                guard let disk = FileOperations.mountPoint(of: String(path)) else { continue }
+                guard disk == FileOperations.mountPoint(of: mounts), let real = realPath(String(path)), let top = realPath(mounts),
+                      real.hasPrefix(top + "/") else { return disk }
+                return nil
+            }
+            return nil
+        }
+
+        private static func realPath(_ path: String) -> String? {
+            guard let real = realpath(path, nil) else { return nil }
+            defer { Darwin.free(real) }
+            return String(cString: real)
         }
 
         /// `folder`, a folder of the change, with the letters it had then.
