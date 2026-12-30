@@ -116,33 +116,40 @@ final class ArrivingPhotosTests: ViewerTestCase {
     }
 
     /// Another app writes a photo under its name from the start, and a listing comes while it is at it: once it is through, its
-    /// capture time and its picture are those of the whole photo, though nothing else happens in the folder.
+    /// capture time and its picture are those of the whole photo, though nothing else happens in the folder. In a folder, and in
+    /// the second one of a set.
     func testAPhotoListedHalfwayComesRight() throws {
-        let urls = writeSequence(3, width: 120, height: 80)
-        arrive("whole.jpg", at: 7)
-        let data = try Data(contentsOf: folder.appendingPathComponent("whole.jpg")), url = folder.appendingPathComponent("zz.jpg")
-        let viewer = try makeViewer()
-        openAndWait(viewer, [urls[0]])
-        var config = viewer.pipeline.config
-        config.tuning.settleMs = 6_000  // (a busy Mac may take seconds to list it)
-        viewer.pipeline.updateConfig(config)
-        viewer.rescanPace = RescanPace(interval: 0.1)
-        viewer.perform(.grid)
-        let grid = try XCTUnwrap(viewer.grid)
-        defer { grid.window?.close() }
-        try data.prefix(150).write(to: url)
-        waitFor(5, in: viewer)
-        XCTAssertTrue(spin(30) { viewer.pipeline.isMetadataComplete })
-        XCTAssertNil(viewer.pipeline.captureIndex.metadata(of: viewer.pipeline.files[4])?.time)
-        let end = try FileHandle(forWritingTo: url)
-        try end.seekToEnd()
-        try end.write(contentsOf: data.dropFirst(150))
-        try end.close()
-        XCTAssertTrue(spin(30) {
-            let file = viewer.pipeline.files[4]
-            return viewer.pipeline.captureIndex.metadata(of: file)?.time != nil && grid.tiles.loader.picture(of: file) != nil
-        }, "it stays the part of a photo that was listed")
-        XCTAssertEqual(viewer.pipeline.files[4].byteSize, Int64(data.count))
+        writeSequence(3, width: 120, height: 80)
+        let other = root.appendingPathComponent("a", isDirectory: true), whole = root.appendingPathComponent("whole.jpg")
+        writeSequence(2, in: other, width: 120, height: 80)
+        writeImage(whole, width: 1200, height: 800, gray: 0.3,
+                   properties: [kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:06:13 15:07:00"]])
+        let data = try Data(contentsOf: whole)
+        for (name, opened, count) in [("y.jpg", [folder!], 4), ("z.jpg", [other, folder!], 7)] {
+            let viewer = try makeViewer(), url = folder.appendingPathComponent(name)
+            openAndWait(viewer, opened, file: "img00.jpg")
+            waitFor(count - 1, in: viewer)
+            var config = viewer.pipeline.config
+            config.tuning.settleMs = 6_000  // (a busy Mac may take seconds to list it)
+            viewer.pipeline.updateConfig(config)
+            viewer.rescanPace = RescanPace(interval: 0.1)
+            viewer.perform(.grid)
+            let grid = try XCTUnwrap(viewer.grid)
+            defer { viewer.window?.close() }  // (the grid's window with it)
+            try data.prefix(150).write(to: url)
+            waitFor(count, in: viewer)
+            XCTAssertTrue(spin(30) { viewer.pipeline.isMetadataComplete })
+            XCTAssertNil(viewer.pipeline.captureIndex.metadata(of: viewer.pipeline.files[count - 1])?.time, name)
+            let end = try FileHandle(forWritingTo: url)
+            try end.seekToEnd()
+            try end.write(contentsOf: data.dropFirst(150))
+            try end.close()
+            XCTAssertTrue(spin(30) {
+                let file = viewer.pipeline.files[count - 1]
+                return viewer.pipeline.captureIndex.metadata(of: file)?.time != nil && grid.tiles.loader.picture(of: file) != nil
+            }, "\(name) stays the part of a photo that was listed")
+            XCTAssertEqual(viewer.pipeline.files[count - 1].byteSize, Int64(data.count))
+        }
     }
 
     /// The tags of a folder on a server take longer to read than the next photos to come: a read goes on to its end, and one for
