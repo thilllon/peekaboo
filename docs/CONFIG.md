@@ -1727,6 +1727,7 @@ sheet shows; what you choose in it is between you and it.
 | nothing open, an empty folder, the window closed | `No image is open`; for a folder that is not there or cannot be read, the reason the window shows |
 | a photo that cannot be opened | its file can be moved, copied, rated; a zoom or a rotation is an error with the reason |
 | you opened a folder, went to another photo, or selected others, before it could run | `A folder was opened first: nothing done`, `Another photo came on screen first: nothing done`, `Other photos were selected first: nothing done` |
+| a copy of the photos selected in the grid, when something else was copied before it was done | an error, and that stays on the pasteboard: `Something else was copied first: nothing copied`, `Another app copied something first: nothing copied` |
 | `select.…` with the viewer in front, `batch.selected:…` without a grid | an error: `⇧T opens the thumbnail grid: photos are selected there` |
 | what takes [one photo](#selecting-in-the-grid), with several selected in the grid in front | an error: `Delete Immediately: one photo at a time, and 3 are selected` |
 | an undo or redo that waited for a [rename](#rename) or for a [photo on its way](#move-and-copy), when you did something else first, the change before it failed, or a minute went by | `Another action came first: nothing done`, `The change before it failed: nothing done`, `Still copying IMG_0042.JPG to NAS · ⌘Z again undoes the change before it` |
@@ -1812,13 +1813,15 @@ are browsed. Of a [RAW+JPEG pair](#rawjpeg-pairs-and-sidecars) the JPEG goes, as
 | `file.copy_path`, `file.copy_name` | the paths or the names, one a line; one that has a line break in itself is left out, and named |
 | `file.reveal` | a Finder window for each folder, with its photos selected; it asks first when they are in more than five |
 | `file.share` | the files, in the macOS share sheet |
-| `file.open_with_chooser` | the files, in one app of those that open every kind of file among them; it asks before it opens more than 20 |
+| `file.open_with_chooser` | the files, in one app of those that open every kind of file among them (for one photo those that the viewer offers for it); it asks before it opens more than 20 |
 | a drag from one of them | the files. The photo you pull lies on top of up to four of the others, and macOS shows how many there are |
 
 - A drag from a photo that is not selected takes that one alone. No drag changes what is selected. Escape ends it.
+- After a click with ⌘ or ⇧ you can drag at once. After a plain click wait as long as a double click may take: a second press on the
+  photo before that brings the viewer forward, and drags nothing.
 - Other apps get copies, whichever key you hold: none can move or delete your photos through a drag. Dropped on a window of
   Peekaboo it does nothing.
-- What was changed, replaced or deleted since you selected it is not given to anyone, and the toast names it: `Copied 38 of 40
+- What was changed, replaced or deleted since Peekaboo listed it is not given to anyone, and the toast names it: `Copied 38 of 40
   photos · 2 failed: IMG_0042.jpg is no longer there (+1 more)`.
 - What you copied stays on the pasteboard when Peekaboo quits.
 

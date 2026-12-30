@@ -6603,7 +6603,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             self.clearSelection()
             self.chosen = chosen  // the photo clicked
         }
-        grid.page.onPull = { [weak self] in self?.dragOut($0) }
+        grid.page.onPull = { [weak self] in self?.dragOut($0, pull: $1) }
         grid.page.onRectangle = { [weak self] in self?.select(in: $0, begins: $1) }
         grid.page.onRectangleEnd = { [weak self] in self?.rectangleEnded() }
         grid.page.onDoubleClick = { [weak self] file in
@@ -6936,7 +6936,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `photo` is pulled out of the grid: it goes to another app, with all the others selected if it is one of them. If it is not it
     /// goes alone, and they stay selected: a drag, which may miss, changes no selection.
-    private func dragOut(_ photo: ImageFile) {
+    private func dragOut(_ photo: ImageFile, pull: Int) {
         guard let grid, handsOutNames() else { return }
         let isSelected = pipeline.index(of: photo.url, name: photo.name).map(pipeline.selection.contains) == true
         let files = isSelected ? selectedPhotos() : [photo]
@@ -6952,7 +6952,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let pile = DragPile.draw(pictures, scale: scale)
             DispatchQueue.main.async {
                 self?.fileActions.handOut(files) { _, urls in
-                    guard grid.page.dragOut(urls, pile) else { return .dismissed }
+                    guard grid.page.dragOut(urls, pile, pull: pull) else { return .dismissed }
                     return FileActionResult(toast: urls.count == files.count ? nil
                                             : "Dragging \(FileActions.Noun.selected.counted(urls.count, of: files.count))")
                 }

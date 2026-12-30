@@ -217,7 +217,7 @@ final class HandOutTests: GridMouseCase {
         }
     }
 
-    /// A photo written to, replaced or gone since it was selected goes nowhere, and is named; when none is left the pasteboard
+    /// A photo written to, replaced or gone since it was listed goes nowhere, and is named; when none is left the pasteboard
     /// stays as it is.
     func testAPhotoThatIsAnotherByNowStaysOut() throws {
         let (viewer, _, actions) = try openFolder(12, selecting: [2, 3, 5, 7])
@@ -231,10 +231,10 @@ final class HandOutTests: GridMouseCase {
             try write(to: photo(3))
             try FileManager.default.removeItem(at: photo(5))
         }
-        XCTAssertTrue(spin(30) { pasted.count == 2 && !shared.isEmpty })
+        XCTAssertTrue(spin(30) { pasted.count == 2 && !shared.isEmpty && !shown.isEmpty && !opened.isEmpty })
         for given in [[pasted], shown, opened, shared] { XCTAssertEqual(given.first, [photo(2), photo(7)]) }
         XCTAssertEqual([shown.count, opened.count, shared.count], [1, 1, 1])
-        XCTAssertTrue(toast(viewer).hasSuffix("2 of 4 photos · 2 failed: img03.jpg was changed or replaced since it was selected (+1 more)")
+        XCTAssertTrue(toast(viewer).hasSuffix("2 of 4 photos · 2 failed: img03.jpg was changed or replaced since it was listed (+1 more)")
                       || toast(viewer).contains("2 of 4 photos in Preview · 2 failed: ") || toast(viewer).contains("shown in Finder · 2 failed: "),
                       toast(viewer))
 
@@ -298,6 +298,10 @@ final class HandOutTests: GridMouseCase {
         answer = true
         XCTAssertEqual(run(viewer, .reveal), "12 photos shown in Finder")
         XCTAssertEqual(shown, [10, 12])
+        viewer.run([.grid])
+        viewer.run([.reveal])
+        XCTAssertEqual(shown, [10, 12, 1], "the photo on screen, in the turn of the key")
+        XCTAssertEqual(toast(viewer), "Shown in Finder")
     }
 
     /// Open With… offers the apps that open every kind of file selected, asks before more than 20 open, and opens them all.
@@ -344,6 +348,55 @@ final class HandOutTests: GridMouseCase {
         XCTAssertEqual(opened.last?.urls.count, 22)
     }
 
+    /// One photo selected is offered the apps that it is offered on screen: those of the file, for which Finder may have set one that
+    /// opens no other photo.
+    func testOpenWithOffersOnePhotoItsOwnApp() throws {
+        let (viewer, grid) = try openFolder(3), actions = try fileActions(viewer)
+        let app = ["version": 0, "path": "/System/Applications/TextEdit.app", "bundleidentifier": "com.apple.TextEdit"] as [String: Any]
+        let own = try PropertyListSerialization.data(fromPropertyList: app, format: .binary, options: 0)
+        XCTAssertEqual(own.withUnsafeBytes { setxattr(photo(1).path, "com.apple.LaunchServices.OpenWith", $0.baseAddress, $0.count, 0, 0) }, 0)
+        var offered: [[URL]] = []
+        actions.pickApp = { apps, _ in
+            offered.append(apps)
+            return nil
+        }
+        click(grid, 1)
+        viewer.run([.openWithChooser])
+        XCTAssertEqual(offered.count, 1, "the photo on screen, in the turn of the key")
+        click(grid, 1, .command)
+        assertSelected(viewer, [1], cursor: 1)
+        viewer.run([.openWithChooser])
+        XCTAssertTrue(spin(30) { offered.count == 2 })
+        XCTAssertEqual(offered.first, offered.last)
+    }
+
+    /// The main queue goes on while the menu of apps, the question before many open and the share picker are up: pictures land, and
+    /// what was copied before is given to who asks for it.
+    func testTheMainQueueGoesOnWhileTheUserIsAsked() throws {
+        let (viewer, _) = try openFolder(21), actions = try fileActions(viewer)
+        var wentOn: [String: Bool] = [:]
+        func ask(_ what: String) {
+            var ran = false
+            DispatchQueue.main.async { ran = true }
+            wentOn[what] = spin(30) { ran }
+        }
+        actions.pickApp = { _, _ in
+            ask("menu")
+            return URL(fileURLWithPath: "/System/Applications/Preview.app")
+        }
+        viewer.confirm = { _, _, _ in
+            ask("question")
+            return false
+        }
+        viewer.showSharePicker = { _, _, _ in ask("share picker") }
+        viewer.run([.selectAll])
+        viewer.run([.openWithChooser])
+        XCTAssertTrue(spin(90) { wentOn.count == 2 })
+        viewer.run([.share])
+        XCTAssertTrue(spin(60) { wentOn.count == 3 })
+        XCTAssertEqual(wentOn, ["menu": true, "question": true, "share picker": true])
+    }
+
     /// The share picker gets the files of all of them, in the grid's window.
     func testShareTakesThemAll() throws {
         let (viewer, grid, _) = try openFolder(12, selecting: [7, 2])
@@ -367,9 +420,9 @@ final class HandOutTests: GridMouseCase {
     }
 
     /// The mouse goes down on `photo` and pulls it by a few points.
-    private func pull(_ grid: GridWindowController, _ photo: Int, _ flags: NSEvent.ModifierFlags = []) {
+    private func pull(_ grid: GridWindowController, _ photo: Int, _ flags: NSEvent.ModifierFlags = [], clicks: Int = 1) {
         let at = middle(grid, photo)
-        mouse(grid, .leftMouseDown, at: at, flags)
+        mouse(grid, .leftMouseDown, at: at, flags, clicks: clicks)
         mouse(grid, .leftMouseDragged, at: CGPoint(x: at.x + 3, y: at.y), flags)
         mouse(grid, .leftMouseDragged, at: CGPoint(x: at.x + 6, y: at.y), flags)
     }
@@ -465,6 +518,57 @@ final class HandOutTests: GridMouseCase {
         assertSelected(viewer, [], cursor: 2)
     }
 
+    /// A drive that takes its time answers for a pull that was let go when another photo is pulled: the drag takes what is pulled now.
+    func testAPullTakesNothingOfTheOneBefore() throws {
+        let (viewer, grid, actions) = try openFolder(12, selecting: [2, 5, 7])
+        let drags = dragging(grid)
+        for (first, then, files) in [(5, 9, [9]), (9, 5, [2, 5, 7])] {
+            let before = drags().count
+            try beforeItIsLookedAt(actions) {
+                pull(grid, first)
+                spin(0.3)  // until the drive is asked
+                release(grid, first)
+                pull(grid, then)
+            }
+            XCTAssertTrue(spin(30) { drags().count > before })
+            spin(0.2)  // the other answer
+            XCTAssertEqual(drags().count, before + 1)
+            XCTAssertEqual(self.files(drags().last), files.map(photo), "pulled \(then) after \(first)")
+            release(grid, then)
+        }
+        assertSelected(viewer, [2, 5, 7], cursor: 5)
+    }
+
+    /// The photo that was just picked with ⌘ or Shift is pulled out at once, with the others: that press and the one before are no
+    /// double click. The next two are.
+    func testAPullRightAfterTheLastPhotoWasPicked() throws {
+        let (viewer, grid, _) = try openFolder(12, selecting: [2, 5])
+        let drags = dragging(grid)
+        click(grid, 7, .command)
+        pull(grid, 7, clicks: 2)
+        XCTAssertTrue(spin(30) { drags().count == 1 })
+        XCTAssertEqual(files(drags().first), [2, 5, 7].map(photo))
+        release(grid, 7)
+        XCTAssertTrue(viewer.gridInFront)
+        click(grid, 8, .shift)
+        pull(grid, 8, clicks: 2)
+        XCTAssertTrue(spin(30) { drags().count == 2 })
+        XCTAssertEqual(files(drags().last), selected(viewer).map(photo))
+        release(grid, 8)
+
+        click(grid, 5, .command)
+        click(grid, 5, clicks: 2)
+        assertSelected(viewer, [], cursor: 5)
+        XCTAssertTrue(viewer.gridInFront, "a click")
+        click(grid, 5, clicks: 3)
+        XCTAssertFalse(viewer.gridInFront, "and a double click")
+        viewer.run([.grid])
+        click(grid, 5)
+        XCTAssertTrue(viewer.gridInFront)
+        click(grid, 5, clicks: 2)
+        XCTAssertFalse(viewer.gridInFront)
+    }
+
     /// One that is another file by now does not go along, and is named; photos come and go under a pull.
     func testWhatIsGoneIsNotDragged() throws {
         let (viewer, grid, actions) = try openFolder(12, selecting: [2, 3, 5])
@@ -478,7 +582,7 @@ final class HandOutTests: GridMouseCase {
         }
         XCTAssertTrue(spin(30) { drags().count == 1 })
         XCTAssertEqual(files(drags().first), [photo(2), photo(5)])
-        XCTAssertEqual(toast(viewer), "Dragging 2 of 3 photos · 1 failed: img03.jpg was changed or replaced since it was selected")
+        XCTAssertEqual(toast(viewer), "Dragging 2 of 3 photos · 1 failed: img03.jpg was changed or replaced since it was listed")
         release(grid, 4)
 
         // A pull that ended meanwhile drags nothing, and says nothing of what would have stayed out.
@@ -534,9 +638,47 @@ final class HandOutTests: GridMouseCase {
         XCTAssertEqual(shown, [[2, 5, 7].map(photo)])
         try write(to: photo(5))
         XCTAssertEqual(command(viewer, "batch.selected:file.copy_image"), .failed(
-            "Copied 2 of 3 photos · 1 failed: img05.jpg was changed or replaced since it was selected"))
+            "Copied 2 of 3 photos · 1 failed: img05.jpg was changed or replaced since it was listed"))
         XCTAssertEqual(pasted, [2, 7].map(photo))
         XCTAssertTrue(spin(30) { selected(viewer) == [2, 7] }, "the folder is listed again, and shows it")
+    }
+
+    /// A command's copy that a later one of the user's overtakes is answered with an error, and the window shows what the later one
+    /// did.
+    func testACommandIsToldOfALaterCopy() throws {
+        let (viewer, _, actions) = try openFolder(12, selecting: [2, 5])
+        var answer: CommandAnswer?
+        try beforeItIsLookedAt(actions) {
+            viewer.run("file.copy_image") { answer = $0 }
+            XCTAssertTrue(spin(30) { property(actions, "copies") == 1 })
+            viewer.run([.copyName])
+        }
+        XCTAssertTrue(spin(30) { answer != nil && toast(viewer) == "Copied 2 names" }, toast(viewer))
+        XCTAssertEqual(answer, .failed("Something else was copied first: nothing copied"))
+        spin(0.1)
+        XCTAssertEqual(toast(viewer), "Copied 2 names")
+        XCTAssertEqual(pasteboard.string(forType: .string), "img02.jpg\nimg05.jpg")
+    }
+
+    /// The question before more than 20 open answers to Return, but not when a command raised it: a Return typed for the viewer is
+    /// none for that.
+    func testACommandsQuestionHasNoKey() throws {
+        let (viewer, _) = try openFolder(21, toml: "[apps]\npreview = \"/System/Applications/Preview.app\"\n")
+        let actions = try fileActions(viewer)
+        actions.pickApp = { _, _ in URL(fileURLWithPath: "/System/Applications/Preview.app") }
+        var keys: [String] = []
+        viewer.confirm = { message, information, button in
+            keys.append(actions.question(message, information, button).buttons[0].keyEquivalent)
+            return false
+        }
+        viewer.run([.selectAll])
+        for id in ["file.open_with:preview", "file.open_with_chooser"] {
+            keys = []
+            XCTAssertEqual(command(viewer, id), .cancelled)
+            viewer.run([try XCTUnwrap(Action(id: id))])
+            XCTAssertTrue(spin(30) { keys.count == 2 })
+            XCTAssertEqual(keys, ["", "\r"], id)
+        }
     }
 
     /// While photos get other names none is handed out: the name may be another photo's by the time an app reads it.

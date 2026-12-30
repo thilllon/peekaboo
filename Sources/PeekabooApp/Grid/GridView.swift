@@ -20,8 +20,9 @@ final class GridPage: NSView, NSDraggingSource {
     /// The rectangle drawn since, in points of the page. Only with ⌘ or Shift does it begin on a photo.
     var onRectangle: ((_ rectangle: CGRect, _ begins: Bool) -> Void)?
     var onRectangleEnd: (() -> Void)?
-    /// The photo is pulled out of the page, with nothing held down: `dragOut` is to follow, once it is known what comes along.
-    var onPull: ((ImageFile) -> Void)?
+    /// The photo is pulled out of the page, with nothing held down: `dragOut` of this pull is to follow, once it is known what comes
+    /// along.
+    var onPull: ((ImageFile, _ pull: Int) -> Void)?
     /// Replaces the drag session of photos dragged out (nil: `beginDraggingSession`): a headless grid never begins one, and tests
     /// see what it would drag.
     var beginDragOut: ((_ items: [NSDraggingItem], _ event: NSEvent) -> Void)?
@@ -32,13 +33,16 @@ final class GridPage: NSView, NSDraggingSource {
     private var clicked: ImageFile?
     /// What the last press was.
     private(set) var press = Press.plain
+    /// Of the presses in a row, how many came up to the last one with ⌘ or Shift: these are no part of a double click, so that the
+    /// photos picked that way can be pulled out at once.
+    private var pressesBefore = 0
     /// Since the mouse was pressed: where (on the page, and in the window, which a page that scrolls under it does not move),
     /// whether it was dragged from there, and when that was (`NSEvent.timestamp`).
     private var held: (start: CGPoint, at: CGPoint, isDrag: Bool, since: TimeInterval)?
     /// A rectangle is being drawn.
     private(set) var isDrawing = false
-    /// The newest event of a pull whose drag has not begun.
-    private var pulled: NSEvent?
+    /// The newest event of a pull whose drag has not begun, and how many there were: the number of the last one.
+    private var pulled: NSEvent?, pulls = 0
     /// Photos are being dragged out.
     private var isDraggingOut = false
     private var rectangle: CALayer?
@@ -73,8 +77,10 @@ final class GridPage: NSView, NSDraggingSource {
         let flags = event.modifierFlags
         if flags.contains(.control) { return }  // it asks for a menu
         press = flags.contains(.shift) ? .shift : flags.contains(.command) ? .command : .plain
-        if press == .plain, event.clickCount > 1 {
-            if event.clickCount == 2, let clicked { onDoubleClick?(clicked) }
+        if press != .plain { pressesBefore = event.clickCount } else if event.clickCount <= pressesBefore { pressesBefore = 0 }
+        let clicks = event.clickCount - pressesBefore
+        if clicks > 1 {
+            if clicks == 2, let clicked { onDoubleClick?(clicked) }
             return
         }
         let point = convert(event.locationInWindow, from: nil)
@@ -90,7 +96,8 @@ final class GridPage: NSView, NSDraggingSource {
             held?.isDrag = true
             if press == .plain, let clicked {
                 pulled = event
-                onPull?(clicked)
+                pulls += 1
+                onPull?(clicked, pulls)
             }
         }
         guard press != .plain || clicked == nil else {
@@ -156,9 +163,9 @@ final class GridPage: NSView, NSDraggingSource {
     }
 
     /// Drags the files at `urls` out, from where the mouse is by now, with `picture` (a `DragPile`) under it. False when it was let
-    /// go first.
-    func dragOut(_ urls: [URL], _ picture: CGImage?) -> Bool {
-        guard let event = pulled else { return false }
+    /// go first: another photo may have been pulled since, whose files these are not.
+    func dragOut(_ urls: [URL], _ picture: CGImage?, pull: Int) -> Bool {
+        guard pull == pulls, let event = pulled else { return false }
         (held, pulled) = (nil, nil)  // the drag takes the events of the mouse from here
         let at = convert(event.locationInWindow, from: nil), size = DragPile.size
         let frame = NSRect(x: at.x - size.width / 2, y: at.y - size.height / 2, width: size.width, height: size.height)

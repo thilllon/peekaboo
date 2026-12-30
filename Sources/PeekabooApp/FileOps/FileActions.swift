@@ -920,11 +920,16 @@ final class FileActions {
     /// Run `action` for a command: what it leaves to end later is `work`, which is returned.
     @discardableResult
     func follow(_ work: Work = Work(), _ action: () -> Void) -> Work {
+        goOn(work, action)
+        return work
+    }
+
+    /// `action` is a later part of what began while `followed` was `work`.
+    private func goOn(_ work: Work?, _ action: () -> Void) {
         let outer = followed  // another command's, whose question is open
         followed = work
         action()
         followed = outer
-        return work
     }
 
     /// Whether `perform` implements `action` (the viewer handles everything else).
@@ -1360,7 +1365,7 @@ final class FileActions {
         case .move(let target): return transfer(target, copy: false, context: context)
         case .copy(let target): return transfer(target, copy: true, context: context)
         case .reveal:
-            NSWorkspace.shared.activateFileViewerSelecting([place])
+            revealFiles([place])
             return FileActionResult(toast: "Shown in Finder")
         case .copyPath:
             copyString(place.deletingLastPathComponent().path + "/" + FileOperations.letters(of: place))
@@ -2833,8 +2838,10 @@ final class FileActions {
     /// So many times something was copied, or is to be: the last one counts.
     private var copies = 0
 
-    /// Shows files in Finder, which opens a window for each folder. Tests stand in for it: they never do.
+    /// Shows files in Finder, which opens a window for each folder. Tests stand in for it, and it stops the process of one that
+    /// does not: they never do.
     var revealFiles: ([URL]) -> Void = { urls in
+        precondition(NSApp.activationPolicy() != .prohibited, "a test must not show files in Finder")
         let show = { NSWorkspace.shared.activateFileViewerSelecting(urls) }
         // (How long Finder takes to be told of thousands is not the window's to wait for.)
         if urls.count == 1 { show() } else { DispatchQueue.global(qos: .userInitiated).async(execute: show) }
@@ -2842,7 +2849,8 @@ final class FileActions {
 
     /// `give` gets, in their order, what `make` makes of each of `files` (the photos selected in the grid as they were listed) that
     /// is still that file: one that is gone, or that is another one by now, goes to no other app. The toast names it after what
-    /// `give` says, and the folder is listed again. When none is left `give` is not asked. Main thread; `make` is called on another.
+    /// `give` says, and the folder is listed again. When none is left `give` is not asked; when it dismisses them nothing is said.
+    /// Main thread; `make` is called on another.
     func handOut<T>(_ files: [ImageFile], as make: @escaping (URL) throws -> T,
                     to give: @escaping (FileActions, [T]) -> FileActionResult) {
         let owner = WeakFileActions(self), work = followed
@@ -2861,15 +2869,12 @@ final class FileActions {
                 }
             }
             let why = Self.first(of: left)
-            DispatchQueue.main.async {
+            Self.fromRunLoop {
                 defer { work?.ends() }
                 guard let actions = owner.value else { return }
                 var result = FileActionResult(toast: why, ending: .incomplete)
-                if !made.isEmpty { actions.follow(work ?? Work()) { result = give(actions, made) } }
-                if result.ending == .dismissed {
-                    work?.notes(result)
-                    return
-                }
+                if !made.isEmpty { actions.goOn(work) { result = give(actions, made) } }
+                if result.ending == .dismissed { return }
                 if let why {
                     if result.ending == .done { result.toast = (result.toast.map { $0 + " · " } ?? "") + "\(left.count) failed: \(why)" }
                     (result.toastSeconds, result.ending) = (6, .incomplete)
@@ -2881,6 +2886,14 @@ final class FileActions {
 
     func handOut(_ files: [ImageFile], to give: @escaping (FileActions, [URL]) -> FileActionResult) {
         handOut(files, as: { $0 }, to: give)
+    }
+
+    /// `act` on the main thread, from the run loop and not in a block of the main queue: a menu, a panel or an alert that it shows
+    /// would hold up that queue, with the pictures that land and the files promised to the pasteboard, until it is answered (as in
+    /// `InstallAlert.show`). One that is open is answered first.
+    private static func fromRunLoop(_ act: @escaping () -> Void) {
+        RunLoop.main.perform(inModes: [.default], block: act)
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     /// `action` (`Action.handsOut`, but for the share picker, which the viewer shows) on `files`, the photos selected in the grid.
@@ -2913,14 +2926,16 @@ final class FileActions {
             work?.begins()
             handOuts.async {
                 let apps = Self.apps(for: files)
-                DispatchQueue.main.async {
+                Self.fromRunLoop {
                     defer { work?.ends() }
                     guard let actions = owner.value else { return }
-                    guard let app = actions.pickApp(apps, window), opens(Self.name(of: app)) else {
-                        work?.notes(.dismissed)
-                        return
+                    actions.goOn(work) {
+                        guard let app = actions.pickApp(apps, window), opens(Self.name(of: app)) else {
+                            work?.notes(.dismissed)
+                            return
+                        }
+                        actions.open(files, with: app)
                     }
-                    actions.follow(work ?? Work()) { actions.open(files, with: app) }
                 }
             }
         default: break
@@ -2928,10 +2943,11 @@ final class FileActions {
     }
 
     /// The apps that open every one of `files`, in the order of those for the first: asked for each kind of them, as thousands of
-    /// files would take seconds. Off the main thread.
+    /// files would take seconds. For one alone they are the file's, as from the viewer: it may have an app of its own. Off the main
+    /// thread.
     private static func apps(for files: [ImageFile]) -> [URL] {
-        var kinds: Set<String> = [], apps: [URL]?
-        for file in files where kinds.insert(file.url.pathExtension.lowercased()).inserted {
+        var kinds: Set<String> = [], apps = files.count == 1 ? NSWorkspace.shared.urlsForApplications(toOpen: files[0].url) : nil
+        for file in files where files.count > 1 && kinds.insert(file.url.pathExtension.lowercased()).inserted {
             let these = NSWorkspace.shared.urlsForApplications(toOpen: UTType(filenameExtension: file.url.pathExtension) ?? .image)
             apps = apps.map { $0.filter(Set(these).contains) } ?? these
         }
@@ -2944,7 +2960,11 @@ final class FileActions {
         copies += 1
         let copy = copies, seen = pasteboard().changeCount
         handOut(files, as: make) { actions, made in
-            guard copy == actions.copies else { return .dismissed }
+            guard copy == actions.copies else {
+                // The window shows what came of the later one; a command is told.
+                actions.followed?.notes(.failed("Something else was copied first: nothing copied", .incomplete))
+                return .dismissed
+            }
             guard seen == actions.pasteboard().changeCount else {
                 return .failed("Another app copied something first: nothing copied", .incomplete)
             }

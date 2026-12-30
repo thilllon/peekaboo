@@ -3555,7 +3555,7 @@ public final class FileOperations {
             return
         }
         guard let listed = FileStamp(file), !versions.isSame(listed, now) else { return }
-        throw Failure("\(file.name) was changed or replaced since it was selected" + (isHandedOut ? "" : ": left as it is"))
+        throw Failure("\(file.name) was changed or replaced since it was \(isHandedOut ? "listed" : "selected: left as it is")")
     }
 
     // MARK: Finder tags
