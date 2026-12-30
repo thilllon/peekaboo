@@ -125,8 +125,8 @@ public final class FileOperations {
     nonisolated(unsafe) static var beforeExporting: ((_ url: URL) -> Void)?
     /// Tests: the folder below which other disks are mounted, for a disk image of a test's own (`Disks`).
     nonisolated(unsafe) static var mounts = "/Volumes/"
-    /// Tests: when the disks that a change is on are noted (`Disks`): `soon` after it, on another thread; `late`, when they are
-    /// asked for and not before, as on a busy Mac (#281); `atOnce`, before anything else happens.
+    /// Tests: when the disks of a change that has not noted them itself are (`Disks(of:)`): `soon` after it, on another thread;
+    /// `late`, when they are asked for and not before, as on a busy Mac (#281); `atOnce`, before anything else happens.
     nonisolated(unsafe) static var disksAreNoted = DiskNotes.soon
     enum DiskNotes { case soon, late, atOnce }
     /// Tests: false renames as on a volume without exclusive renames.
@@ -374,7 +374,8 @@ public final class FileOperations {
     /// `/Volumes`, and that can hold plain folders and links too), and the identity (UUID) of each: a card can be out when the
     /// change is undone, or another one be in its place, with the same photos under the same file IDs and the same device
     /// number (#216). And the letters of those folders, for the undo or the redo that makes one anew (#228). Read once for a
-    /// change, off the thread that records it.
+    /// change, off the thread that records it: soon after it, or as a batch goes through its files and before the companions of a
+    /// photo are done, since the card can be out before the change has ended (#283).
     fileprivate final class Disks: Equatable, Sendable {
         private struct Found {
             /// Until they are read.
@@ -386,6 +387,29 @@ public final class FileOperations {
             var gone: [String] = []
             /// By folder of the change, its URL with the letters it has (`folderURL`).
             var spelled: [String: URL] = [:]
+            /// The folders looked at, by their bytes, as thousands of files share one and comparing letters costs ten times as
+            /// much.
+            private var seen: Set<[UInt8]> = []
+
+            init(_ entry: Entry? = nil) { self.entry = entry }
+
+            mutating func note(_ places: [URL]) {
+                for place in places {
+                    let path = place.path.utf8
+                    guard seen.insert(Array(path[..<(path.lastIndex(of: UInt8(ascii: "/")) ?? path.endIndex)])).inserted,
+                          Disks.isNoted(place) else { continue }
+                    let url = place.deletingLastPathComponent(), folder = url.path
+                    spelled[folder] = FileOperations.asStored(url)
+                    guard folder.hasPrefix(FileOperations.mounts) else { continue }
+                    // A card can be out by now, and the folder with it.
+                    guard let disk = FileOperations.mountPoint(of: folder) ?? Disks.disk(above: folder) else {
+                        gone.append(folder)
+                        continue
+                    }
+                    folders[folder] = disk
+                    if identities[disk] == nil { identities[disk] = .some(ResumePositions.uuid(ofVolumeAt: disk)) }
+                }
+            }
         }
 
         /// The main thread may wait for it (an undo right after the change): a lock that lends its priority.
@@ -394,7 +418,7 @@ public final class FileOperations {
         /// nil when there is nothing to note.
         init?(of entry: Entry) {
             guard entry.isBatch || entry.places(undo: false).contains(where: Self.isNoted) else { return nil }
-            found = OSAllocatedUnfairLock(initialState: Found(entry: entry))
+            found = OSAllocatedUnfairLock(initialState: Found(entry))
             switch FileOperations.disksAreNoted {
             case .soon: DispatchQueue.global(qos: .utility).async { _ = self.read() }
             case .late: break
@@ -402,31 +426,17 @@ public final class FileOperations {
             }
         }
 
+        /// Of a change that notes them itself, on its own thread.
+        init() { found = OSAllocatedUnfairLock(initialState: Found()) }
+
+        /// The disks of the files at `places`, while these are there.
+        func note(_ places: [URL]) { found.withLock { $0.note(places) } }
+
         private func read() -> Found {
             found.withLock { found in
                 guard let entry = found.entry else { return found }
                 found.entry = nil
-                // By their bytes, as thousands of files share a folder and comparing letters costs ten times as much.
-                var seen: Set<[UInt8]> = []
-                for part in entry.isBatch ? entry.parts : [entry] {
-                    for place in part.places(undo: false) {
-                        let path = place.path.utf8
-                        guard seen.insert(Array(path[..<(path.lastIndex(of: UInt8(ascii: "/")) ?? path.endIndex)])).inserted,
-                              Self.isNoted(place) else { continue }
-                        let url = place.deletingLastPathComponent(), folder = url.path
-                        found.spelled[folder] = FileOperations.asStored(url)
-                        guard folder.hasPrefix(FileOperations.mounts) else { continue }
-                        // A card can be out by now, and the folder with it.
-                        guard let disk = FileOperations.mountPoint(of: folder) ?? Self.disk(above: folder) else {
-                            found.gone.append(folder)
-                            continue
-                        }
-                        found.folders[folder] = disk
-                        if found.identities[disk] == nil {
-                            found.identities[disk] = .some(ResumePositions.uuid(ofVolumeAt: disk))
-                        }
-                    }
-                }
+                for part in entry.isBatch ? entry.parts : [entry] { found.note(part.places(undo: false)) }
                 return found
             }
         }
@@ -461,9 +471,9 @@ public final class FileOperations {
                   path.utf8.distance(from: path.startIndex, to: end) >= mounts.utf8.count {
                 path = path[..<end]
                 guard let disk = FileOperations.mountPoint(of: String(path)) else { continue }
-                guard disk == FileOperations.mountPoint(of: mounts), let real = realPath(String(path)), let top = realPath(mounts),
-                      real.hasPrefix(top + "/") else { return disk }
-                return nil
+                guard disk == FileOperations.mountPoint(of: mounts) else { return disk }
+                guard let real = realPath(String(path)), let top = realPath(mounts) else { return nil }
+                return (real + "/").hasPrefix(top + "/") ? nil : disk
             }
             return nil
         }
@@ -852,7 +862,9 @@ public final class FileOperations {
         for file in [entry] + entry.companions where file.origin.map(written.contains) != true {
             work.files.add(file.was ?? file.stamp, ([done.entry] + done.entry.companions).first { $0.origin == file.origin }?.stamp)
         }
-        return done.entry
+        var again = done.entry
+        again.disks = nil  // those of the whole change stay (`place`)
+        return again
     }
 
     /// The undo, or the redo, of the marks of the photo at `url`: `tags`, then its sidecar (`tagAll`). Marks that changed the
@@ -1081,7 +1093,7 @@ public final class FileOperations {
     /// (#125) name them as they are called now. The photos it split (`Split`) are a change of their own, undone first.
     public func record(_ batch: Batch, at place: Place? = nil) {
         let entries = batch.parts.isEmpty ? [] : [batch.entry ?? Entry(batch: batch.parts)]
-        record(entries + Self.rejoining(batch.stuck), renamed: batch.renames, at: place)
+        record(entries + Self.rejoining(batch.stuck, on: batch.disks), renamed: batch.renames, at: place)
     }
 
     /// Put `entries` at `place`, or on top; what is above it follows the files it renamed.
@@ -1089,7 +1101,7 @@ public final class FileOperations {
         guard let place else { return entries.forEach(push) }
         let entries = entries.map { entry in
             var entry = entry
-            entry.disks = Disks(of: entry)
+            entry.disks = entry.disks ?? Disks(of: entry)
             return entry
         }
         ends(place) { stacks in
@@ -1100,8 +1112,15 @@ public final class FileOperations {
         }
     }
 
-    /// The one change that puts the photos of `stuck` (each one's files that kept a name) together again; none for none.
-    private static func rejoining(_ stuck: [Entry]) -> [Entry] { stuck.count > 1 ? [Entry(batch: stuck)] : stuck }
+    /// The one change that puts the photos of `stuck` (each one's files that kept a name) together again; none for none. `disks`:
+    /// those of the change that split them.
+    private static func rejoining(_ stuck: [Entry], on disks: Disks?) -> [Entry] {
+        (stuck.count > 1 ? [Entry(batch: stuck)] : stuck).map { entry in
+            var entry = entry
+            entry.disks = disks
+            return entry
+        }
+    }
 
     /// The changes of the undo stack that began after `serial` follow the files renamed (old URL to new).
     private func follow(_ renames: [URL: URL], since serial: Int) {
@@ -1123,7 +1142,7 @@ public final class FileOperations {
     /// Push `entry` onto the undo stack: a new change, after which nothing undone before can be redone.
     private func push(_ entry: Entry) {
         var entry = entry
-        entry.disks = Disks(of: entry)
+        entry.disks = entry.disks ?? Disks(of: entry)
         recordedCount += 1
         insert(entry, at: Place(serial: recordedCount, holder: nil))
         made(recordedCount)
@@ -1473,10 +1492,7 @@ public final class FileOperations {
         follow(done.files)
         // On top of what failed: the next undo puts the photos it split together again.
         defer {
-            for var entry in Self.rejoining(done.stuck) {
-                entry.disks = slow.entry.disks
-                insert(entry, at: slow.place)
-            }
+            for entry in Self.rejoining(done.stuck, on: slow.entry.disks) { insert(entry, at: slow.place) }
         }
         guard slow.entry.isBatch, case .success(let entry) = done.result else {
             let change = try settle(slow, done.result)
@@ -1846,7 +1862,8 @@ public final class FileOperations {
         let photo = try requireItem(url)
         var failures: [String] = []
         let (companions, _) = present(companions)
-        let entry = grouped(try performTrash(photo), of: photo, companions: companions, in: StemIndex(), failures: &failures) { companion, _ in
+        let entry = grouped(try performTrash(photo), of: photo, companions: companions, in: StemIndex(), on: nil, failures: &failures) {
+            companion, _ in
             try performTrash(companion)
         }
         return Grouped(entry: entry, failures: failures)
@@ -1864,7 +1881,7 @@ public final class FileOperations {
         let name = freeName(for: folders.name(of: photo), companions: companions.map(folders.name), in: folder, folders)
         let done = try transfer(photo, toFolder: folder, mode: .move, as: name, in: folders)
         var failures = gone
-        let entry = grouped(done, of: photo, companions: companions, in: folders, failures: &failures) { companion, name in
+        let entry = grouped(done, of: photo, companions: companions, in: folders, on: nil, failures: &failures) { companion, name in
             try transfer(companion, toFolder: folder, mode: .move, as: name, in: folders)
         }
         return Grouped(entry: entry, failures: failures)
@@ -1874,7 +1891,8 @@ public final class FileOperations {
     /// pass before the RAW's turn on a card, and a Trash, a move or a rename of the photo meanwhile takes none of them
     /// away. A companion whose copy is there already, under the name this one would get, is not copied again; which ones, only
     /// a look at the photo's own files can tell, so that comes first too.
-    private static func copyWhole(_ photo: Item, companions: [URL], toFolder folder: URL, in folders: StemIndex) throws -> Grouped {
+    private static func copyWhole(_ photo: Item, companions: [URL], toFolder folder: URL, in folders: StemIndex,
+                                  on disks: Disks? = nil) throws -> Grouped {
         var left = companions.map(\.lastPathComponent)
         let (companions, gone) = present(companions)
         let opened = Dictionary(([photo] + companions).map { ($0.name, Opened($0)) }, uniquingKeysWith: { first, _ in first })
@@ -1887,7 +1905,7 @@ public final class FileOperations {
         })
         let done = try transfer(photo, toFolder: folder, mode: .copy, as: name, opened: opened[photo.name], in: folders)
         var failures = gone
-        let entry = grouped(done, of: photo, companions: companions, in: folders, failures: &failures) { companion, name in
+        let entry = grouped(done, of: photo, companions: companions, in: folders, on: disks, failures: &failures) { companion, name in
             let target = Item(name, in: folder).path
             let done = held.contains(target) && itemExists(target) ? nil
                 : try transfer(companion, toFolder: folder, mode: .copy, as: name, opened: opened[companion.name], in: folders)
@@ -1915,9 +1933,9 @@ public final class FileOperations {
 
     /// `done`, the entry of what was done to `photo`, with what `work` then did to each of `companions`, under the name it
     /// follows (the photo's new stem, when the change gave it another name). A companion that fails stays where it is:
-    /// `failures` says why. `work` returns nil to leave one as it is.
-    private static func grouped(_ done: Entry, of photo: Item, companions: [Item], in folders: StemIndex, failures: inout [String],
-                                _ work: (_ companion: Item, _ name: String) throws -> Entry?) -> Entry {
+    /// `failures` says why. `work` returns nil to leave one as it is. `disks`: where the batch notes its disks, if it is one's.
+    private static func grouped(_ done: Entry, of photo: Item, companions: [Item], in folders: StemIndex, on disks: Disks?,
+                                failures: inout [String], _ work: (_ companion: Item, _ name: String) throws -> Entry?) -> Entry {
         var entry = done
         switch done.change {
         case .moved(_, let to):
@@ -1930,6 +1948,8 @@ public final class FileOperations {
         default: break
         }
         guard !companions.isEmpty else { return entry }
+        if disks == nil { entry.disks = Disks() }
+        (disks ?? entry.disks)?.note(done.places(undo: false))  // the card can be out once they are done
         var name = photo.name
         switch done.change {
         case .moved(_, let to), .copied(_, let to): name = storedName(of: to) ?? to.lastPathComponent
@@ -2289,14 +2309,17 @@ public final class FileOperations {
     /// change that one undo puts back whole), all of them or none (`Grouped.isSplit`, when that failed too). Nothing is
     /// renamed when a name or the stem is taken (as in `renameConflict`). `report`: as in a `RenameGuard`.
     public static func rename(_ rename: Rename, report: RenameReport = { _, _ in }) throws -> Grouped {
-        let folders = StemIndex()
-        var gone: [String] = []
+        let folders = StemIndex(), disks = Disks()
+        disks.note([rename.url])
+        var gone: [String] = [], entry: Entry, failures: [String]
         do {
-            let entry = try renamed(rename, in: folders, gone: &gone, report)
-            return Grouped(entry: entry, failures: gone + notes(on: [entry], back: false, in: folders, listing: false))
+            entry = try renamed(rename, in: folders, gone: &gone, report)
+            failures = gone + notes(on: [entry], back: false, in: folders, listing: false)
         } catch let split as Split {
-            return Grouped(entry: split.entry, failures: [split.message])
+            (entry, failures) = (split.entry, [split.message])
         }
+        entry.disks = disks
+        return Grouped(entry: entry, failures: failures)
     }
 
     /// Rename each of `renames` with its companions, one after another, as `rename(_:)` does, and return what it did as
@@ -2325,6 +2348,7 @@ public final class FileOperations {
                 batch.failures.append("\(error)")
                 continue
             }
+            batch.disks.note([rename.url])  // before it: a card that is pulled halfway splits the photo, which is not appended
             guarding { report in
                 do {
                     batch.append(try renamed(rename, in: folders, gone: &batch.notes, report))
@@ -2569,7 +2593,12 @@ public final class FileOperations {
         /// What was done to each, in order.
         public var changes: [Change] { parts.map(\.change) }
 
-        fileprivate mutating func append(_ entry: Entry) { parts.append(entry) }
+        fileprivate let disks = Disks()
+
+        fileprivate mutating func append(_ entry: Entry) {
+            parts.append(entry)
+            disks.note(entry.places(undo: false))
+        }
 
         /// The files renamed (#125), companions included, old URL to new.
         public private(set) var renames: [URL: URL] = [:]
@@ -2583,7 +2612,8 @@ public final class FileOperations {
         public fileprivate(set) var notes: [String] = []
 
         fileprivate mutating func finish() {
-            let entry = Entry(batch: parts)
+            var entry = Entry(batch: parts)
+            entry.disks = disks
             entry.addRenames(back: false, to: &renames)
             for entry in stuck { entry.addRenames(back: false, to: &renames) }
             self.entry = entry
@@ -2647,7 +2677,7 @@ public final class FileOperations {
                 let (together, gone) = present(i < companions.count ? companions[i] : [])
                 let done = try work(photo, photoName(photo, together))
                 if case .trashed = done.change {} else { batch.failures += gone }  // else they are where they were going
-                batch.append(grouped(done, of: photo, companions: together, in: folders, failures: &batch.failures) {
+                batch.append(grouped(done, of: photo, companions: together, in: folders, on: batch.disks, failures: &batch.failures) {
                     try work($0, $1)
                 })
             } catch {
@@ -2707,7 +2737,8 @@ public final class FileOperations {
                     continue
                 }
                 // Its companions too (#107), under one free stem.
-                let done = try copyWhole(photo, companions: i < companions.count ? companions[i] : [], toFolder: folder, in: folders)
+                let done = try copyWhole(photo, companions: i < companions.count ? companions[i] : [], toFolder: folder, in: folders,
+                                         on: result.batch.disks)
                 result.failures += done.failures
                 result.batch.append(done.entry)
                 switch done.change {

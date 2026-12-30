@@ -157,13 +157,15 @@ final class UndoAwayTests: XCTestCase {
     }
 
     /// A card that is out right after a change, before its disk was noted (#281): every undo and redo waits for it as well, and no
-    /// folder is made where it was. (Its folder is taken away here, with all that is in it.)
+    /// folder is made where it was. (The card is a folder here, which is taken away with all that is in it. A batch and a rename
+    /// note their disk themselves, while it is there: `testACardPulledHalfwayIsKnown`.)
     func testACardPulledRightAfterAChange() throws {
         FileOperations.trashFolder = root.appendingPathComponent("trash", isDirectory: true)
         FileOperations.disksAreNoted = .late
         let card = root.appendingPathComponent("volumes/EOS", isDirectory: true), pocket = root.appendingPathComponent("pocket", isDirectory: true)
         let dcim = card.appendingPathComponent("DCIM", isDirectory: true), selects = card.appendingPathComponent("selects", isDirectory: true)
-        for work in Self.works(dcim, selects) + Self.works(dcim, keep, [.move]) + Self.works(shoot, selects, [.move, .copy]) {
+        let works = Self.works(dcim, selects) + Self.works(dcim, keep, [.move]) + Self.works(shoot, selects, [.move, .copy])
+        for work in works where work.count == 1 && work.kind != .rename {
             func withoutTheCard(_ undo: Bool, _ file: String, line: UInt = #line) throws {
                 try fm.moveItem(at: card, to: pocket)
                 for _ in 1...2 { assertKept(work, undo: undo, "\(file): the disk EOS is not connected", line: line) }
@@ -330,6 +332,72 @@ final class UndoAwayTests: XCTestCase {
         try cards[1].attach()
         for work in works[0] { assertKept(work, undo: false, "a.JPG: the disk EOS that is connected is another one") }
         XCTAssertEqual(state(of: onCard), other)
+    }
+
+    /// A card that is pulled in the middle of a change (#283), between two photos of a batch or two files of a pair: the undo of
+    /// what was done waits for that card, and leaves another one alone that has the same photos.
+    func testACardPulledHalfwayIsKnown() throws {
+        FileOperations.disksAreNoted = .late  // (only what the change notes itself is in time)
+        defer { (FileOperations.whileCopying, FileOperations.afterRenaming) = (nil, nil) }
+        let ops = FileOperations(), photos = ["a.JPG", "b.JPG", "c.JPG"], pair = ["a.JPG", "a.CR3"]
+        /// `work(files, pull)` is done to `files` and pulls the card halfway; `first`: the file that its undo is refused for.
+        struct Case { let name: String, files: [String], first: String, work: (_ files: [URL], _ pull: @escaping () -> Void) throws -> Void }
+        func pullsOnceRenamed(_ pull: @escaping () -> Void) {
+            FileOperations.afterRenaming = { _, name in if name == "W.JPG" { pull() } }
+        }
+        let cases = [
+            Case(name: "photos moved", files: photos, first: "a.JPG") { files, pull in
+                ops.record(FileOperations.moveAll(files, toFolder: { _ in self.keep }, progress: { if $0 == 2 { pull() } }))
+            },
+            Case(name: "photos marked", files: photos, first: "a.JPG") { files, pull in
+                ops.record(FileOperations.tagAll(files.map(FileOperations.imageFile), progress: { if $0 == 2 { pull() } }) { _ in
+                    FileOperations.Tags(names: ["Pick"])
+                })
+            },
+            Case(name: "pairs renamed", files: pair, first: "W.JPG") { files, pull in
+                pullsOnceRenamed(pull)
+                ops.record(FileOperations.renameAll([.init(url: files[0], name: "W.JPG", companions: [files[1]])]))
+            },
+            Case(name: "a pair renamed", files: pair, first: "W.JPG") { files, pull in
+                pullsOnceRenamed(pull)
+                ops.record(try FileOperations.rename(.init(url: files[0], name: "W.JPG", companions: [files[1]])))
+            },
+            Case(name: "a pair moved", files: pair, first: "a.JPG") { files, pull in
+                FileOperations.whileCopying = { if $0.lastPathComponent == "a.CR3" { pull() } }
+                ops.record(try FileOperations.transfer(files[0], companions: [files[1]], toFolder: self.keep, copy: false))
+            },
+        ]
+        var cards: [TestVolume] = []
+        for _ in 1...2 {
+            let card = try TestVolume("ExFAT", in: root, name: "EOS", for: self)
+            for one in cases { _ = try write(one.files, in: card.mountPoint.appendingPathComponent("DCIM/\(one.name)", isDirectory: true)) }
+            card.detach()
+            cards.append(card)
+        }
+        for one in cases {
+            func assertWaits(_ why: String, line: UInt = #line) {
+                XCTAssertThrowsError(try ops.undo(), one.name, line: line) {
+                    XCTAssertEqual("\($0)", "\(one.first): the disk EOS \(why)", one.name, line: line)
+                }
+                XCTAssertEqual(ops.undoStack.count, 1, one.name, line: line)
+            }
+            let folder = cards[0].mountPoint.appendingPathComponent("DCIM/\(one.name)", isDirectory: true)
+            try cards[0].attach()
+            let before = state(of: [folder])
+            try one.work(one.files.map { folder.appendingPathComponent($0, isDirectory: false) }) { cards[0].detach() }
+            (FileOperations.whileCopying, FileOperations.afterRenaming) = (nil, nil)
+            XCTAssertFalse(fm.fileExists(atPath: folder.path), "\(one.name): the card is out")
+            assertWaits("is not connected")
+            try cards[1].attach()
+            assertWaits("that is connected is another one")
+            XCTAssertEqual(state(of: [folder]), before, "\(one.name): the other card is as it was")
+            cards[1].detach()
+            try cards[0].attach()
+            XCTAssertNotNil(try ops.undo(), one.name)
+            XCTAssertEqual(state(of: [folder]), before, one.name)
+            XCTAssertEqual(ops.undoStack.count, 0, one.name)
+            cards[0].detach()
+        }
     }
 
     /// The change on top of a stack undone or redone, as the app does it, and what it told.
