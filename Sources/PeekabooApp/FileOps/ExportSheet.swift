@@ -337,10 +337,16 @@ final class KeyPopUp: NSPopUpButton {
 /// A slider of whole numbers that Tab reaches, as `KeyPopUp`; an arrow key is one of them, not a twentieth of all.
 final class KeySlider: NSSlider {
     override var canBecomeKeyView: Bool { true }
-    override func moveLeft(_: Any?) { move(by: -1) }
-    override func moveDown(_: Any?) { move(by: -1) }
-    override func moveRight(_: Any?) { move(by: 1) }
-    override func moveUp(_: Any?) { move(by: 1) }
+
+    /// Taken here, not in `moveLeft` and its like: a slider's keys get there through its window, and not in every macOS.
+    override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) else { return super.keyDown(with: event) }
+        switch event.specialKey {
+        case .leftArrow?, .downArrow?: move(by: -1)
+        case .rightArrow?, .upArrow?: move(by: 1)
+        default: super.keyDown(with: event)
+        }
+    }
 
     private func move(by step: Double) {
         doubleValue += step
