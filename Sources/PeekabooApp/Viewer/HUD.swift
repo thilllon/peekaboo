@@ -601,9 +601,10 @@ final class HUD {
     }
 
     /// Something came of what the toast shown says: it goes on with `text`. `alone`: what is said when there is none.
-    func addToToast(_ text: String, alone: String) {
+    @discardableResult
+    func addToToast(_ text: String, alone: String) -> Int {
         let left = (toastElsewhere?() ?? toast).secondsLeft
-        showToast(left > 0 && !toastText.isEmpty ? "\(toastText) · \(text)" : alone, seconds: max(left, 2.5))
+        return showToast(left > 0 && !toastText.isEmpty ? "\(toastText) · \(text)" : alone, seconds: max(left, 2.5))
     }
 
     /// The window of `other` closes: what it says is said here for as long as was left.

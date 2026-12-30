@@ -1427,6 +1427,24 @@ viewers score 21–26 dB and alias 10–25× more.
   now drawn in the frame. GPU per frame of every pane together (`peekaboo-bench render`, 3456×2234 split, 24 MP):
   present-only 0.25 ms (2) and 0.34 ms (4), 100 % 0.34 / 0.36 ms; a settle frame at fit 2.1 ms (2) and 2.5 ms (4,
   spread over two frames; 3.9 ms at once), against 3.1 ms for the single view's in the same run.
+  *The selected* (#115): from the thumbnail grid with two photos or more selected, the steps go through these alone. The
+  pipeline holds them as a third order beside the set's and the bursts' (`subset`, `BrowsingOrder.subset`), never as a list: a
+  `PhotoSubset` is the selection's bits and how many photos come before each 64 positions, so a photo's place among them is
+  one sum and the photo at a place a binary search. `neighbour`, the prefetch windows with their previews, the A/B partner,
+  the panes (`ComparePanes.Order`), the lines drawn ahead and the photo that takes over from one that leaves all go by it, so
+  that the next one, hundreds of files on, is decoded and drawn ahead as a neighbour is. Its bits move with the set; a photo
+  that leaves is kept aside (`away`) and is one of them again when it comes back. A photo is the file of its name, saved anew
+  too, unless the set had that file by another name: then another photo took the name. One whose name is gone or taken is
+  looked for by its version (`FileStamp`), as another app may have renamed it: one pass over the set, only when one is missing.
+  Compare mode over the selected is `compare != nil` with a `subset`: no state beside it. It ends in one place
+  (`endCompareOfSelected`), at the first photo that comes on screen and is not one of them, or when fewer than two are left;
+  a batch from the grid that took them says it again in its last toast, if that comes within 2.5 s (`comparisonOver`). The
+  grid in front keeps its own steps, through all.
+  A step's key costs what it does among neighbours, whatever lies between (main-thread instructions, release, headless): 0.58
+  and 0.56 M with 2 panes, 0.64 and 0.64 M with 4 for 40 selected of 5,000; 0.58 and 0.55 M, 0.66 and 0.63 M for 50,000 of
+  100,000. At 1 and at 3 steps a second over 40 photos 199 files apart, each that came into view was sharp at once, 24 MP
+  JPEGs and RAWs, but for one RAW of 296 (48 ms later). A grid open beside the viewer scrolls to each once it is sharp, in
+  turns of about 1 ms.
 - HUD: the info line and full mode's details are drawn in the Metal frame (`Renderer.overlay`, #147), so they change
   in the image's frame and a step commits no Core Animation layer (a `CATextLayer`'s new text cost 0.7–0.9 ms to commit
   on an efficiency core). Each box is drawn on a queue of its own as a text layer drew it (CoreText into a bitmap: its

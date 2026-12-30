@@ -115,6 +115,47 @@ final class SchedulerTests: XCTestCase {
         expectWindowsByTheBursts(cameras: 2, each: 3, places: [1, 2, 5])
     }
 
+    /// The same where the steps go through some of the photos (`BrowsingOrder.subset`, #115): the windows, the sweep and the photo
+    /// looked at in turns with this one are those of a folder that holds no others.
+    func testTheWindowsGoByTheSubset() {
+        for (each, stride, places) in [(200, 37, [70, 99, 199]), (6, 500, [1, 2, 5])] {  // (as for the bursts)
+            let count = each * stride
+            var photos = PhotoSelection(size: count)
+            for i in 0..<each { photos.toggle(i * stride + 11) }
+            func photo(_ place: Int) -> Int { place * stride + 11 }
+            for (interval, isRepeat) in [(1000.0, false), (150, false), (33, true)] {
+                for place in places {
+                    for (direction, wraps) in [(1, false), (-1, false), (1, true)] where place + direction < each {
+                        let isInTurns = interval == 150 && place - direction < each
+                        var (single, now) = steady(place, steps: 12, intervalMs: interval, direction: direction, isRepeat: isRepeat, count: each)
+                        if isInTurns {
+                            for step in [-direction, 0] {
+                                now += 150 * ms
+                                single.navigate(to: place + step, now: now, count: each, isRepeat: false)
+                            }
+                        }
+                        now += 700 * ms
+                        let expected = planPrefetch(single, now: now, tuning: PrefetchTuning(), context: context(count: each, sweepSlots: 40))
+                        single.reindex(to: photo(place))
+                        if wraps { single.wrap(around: count) }
+                        var c = context(count: count, sweepSlots: 40)
+                        c.order = .subset(PhotoSubset(photos))
+                        let plan = planPrefetch(single, now: now, tuning: PrefetchTuning(), context: c)
+                        let what = "\(each) of \(count) photos, \(interval) ms, place \(place), \(direction), wraps \(wraps)"
+                        XCTAssertEqual(plan.screenWindow, expected.screenWindow.map(photo), what)
+                        XCTAssertEqual(plan.previewWindow, expected.previewWindow.map(photo), what)
+                        XCTAssertFalse(plan.screenWindow.isEmpty, what)
+                        if isInTurns { XCTAssertEqual(plan.jobs.filter { $0.tier == .full }.count, 2, what) }
+                        func jobs(_ plan: Plan, _ position: (Int) -> Int) -> [String] {
+                            plan.jobs.map { "\(position($0.index)) \($0.tier) \($0.kind)" + (isInTurns ? "" : " \($0.prio)") }.sorted()
+                        }
+                        XCTAssertEqual(jobs(plan) { $0 }, jobs(expected, photo), what)
+                    }
+                }
+            }
+        }
+    }
+
     private func expectWindowsByTheBursts(cameras: Int, each: Int, places: [Int]) {
         let count = cameras * each
         let files = (0..<count).map { i in

@@ -8,9 +8,10 @@ import QuartzCore
 /// its own, above the viewer's layer and below the HUD. Made when the mode begins, never at launch; the single view's
 /// renderer stays as it was meanwhile and draws nothing.
 ///
-/// The panes show consecutive photos of the set, or of the bursts where those go by one camera's photos (`Order`): the
-/// selected one is the photo on screen (the pipeline's current file), so the arrows move the selection, and past the last
-/// or the first pane the panes move on by one. A pane keeps its renderer while its photo stays in view (its texture,
+/// The panes show consecutive photos of the set, of those selected in the thumbnail grid if these are compared (#115), or
+/// of the bursts where those go by one camera's photos (`Order`): the selected pane's is the photo on screen (the
+/// pipeline's current file), so the arrows move the selection, and past the last or the first pane the panes move on by
+/// one. A pane keeps its renderer while its photo stays in view (its texture,
 /// pyramid and canvas with it) and only moves; a photo that comes into view takes the renderer of one that left. Each
 /// renderer keeps two GPU images (`Renderer.preparedLimit`): the one it shows and the one the next slide by one would
 /// bring into it (`prepareIncoming`), so the panes never evict each other's, nor the single view's neighbours.
@@ -133,12 +134,14 @@ final class ComparePanes {
     }
 
     /// The order the panes show the photos in: they hold consecutive places of it. A photo's place is its position in the
-    /// set, or in the burst view of folders merged into one timeline (#239) its place burst after burst (`Bursts`), as in
-    /// a folder of its camera's alone.
+    /// set, or among the photos compared if these are some of it (`ImagePipeline.subset`), or in the burst view of folders
+    /// merged into one timeline (#239) burst after burst (`Bursts`), as in a folder of its camera's alone.
     struct Order {
         let files: [ImageFile]
-        /// Of which set (`ImagePipeline.filesRevision`) it is the own order; nil: of none, it goes by bursts.
+        /// Of which set (`ImagePipeline.filesRevision`) it is the order, or that of some of its photos, which change with it;
+        /// nil: of none, it goes by bursts.
         fileprivate let revision: Int?
+        private let subset: PhotoSubset?
         private let bursts: Bursts?
         /// While the bursts are being made again (`held`), the positions of the photos whose order is known, and whether
         /// others follow them.
@@ -148,36 +151,43 @@ final class ComparePanes {
         /// How many places there are.
         let count: Int
 
-        init(_ files: [ImageFile], revision: Int) { self.init(files, revision: revision, bursts: nil) }
-        init(_ files: [ImageFile], bursts: Bursts) { self.init(files, revision: nil, bursts: bursts) }
+        /// `subset`: of these photos alone.
+        init(_ files: [ImageFile], subset: PhotoSubset? = nil, revision: Int) {
+            self.init(files, revision: revision, subset: subset, bursts: nil)
+        }
+        init(_ files: [ImageFile], bursts: Bursts) { self.init(files, revision: nil, subset: nil, bursts: bursts) }
 
-        private init(_ files: [ImageFile], revision: Int?, bursts: Bursts?) {
+        private init(_ files: [ImageFile], revision: Int?, subset: PhotoSubset?, bursts: Bursts?) {
             self.files = files
             self.revision = revision
+            self.subset = subset
             self.bursts = bursts
             known = nil
             goesOn = false
-            count = files.count
+            count = subset?.count ?? files.count
         }
 
         /// `room`: as many places without a photo after those known, if others follow them.
         fileprivate init(_ files: [ImageFile], known: [Int], goesOn: Bool, room: Int) {
             self.files = files
             revision = nil
+            subset = nil
             bursts = nil
             self.known = known
             self.goesOn = goesOn
             count = known.count + (goesOn ? room : 0)
         }
 
-        /// The place of the photo at position `i` of the set (nil: not known).
+        /// The place of the photo at position `i` of the set (nil: not known, or not one of them).
         func place(of i: Int) -> Int? {
+            if let subset { return subset.contains(i) ? subset.place(of: i) : nil }
             if let known { return known.firstIndex(of: i) }
             return bursts?.place(of: i) ?? i
         }
 
         /// The position in the set of the photo at `place` (nil: none there, or not known).
         func photo(at place: Int) -> Int? {
+            if let subset { return subset.photo(at: place) }
             if let known { return known.indices.contains(place) ? known[place] : nil }
             guard files.indices.contains(place) else { return nil }
             return bursts?.photo(at: place) ?? place

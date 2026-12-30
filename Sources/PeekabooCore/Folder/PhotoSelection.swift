@@ -6,10 +6,10 @@
 /// until something else begins: that starts from what they left.
 public struct PhotoSelection: Sendable {
     /// Positions of the set.
-    private var size: Int
+    private(set) var size: Int
     /// Photo `i` is bit `i % 64` of word `i / 64`. No words while nothing is selected, else as many as `size` takes, with
     /// no bit set beyond it.
-    private var words: [UInt64] = []
+    private(set) var words: [UInt64] = []
     /// What was selected when the extension or the rectangle began, in the same form.
     private var base: [UInt64] = []
     /// A rectangle was drawn since `begin(at:)`: an extension after it begins anew.

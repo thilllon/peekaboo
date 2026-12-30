@@ -95,9 +95,9 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   photo on screen with a border. It is the same place in the same set as the viewer: arrows, marks, filters, moves and the
   Trash work on the photo with the border, a double click or anything about the picture (zoom, full screen, compare)
   brings the viewer forward. Click, ⌘-click, ⇧-click, ⇧ with an arrow, ⌘A or draw a rectangle to select photos: one key then
-  rates, rejects, moves, copies, exports, prints or trashes them all, one ⌘Z takes it back, and ⌥⌘A brings back the
-  selections let go by mistake, one after the other. The rows are painted on other threads before they scroll into view, 100,000 photos scroll
-  like 100, and closed it costs nothing.
+  rates, rejects, moves, copies, exports, prints or trashes them all, one ⌘Z takes it back, ⇧S or ⇧D compares them side by
+  side and steps through them alone, and ⌥⌘A brings back the selections let go by mistake, one after the other. The rows are
+  painted on other threads before they scroll into view, 100,000 photos scroll like 100, and closed it costs nothing.
 - Import from cards (⇧⌘I): copies what is new on every card that is in, all at once, into a folder by day, by card or with a name
   of yours, and to a second disk in the same go; it never overwrites, renames or deletes anything. Every file is read once from
   the card, read back from each disk and compared before it gets its name, and what could not be copied is listed by name. Go on
@@ -193,7 +193,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | `t` | image list at the right edge (a click shows that image) |
 | ⇧T | thumbnail grid, and back to the viewer (arrows go by rows, a double click shows the photo, Esc closes it) |
 | ⌘A · ⇧⌘A · ⌥⌘I · ⌥⌘A | in the grid: select all · none · the others · those selected before |
-| ⇧S · ⇧D | compare 2 · 4 photos side by side, zoom and pan locked; marks apply to the selected pane (Esc: one photo) |
+| ⇧S · ⇧D | compare 2 · 4 photos side by side, zoom and pan locked; marks apply to the selected pane (Esc: one photo). In the grid with photos selected: those alone |
 | ⇧⌘F | slideshow of the photos browsed (picks, a filter, a burst), looping, shuffled if set; any key stops it |
 | ⌘I | metadata window: every EXIF, IPTC and XMP field of the photo on screen, a map for GPS; collapsed sections remembered |
 | ⌘⌫ · ⌘Z | move to Trash · undo |

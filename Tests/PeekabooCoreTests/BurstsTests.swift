@@ -94,6 +94,21 @@ final class BurstsTests: XCTestCase {
                         "(number: 2, count: 2)"])
         XCTAssertEqual((0..<11).map { bursts.start(after: $0) }, [1, 6, 1, 6, 1, 6, 7, 9, 7, 10, nil])
         XCTAssertEqual((0..<11).map { bursts.start(before: $0) }, [nil, 0, nil, 0, nil, 0, 1, 6, 1, 7, 9])
+        // Among some of the photos: the first of these in the next burst that has one, burst after burst.
+        for (bursts, some) in [(bursts, [1, 2, 4, 5, 8, 10]), (Bursts(starts: [0, 3, 5, 6, 9], fileCount: 11), [1, 2, 4, 7, 8, 10])] {
+            var selection = PhotoSelection(size: 11)
+            for photo in some { selection.toggle(photo) }
+            let subset = PhotoSubset(selection)
+            // The first of them in each burst that has one, by its number.
+            let firsts = (0..<bursts.count).compactMap { b in
+                bursts.range(of: b).map(bursts.photo).first(where: some.contains).map { (burst: b, photo: $0) }
+            }
+            for i in some {
+                let b = bursts.burst(containing: i)
+                XCTAssertEqual(bursts.start(after: i, among: subset), firsts.first { $0.burst > b }?.photo, "after \(i)")
+                XCTAssertEqual(bursts.start(before: i, among: subset), firsts.last { $0.burst < b }?.photo, "before \(i)")
+            }
+        }
         XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 0) }, [2, nil, 4, nil])
         XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 2) }, [4, 0, nil, nil])
         XCTAssertEqual([1, -1, 2, -2].map { bursts.neighbour($0, of: 5) }, [6, 3, nil, 1], "past the end, the next burst")

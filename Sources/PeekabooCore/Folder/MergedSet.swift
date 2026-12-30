@@ -50,14 +50,15 @@ extension BrowseSet {
     /// The image nearest to `files[index]`, after it (`forward`) or before it, that is in another folder: what the next
     /// and previous folder are in a merged set (`nav.next_folder`, `nav.prev_folder`). Nil when there is none that way.
     /// A walk to it that compares the folder part of each file's URL as stored: 0.1 ms past 5,000 photos of one folder.
-    public func otherFolder(from index: Int, forward: Bool, in files: [ImageFile]) -> Int? {
+    /// `among`: the nearest of these photos of the set.
+    public func otherFolder(from index: Int, forward: Bool, in files: [ImageFile], among photos: PhotoSubset? = nil) -> Int? {
         guard files.indices.contains(index), let k = item(of: files[index].url) else { return nil }
         let folder = self.folder(of: k)
         let prefix = Self.folderPart(files[index].url.absoluteString)
         var i = index + (forward ? 1 : -1)
         while files.indices.contains(i) {
             // The same spelling is the same folder; another one may be too (a file opened on its own through a link).
-            if Self.folderPart(files[i].url.absoluteString) != prefix, let other = item(of: files[i].url),
+            if photos?.contains(i) != false, Self.folderPart(files[i].url.absoluteString) != prefix, let other = item(of: files[i].url),
                self.folder(of: other) != folder { return i }
             i += forward ? 1 : -1
         }

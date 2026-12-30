@@ -105,6 +105,16 @@ final class MergedSetTests: XCTestCase {
         XCTAssertEqual((0..<10).map { set.otherFolder(from: $0, forward: false, in: merged) }, [nil, 0, 1, 1, 3, 3, 5, 6, 7, 8])
         XCTAssertNil(set.otherFolder(from: 10, forward: true, in: merged))
         XCTAssertNil(set.otherFolder(from: 0, forward: true, in: []))
+        // Among some of them.
+        var some = PhotoSelection(size: 10)
+        for photo in [0, 2, 5, 7] { some.toggle(photo) }
+        for photo in [0, 2, 5, 7] {
+            for forward in [true, false] {
+                let near = [0, 2, 5, 7].filter { forward ? $0 > photo : $0 < photo }.sorted { forward == ($0 < $1) }
+                XCTAssertEqual(set.otherFolder(from: photo, forward: forward, in: merged, among: PhotoSubset(some)),
+                               near.first { merged[$0].url.deletingLastPathComponent() != merged[photo].url.deletingLastPathComponent() })
+            }
+        }
         // An image file opened on its own counts as its folder's, however its folder is spelled.
         let a = file("CamA/IMG_1.jpg"), b = file("CamA/IMG_2.jpg"), c = file("CamB/IMG_1.jpg")
         let link = ImageFile(url: URL(fileURLWithPath: "/private" + wedding.path + "/CamA/IMG_2.jpg"), name: "IMG_2.jpg", byteSize: 1,
