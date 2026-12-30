@@ -190,6 +190,15 @@ final class PicksTests: XCTestCase {
                        [CullMarks(pick: true, rating: 3, labels: ColorLabels(number: 6)), CullMarks(reject: true), CullMarks()])
         XCTAssertEqual(FileOperations.tags(of: a), FileOperations.tags(of: raws[0]))
         XCTAssertEqual(read.picks, [a, raws[3]])
+        // The tags of the photo on screen are read by themselves, maybe before it got any: that says nothing, a mark given does.
+        for (meanwhile, after) in [(CullMarks(), CullMarks(pick: true, rating: 3, labels: ColorLabels(number: 6))),
+                                   (CullMarks(rating: 1), CullMarks(rating: 1))] {
+            var marks = known.marks
+            marks.beginRead()
+            marks.set(pairs[0], marks: meanwhile)
+            marks.finishRead(read)
+            XCTAssertEqual(marks.marks(of: pairs[0]), after)
+        }
         // Opened again, nothing is known of the RAWs: their tags alone say nothing.
         try tag(a, [])
         XCTAssertEqual(FileOperations.readPicks(of: pairs).picks, [])

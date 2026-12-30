@@ -238,13 +238,17 @@ final class FolderRescanTests: ViewerTestCase {
     /// The viewer looks again by itself when the time has come: nothing else reminds it of the last photo.
     func testTheLastPhotoIsListedWithoutAnotherChange() throws {
         let (viewer, folder, _) = try watch(.folder)
-        viewer.paceClock = Trace.now
-        viewer.rescanPace = RescanPace(interval: 0.2)
-        for _ in 0..<30 {
+        viewer.rescanPace = RescanPace(interval: 0.5)
+        while !viewer.rescanPace.isWaiting, arrived < 200 {
             arrive(in: folder)
-            spin(0.06)
+            spin(0.1)
         }
-        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 38 }, "the last photos were never listed")
+        XCTAssertTrue(spin(30) { !viewer.isListingAgainForTests })
+        XCTAssertLessThan(viewer.pipeline.files.count, 8 + arrived)
+        spin(0.2)  // (its last events)
+        let still = viewer.paceClock(), from = Trace.now()
+        viewer.paceClock = { still + Trace.now() - from }  // time goes on
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 8 + self.arrived }, "the last photos were never listed")
         XCTAssertFalse(viewer.rescanPace.isWaiting)
     }
 
