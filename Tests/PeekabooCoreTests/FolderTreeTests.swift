@@ -223,6 +223,19 @@ final class FolderTreeTests: XCTestCase {
         XCTAssertEqual(set.startOfFolder(before: 3, in: files), 1)
         XCTAssertEqual(set.startOfFolder(before: 2, in: files), 0)
         XCTAssertNil(set.startOfFolder(before: 0, in: files))
+        // Among some of its photos: the first of these in the next folder that has one.
+        func some(_ photos: [Int]) -> PhotoSubset {
+            var selection = PhotoSelection(size: files.count)
+            for photo in photos { selection.toggle(photo) }
+            return PhotoSubset(selection)
+        }
+        XCTAssertEqual(set.startOfFolder(after: 0, in: files, among: some([0, 2, 3])), 2)
+        XCTAssertEqual(set.startOfFolder(after: 0, in: files, among: some([0, 3])), 3)
+        XCTAssertNil(set.startOfFolder(after: 1, in: files, among: some([0, 1, 2])))
+        XCTAssertEqual(set.startOfFolder(before: 3, in: files, among: some([0, 2, 3])), 2)
+        XCTAssertEqual(set.startOfFolder(before: 3, in: files, among: some([0, 1, 2, 3])), 1)
+        XCTAssertEqual(set.startOfFolder(before: 3, in: files, among: some([0, 3])), 0)
+        XCTAssertNil(set.startOfFolder(before: 3, in: files, among: some([3])))
         // In a part of the set (the picks-only view), the same.
         let view = [files[0], files[2]]
         XCTAssertEqual(set.startOfFolder(after: 0, in: view), 1)

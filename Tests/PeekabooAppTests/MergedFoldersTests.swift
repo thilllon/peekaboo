@@ -638,6 +638,31 @@ final class MergedFoldersTests: ViewerTestCase {
         return (held, shown)
     }
 
+    /// The photos selected in the grid are compared in the order of the timeline, in the burst view too (#115), and one that
+    /// leaves gives way to the next of them; the folder keys go to the nearest one of another folder.
+    func testTheSelectedAreComparedInTheTimeline() throws {
+        let viewer = try makeViewer(toml: merging + wideGap)
+        try openBursts(viewer)
+        burstView(viewer)
+        viewer.run([.grid])
+        for name in ["A_0", "A_1", "C_2", "B_3", "B_5"] {
+            viewer.pipeline.selection.toggle(try XCTUnwrap(inTurn.firstIndex { $0.hasSuffix("\(name).jpg") }))
+        }
+        viewer.run([.compare(2)])
+        XCTAssertEqual(panes(viewer), "A_0* A_1")
+        XCTAssertEqual(hudParts(viewer).dropFirst().prefix(3), ["1 of 5 selected", "1/20", "Burst 1/6"])
+        XCTAssertEqual(panes(viewer, after: [.next, .next, .last, .previousFolder, .previousFolder, .nextFolder, .nextFolder]),
+                       ["A_0 A_1*", "A_1 C_2*", "B_3 B_5*", "C_2* B_3", "A_1* C_2", "A_1 C_2*", "C_2 B_3*"])
+        XCTAssertEqual(panes(viewer, after: [.previousBurst, .nextBurst, .nextBurst]), ["A_0* A_1", "C_2 B_3*", "C_2* B_3"],
+                       "burst after burst: A's, B's, C's")
+        XCTAssertEqual(panes(viewer, after: [.move("../out")]), ["B_3* B_5"])
+        XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation })
+        XCTAssertEqual(hudParts(viewer)[1], "3 of 4 selected")
+        XCTAssertEqual(panes(viewer, after: [.previous]), ["A_1* B_3"])
+        viewer.perform(.escape)
+        XCTAssertEqual(panes(viewer), "off")
+    }
+
     /// Compare entered in the burst view shows the photo on screen and the next of its burst, as in a folder of its camera
     /// alone, then the next burst's: a step goes to the pane beside, past the last pane the next of the burst comes in, at
     /// the burst's end it stays. Turned off and on the view changes the photos around the one on screen, which keeps its

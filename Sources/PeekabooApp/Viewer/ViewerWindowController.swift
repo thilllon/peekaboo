@@ -1688,10 +1688,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         neighbourOffsets().map { pipeline.neighbour($0).map { pipeline.files[$0] } }
     }
 
-    /// The photo a step of `offset` goes to: that many positions away, or in the burst view of a merged set (#205) that
-    /// many photos away in the burst, since other cameras' photos lie between (`Bursts.neighbour`).
+    /// The photo a step of `offset` goes to: that many positions away, or while the photos selected are compared that many of
+    /// them away (`ImagePipeline.neighbour`), or in the burst view of a merged set (#205) that many photos away in the burst,
+    /// since other cameras' photos lie between (`Bursts.neighbour`).
     private func neighbour(_ offset: Int) -> Int? {
-        guard burstView, let bursts = burstsAsMade, bursts.isInterleaved else { return pipeline.neighbour(offset) }
+        guard keepsInBurst, let bursts = burstsAsMade, bursts.isInterleaved else { return pipeline.neighbour(offset) }
         return bursts.neighbour(offset, of: pipeline.index)
     }
 
@@ -1902,6 +1903,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         guard target != pipeline.index || shownFile == nil else { return }
+        endCompareOfSelected(showing: target)
         beginNavigation()
         steps &+= 1
         pendingZoom = nil
@@ -2035,18 +2037,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// The HUD of `file`, photo `index` of the browsing set, with `onScreen` of tier `tier` shown at `zoom` (nil: no
     /// pixels of it): the photo on screen's, or a neighbour's as it will be once a step shows it. With the title's parts.
-    /// `frame`: the frame of the animation on screen its details name (nil: the player's). `count`: the size of the set
-    /// the step shows it in (nil: the browsing set's).
+    /// `frame`: the frame of the animation on screen its details name (nil: the player's). `leaving`: as it reads once a step
+    /// has taken the photo on screen out of the filtered set (the places after it one lower, the set one smaller).
     private func hudContent(for file: ImageFile, at index: Int, onScreen: DecodedImage?, tier: Tier?, zoom: Double,
                             direction: Int, frame: Int? = nil,
-                            count: Int? = nil) -> (content: HUDContent, name: String, position: String) {
+                            leaving: Bool = false) -> (content: HUDContent, name: String, position: String) {
         linesBuilt &+= 1
+        let compared = placeCompared(of: index, leaving: leaving).map { "\($0.number) of \($0.count) selected" }
+        let index = leaving && index > pipeline.index ? index - 1 : index
         let position: String
         var counter: String?
         /// What is left of the filtered set while the photo on screen is not in it (the picks-only view: `counter`).
         var left: String?
         let target = configStore.config.cullTarget
-        let count = count ?? pipeline.files.count
+        let count = pipeline.files.count - (leaving ? 1 : 0)
         /// `Picks 37`, or against the target: `Picks 37/40`.
         func picksCounter(_ count: Int) -> String { target > 0 ? "Picks \(count)/\(target)" : "Picks \(count)" }
         // Shown once the folder's first tag read has landed: before, it would count only the picks seen so far.
@@ -2090,6 +2094,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let name = displayName(of: file)
         var parts = [name, position]
+        // Which one of the photos compared it is comes first, where else its place in the set does (#115).
+        if let compared { parts.insert(compared, at: 1) }
         // Where in its burst the photo is (#106): a binary search, in the burst view only.
         if burstView { parts.append(burstPosition(at: index)) }
         // The cull counter (#99), once the folder's tags are read: every count is kept as the tags change, so this is O(1).
@@ -2121,7 +2127,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if hud.mode == .full { content.details = detailRows(file, info, onScreen, tier: tier, frame: frame) }
         // Where marking goes on to while auto-advance is on (#101, #102).
         content.badge = autoAdvanceBadge(direction: direction)
-        return (content, name, position)
+        return (content, name, compared ?? position)
+    }
+
+    /// Which one of the photos selected photo `i` of the set is, and of how many, while these are compared (#115: `3 of 40
+    /// selected`); nil: they are not. `leaving`: as `hudContent`.
+    private func placeCompared(of i: Int, leaving: Bool = false) -> (number: Int, count: Int)? {
+        pipeline.subset.map { ($0.place(of: i) + (leaving && i > pipeline.index ? 0 : 1), $0.count - (leaving ? 1 : 0)) }
     }
 
     // MARK: Neighbours' info lines
@@ -2137,6 +2149,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var autoAdvance = false, mode = AppConfig.HUDMode.minimal
         /// The burst view's bursts (`burstsChanges`; -1 with the view off, whose lines name no burst).
         var bursts = -1
+        /// The photos compared as they were selected (#115), whose lines say which of them each is: which these are
+        /// (`ImagePipeline.subsetRevision`), and how many.
+        var comparison = 0, compared = 0
         /// What the lines are laid out for besides the view: a compare pane's width, and the text's size.
         var pane: CGSize?, style = HUDStyle()
         var drawable = CGSize.zero, keepZoom = false, zoom = ZoomMode.fit
@@ -2150,6 +2165,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             var state = self
             state.files -= 1
             state.filesRevision &+= 1
+            state.compared = max(state.compared - 1, 0)
             state.leaves = false
             return state
         }
@@ -2164,7 +2180,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                         filter: filter == nil ? "" : filterName, picksKnown: picksKnown, picks: picks.count,
                         rated: picks.ratedCount(atLeast: minRating), rejects: picks.rejectCount,
                         target: configStore.config.cullTarget, minRating: minRating, autoAdvance: autoAdvance, mode: hud.mode,
-                        bursts: burstView ? burstsChanges : -1, pane: hud.paneSize, style: hud.style,
+                        bursts: burstView ? burstsChanges : -1, comparison: pipeline.subsetRevision,
+                        compared: pipeline.subset?.count ?? 0, pane: hud.paneSize, style: hud.style,
                         drawable: viewerView.metalLayer.drawableSize, keepZoom: renderer.keepZoom,
                         zoom: renderer.keepZoom ? renderer.zoomMode : renderer.fit,
                         leaves: filter != nil && pipeline.currentFile.map { !matches($0) } == true)
@@ -2229,10 +2246,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if !knowsTags(of: file), tagReadSerials[file.url] == nil { loadTags(for: file) }
         // A step there shows its best tier at the scale it opens with, heading that way.
         let zoom = best.map(renderer.openingScale(of:)) ?? 1
-        let index = pipeline.index
-        let place = leaving && j > index ? j - 1 : j
-        let built = hudContent(for: file, at: place, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - index,
-                               count: leaving ? pipeline.files.count - 1 : nil)
+        let built = hudContent(for: file, at: j, onScreen: best, tier: best?.tier, zoom: zoom, direction: j - pipeline.index,
+                               leaving: leaving)
         // Only the neighbours' lines matter (a long browse would keep every file it passed): the others go once there are a
         // few dozen, never the lines the next steps swap in.
         if neighbourInfo.count >= 32 { keepOnlyNeighboursInfo() }
@@ -2384,20 +2399,28 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Worked out at each call: VoiceOver asks when it reads, and a pause says it. The state says what the info line does
     /// of this photo: its position, its place in a burst if the bursts are made, its marks, why it cannot be shown.
     func viewer(_: ViewerView, photoIn pane: Int?) -> PhotoInWords {
-        let index = pane.map { (compare?.first ?? 0) + $0 } ?? pipeline.index
+        var index: Int? = pipeline.index
         var photo = PhotoInWords(name: "No photo")
-        if let pane, let compare, compare.frames.indices.contains(pane) {
-            photo.isSelected = pane == compare.selected
-            photo.frame = compare.frames[pane]
+        if let pane {
+            index = nil
+            if let compare, compare.frames.indices.contains(pane) {
+                photo.isSelected = pane == compare.selected
+                photo.frame = compare.frames[pane]
+                index = compare.panes[pane].file.flatMap { pipeline.index(of: $0.url, name: $0.name) }
+            }
         }
-        guard pipeline.files.indices.contains(index) else {
+        guard let index, pipeline.files.indices.contains(index) else {
             if pane == nil, let message = hud.messageText { photo.name = inWords(message) }
             return photo
         }
         let file = pipeline.files[index]
         photo.name = displayName(of: file)
         var parts = [positionInWords(of: file, at: index)]
-        if gridInFront, pipeline.selection.contains(index) { parts.insert("selected", at: 0) }
+        if gridInFront {
+            if pipeline.selection.contains(index) { parts.insert("selected", at: 0) }
+        } else if let compared = placeCompared(of: index) {
+            parts.insert("\(Self.grouped(compared.number)) of \(Self.grouped(compared.count)) selected", at: 0)
+        }
         if let bursts = burstsAsMade, bursts.state(of: index) == .timed {
             let place = bursts.number(of: index)
             if place.count > 1 { parts.append("\(place.number) of \(place.count) in its burst") }
@@ -2411,7 +2434,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// `5,000`
-    static func grouped(_ n: Int) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
+    static func grouped(_ n: Int) -> String {
+        n.magnitude < 1000 ? "\(n)" : n.formatted(.number.locale(Locale(identifier: "en_US")))
+    }
 
     /// The info line's position of `file`, photo `index` of the set, in words: `42 of 5,000`, `3 of 40 in Yellow`.
     private func positionInWords(of file: ImageFile, at index: Int) -> String {
@@ -2688,13 +2713,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// How many files' tags are kept (internal for tests): past it, `trimTagCache`.
     var tagCacheLimit = 4096
 
-    /// Forget the tags read, but the photo on screen's and its neighbours' (±2): their lines show them, and a neighbour's
+    /// The photo on screen and the two on each side of it, as the steps go (`ImagePipeline.neighbour`).
+    private var near: [Int] { (-2...2).compactMap(pipeline.neighbour) }
+
+    /// Forget the tags read, but the photo on screen's and its neighbours' (`near`): their lines show them, and a neighbour's
     /// read ahead, now the most frequent, would otherwise drop the stars of the photo on screen until it is read again at
     /// the next visit. The tables let go are freed off the main thread.
     private func trimTagCache() {
         let files = pipeline.files
         var kept: [URL: FileTags] = [:], keptSummaries: [URL: String] = [:]
-        for j in max(pipeline.index - 2, 0)..<min(pipeline.index + 3, files.count) {
+        for j in near {
             let url = files[j].url
             if let t = tags[url] { kept[url] = t }
             if let s = tagSummaries[url] { keptSummaries[url] = s }
@@ -4524,6 +4552,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             default: break
             }
         }
+        if let photos = stepped, step(action, among: photos, isRepeat: isRepeat) { return }
         switch action {
         // In the burst view, within the burst on screen (#106).
         case .next: step(by: 1, isRepeat: isRepeat)
@@ -5098,6 +5127,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Update the browsing set after a file action, or (`late`) when its work in the background ended, or tells how far it is.
     private func handle(_ result: FileActionResult, late: Bool = false) {
         if !late, result.ending != .done { ending = result.ending }
+        if !late { comparisonOver = nil }  // another action: what it says when it is done is not about that
         // A result that lands during a shuffled slideshow (an action started just before it) changes the set in its
         // own order.
         if slideshow?.shuffled != nil, result.outcome != .unchanged { stopSlideshow() }
@@ -5189,7 +5219,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         if target > 0, picksKnown, picksBefore != target, picks.count == target, let text = toast {
             toast = text + " · Target reached: \(target) \(target == 1 ? "pick" : "picks")"
         }
-        guard let toast else { return }
+        guard var toast else { return }
+        var seconds = result.toastSeconds ?? 1.2
+        if late, let over = comparisonOver {
+            if Trace.now() < over.until { (toast, seconds) = ("\(toast) · Compare: off, \(over.why)", max(seconds, 2.5)) }
+            if result.progress == nil { comparisonOver = nil }
+        }
         switch result.progress {
         case .start?:
             progressToast = hud.showToast(toast)
@@ -5199,7 +5234,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             guard let shown = progressToast, hud.isShowingToast(shown) else { return }
             progressToast = hud.showToast(toast, isProgress: true)
         case nil:
-            let seconds = result.toastSeconds ?? 1.2, shown = hud.showToast(toast, seconds: seconds)
+            let shown = hud.showToast(toast, seconds: seconds)
             if case .marked = result.outcome { marksToast = (shown, toast, seconds) }
         }
     }
@@ -5268,7 +5303,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var next = current > i ? current - 1 : current
         if current == i {
             beginNavigation()
-            next = burstsNext().map { $0 > i ? $0 - 1 : $0 } ?? indexAfterRemoving(at: i, count: files.count)
+            next = nextStaying().map { $0 > i ? $0 - 1 : $0 } ?? indexAfterRemoving(at: i, count: files.count)
         }
         setFiles(files, index: next, change: .removed(i))
         presentCurrent()
@@ -5283,23 +5318,24 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         pipeline.navigation.direction < 0 ? max(i - 1, 0) : min(i, count - 1)
     }
 
-    /// In the burst view of a merged set (#205), where browsing goes on instead when the photo on screen leaves the set, with
-    /// those `leaves` names: within its burst, since the photos around it are other cameras' (`Bursts.next`; its place in
-    /// the set as it is before they left); in compare mode, in the pane beside it. Nil anywhere else.
-    private func burstsNext(leaves: (Int) -> Bool = { _ in false }) -> Int? {
-        guard burstView else { return nil }
+    /// Where browsing goes on when the photo on screen leaves the set, with those `leaves` names, if the photo beside it is not
+    /// one that a step goes to: in the burst view of a merged set (#205) within its burst, since the photos around it are other
+    /// cameras' (`Bursts.next`; its place in the set as it is before they left); in compare mode in the pane beside it, there and
+    /// where the photos selected are compared (#115). Nil anywhere else, and when none stays.
+    private func nextStaying(leaves: (Int) -> Bool = { _ in false }) -> Int? {
+        guard burstView || pipeline.subset != nil else { return nil }
         let backward = pipeline.navigation.direction < 0
-        if let compare, isMerged {
+        if let compare, isMerged || pipeline.subset != nil {
             return paneOrder(compare, showing: pipeline.index).next(from: pipeline.index, backward: backward, leaves: leaves)
         }
         guard let bursts = burstsAsMade, bursts.isInterleaved else { return nil }
         return bursts.next(from: pipeline.index, backward: backward, leaves: leaves)
     }
 
-    /// `burstsNext` when a listing comes without the photo on screen, which another app took away: where the photo that takes
+    /// `nextStaying` when a listing comes without the photo on screen, which another app took away: where the photo that takes
     /// over is in `files`, the set to come (with the names of `renames`, #125). Nil where the photo in its place does.
-    private func burstsNext(in files: [ImageFile], _ renames: [URL: URL]) -> Int? {
-        guard burstView, isMerged, pipeline.files.indices.contains(pipeline.index) else { return nil }
+    private func nextStaying(in files: [ImageFile], _ renames: [URL: URL]) -> Int? {
+        guard burstView && isMerged || pipeline.subset != nil, pipeline.files.indices.contains(pipeline.index) else { return nil }
         func place(_ i: Int) -> Int? {
             let file = pipeline.files[i].following(renames)
             return files.firstIndex { $0.name == file.name && $0.url == file.url }
@@ -5308,7 +5344,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         // folder), the listing is hashed once.
         var looks = 0
         lazy var listed = NamedFiles(files)
-        return burstsNext(leaves: { i in
+        return nextStaying(leaves: { i in
             looks += 1
             return looks > 3 ? !listed.contains(pipeline.files[i].following(renames)) : place(i) == nil
         }).flatMap(place)
@@ -5398,7 +5434,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else if kept.count < files.count {
             if currentLeaves { beginNavigation() }
             let next = currentLeaves
-                ? burstsNext { places[$0] < 0 }.map { places[$0] } ?? indexAfterRemoving(at: place, count: kept.count) : place
+                ? nextStaying { places[$0] < 0 }.map { places[$0] } ?? indexAfterRemoving(at: place, count: kept.count) : place
             pipeline.setFiles(kept, index: next, keepingDirection: true)
             if !currentLeaves { prepareNewNeighbours() }
             presentCurrent()
@@ -5872,7 +5908,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let files = pipeline.files
         var kept = Set<URL>()
-        for j in max(pipeline.index - 2, 0)...min(pipeline.index + 2, files.count - 1) {
+        for j in near {
             let file = files[j]
             kept.insert(file.url)
             guard let tier = pipeline.faceTier(for: file) else { continue }
@@ -6135,15 +6171,64 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private func toggleCompare(_ count: Int) {
         if let compare {
             let same = compare.count == count
-            leaveCompare(present: same)
+            leaveCompare(present: same, switches: !same)
             if same { return }
         }
         enterCompare(count)
     }
 
-    /// Compare `count` photos side by side: the photo on screen in the first pane (or as far along as the end of the set
-    /// lets it be), the ones after it beside it, at the zoom and pan it has now. The panes' layers and renderers are made
-    /// now, and the single view's neighbours and canvases are let go of meanwhile (`Renderer.trim`).
+    /// `view.compare` in the thumbnail grid with two photos or more selected (#115): these are compared, and the steps go through
+    /// them and no others until compare mode ends (`ImagePipeline.subset`), whatever is selected meanwhile. The photo with the
+    /// border comes first if it is selected, else the next one after it that is, else the last one before it. With fewer selected
+    /// now than that, while those selected before are compared: the photo with the border and its neighbours.
+    private func compareSelected(_ count: Int) {
+        if slideshow != nil { stopSlideshow(toast: nil) }
+        (pendingZoom, pendingBurstStep) = (nil, nil)
+        leaveCompare(present: false)
+        if pipeline.selection.count > 1 { pipeline.stepOnly(among: pipeline.selection) }
+        if let photos = pipeline.subset, !photos.contains(pipeline.index),
+           let first = photos.photo(at: min(photos.place(of: pipeline.index), photos.count - 1)) {
+            navigate(to: first, isRepeat: false)
+        }
+        enterCompare(count)
+    }
+
+    /// The photos the steps go through, and no others: those selected, while they are compared; nil: all of the set. In the grid
+    /// too, where the border goes from photo to photo as ever.
+    private var stepped: PhotoSubset? { gridInFront ? nil : pipeline.subset }
+
+    /// The toast compare mode began with (`HUD.toastGeneration`).
+    private var compareHint = 0
+    /// Why the comparison ended, and until when (`Trace.now`) it goes along with what the operation that took its photos away says
+    /// next: how far it is, that it is done (`handle`), unless another action begins before. For that long a toast shows
+    /// (`comparisonOverSeconds`, internal for tests).
+    private var comparisonOver: (why: String, until: UInt64)?
+    var comparisonOverSeconds = 2.5
+
+    /// The photos selected are compared no longer once another photo comes on screen, `i` of the set (clicked in the grid or in
+    /// the image list, brought back by an undo, opened from another app), or fewer than two of them are left: that one photo
+    /// shows, and a toast says why. True when it was so.
+    @discardableResult
+    private func endCompareOfSelected(showing i: Int) -> Bool {
+        guard let photos = pipeline.subset, photos.count < 2 || !photos.contains(i) else { return false }
+        let why = photos.count > 1 ? "this photo is not one of those compared"
+            : "\(photos.count == 1 ? "only one" : "none") of the photos selected is left"
+        leaveCompare(present: i == pipeline.index && pipeline.currentFile.map(isShowing) == true)
+        // After what the action that did it says in this turn (`handle`), but not after what compare mode began with.
+        DispatchQueue.main.async { [weak self, hint = compareHint] in
+            guard let self, self.compareHint == hint else { return }  // (it began again in this turn)
+            let alone = "Compare: off · \(why)", isProgress = self.progressToast.map(self.hud.isShowingToast) == true
+            guard self.hud.toastGeneration != hint else { self.hud.showToast(alone, seconds: 2.5); return }
+            let toast = self.hud.addToToast("Compare: off, \(why)", alone: alone)
+            if isProgress { self.progressToast = toast }
+            self.comparisonOver = (why, Trace.now() + UInt64(self.comparisonOverSeconds * 1e9))
+        }
+        return true
+    }
+
+    /// Compare `count` photos side by side: the photo on screen in the first pane (or as far along as the end of the set, or
+    /// of the photos selected, lets it be), the ones after it beside it, at the zoom and pan it has now. The panes' layers
+    /// and renderers are made now, and the single view's neighbours and canvases are let go of meanwhile (`Renderer.trim`).
     private func enterCompare(_ count: Int) {
         guard let file = pipeline.currentFile, pipeline.files.count > 1 else {
             refuse("Compare: needs two photos or more")
@@ -6177,14 +6262,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         requestFullResolutionIfNeeded()
         prepareNeighbours()
         afterHUD()
-        hud.showToast("Compare \(count) · click or arrows select · Esc: one photo")
+        redrawNeighbourInfoIfStale()
+        let what = pipeline.subset.map { ($0.count > count ? "\(count) of " : "") + "the \(Self.grouped($0.count)) selected" }
+        comparisonOver = nil
+        compareHint = hud.showToast("Compare \(what ?? "\(count)") · click or arrows select · Esc: one photo")
         Trace.log(String(format: "compare %d on: %.3f ms", count, Trace.ms(since: start)))
     }
 
     /// Back to the single view, of the selected pane's photo at the zoom and pan the panes share, turned and flipped as
     /// that pane shows it. `present` false: the caller shows what comes next (another folder, nothing); `closing`: the
-    /// window closes, so the single view is given nothing (no GPU image made for a window going away).
-    private func leaveCompare(present: Bool = true, closing: Bool = false) {
+    /// window closes, so the single view is given nothing (no GPU image made for a window going away); `switches`: to another
+    /// number of panes, of the same photos.
+    private func leaveCompare(present: Bool = true, closing: Bool = false, switches: Bool = false) {
         guard let panes = compare else { return }
         let start = Trace.now()
         let selected = panes.selectedRenderer
@@ -6195,6 +6284,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         compare = nil
         panes.remove()
         pipeline.setCompared([], full: false)
+        if !switches { pipeline.stepOnly(among: nil) }
         guard !closing else { return }
         mainRenderer.setImage(image, key: shownFile.map { RenderKey(url: $0.url, revision: contentRevision) })
         Self.copyOrientation(from: selected, to: mainRenderer)
@@ -6206,13 +6296,17 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         prepareNeighbours()
         if let file = shownFile { startAnimationIfNeeded(file) }
         afterHUD()
+        redrawNeighbourInfoIfStale()
         Trace.log(String(format: "compare off: %.3f ms", Trace.ms(since: start)))
     }
 
-    /// The order the panes go by with photo `index` selected: the set's, or in the burst view of a merged set (#239) burst
-    /// after burst; while those bursts are being made again, the one the panes hold (`ComparePanes.held`).
+    /// The order the panes go by with photo `index` selected: the set's, of the photos compared if these are some of it (#115),
+    /// or in the burst view of a merged set (#239) burst after burst; while those bursts are being made again, the one the
+    /// panes hold (`ComparePanes.held`).
     private func paneOrder(_ compare: ComparePanes, showing index: Int) -> ComparePanes.Order {
-        guard burstView, isMerged else { return ComparePanes.Order(pipeline.files, revision: pipeline.filesRevision) }
+        guard keepsInBurst, isMerged else {
+            return ComparePanes.Order(pipeline.files, subset: pipeline.subset, revision: pipeline.filesRevision)
+        }
         guard let bursts = burstsAsMade else { return compare.held(pipeline.files, showing: index) }
         return ComparePanes.Order(pipeline.files, bursts: bursts)
     }
@@ -6222,6 +6316,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// True when one moved or shows another photo.
     @discardableResult
     private func updateCompare(view: Renderer.SharedView? = nil) -> Bool {
+        endCompareOfSelected(showing: pipeline.index)
         guard let compare else { return false }
         let revision = contentRevision
         let changed = compare.update(paneOrder(compare, showing: pipeline.index), index: pipeline.index,
@@ -6508,6 +6603,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 bringViewerForward()
                 // From here full screen is a way to look at the photo, never the way back.
                 if isFullscreen, action == .fullscreen || action == .fullscreenNative { return }
+            }
+            if case .compare(let panes) = action, pipeline.selection.count > 1 || pipeline.subset != nil {
+                return compareSelected(panes)
             }
             perform(action, isRepeat: isRepeat)
         }
@@ -7323,13 +7421,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 pipeline.setFiles(files, index: index ?? min(place, files.count - 1), keepingDirection: true,
                                   renamed: renamed, oneOfMany: oneOfMany)
             } else {
-                let inSet = set.kept ?? burstsNext(in: set.files, renamed) ?? min(pipeline.index, set.files.count - 1)
+                let inSet = set.kept ?? nextStaying(in: set.files, renamed) ?? min(pipeline.index, set.files.count - 1)
                 pipeline.setFiles(set.files, index: inSet, keepingDirection: true, renamed: renamed, oneOfMany: oneOfMany)
             }
         } else {
             // The photo on screen may have gone (another app moved it): the one in its place shows, or the one beside it in
-            // its burst (`burstsNext`), and the direction of travel stays.
-            pipeline.setFiles(files, index: index ?? burstsNext(in: files, renamed) ?? min(pipeline.index, files.count - 1),
+            // its burst (`nextStaying`), and the direction of travel stays.
+            pipeline.setFiles(files, index: index ?? nextStaying(in: files, renamed) ?? min(pipeline.index, files.count - 1),
                               keepingDirection: true, renamed: renamed, oneOfMany: oneOfMany)
         }
         if let current, pipeline.currentFile != current { showsPair(ofRAW: current.name) }
@@ -8104,6 +8202,34 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         navigate(to: first ? 0 : count - 1, isRepeat: isRepeat, acrossEnd: true)
     }
 
+    /// While the photos selected are compared (#115), `action` goes through `photos`, these, and past whatever lies between them:
+    /// no further than either end, round it with `[general] wrap`. The burst view keeps no step in its burst then. False when
+    /// `action` is no such step.
+    private func step(_ action: Action, among photos: PhotoSubset, isRepeat: Bool) -> Bool {
+        let from = photos.place(of: pipeline.index), last = photos.count - 1
+        let way: (to: Int, heading: Int?)
+        switch action {
+        case .next: way = (from + 1, nil)
+        case .previous: way = (from - 1, nil)
+        case .first: way = (0, 1)
+        case .last: way = (last, -1)
+        case .jump(let n): way = (from + min(max(n, -last), last), n.signum())
+        default: return false
+        }
+        var target = min(max(way.to, 0), last)
+        let isPast = target != way.to, wraps = isPast && way.heading == nil && pipeline.config.wraps && !isRepeat
+        if wraps {
+            target = way.to < 0 ? last : 0
+            hud.showToast("Wrapped to the \(target == 0 ? "first" : "last") selected photo")
+        } else if isPast, target == from {
+            hud.showToast(way.to < 0 ? "First selected photo" : "Last selected photo")
+        }
+        if target != from, let photo = photos.photo(at: target) {
+            navigate(to: photo, isRepeat: isRepeat, heading: way.heading, acrossEnd: wraps)
+        }
+        return true
+    }
+
     // MARK: Slideshow (#123)
 
     /// The slideshow plays (internal for tests).
@@ -8120,13 +8246,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         // The burst view plays the burst on screen: a photo that is a burst of its own has nothing to play.
-        if burstView, let bursts = currentBursts, bursts.state(of: pipeline.index) == .timed,
+        if keepsInBurst, let bursts = currentBursts, bursts.state(of: pipeline.index) == .timed,
            bursts.number(of: pipeline.index).count == 1 {
             refuse("Slideshow: only one photo in this burst")
             return
         }
         var show = Slideshow()
-        let shuffle = config.slideshowShuffle && !burstView
+        let shuffle = config.slideshowShuffle && !keepsInBurst
         if shuffle {
             // As for a filter: the set is whole first.
             guard !listingPending, treeListing == nil else {
@@ -8217,9 +8343,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         scheduleSlideshowStep()
     }
 
-    /// Where the slideshow goes from photo `i`: the next, within the burst in the burst view (`Bursts.step`); nil at
-    /// the end.
+    /// Where the slideshow goes from photo `i`: the next, within the burst in the burst view (`Bursts.step`), of those
+    /// selected while they are compared; nil at the end.
     private func slideshowNext(after i: Int) -> Int? {
+        if let photos = pipeline.subset { return photos.photo(at: photos.place(of: i) + 1) }
         if burstView, let bursts = currentBursts {
             if case .go(let target) = bursts.step(from: i, to: i + 1, toEnd: false) { return target }
             return nil
@@ -8227,8 +8354,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return i + 1 < pipeline.files.count ? i + 1 : nil
     }
 
-    /// Where a loop starts again: the first photo, of the burst in the burst view.
+    /// Where a loop starts again: the first photo, of the burst in the burst view, of those selected while they are compared.
     private func slideshowFirst(from i: Int) -> Int? {
+        if let photos = pipeline.subset { return photos.photo(at: 0) }
         if burstView, let bursts = currentBursts {
             if case .go(let target) = bursts.step(from: i, to: 0, toEnd: true) { return target }
             return nil
@@ -8257,9 +8385,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         pipeline.prefetchHints = { [weak self] i in
             guard let self else { return [] }
             let bursts = self.burstHints(at: i)
-            guard self.slideshow != nil, !self.burstView, self.config.slideshowLoop, i == self.pipeline.files.count - 1
-            else { return bursts }
-            return bursts + [0]
+            guard self.slideshow != nil, !self.keepsInBurst, self.config.slideshowLoop, self.slideshowNext(after: i) == nil,
+                  let first = self.slideshowFirst(from: i) else { return bursts }
+            return bursts + [first]
         }
     }
 
@@ -8359,6 +8487,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     // MARK: Bursts (#106)
 
+    /// The burst view keeps the steps in the burst on screen: not while the photos selected are compared (#115), which they go
+    /// through whatever burst they are of.
+    private var keepsInBurst: Bool { burstView && pipeline.subset == nil }
+
     /// A step to photo `index` (`nav.next`, `nav.prev`, Home and End with `edge`, a jump with `edge`): in the burst view,
     /// within the burst on screen (`Bursts.step`: a photo in no burst, or a neighbour not read yet, lets it through). A
     /// step past its end stays and says so; Home, End and a jump go as far as its ends. With the bursts not made yet (the
@@ -8398,17 +8530,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// `nav.next_burst` / `nav.prev_burst`: the first photo of the next or previous burst of the browsing set (with a
     /// filter on, of the photos it keeps), as a jump that way. Asked before the bursts are made, the step waits for them
-    /// (milliseconds, off the main thread).
+    /// (milliseconds, off the main thread). While the photos selected are compared (#115): to the first of these in the next
+    /// or previous burst that has one.
     private func goToBurst(forward: Bool, isRepeat: Bool) {
         guard pipeline.currentFile != nil else { return }
         guard let bursts = currentBursts else {
             if !isRepeat { pendingBurstStep = Pending(forward ? .nextBurst : .previousBurst, for: fileActions.followed) }
             return
         }
-        guard let target = forward ? bursts.start(after: pipeline.index) : bursts.start(before: pipeline.index) else {
+        let i = pipeline.index, photos = stepped
+        guard let target = forward ? bursts.start(after: i, among: photos) : bursts.start(before: i, among: photos) else {
             guard !isRepeat else { return }
             // The sweep starts at the photo on screen (a resumed folder mid-way): either end may be one so far.
-            let end = forward ? "Last burst" : "First burst"
+            let end = (forward ? "Last burst" : "First burst") + (photos == nil ? "" : " with selected photos")
             hud.showToast(pipeline.isMetadataComplete ? end : end + " so far (reading capture times…)")
             return
         }
@@ -8424,7 +8558,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             pipeline.prefetchHintsChanged()
             prepareNeighbours()
         }
-        hud.showToast(burstView ? "Bursts: on (within the burst on screen)" : "Bursts: off")
+        hud.showToast(!burstView ? "Bursts: off" : keepsInBurst ? "Bursts: on (within the burst on screen)"
+                      : "Bursts: on (through all selected until compare mode ends)")
         updateHUD()
     }
 
@@ -8448,9 +8583,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Where the burst keys go from photo `i`: the first photos of the next and previous burst, by the bursts made for the
     /// set as it is (none while they are being made again); in the burst view of a merged set (#205), the burst's own
     /// neighbours of it first (those the renderer prepares; in compare mode those next to the panes, which slides bring in),
-    /// which other photos may keep out of the prefetch window. A few binary searches, at every plan of the pipeline.
+    /// which other photos may keep out of the prefetch window. A few binary searches, at every plan of the pipeline. None while
+    /// the photos selected are compared (#115): those of the next bursts are among the next of them.
     private func burstHints(at i: Int) -> [Int] {
-        guard let made = madeBursts, made.revision == pipeline.filesRevision, made.open == openGeneration,
+        guard pipeline.subset == nil, let made = madeBursts, made.revision == pipeline.filesRevision, made.open == openGeneration,
               made.bursts.fileCount == pipeline.files.count else { return [] }
         let keys = [made.bursts.start(after: i), made.bursts.start(before: i)].compactMap { $0 }
         guard burstView, made.bursts.isInterleaved else { return keys }
@@ -8540,7 +8676,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `nav.next_folder` / `nav.prev_folder`: the first image of the next or previous folder of the set (with a filter
     /// on, the first photo it keeps there: in the picks-only view, its first pick), as a jump that way. At an end the
     /// toast says so; going on while the folders are still listing, that more come. In folders merged into one timeline
-    /// (#205), the nearest photo of another folder, after or before the one on screen.
+    /// (#205), the nearest photo of another folder, after or before the one on screen. While the photos selected are compared
+    /// (#115), likewise among these.
     private func goToFolder(forward: Bool, isRepeat: Bool) {
         guard pipeline.currentFile != nil else { return }
         guard case .set(let set) = browseSource else {
@@ -8555,18 +8692,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             return
         }
-        let files = pipeline.files
-        let target = set.isMerged ? set.otherFolder(from: pipeline.index, forward: forward, in: files)
-            : forward ? set.startOfFolder(after: pipeline.index, in: files)
-            : set.startOfFolder(before: pipeline.index, in: files)
+        let files = pipeline.files, photos = stepped
+        let target = set.isMerged ? set.otherFolder(from: pipeline.index, forward: forward, in: files, among: photos)
+            : forward ? set.startOfFolder(after: pipeline.index, in: files, among: photos)
+            : set.startOfFolder(before: pipeline.index, in: files, among: photos)
         guard let target else {
             guard !isRepeat else { return }
-            if forward, treeListing != nil || listingPending {
+            if forward, photos == nil, treeListing != nil || listingPending {
                 refuse("Still listing the folders")
             } else {
-                let kept = filter == nil ? "" : filter == .picks ? " with picks" : " in \(filterName)"
-                hud.showToast(set.isMerged ? "No photo of another folder \(forward ? "after" : "before") this one\(kept)"
-                              : (forward ? "Last folder" : "First folder") + kept)
+                let kept = photos != nil || filter == nil ? "" : filter == .picks ? " with picks" : " in \(filterName)"
+                let what = photos == nil ? "photo" : "selected photo"
+                hud.showToast(set.isMerged ? "No \(what) of another folder \(forward ? "after" : "before") this one\(kept)"
+                              : (forward ? "Last folder" : "First folder") + (photos == nil ? kept : " with selected photos"))
             }
             return
         }

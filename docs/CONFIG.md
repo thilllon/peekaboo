@@ -718,7 +718,7 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `view.bursts` | turn the [burst view](#bursts) on or off for the session: next, previous, first, last and the jumps stay within the burst on screen |
 | `view.image_list` | open or close the image list at the right edge of the window (below) |
 | `view.grid` | open the thumbnail grid, a window of its own, or go from it to the viewer and back (below) |
-| `view.compare:2`, `view.compare:4` | [compare](#compare) 2 or 4 photos side by side, zoom and pan locked; again (or Esc): one photo; the other count: that many |
+| `view.compare:2`, `view.compare:4` | [compare](#compare) 2 or 4 photos side by side, zoom and pan locked; again (or Esc): one photo; the other count: that many. In the thumbnail grid with two or more [selected](#selecting-in-the-grid): these and no others |
 | `view.slideshow` | start the [slideshow](#slideshow) of the photos browsed, from the photo on screen; any key or click stops it |
 | `view.sync_clock` | take the photo on screen's capture time as the reference, or, on a photo of another camera, line that camera's clock up with it for the [capture-time order](#capture-time-order); twice on one photo, its camera's clock as it was |
 | `view.metadata` | open or close the [metadata window](#metadata-window): every EXIF, IPTC and XMP field of the photo on screen, and a map where it has GPS |
@@ -750,8 +750,8 @@ is when the photos around it change: the photo with the border, or the first one
 - The arrows and, with the vim layer, `h` `j` `k` `l` go the way they point, page up and page down by the rows in view.
   Every other key of `nav.next` and `nav.prev` (space, say) goes to the next or the previous photo.
 - A click shows the photo in the viewer behind; a double click brings the viewer forward. So do `shift+t` and every
-  action about the picture itself: zoom, pan, full screen, the overlays, rotation and saving it, compare, the
-  slideshow.
+  action about the picture itself: zoom, pan, full screen, the overlays, rotation and saving it, [compare](#compare)
+  (of the photos selected, if there are two or more), the slideshow.
 - Marks, moves, renames, the Trash and everything else act on the photo with the border, as in the viewer, or on the photos
   you [selected](#selecting-in-the-grid). Toasts show in the window in front.
 - `esc` lets go of the selection, then closes the grid. In the viewer it goes back to an open grid where it would close the
@@ -801,6 +801,8 @@ export them, each with one ⌘Z. `e`, `cmd+p` and an `exec:` key take them too, 
   one than the one with the border. So is a key whose list does two things to photos. What goes to another photo after a mark
   (`nav.next`, a jump, the next burst or folder) is left out. `view.filter:same` goes by the photo with the border.
 - `file.open_with:<app>` on more than 20 photos asks first.
+- `shift+s` and `shift+d` put two photos or more that are selected [side by side](#compare), and step through them alone. They
+  stay selected.
 - `batch.picks:…`, `batch.filtered:…`, `file.trash_rejects` and the other ids that name their photos themselves mean those, and in the viewer
   every key means the photo on screen, whatever is selected in the grid behind it.
 - A photo whose file another app has replaced or written to since is left as it is, and the summary names it (`1 failed:
@@ -829,6 +831,20 @@ is for picking the best frame of a burst: the eyes, the expression, the focus.
   next burst's. A photo in no burst has its own place among the bursts: one without a capture time comes after them all,
   and so does one whose time is not read yet, until it is.
 - Again, Esc, or the other key: one photo (the selected one, at the zoom and pan the panes share) or the other count.
+- **Only the photos you selected**: pressed in the thumbnail grid with two photos or more
+  [selected](#selecting-in-the-grid), both keys compare these and no others. The arrows go from one to the next past the
+  hundreds that lie between, as quickly as to a neighbour, and so do Home, End, the jumps, the keys of bursts and folders,
+  auto-advance and the slideshow. The photo with the border comes first if it is selected, else the next one after it that is.
+  - The HUD's line says which of them the outlined photo is, then its place among all (`IMG_0815.jpg · 3 of 40 selected ·
+    815/5000`), and a toast says `Last selected photo` at the end. With fewer photos than panes the last panes stay empty.
+  - It stays with the photos it began with when you then take some of them out of the selection, or select none, all, the others
+    or those from before. The key pressed in the grid again compares those selected by then. A photo that is moved, trashed or
+    left out by a filter is not compared any more, until ⌘Z or the end of the filter brings it back; one that is renamed still is.
+  - Esc shows the outlined photo alone, among all of the folder; Esc again goes back to the grid, where the photos are selected
+    as before. It is over by itself, and a toast says so, when fewer than two of them are left, or when another photo comes on
+    screen: one you click in the image list or in the grid, also with ⌘ or ⇧ to add it to those selected, one you step to in the
+    grid, or one that ⌘Z brings back.
+  - With one photo selected or none, and pressed in the viewer, the keys compare the photo on screen and those after it.
 
 #### Slideshow
 

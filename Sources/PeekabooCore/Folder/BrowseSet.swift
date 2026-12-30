@@ -307,25 +307,29 @@ public struct BrowseSet: Sendable {
 
     /// Where the images of the folder after the one of `files[index]` begin in `files` (a set laid out item after item:
     /// the browsing set, or the picks-only view): the first image of the next folder that has any. Image files opened on
-    /// their own count as their folder's. Nil at the last folder. A few binary searches (`nav.next_folder`).
-    public func startOfFolder(after index: Int, in files: [ImageFile]) -> Int? {
+    /// their own count as their folder's. Nil at the last folder. A few binary searches (`nav.next_folder`). `among` some photos
+    /// of the set: the first of these in the next folder that has one.
+    public func startOfFolder(after index: Int, in files: [ImageFile], among photos: PhotoSubset? = nil) -> Int? {
         guard files.indices.contains(index), var k = item(of: files[index].url) else { return nil }
         let folder = self.folder(of: k)
         while true {
             let start = first(atOrAfter: k + 1, in: files)
             guard start < files.count, let next = item(of: files[start].url) else { return nil }
-            if self.folder(of: next) != folder { return start }
+            if self.folder(of: next) != folder { return photos.map { $0.first(from: start) } ?? start }
             k = next  // another image file of the same folder, opened on its own
         }
     }
 
     /// Where the images of the folder before the one of `files[index]` begin in `files`: the first image of the
-    /// previous folder that has any (`nav.prev_folder`); nil at the first folder.
-    public func startOfFolder(before index: Int, in files: [ImageFile]) -> Int? {
+    /// previous folder that has any (`nav.prev_folder`); nil at the first folder. `among`: as above.
+    public func startOfFolder(before index: Int, in files: [ImageFile], among photos: PhotoSubset? = nil) -> Int? {
         guard files.indices.contains(index), let k = item(of: files[index].url) else { return nil }
-        let start = startOfFolder(containing: k, in: files)
-        guard start > 0, let previous = item(of: files[start - 1].url) else { return nil }
-        return startOfFolder(containing: previous, in: files)
+        let last = startOfFolder(containing: k, in: files) - 1
+        guard let last = photos.map({ $0.last(upTo: last) }) ?? last, last >= 0, let previous = item(of: files[last].url) else {
+            return nil
+        }
+        let start = startOfFolder(containing: previous, in: files)
+        return photos.map { $0.first(from: start) } ?? start
     }
 
     /// The first position of item `k`'s folder in `files`: its own, or that of the files of the same folder before it.

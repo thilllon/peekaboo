@@ -148,16 +148,22 @@ public struct Bursts: Sendable {
         return (place(of: i) - burst.lowerBound + 1, burst.count)
     }
 
-    /// The first photo of the burst after the one of photo `i`; nil in the last burst (`nav.next_burst`).
-    public func start(after i: Int) -> Int? {
+    /// The first photo of the burst after the one of photo `i`; nil in the last burst (`nav.next_burst`). `among` some photos of
+    /// the set: the first of these in the next burst that has one, a look at each photo on the way.
+    public func start(after i: Int, among photos: PhotoSubset? = nil) -> Int? {
         let b = burst(containing: i) + 1
-        return b < starts.count ? photo(at: starts[b]) : nil
+        guard b < starts.count else { return nil }
+        guard let photos else { return photo(at: starts[b]) }
+        return (starts[b]..<fileCount).lazy.map(photo).first(where: photos.contains)
     }
 
-    /// The first photo of the burst before the one of photo `i`; nil in the first burst (`nav.prev_burst`).
-    public func start(before i: Int) -> Int? {
+    /// The first photo of the burst before the one of photo `i`; nil in the first burst (`nav.prev_burst`). `among`: as above.
+    public func start(before i: Int, among photos: PhotoSubset? = nil) -> Int? {
         let b = burst(containing: i)
-        return b > 0 ? photo(at: starts[b - 1]) : nil
+        guard b > 0 else { return nil }
+        guard let photos else { return photo(at: starts[b - 1]) }
+        guard let last = (0..<starts[b]).reversed().lazy.map(photo).first(where: photos.contains) else { return nil }
+        return range(containing: last).lazy.map(photo).first(where: photos.contains)
     }
 
     /// Where a step of the burst view goes.

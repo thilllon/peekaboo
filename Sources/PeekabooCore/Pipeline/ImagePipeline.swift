@@ -149,6 +149,11 @@ public final class ImagePipeline {
     private var selectionChange = SelectionChange.user
     private enum SelectionChange { case user, `extension`, own }
     private var selectionHistory = SelectionHistory()
+    /// The photos that the steps go through and no others (`stepOnly(among:)`), which move along with the set; nil, as by default:
+    /// all of it. One that leaves the set is one of them again when it comes back.
+    public private(set) var subset: PhotoSubset?
+    /// Raised by each `stepOnly(among:)`: the `subset` is one of other photos, maybe as many.
+    public private(set) var subsetRevision = 0
     /// What the app and the user's commands made of files: the photo selected before is the one there now. Shared with who writes.
     public let ownVersions = OwnVersions()
     public private(set) var stats = PipelineStats()
@@ -199,6 +204,9 @@ public final class ImagePipeline {
     /// it to a few comparisons); nil, as by default: those next to each other in `files`. Call `prefetchHintsChanged()` when
     /// the answer does.
     public var browsingOrder: (() -> BrowsingOrder)?
+
+    /// The order the steps go in: through the `subset`, if there is one, else as `browsingOrder` says.
+    private var order: BrowsingOrder? { subset.map(BrowsingOrder.subset) ?? browsingOrder?() }
 
     /// How many steps file `j` is from the current one (+ forwards).
     private func steps(to j: Int, in order: BrowsingOrder?) -> Int { order?.steps(from: index, to: j) ?? navigation.offset(j) }
@@ -507,7 +515,12 @@ public final class ImagePipeline {
 
     /// The index `offset` files from the current one (−1: the previous): across an end of a set that wraps
     /// (`[general] wrap`, #118), else nil past it.
-    public func neighbour(_ offset: Int) -> Int? { navigation.index(at: offset, count: files.count) }
+    public func neighbour(_ offset: Int) -> Int? {
+        guard let subset else { return navigation.index(at: offset, count: files.count) }
+        let place = subset.place(of: index) + offset
+        guard navigation.ring > 0, abs(offset) < subset.count else { return subset.photo(at: place) }
+        return subset.photo(at: (place + subset.count) % subset.count)
+    }
 
     /// The photos the windows of a user who rests reach, by their places in the set (in the burst view of folders merged into
     /// one timeline a step may go to others).
@@ -563,6 +576,7 @@ public final class ImagePipeline {
         if !settingAside { openedAs = renamed }
         rebuildPosition()
         moveSelection(from: oldFiles, renamed: renamed, settingAside: settingAside)
+        moveSubset(from: oldFiles, renamed: renamed, settingAside: settingAside)
         slots = [Slot](repeating: Slot(), count: files.count)
         cachedIndices.removeAll(keepingCapacity: true)
         tierBytes = [0, 0, 0]
@@ -847,6 +861,39 @@ public final class ImagePipeline {
         }
     }
 
+    // MARK: Some photos and no others (#115)
+
+    /// The steps go through `photos` and no others from now on, which the files ahead are decoded for; nil: through all of the
+    /// set again. The caller goes to one of them, if the one on screen is not.
+    public func stepOnly(among photos: PhotoSelection?) {
+        guard photos != nil || subset != nil else { return }
+        subset = photos.map(PhotoSubset.init)
+        subsetRevision &+= 1
+        scheduleReplan()
+    }
+
+    /// `setFiles`: the subset goes along to `files`, unless this is another folder or set.
+    private func moveSubset(from old: [ImageFile], renamed: [URL: URL], settingAside: Bool) {
+        guard subset != nil else { return }
+        guard settingAside else { return subset = nil }
+        var shift = 0
+        subset?.moved(from: old, to: files, renamed: renamed) { photo, i in
+            // Most photos stay together: as many places on as the one before. A lookup costs twice as much.
+            if renamed.isEmpty, let i, files.indices.contains(i + shift), files[i + shift].url == photo.url { return i + shift }
+            let place = place(of: photo, renamed: renamed)
+            if let place, let i { shift = place - i }
+            return place
+        }
+    }
+
+    /// Where the file of a photo listed before is now, by its name, whatever version of it that is. Among files `renamed` names have
+    /// changed hands: where its name is another file's now, or nobody's, it has the one it was given.
+    private func place(of photo: ImageFile, renamed: [URL: URL]) -> Int? {
+        let there = position(of: photo.url, name: photo.name)
+        guard let to = renamed[photo.url], there.map({ files[$0].fileID != photo.fileID }) ?? true else { return there }
+        return position(of: to, name: to.lastPathComponent)
+    }
+
     /// The URL of the RAW `raw` as a string: that of the JPEG it is paired with, which has the same name stem, with the RAW's
     /// ending. `ImageFile.pairedRAW` takes several times as long.
     private static func url(ofRAW raw: String, pairedWith jpeg: ImageFile) -> String {
@@ -909,6 +956,7 @@ public final class ImagePipeline {
         selectionChange = .own
         selection.moved(count: n) { inverse[$0] }
         selectionChange = .user
+        subset?.permuted { inverse[$0] }
         releaser.retire(oldFiles)
         defer { flushReleases() }
         index = inverse[min(max(index, 0), n - 1)]
@@ -970,6 +1018,7 @@ public final class ImagePipeline {
         selectionChange = .own
         selection.removed(at: i)
         selectionChange = .user
+        subset?.removed(file, at: i)
         // Its position leaves the lookup and its name's chain (a name other folders share: a few positions compared).
         if !unlink(file, at: i) { rebuildPosition() }
         if !cachedIndices.isEmpty {
@@ -1003,6 +1052,7 @@ public final class ImagePipeline {
         selectionChange = .own
         selection.appended(added.count)
         selectionChange = .user
+        subset?.appended(added.count)
         joinEnds()
         // Their stamps are this listing's: a decode or a `stat` from before it is older.
         var slot = Slot()
@@ -1030,8 +1080,12 @@ public final class ImagePipeline {
     public func navigate(to index: Int, isRepeat: Bool, heading: Int? = nil, acrossEnd: Bool = false) {
         guard !files.isEmpty else { return }
         let target = min(max(index, 0), files.count - 1)
-        navigation.navigate(to: target, now: Trace.now(), count: files.count, isRepeat: isRepeat, heading: heading,
-                            acrossEnd: acrossEnd && navigation.ring == files.count)
+        let steps = subset?.steps(from: self.index, to: target)
+        // A jump to the last photo goes on backwards (`NavModel.navigate`): of a subset too.
+        let isLast = steps.map { abs($0) > 1 } == true && subset?.photo(at: (subset?.count ?? 0) - 1) == target
+        navigation.navigate(to: target, now: Trace.now(), count: files.count, isRepeat: isRepeat,
+                            heading: heading ?? (isLast ? -1 : nil),
+                            acrossEnd: acrossEnd && navigation.ring == files.count, steps: steps)
         arrive(at: target)
     }
 
@@ -1374,9 +1428,8 @@ public final class ImagePipeline {
         setAsideBytes = [0, 0, 0]
         setAsideEmptied = 0
         setAsideHead = 0
-        let partner = navigation.abPartner
         resolveCompared()
-        let order = browsingOrder?()
+        let order = order, partner = navigation.abPartner(in: order)
         let now = Trace.now()
         pressureUntil = now + pressureHold
         renewLetGo(order)
@@ -1524,7 +1577,7 @@ public final class ImagePipeline {
     public var pinnedFiles: [ImageFile] {
         var result: [ImageFile] = []
         if let file = currentFile { result.append(file) }
-        if let p = navigation.abPartner, files.indices.contains(p) { result.append(files[p]) }
+        if let p = navigation.abPartner(in: order), files.indices.contains(p) { result.append(files[p]) }
         result += comparedIndices.compactMap { files.indices.contains($0) ? files[$0] : nil }
         return result
     }
@@ -1760,7 +1813,10 @@ public final class ImagePipeline {
         }
         let underPressure = now < pressureUntil
         hinted = underPressure ? [] : (prefetchHints?(index) ?? []).filter { files.indices.contains($0) && $0 != index }
-        let order = browsingOrder?() ?? .positions
+        let order = order ?? .positions
+        // Where the ends join, the windows of a subset still end there: the photo across is the next to go to.
+        if !underPressure, navigation.ring > 0, let subset, let across = neighbour(navigation.direction), across != index,
+           subset.steps(from: index, to: across) != navigation.direction { hinted.append(across) }
         if let letGoOn, !order.isUnknown || letGoOn.navigation != navigation.epoch { renewLetGo(order) }
         let hasLetGo = letGoOn != nil
         // Previews set aside are room: they go first as the sweep's land.
@@ -2052,13 +2108,13 @@ public final class ImagePipeline {
 
     /// Late results are cached only if still useful (research a2 §4 `keep`).
     private func keep(_ j: Int, _ tier: Tier) -> Bool {
-        let pinned = isPinned(j)
+        let order = order
+        let pinned = isPinned(j, in: order)
         switch tier {
         case .preview:
             return !isCached(j, .screen) || pinned
         case .screen:
             if pinned || hinted.contains(j) { return true }
-            let order = browsingOrder?()
             if order?.isUnknown == true || abs(steps(to: j, in: order)) <= 3 { return true }
             return eta(j, in: order, now: Trace.now()) <= 2 * config.tuning.screenHorizonMs
         case .full:
@@ -2284,7 +2340,9 @@ public final class ImagePipeline {
     /// File `j`'s full tier comes from its RAW data: its own switch, else `PipelineConfig.embeddedJPEG` off.
     private func wantsRAW(_ j: Int) -> Bool { slots[j].raw ?? !config.embeddedJPEG }
 
-    private func isPinned(_ j: Int) -> Bool { j == index || j == navigation.abPartner || comparedIndices.contains(j) }
+    private func isPinned(_ j: Int, in order: BrowsingOrder?) -> Bool {
+        j == index || j == navigation.abPartner(in: order) || comparedIndices.contains(j)
+    }
 
     private func budget(_ tier: Tier) -> Int {
         let base = config.budget(for: tier)
@@ -2387,13 +2445,8 @@ public final class ImagePipeline {
     }
 
     private func grounds(_ order: BrowsingOrder?) -> Grounds {
-        let near: [URL?]
-        if let bursts = order?.bursts {
-            let place = bursts.place(of: index)
-            near = (-3...3).map { files.indices.contains(place + $0) ? files[bursts.photo(at: place + $0)].url : nil }
-        } else {
-            near = nearby
-        }
+        let photos = order?.photos(from: index)
+        let near = photos.map { photos in (-3...3).map { photos($0).map { files[$0].url } } } ?? nearby
         return Grounds(navigation: navigation.epoch, budgets: Tier.allCases.map(budget) + [totalBudget], near: near,
                        compared: comparedFiles.map(\.url), switched: switched != nil, redecoded: staleRendition?.since)
     }
@@ -2421,10 +2474,10 @@ public final class ImagePipeline {
     /// never evicted.
     private func enforceBudgets() {
         let now = Trace.now()
-        let partner = navigation.abPartner
         if !comparedFiles.isEmpty { resolveCompared() }
         let compared = comparedIndices
-        lazy var order = browsingOrder?()
+        lazy var order = order
+        lazy var partner = navigation.abPartner(in: order)
         func victim(_ tier: Tier?) -> (Int, Tier)? {
             var best: (j: Int, tier: Tier, eta: Double)?
             if order?.isUnknown == true { return nil }  // for milliseconds: the next decode that lands evicts
