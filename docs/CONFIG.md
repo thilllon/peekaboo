@@ -291,7 +291,8 @@ embedded preview is the same JPEG behind the RAW's container, or a smaller one. 
 instead (see [RAW at 100 %](#raw-at-100-)). Opening the RAW from Finder opens the pair, set to its RAW's decode. The HUD,
 the image list and the counters name the JPEG; Finder tags (ratings, labels, Pick and Reject) are written to it. A RAW you
 marked before its JPEG came (from the other card, during an [import](#import)) keeps its marks: the JPEG gets its
-tags, unless it has its own.
+tags, unless it has its own. That happens once: marks you change on the pair are the JPEG's, and when the JPEG goes and is
+written anew, the RAW's old ones do not come back.
 
 An `.xmp` sidecar goes with the photo it describes, paired or not: `IMG_0042.xmp` with the pair, else with the RAW of
 that stem, else with the one image of that stem; `IMG_0042.CR3.xmp` with that file (its pair, when it has one).
@@ -1902,11 +1903,14 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   **Import** is off though there is something to copy, the window says why here too, also after an import (`Not enough space on
   Backup: …`).
 - **Show Photos** opens the folders that the photos went to, in **To**, or in the second place when To takes nothing more or
-  only that one has them all. It works from the first photo on: begin to look through them, and to mark them, while the rest is
-  copied (the window stays, and the import goes on). The new ones join within a few seconds, whenever you pause for half a
-  second, or after ten seconds without a pause; the photo on screen, its zoom, the filter and the selection stay as they are.
-  Pressed again it brings the viewer back as you left it. When the photos have gone to another folder since (`{date}`: the next
-  day), it opens that one too, at the photo you were at.
+  only that one has them all (after an import that neither has whole: the one with more photos). It works from the first photo
+  on: begin to look through them, and to mark them, while the rest is copied (the window stays, and the import goes on). The
+  new ones join within a few seconds, whenever you pause for half a second, or after ten seconds without a pause; the photo on
+  screen, its zoom, the filter and the selection stay as they are. Only a selected photo whose RAW or JPEG comes later, from
+  the other card, leaves the selection, as what you do with it would take that file along: select it again.
+  Pressed again it brings the viewer back as you left it, also when you browse **To** with its subfolders. When the photos have
+  gone to another folder since (`{date}`: the next day), it opens that one too, at the photo you were at. With a photo of another
+  folder on screen it opens the import's again.
 - 1 GB stays free on the startup disk: an import that would take it does not begin.
 - Only you import: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 
