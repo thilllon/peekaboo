@@ -21,6 +21,7 @@ final class UndoAwayTests: XCTestCase {
     override func tearDownWithError() throws {
         FileOperations.trashFolder = nil
         FileOperations.mounts = "/Volumes/"
+        FileOperations.disksAreNoted = .soon
         try? fm.removeItem(at: root)
     }
 
@@ -110,11 +111,12 @@ final class UndoAwayTests: XCTestCase {
 
     /// The card is taken out and put in again before the undo and before the redo: meanwhile each is refused, however often it
     /// is tried, and then it is made, though the card has another device number by then (another disk came first and took
-    /// its). On the card, to it and from it.
+    /// its). On the card, to it and from it. Also when the card is out before its disk was noted (#281).
     func testAnUndoWaitsForTheCard() throws {
         let first = try TestVolume("ExFAT", in: root, name: "first", for: self)
         first.detach()
-        for format in ["APFS", "ExFAT"] {
+        for (format, noted) in [("APFS", FileOperations.DiskNotes.atOnce), ("ExFAT", .late)] {
+            FileOperations.disksAreNoted = noted
             let card = try TestVolume(format, in: root, name: format, for: self)
             let dcim = card.mountPoint.appendingPathComponent("DCIM", isDirectory: true)
             let selects = card.mountPoint.appendingPathComponent("selects", isDirectory: true)
@@ -151,6 +153,36 @@ final class UndoAwayTests: XCTestCase {
             for work in works { XCTAssertNotNil(try work.ops.undo(), work.name) }
             XCTAssertEqual(works.map(state), before)
             first.detach()
+        }
+    }
+
+    /// A card that is out right after a change, before its disk was noted (#281): every undo and redo waits for it as well, and no
+    /// folder is made where it was. (The card is a folder here, which is taken away with all that is in it. A batch and a rename
+    /// note their disk themselves, while it is there: `testACardPulledHalfwayIsKnown`.)
+    func testACardPulledRightAfterAChange() throws {
+        FileOperations.trashFolder = root.appendingPathComponent("trash", isDirectory: true)
+        FileOperations.disksAreNoted = .late
+        let card = root.appendingPathComponent("volumes/EOS", isDirectory: true), pocket = root.appendingPathComponent("pocket", isDirectory: true)
+        let dcim = card.appendingPathComponent("DCIM", isDirectory: true), selects = card.appendingPathComponent("selects", isDirectory: true)
+        let works = Self.works(dcim, selects) + Self.works(dcim, keep, [.move]) + Self.works(shoot, selects, [.move, .copy])
+        for work in works where work.count == 1 && work.kind != .rename {
+            func withoutTheCard(_ undo: Bool, _ file: String, line: UInt = #line) throws {
+                try fm.moveItem(at: card, to: pocket)
+                for _ in 1...2 { assertKept(work, undo: undo, "\(file): the disk EOS is not connected", line: line) }
+                XCTAssertFalse(fm.fileExists(atPath: card.path), "\(work.name): nothing is made where the card was", line: line)
+                try fm.moveItem(at: pocket, to: card)
+            }
+            _ = try write(work.files, in: work.from)
+            try fm.createDirectory(at: card, withIntermediateDirectories: true)
+            let before = state(work)
+            try change(work)
+            let after = state(work)
+            try withoutTheCard(true, work.changed)
+            XCTAssertNotNil(try work.ops.undo(), work.name)
+            XCTAssertEqual(state(work), before, work.name)
+            try withoutTheCard(false, "a.JPG")
+            XCTAssertNotNil(try work.ops.redo(), work.name)
+            XCTAssertEqual(state(work), after, work.name)
         }
     }
 
@@ -256,6 +288,7 @@ final class UndoAwayTests: XCTestCase {
     /// Two cards of the same photos: the same names, sizes, dates and file IDs at the same place. The undo of what was done on
     /// one leaves the other alone, and is made when the right one is back.
     func testAnUndoLeavesAnotherCardAlone() throws {
+        FileOperations.disksAreNoted = .atOnce  // (before the card is taken out, however busy the Mac)
         FileOperations.trashFolder = root.appendingPathComponent("trash", isDirectory: true)
         var cards: [TestVolume] = [], ids: [[UInt64]] = [], works: [[Work]] = []
         for _ in 1...2 {
@@ -299,6 +332,72 @@ final class UndoAwayTests: XCTestCase {
         try cards[1].attach()
         for work in works[0] { assertKept(work, undo: false, "a.JPG: the disk EOS that is connected is another one") }
         XCTAssertEqual(state(of: onCard), other)
+    }
+
+    /// A card that is pulled in the middle of a change (#283), between two photos of a batch or two files of a pair: the undo of
+    /// what was done waits for that card, and leaves another one alone that has the same photos.
+    func testACardPulledHalfwayIsKnown() throws {
+        FileOperations.disksAreNoted = .late  // (only what the change notes itself is in time)
+        defer { (FileOperations.whileCopying, FileOperations.afterRenaming) = (nil, nil) }
+        let ops = FileOperations(), photos = ["a.JPG", "b.JPG", "c.JPG"], pair = ["a.JPG", "a.CR3"]
+        /// `work(files, pull)` is done to `files` and pulls the card halfway; `first`: the file that its undo is refused for.
+        struct Case { let name: String, files: [String], first: String, work: (_ files: [URL], _ pull: @escaping () -> Void) throws -> Void }
+        func pullsOnceRenamed(_ pull: @escaping () -> Void) {
+            FileOperations.afterRenaming = { _, name in if name == "W.JPG" { pull() } }
+        }
+        let cases = [
+            Case(name: "photos moved", files: photos, first: "a.JPG") { files, pull in
+                ops.record(FileOperations.moveAll(files, toFolder: { _ in self.keep }, progress: { if $0 == 2 { pull() } }))
+            },
+            Case(name: "photos marked", files: photos, first: "a.JPG") { files, pull in
+                ops.record(FileOperations.tagAll(files.map(FileOperations.imageFile), progress: { if $0 == 2 { pull() } }) { _ in
+                    FileOperations.Tags(names: ["Pick"])
+                })
+            },
+            Case(name: "pairs renamed", files: pair, first: "W.JPG") { files, pull in
+                pullsOnceRenamed(pull)
+                ops.record(FileOperations.renameAll([.init(url: files[0], name: "W.JPG", companions: [files[1]])]))
+            },
+            Case(name: "a pair renamed", files: pair, first: "W.JPG") { files, pull in
+                pullsOnceRenamed(pull)
+                ops.record(try FileOperations.rename(.init(url: files[0], name: "W.JPG", companions: [files[1]])))
+            },
+            Case(name: "a pair moved", files: pair, first: "a.JPG") { files, pull in
+                FileOperations.whileCopying = { if $0.lastPathComponent == "a.CR3" { pull() } }
+                ops.record(try FileOperations.transfer(files[0], companions: [files[1]], toFolder: self.keep, copy: false))
+            },
+        ]
+        var cards: [TestVolume] = []
+        for _ in 1...2 {
+            let card = try TestVolume("ExFAT", in: root, name: "EOS", for: self)
+            for one in cases { _ = try write(one.files, in: card.mountPoint.appendingPathComponent("DCIM/\(one.name)", isDirectory: true)) }
+            card.detach()
+            cards.append(card)
+        }
+        for one in cases {
+            func assertWaits(_ why: String, line: UInt = #line) {
+                XCTAssertThrowsError(try ops.undo(), one.name, line: line) {
+                    XCTAssertEqual("\($0)", "\(one.first): the disk EOS \(why)", one.name, line: line)
+                }
+                XCTAssertEqual(ops.undoStack.count, 1, one.name, line: line)
+            }
+            let folder = cards[0].mountPoint.appendingPathComponent("DCIM/\(one.name)", isDirectory: true)
+            try cards[0].attach()
+            let before = state(of: [folder])
+            try one.work(one.files.map { folder.appendingPathComponent($0, isDirectory: false) }) { cards[0].detach() }
+            (FileOperations.whileCopying, FileOperations.afterRenaming) = (nil, nil)
+            XCTAssertFalse(fm.fileExists(atPath: folder.path), "\(one.name): the card is out")
+            assertWaits("is not connected")
+            try cards[1].attach()
+            assertWaits("that is connected is another one")
+            XCTAssertEqual(state(of: [folder]), before, "\(one.name): the other card is as it was")
+            cards[1].detach()
+            try cards[0].attach()
+            XCTAssertNotNil(try ops.undo(), one.name)
+            XCTAssertEqual(state(of: [folder]), before, one.name)
+            XCTAssertEqual(ops.undoStack.count, 0, one.name)
+            cards[0].detach()
+        }
     }
 
     /// The change on top of a stack undone or redone, as the app does it, and what it told.
@@ -620,12 +719,21 @@ final class UndoAwayTests: XCTestCase {
     }
 
     /// The folder that a photo was moved or trashed from is made anew when it is gone, on another disk too, and so is, by the
-    /// redo, the one it went to.
+    /// redo, the one it went to. Also when it was gone before its disk was noted (#281), and by way of a link in `/Volumes`, as
+    /// the startup disk has one.
     func testAnUndoMakesTheFolderAnew() throws {
         FileOperations.trashFolder = root.appendingPathComponent("trash", isDirectory: true)
         let card = try TestVolume("ExFAT", in: root, name: "EOS", for: self).mountPoint
         let inside = shoot.appendingPathComponent("a/b", isDirectory: true)
-        for work in Self.works(inside, keep, [.trash, .move]) + Self.works(card.appendingPathComponent("DCIM", isDirectory: true), keep, [.move]) {
+        let drive = root.appendingPathComponent("volumes/Macintosh HD", isDirectory: true)
+        try fm.createSymbolicLink(at: drive, withDestinationURL: shoot)
+        func works() -> [Work] {
+            Self.works(inside, keep, [.trash, .move]) + Self.works(drive.appendingPathComponent("c/d", isDirectory: true), keep, [.trash, .move])
+                + Self.works(card.appendingPathComponent("DCIM", isDirectory: true), keep, [.move])
+        }
+        for (work, noted) in works().map({ ($0, FileOperations.DiskNotes.soon) }) + works().map({ ($0, .late) }) {
+            FileOperations.disksAreNoted = noted
+            try? fm.removeItem(at: work.to)
             _ = try write(work.files, in: work.from)
             let before = state(work)
             try change(work)

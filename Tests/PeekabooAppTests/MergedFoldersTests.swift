@@ -995,7 +995,11 @@ final class MergedFoldersTests: ViewerTestCase {
         for (k, name) in [(2, "A_2"), (4, "A_4")] {
             XCTAssertTrue(spin(20) { viewer.pipeline.isMetadataComplete })
             spin(1)
-            // The sweep waits while a photo decodes.
+            // The sweep waits while other work runs: from before the file is there, as it could read it before its decode begins.
+            let sweep = DispatchSemaphore(value: 0), begun = DispatchSemaphore(value: 0)
+            viewer.pipeline.runWhenIdle(lane: .general) { begun.signal(); sweep.wait() }
+            defer { sweep.signal() }
+            XCTAssertTrue(spin(20) { begun.wait(timeout: .now()) == .success }, name)
             decoder.hold("\(name).jpg")
             let revision = viewer.pipeline.filesRevision
             var orders: [[String]] = [places(viewer)], shown = [panes(viewer)]
@@ -1010,6 +1014,7 @@ final class MergedFoldersTests: ViewerTestCase {
             spin(0.7) { look(); return false }
             XCTAssertFalse(viewer.pipeline.isMetadataComplete, "\(name): read already")
             decoder.release()
+            sweep.signal()
             XCTAssertTrue(spin(20) { look(); return viewer.pipeline.isMetadataComplete }, name)
             spin(0.7) { look(); return false }
             XCTAssertEqual(orders, [inTurn], name)
