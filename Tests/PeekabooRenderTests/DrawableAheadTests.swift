@@ -6,23 +6,33 @@ import XCTest
 /// The drawable taken ahead for the next frame (#188): a frame never waits for two takes, a take for another size is
 /// not waited for, and an idle or trimmed renderer holds none of its own.
 final class DrawableAheadTests: XCTestCase {
-    /// A layer whose `nextDrawable` can be held up (`delay`) or give none (`throttled`, as a throttled layer does after
-    /// its second), and that counts the calls made on the main thread.
+    /// A layer whose `nextDrawable` can be held up (`delay`, `hold`) or give none (`throttled`, as a throttled layer does
+    /// after its second), and that counts the calls made on the main thread.
     private final class SlowLayer: CAMetalLayer, @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = NSCondition()
         private var _delay = 0.0, _throttled = false, _mainCalls = 0, _calls = 0
+        private var _ended = Set<Int>(), heldFrom = Int.max
         var delay: Double { get { lock.withLock { _delay } } set { lock.withLock { _delay = newValue } } }
         var throttled: Bool { get { lock.withLock { _throttled } } set { lock.withLock { _throttled = newValue } } }
         var mainCalls: Int { lock.withLock { _mainCalls } }
         var calls: Int { lock.withLock { _calls } }
+        /// The calls that have come back, by their number (from 1): one that has not was not waited for.
+        var ended: Set<Int> { lock.withLock { _ended } }
+
+        /// Calls off the main thread from number `call` on wait until `letGo` (5 s at most, for a frame that waits for one).
+        func hold(from call: Int) { lock.withLock { heldFrom = call } }
+        func letGo() { lock.withLock { heldFrom = .max; lock.broadcast() } }
 
         override func nextDrawable() -> CAMetalDrawable? {
-            let (delay, throttled) = lock.withLock {
+            let (call, delay, throttled) = lock.withLock {
                 _calls += 1
                 if Thread.isMainThread { _mainCalls += 1 }
-                return (_delay, _throttled)
+                return (_calls, _delay, _throttled)
             }
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            let limit = Date().addingTimeInterval(5), isAhead = !Thread.isMainThread
+            lock.withLock { while isAhead, call >= heldFrom, lock.wait(until: limit) {} }
+            defer { _ = lock.withLock { _ended.insert(call) } }
             return throttled ? nil : super.nextDrawable()
         }
     }
@@ -38,6 +48,7 @@ final class DrawableAheadTests: XCTestCase {
     }
 
     override func tearDown() {
+        layer?.letGo()
         renderer = nil
         layer = nil
     }
@@ -49,17 +60,12 @@ final class DrawableAheadTests: XCTestCase {
 
     private func spin(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
 
-    /// Renders a frame; returns the ms the main thread spent in it.
-    private func frame() -> Double {
-        let start = Date()
-        renderer.render()
-        return Date().timeIntervalSince(start) * 1000
-    }
+    private func frame() { renderer.render() }
 
     /// Two frames of a size on the main thread, then the next one's taken ahead.
     private func warmUp() {
-        _ = frame()
-        _ = frame()
+        frame()
+        frame()
         XCTAssertEqual(layer.mainCalls, 2, "the first two frames of a size take theirs on the main thread")
         spin(1) { self.layer.calls == 3 }
         XCTAssertEqual(layer.calls, 3, "the next frame's drawable is taken on the queue")
@@ -67,7 +73,7 @@ final class DrawableAheadTests: XCTestCase {
 
     func testAFrameUsesTheDrawableTakenAhead() {
         warmUp()
-        _ = frame()
+        frame()
         XCTAssertEqual(layer.mainCalls, 2, "the frame took the drawable taken ahead")
     }
 
@@ -77,21 +83,23 @@ final class DrawableAheadTests: XCTestCase {
         warmUp()
         layer.throttled = true
         layer.delay = 0.3
-        _ = frame()   // takes the one held; the take started after it gets none, after 0.3 s
+        layer.hold(from: 5)
+        frame()   // takes the one held; the take started after it, the fourth, gets none, after 0.3 s
         var asked = 0
         renderer.onNeedsDisplay = { asked += 1 }
-        let first = frame()
-        XCTAssertLessThan(first, 450, "waited once, for the take on its way")
-        XCTAssertGreaterThan(first, 150, "the take on its way was waited for")
+        frame()
+        XCTAssertEqual(layer.ended, [1, 2, 3, 4], "waited once: for the take on its way, not for the next")
         XCTAssertEqual(layer.mainCalls, 2, "no take on the main thread after the one that came to nothing")
-        XCTAssertLessThan(frame(), 50, "a frame while the retry is on its way is skipped at once")
+        frame()
+        XCTAssertEqual(layer.ended, [1, 2, 3, 4], "a frame while the retry is on its way is skipped at once")
         XCTAssertEqual(layer.mainCalls, 2)
         layer.throttled = false
         layer.delay = 0
+        layer.letGo()
         spin(2) { asked > 0 }
         XCTAssertEqual(asked, 1, "the skipped frame is asked for once a drawable comes")
         let calls = layer.calls
-        _ = frame()
+        frame()
         XCTAssertEqual(layer.mainCalls, 2, "and drawn with it")
         spin(1) { self.layer.calls > calls }
     }
@@ -99,14 +107,15 @@ final class DrawableAheadTests: XCTestCase {
     /// After a resize the take ahead for the old size is not waited for: the frame takes its own at once.
     func testAResizeDoesNotWaitForTheTakeOfTheOldSize() {
         warmUp()
-        layer.delay = 0.3   // the take started after this frame is slow
-        _ = frame()
-        spin(0.05)
+        layer.hold(from: 4)
+        frame()
+        spin(1) { self.layer.calls == 4 }
         renderer.setViewSize(CGSize(width: 80, height: 60), backingScale: 1)
-        layer.delay = 0
-        XCTAssertLessThan(frame(), 150, "the take for the old size was waited for")
+        frame()
+        XCTAssertEqual(layer.ended, [1, 2, 3, 5], "the take for the old size was waited for")
         XCTAssertEqual(layer.mainCalls, 3)
-        spin(0.5)
+        layer.letGo()
+        spin(1) { self.layer.ended.contains(4) }
     }
 
     /// A trim (memory pressure, the window closed) lets go of the drawable held: the next frame takes its own on the
@@ -114,11 +123,11 @@ final class DrawableAheadTests: XCTestCase {
     func testATrimLetsGoOfTheDrawableHeld() {
         warmUp()
         spin(0.3)
-        _ = frame()
+        frame()
         XCTAssertEqual(layer.mainCalls, 2, "held however long the next frame takes")
         spin(1) { self.layer.calls == 4 }
         renderer.trim(critical: false)
-        _ = frame()
+        frame()
         XCTAssertEqual(layer.mainCalls, 3, "a trim let go of the drawable held")
         spin(0.1)
         XCTAssertEqual(layer.calls, 5, "nothing taken ahead after the first frame since the trim")
