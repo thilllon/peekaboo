@@ -263,6 +263,9 @@ public struct Keymap: Sendable, Equatable {
                 // The print panel for the photo on screen (#133), on every app's print key: generation 29, so a full file of 1
                 // to 30 gets it once.
                 n(.print, "cmd+p").since(29),
+                // Export the photo on screen (#127), on Photos' and Photoshop's letter for it: generation 33, so a full file of
+                // 1 to 32 gets it once.
+                n(.export(nil), "cmd+e").since(33),
             ]),
             DefaultGroup(title: "Move to (opt+N) and copy to (opt+shift+N) the slots named 1 to 9",
                          bindings: (1...9).flatMap { [n(.move("\($0)"), "opt+\($0)"), n(.copy("\($0)"), "opt+shift+\($0)")] }),
@@ -283,6 +286,8 @@ public struct Keymap: Sendable, Equatable {
                 n(.batch(.picks, .rename(nil)), "shift+f2").since(25),
                 // Print every pick (#133), beside the photo's cmd+p: generation 29.
                 n(.batch(.picks, .print), "cmd+shift+p").since(29),
+                // Export every pick (#127), beside the photo's cmd+e: generation 33.
+                n(.batch(.picks, .export(nil)), "cmd+shift+e").since(33),
             ]),
             DefaultGroup(title: "App", bindings: [
                 n(.config, "cmd+,"),

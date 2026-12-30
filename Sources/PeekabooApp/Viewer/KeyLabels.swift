@@ -183,7 +183,7 @@ enum KeyLabels {
             }
         case .openWith(let a): return "Open With \(a)"
         case .rename(let t): return t.map { "Rename as \($0)" } ?? "Rename…"
-        case .export(let recipe): return "Export: \(recipe)"
+        case .export(let recipe): return recipe.map { "Export: \($0)" } ?? "Export…"
         case .saveRotation: return "Save Rotation"
         case .print: return "Print…"
         case .batch(let scope, let action): return (scope == .picks ? "All Picks: " : "Filtered Photos: ") + title(action)

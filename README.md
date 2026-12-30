@@ -76,8 +76,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   on screen), bursts by gaps in capture time (⌥→ / ⌥← between them, ⇧B to browse within one), one key to copy every
   pick to a folder (`shift+c`, never overwriting) and one to move every reject to the Trash (⇧⌘⌫, after a confirmation;
   or to a slot such as `./_rejects`, File › Move All Rejects to…), each undone in one step, and a batch runner that runs a
-  move, a copy, the Trash, an app or a shell command (`exec:…`), makes a smaller JPEG or HEIC of each (`file.export:size=2048`),
-  or sets a rating, a label or a flag, on
+  move, a copy, the Trash, an app or a shell command (`exec:…`), makes a smaller JPEG or HEIC of each (⇧⌘E; ⌘E of the
+  photo on screen), or sets a rating, a label or a flag, on
   every pick or every photo of a filter in the background (Esc stops it), and renaming the photo (F2) or
   every pick (⇧F2) with a template of EXIF placeholders (`{date}_{camera}_{index:3}`, its RAW and sidecars along, never
   over another file, one undo), take a 5,000-photo shoot down to its keepers, over as many sittings as it takes: a folder opens again at the
@@ -195,6 +195,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⌘⌫ · ⌘Z | move to Trash · undo |
 | `m` · `c` · ⌥1–9 | move / copy to a slot |
 | ⌘C · ⌥⌘C · ⇧⌘R · `e` | copy image · copy path · reveal in Finder · open in editor |
+| ⌘E · ⇧⌘E | export the photo · every pick as a JPEG or HEIC: size, quality, metadata, folder and name in one sheet |
 | ⌘P · ⇧⌘P | print the photo · every pick, on contact sheets or one a page, or save them as a PDF |
 | ⇧⌘S · ⌥-drag · right-click | share sheet (File › Share All Picks… shares every pick) · drag the photo out into Finder or another app · file actions and marks |
 

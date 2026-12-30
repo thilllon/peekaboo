@@ -913,6 +913,21 @@ viewers score 21–26 dB and alias 10–25× more.
   and 250 ms, CR3 of 45 MP 90 and 301 ms, NEF of 46 MP 137 and 278 ms, PNG of 24 MP 173 and 283 ms; the ARW of 61 MP, which has
   no large JPEG and is decoded from its RAW data, 0.6 and 1.9 s. The JPEG takes 117 and 190 MB meanwhile and gives them back;
   Apple's RAW decoder takes 3.5 GB for that ARW (3.3 GB to show it).
+  Without a recipe a sheet asks (`file.export`, `ExportForm`). It is made when it is asked for and gone with its answer, as
+  only the closure that waits for that holds it. What the controls say is written as a recipe's text and read back by the
+  parser of the keys, so the sheet cannot answer what a key could not say; for a size, a slot or a folder it has its own words.
+  That runs for every letter typed (0.03 ms), so nothing in it looks at the disk: the new file is named as the recipe says,
+  before a name that another file has gets its number (beside the photo itself it has one, as the photo's names are known:
+  `FileOperations.exportName`), and only its folder is shown while the capture time its name needs is not known. The size and
+  the name are read again after every event of the sheet's window (`NSWindow.didUpdateNotification`), as the notifications of
+  the fields say too little and too much: a combo box tells of the rows that the arrow keys pass in its list as if they were
+  picked, and nobody tells of a syllable while it is composed. Export reads them once more: an assistive app may set a field
+  without an event. The slots are the config's of the moment, as Settings can be open behind the sheet. The answer is checked
+  against what the sheet asked about (the photo, the folder's opening, the filter), because a sheet stays open for as long as
+  it likes; the picks are read again. For the same reason a key's list of actions ends at this sheet and the rename sheet.
+  Pop-ups and sliders take the keyboard only with macOS's Keyboard navigation on, which is off at first, so theirs are
+  subclasses that always do. The rows are placed by hand, as Auto Layout took 18 ms more. Release build: 93 ms from the key
+  to the finished sheet the first time, 63 ms after that; 20 ms of each is drawing it.
   Importing (#131, `app.import`) is not a file action of the viewer: a window of its own (`ImportWindowController`), built
   at the first ⇧⌘I, over four types of the core. `ImportSource` finds cards without touching anything else: the mount table
   names the volumes, DiskArbitration describes the local ones under `/Volumes` that no other person mounted, and only one

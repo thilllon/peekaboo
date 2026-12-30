@@ -86,6 +86,7 @@ value it lists is the one in effect.
 | 30 | `"view.grid" = "shift+t"`, the key of the [thumbnail grid](#navigation-and-view) |
 | 31 | `"file.save_rotation" = "cmd+s"`, the key that [saves the rotation](#save-the-rotation) on screen into the JPEG |
 | 32 | `[import]` `to = "~/Pictures"` and `folder = "{date}"`, and `"app.import" = "cmd+shift+i"`: where the [import window](#import) copies cards to, and its key |
+| 33 | `"file.export" = "cmd+e"` and `"batch.picks:file.export" = "cmd+shift+e"`, the keys of [exporting](#export) |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -573,8 +574,9 @@ Bindings live in two tables:
   `[keys]`. (`[keys.normal]` is accepted as another name for `[keys]`.)
 
 Each entry is `"chord" = "action"` or `"chord" = ["action", "action", …]`; a list runs its actions in
-order, so `"shift+3" = ["meta.rate:3", "nav.next"]` rates and advances. `[keymap] defaults` says what
-the entries go on:
+order, so `"shift+3" = ["meta.rate:3", "nav.next"]` rates and advances. It ends at `file.rename` and
+`file.export`, in a batch too, when they ask in a sheet: with a template or a recipe it goes on.
+`[keymap] defaults` says what the entries go on:
 
 - **`defaults = false`: the file is the whole keymap.** This is the file Peekaboo writes: every default
   binding is a line of `[keys]` or `[keys.zoomed]`, grouped under short headings. Delete a line (or a key
@@ -834,9 +836,9 @@ pin.
 | `file.move_rejects:<target>` | move every photo of the folder flagged Reject to a slot, a path, `ask` or `last`; a relative one (`./_rejects`) is a folder next to each photo |
 | `file.rename`, `file.rename:<template>` | rename the photo on screen in a sheet, or to what a template makes of it without asking (see [rename](#rename)); undoable |
 | `file.save_rotation` | write the rotation and flips on screen into the photo's JPEG without recompressing it (see [save the rotation](#save-the-rotation)); undoable |
-| `file.export:<recipe>` | a JPEG or a HEIC of the photo on screen, smaller and without the location if you like: `file.export:size=2048 to=./Web` (see [export](#export)); undoable |
+| `file.export`, `file.export:<recipe>` | a JPEG or a HEIC of the photo on screen, smaller and without the location if you like: as a sheet asks, or as a recipe says without asking: `file.export:size=2048 to=./Web` (see [export](#export)); undoable |
 | `file.print` | the print panel for the photo on screen, on paper or as a PDF (see [print](#print)) |
-| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.export:<recipe>`, `file.print`, `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
+| `batch.picks:<action>`, `batch.filtered:<action>` | run `file.trash`, `file.move:<target>`, `file.copy:<target>`, `file.open_with:<app>`, `file.rename`, `file.export`, `file.print`, `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` or `exec:<command>` on every pick, or every photo the [filter](#filters) keeps, in the background (see [batches](#batches)) |
 | `file.reveal` | show the file in Finder |
 | `file.copy_path`, `file.copy_name` | copy the POSIX path / the file name as text, the name [letter for letter](#move-and-copy) |
 | `file.copy_image` | copy the file and its image (pasting into Finder pastes the file; image apps get pixels) |
@@ -922,6 +924,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `file.rename` | `f2` (`fn` + F2, unless the F keys are set to be standard function keys) |
 | `file.save_rotation` | `cmd+s` |
 | `file.print` | `cmd+p` |
+| `file.export` | `cmd+e` |
 | `meta.rate:0`…`5` | `0`…`5` |
 | `meta.label:red` `yellow` `green` `blue` | `6` `7` `8` `9` |
 | `meta.flag:pick` `reject` `none` | `p` `x` `u` |
@@ -932,6 +935,7 @@ The file Peekaboo writes lists exactly these, in `[keys]` and `[keys.zoomed]` (o
 | `view.bursts` | `shift+b` |
 | `batch.picks:file.rename` | `shift+f2` |
 | `batch.picks:file.print` | `cmd+shift+p` |
+| `batch.picks:file.export` | `cmd+shift+e` |
 | `app.config` | `cmd+,` |
 | `view.help` | `?` `cmd+/` |
 | `app.close` | `cmd+w` `q` |
@@ -1332,7 +1336,7 @@ action is one of these, written as on its own:
 | `file.copy:<target>` | the same as `file.copy_picks` / `file.copy_filtered`: never replacing a file, skipping copies made before |
 | `file.open_with:<app>` | in one app, all at once |
 | `file.rename`, `file.rename:<template>` | one [rename](#rename) template for every photo, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
-| `file.export:<recipe>` | a JPEG or a HEIC of it, as an [export](#export) of one photo makes: `{index}` and `{count}` count among the photos of the batch |
+| `file.export`, `file.export:<recipe>` | a JPEG or a HEIC of it, as an [export](#export) of one photo makes, asked for in a sheet or given: `{index}` and `{count}` count among the photos of the batch |
 | `file.print` | one print, on contact sheets or a photo a page, on paper or as a PDF (see [print](#print)) |
 | `meta.rate:<n>`, `meta.label:<colour>`, `meta.flag:<flag>` | the [rating, label or flag](#ratings-labels-and-flags), without asking; `0` and `none` clear it |
 | `exec:<command>` | the command, once per photo, one after another: `{index}` and `{count}` count among the photos of the batch |
@@ -1461,8 +1465,27 @@ known yet.
 
 ### Export
 
-`file.export:<recipe>` makes a new file of the photo on screen, for the web or for whoever gets it: a JPEG or a HEIC of the
-size you say, turned and flipped as you see it, without the place where it was taken. No key does it at first; bind one:
+`file.export` (`cmd+e`, File › Export…, the [context menu](#share-drag-out-and-the-context-menu)) makes a new file of the photo on
+screen, for the web or for whoever gets it: a JPEG or a HEIC of the size you say, turned and flipped as you see it, without the
+place where it was taken. `batch.picks:file.export` (`cmd+shift+e`, File › All Picks: Export…) makes one of every pick, and File
+› Filtered Photos: Export… one of every photo the [filter](#filters) keeps.
+
+A sheet asks what to make. Return in it exports: a JPEG in full size, in a folder `Export` next to each photo, the first time,
+and what you chose for the last export after that, whether of one photo or of many, also after a restart. (The answers are in
+Peekaboo's defaults, `PeekabooExportRecipe`, not in this file.)
+
+- **Long side** has the usual sizes and takes any number of pixels from 16 to 65535. **Folder** has your slots, and Other Folder…
+  any other. **Name** is a template as for a [rename](#rename); the new file, or the first one, is named under it with its folder.
+  When another file there has that name, the export gets a number as it is made.
+- **For a key** is the same export as an action: select it, copy it (⌘C) and bind it under `[keys]` (in single quotes when there
+  is a `"` or a `\` in it), or paste it under Add an action in Settings › Keyboard, and that key exports without asking.
+- What cannot be is said there in red, and Export is off until it is put right: an unknown placeholder, a size that is no
+  number, a slot that is no longer in this file. The sheet follows the slots: one that you add or change in Settings or here
+  meanwhile is in it at once.
+- Tab goes to every field, and Escape cancels. The answer is for the photo that the sheet named, or for the picks there are by
+  then: when another photo, folder or filter came meanwhile, nothing is exported, and a toast says so.
+
+`file.export:<recipe>` exports without asking, always in the same way:
 
 ```toml
 [keys]
@@ -1508,12 +1531,13 @@ needs a slot.
   file is there under its name once it is whole.
 - **⌘Z** puts the export in the Trash, unless you edited it meanwhile, and ⇧⌘Z takes it back from there. The photo itself is
   only ever read.
-- **Every pick, or every photo of a filter**: `batch.picks:file.export:<recipe>` and `batch.filtered:file.export:<recipe>` make
-  one of each, in the folder's order (`Exporting picks to Web: 12 of 37…`, then `Exported 37 picks to Web · 52 MB · ⌘Z`; one ⌘Z
-  puts them all in the Trash). A photo turned on screen alone is not turned in them: [save its rotation](#save-the-rotation)
-  first. Two photos of one name, from two folders, both go into one, the second with a number. What is there already is left out,
-  so after three more picks the same key makes three more exports. With `{index}` in the name the photos after a new pick count on
-  from it and are all made again, under other names: undo the first exports before that, or take a new folder.
+- **Every pick, or every photo of a filter**: `batch.picks:file.export` and `batch.filtered:file.export`, with a recipe or the
+  sheet, make one of each, in the folder's order (`Exporting picks to Web: 12 of 37…`, then `Exported 37 picks to Web · 52 MB
+  · ⌘Z`; one ⌘Z puts them all in the Trash). A photo turned on screen alone is not turned in them: [save its
+  rotation](#save-the-rotation) first. Two photos of one name, from two folders, both go into one, the second with a number.
+  What is there already is left out, so after three more picks the same key makes three more exports. With `{index}` in the
+  name the photos after a new pick count on from it and are all made again, under other names: undo the first exports before
+  that, or take a new folder.
 - **Every photo is there, or named**: one that cannot be exported does not stop the others, and the summary says which those are
   (`Exported 34 of 37 picks to Web · 48 MB · 3 failed: Cannot export IMG_0042.CR3: Damaged file or not an image (also
   IMG_0050.CR3, IMG_0061.jpg) · ⌘Z`; it has room for 13 names). The same key again tries these once more. A full disk ends the batch,
@@ -1620,6 +1644,7 @@ sheet shows; what you choose in it is between you and it.
 | `exec:` | an error: a script has a shell of its own |
 | `file.print`, in a batch too | an error: macOS's print panel prints with Return, which you may be typing for something else when it comes. Press ⌘P or ⇧⌘P in Peekaboo, or print the files of `list photos` in the script itself |
 | `app.import` | an error: Return imports in the window it opens. Press ⇧⌘I in Peekaboo |
+| `file.export` without a recipe, in a batch too | an error: Return exports in the sheet it opens. Say what to make: `file.export:size=2048 to=<slot>`, `batch.picks:file.export:size=2048 to=<slot>` |
 | a folder that is not under `[slots]` by its full path (`/…`, `~/…`), an app that is not under `[apps]` (`file.copy:~/Album`, an export without `to=`, `file.open_with:Preview`, in a batch too) | `file.copy:~/Album does not run for another app: name a folder by its full path under [slots] in config.toml`. Nor does a slot with a relative path (`./_keep`, `../Selects`): its folder depends on the path the photo was opened by, which the other app may have chosen. Nor does `last`: a script cannot know which folder that is. `ask` does. Your own bindings take any folder and app |
 | a question of Peekaboo's is open | `Peekaboo is asking something: answer it first` |
 
@@ -1678,8 +1703,8 @@ can open the file. A [command of another app](#shortcuts-applescript-and-the-com
   copy; the photo stays in the folder), wherever the image is and whatever its zoom. A plain drag still pans a zoomed
   photo or moves the window. A drag back onto the window opens nothing.
 - **Context menu**: a right-click (or control-click) on the viewer, below the title bar, lists Open With…, Reveal in
-  Finder, Share…, Print…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, the rating, label and flag (the photo's
-  own checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
+  Finder, Share…, Print…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, Export…, the rating, label and flag (the
+  photo's own checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
   compare mode it is about the pane under the pointer, which it selects.
 
 The share picker and the menu are made when you ask for them: nothing of them is built at launch or as you browse.

@@ -124,6 +124,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             // Nor the rename sheet: a test answers it (`answerRename`), else it is cancelled.
             actions.askRename = { [weak self] question, _, answer in answer(self?.answerRename?(question)) }
+            // Nor the export sheet, likewise (`answerExport`).
+            actions.askExport = { [weak self] question, _, answer in answer(self?.answerExport?(question)) }
             // Nor the print panel, and nothing goes to a printer: a test runs the print (`answerPrint`), else it is cancelled.
             actions.runPrint = { [weak self] operation, pages, _ in
                 guard let answer = self?.answerPrint else {
@@ -138,6 +140,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var fileActionsMade: FileActions?
     /// A headless viewer's rename sheet (#125): what a test types in it, nil to cancel. Tests only.
     var answerRename: ((FileActions.RenameQuestion) -> String?)?
+    /// A headless viewer's export sheet (#127): the recipe that a test has it give, nil to cancel. Tests only.
+    var answerExport: ((ExportQuestion) -> ExportRecipe?)?
     /// A headless viewer's print (#133): what a test does with it in the print panel's place, nil to cancel. Tests only.
     var answerPrint: ((_ operation: NSPrintOperation, _ pages: PrintPages) -> Void)?
     /// A headless viewer's `file.open_with` (and its batch): the files and the app it would open them in. Tests only.
@@ -3337,7 +3341,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             printPhotos(files)
         case .rate, .label, .flag:
             handle(fileActions.markAll(action, files, photos: photos))
-        case .export(let recipe):
+        case .export(nil):
+            let open = openGeneration
+            askExport(files, photos.counted(files.count).capitalized, id: Action.batch(scope, action).id) { [weak self] recipe in
+                guard let self else { return }
+                // From the start, as a rename; the filter may have been changed behind the sheet too.
+                guard open == self.openGeneration else { return self.refuse("Nothing exported: a folder was opened first") }
+                guard scope == .picks || self.filter == kept else { return self.refuse("Nothing exported: the filter was changed first") }
+                self.runBatch(scope, .export(recipe))
+            }
+        case .export(let recipe?):
             // A turn on screen is of one photo there, not of the photos of a set.
             handle(fileActions.exportAll(files, fromRAW: pipeline.rawChoices, as: recipe, captures: pipeline.captureIndex, of: photos,
                                          givingWay: pipeline.givingWay(), context: context))
@@ -3388,8 +3401,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 guard text != question.text else { return self.refuse(nil) }
                 guard self.canRename() else { return }
                 // The photo it was asked for, as it is listed now (its RAW may have come; another app may have renamed it).
-                guard let shown = self.pipeline.currentFile,
-                      shown == file || (file.fileID != 0 && shown.fileID == file.fileID && shown.byteSize == file.byteSize) else {
+                guard let shown = self.pipeline.currentFile, Self.isSame(shown, file) else {
                     self.refuse("Nothing renamed: another photo is on screen now")
                     return
                 }
@@ -3398,6 +3410,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return
         }
         rename(file, as: template)
+    }
+
+    /// `shown` is the photo `asked`, which another app may have renamed since.
+    private static func isSame(_ shown: ImageFile, _ asked: ImageFile) -> Bool {
+        shown == asked || (asked.fileID != 0 && shown.fileID == asked.fileID && shown.byteSize == asked.byteSize)
     }
 
     /// Before the photo on screen is listed with them, its RAW and sidecars are not known, and would stay behind.
@@ -3426,10 +3443,38 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         handle(fileActions.rename(file, as: text, capture: capture))
     }
 
-    /// `file.export:<recipe>` (#127): a new file from the photo on screen (in compare mode, the selected pane's) as it is turned
-    /// there, and from its RAW data when it shows these.
-    private func export(_ recipe: String) {
+    /// Asks in the sheet, which starts from its last answers, what to make of `files` (`which`: `37 Picks`, or a photo's name),
+    /// then runs `export` with it. `id`: the action that asked.
+    private func askExport(_ files: [ImageFile], _ which: String, id: String, _ export: @escaping (String) -> Void) {
+        guard let window = frontWindow, window.isVisible else { return }
+        let isOne = files.count == 1
+        let question = ExportQuestion(
+            title: "Export \(which)",
+            informative: "\(isOne ? "A copy" : "Copies") in a new format. Smaller photos keep their size, HDR photos are exported in SDR, "
+                + "and nothing is ever replaced. Undo (⌘Z) puts the \(isOne ? "copy" : "copies") in the Trash.",
+            id: id, start: uiState.exportRecipe(), first: files[0], count: files.count,
+            capture: pipeline.captureIndex.metadata(of: files[0]) ?? pipeline.info(for: files[0])?.capture)
+        fileActions.askExport(question, window) { [weak self] recipe in
+            guard let self, let recipe else { return }
+            self.uiState.setExportedRecipe(recipe.text)
+            export(recipe.text)
+        }
+    }
+
+    /// `file.export` (#127): a new file from the photo on screen (in compare mode, the selected pane's) as it is turned there, and
+    /// from its RAW data when it shows these: as `recipe` says, or the sheet (nil).
+    private func export(_ recipe: String?) {
         guard let file = pipeline.currentFile else { return }
+        guard let recipe else {
+            return askExport([file], "“\(file.name)”", id: Action.export(nil).id) { [weak self] recipe in
+                guard let self else { return }
+                // The photo it was asked for, as `rename` has it.
+                guard let shown = self.pipeline.currentFile, Self.isSame(shown, file) else {
+                    return self.refuse("Nothing exported: another photo is on screen now")
+                }
+                self.export(recipe)
+            }
+        }
         // Right after a step the photo before is still on screen, turned its own way.
         let turn = isShowing(file) ? renderer.userOrientation : .up
         let photo = ExportPhoto(file: file, fromRAW: pipeline.decodesRAW(file), turn: turn)
@@ -3890,7 +3935,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         var items = [item(.openWithChooser), item(.reveal), item(.share), item(.print), NSMenuItem.separator(),
                      item(.copyImage), item(.copyPath), item(.copyName), .separator(),
-                     item(.move("ask"), "Move to…"), item(.copy("ask"), "Copy to…"), .separator()]
+                     item(.move("ask"), "Move to…"), item(.copy("ask"), "Copy to…"), item(.export(nil)), .separator()]
         if config.ratingStorage == .finderTags {
             // Known once the folder's tag read or the photo's own has landed (the HUD shows the latter's at once).
             let marks: CullMarks? = picksKnown || tags[file.url] != nil ? picks.marks(of: file) : nil
@@ -4212,7 +4257,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// Run what a key, a menu item or a script asks for, as the window in front means it: in the thumbnail grid a step goes
     /// the way its key points (`chord`), and what is about the picture is done in the viewer, which comes forward. The list
     /// ends at a mark, a copy, a move, a delete or a Trash that is refused as the photo's companions are not known yet (#217), or
-    /// as the photo is on its way (#244) or its rotation is being saved (#126).
+    /// as the photo is on its way (#244) or its rotation is being saved (#126), and at an action that asks in a sheet, whose answer
+    /// is for what is on screen then.
     func run(_ actions: [Action], chord: KeyChord? = nil, isRepeat: Bool = false) {
         for action in actions {
             let waits = waitsForCompanions(action) != nil
@@ -4221,7 +4267,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             } else {
                 perform(action, isRepeat: isRepeat)
             }
-            if waits { break }
+            if waits || Self.asksInSheet(action) { break }
+        }
+    }
+
+    private static func asksInSheet(_ action: Action) -> Bool {
+        switch action {
+        case .rename(nil), .export(nil), .batch(_, .rename(nil)), .batch(_, .export(nil)): return true
+        default: return false
         }
     }
 
@@ -4321,13 +4374,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         // Behind the print panel (or a sheet it opens, to save a PDF) nothing happens to the photo either.
         if frontWindow?.attachedSheet != nil, !Self.appMenuActions.contains(action) { return false }
+        let isHidden = frontWindow?.isVisible != true
         switch action {
-        case .print where frontWindow?.isVisible != true, .batch(_, .print) where frontWindow?.isVisible != true: return false
+        case .print where isHidden, .export(nil) where isHidden, .batch(_, .print) where isHidden, .batch(_, .export(nil)) where isHidden:
+            return false
         case .open, .importPhotos, .quit, .config, .configFile, .reloadConfig, .makeDefault, .help, .hud, .hudHide, .undo, .redo,
              .background, .autoAdvance, .pixelGrid, .bursts, .histogram, .clipping, .focusPeaking, .exposureBoost:
             return true
         case .fullscreen, .fullscreenNative, .close, .escape, .imageList, .metadata, .grid:
-            return frontWindow?.isVisible == true  // (the viewer, if it is minimized, comes back for what is its own)
+            return !isHidden  // (the viewer, if it is minimized, comes back for what is its own)
         case .filter("none"), .copyFiltered, .batch(.filtered, _):
             return filter != nil && pipeline.currentFile != nil
         default:
@@ -4674,6 +4729,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         switch each {
         case .exec: return "exec: does not run for another app: run the command yourself"
         case .print: return "\(action.id) does not run for another app: press its key, as Return prints in the panel it opens"
+        case .export(nil):
+            return "\(action.id) does not run for another app, as it asks in a sheet: say what to make and a slot to put it in, as in "
+                + "\(action.id):size=2048 to=web"
         case .importPhotos: return "\(action.id) does not run for another app: press its key, as Return imports in the window it opens"
         case .openWith(let app):
             guard config.apps[app] == nil else { return nil }
@@ -4847,7 +4905,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .filter(let criterion)?: kept = (filter ?? BrowseFilter()).toggling(criterion)
         case .picksOnly?: kept = (filter ?? BrowseFilter()).toggling("picks")
         case .batch(_, .rename)? where sortsByCapture: return true
-        case .batch(_, .export(let recipe))? where sortsByCapture && (try? ExportRecipe(recipe))?.numbers == true: return true
+        case .batch(_, .export(let recipe?))? where sortsByCapture && (try? ExportRecipe(recipe))?.numbers == true: return true
         case .copyFiltered?, .batch(.filtered, _)?: kept = filter
         default: return false
         }

@@ -773,7 +773,8 @@ final class GridWindowTests: ViewerTestCase {
         XCTAssertTrue(viewer.gridInFront)
     }
 
-    /// The Trash, a rename and a print are for the photo with the border, and the sheets of the last two are the grid's.
+    /// The Trash, a rename, an export and a print are for the photo with the border, and the sheets of the last three are the
+    /// grid's.
     func testFileActionsAreForThePhotoWithTheBorder() throws {
         let trash = root.appendingPathComponent("Trash", isDirectory: true)
         FileOperations.trashFolder = trash
@@ -795,6 +796,13 @@ final class GridWindowTests: ViewerTestCase {
         viewer.run([.rename(nil)])
         XCTAssertTrue(spin(20) { asked != nil })
         XCTAssertEqual(asked?.title, "Rename “img07.jpg”")
+        XCTAssertTrue(asked?.window === grid.window)
+        try fileActions(viewer).askExport = { question, window, answer in
+            asked = (question.title, window)
+            answer(nil)
+        }
+        viewer.run([.export(nil)])
+        XCTAssertEqual(asked?.title, "Export “img07.jpg”")
         XCTAssertTrue(asked?.window === grid.window)
         var printedOn: NSWindow?
         try fileActions(viewer).runPrint = { operation, pages, window in

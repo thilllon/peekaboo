@@ -2330,10 +2330,9 @@ final class FileActions {
     /// A headless viewer's dismisses it, so that no test pops a menu up.
     var pickDestination: ((NSMenu) -> Int?)?
 
-    /// Slot picker: 1–9 (or the slot's key) choose, Return repeats the last destination. One that a command of another app
-    /// raised (#134) comes unasked, as its alerts do (`question`): no item has a key there.
-    private func askDestination(title: String, prompt: String, context: FileActionContext) -> Chosen? {
-        let slots = config().slots
+    /// Every slot of `slots` with the folder it is for a photo at `url`, 1 to 9 first, as the slot picker and the export sheet
+    /// list them.
+    static func slotChoices(_ slots: [String: String], for url: URL) -> [(name: String, folder: URL, title: String)] {
         let names = slots.keys.sorted { a, b in
             switch (Int(a), Int(b)) {
             case let (x?, y?): return x < y
@@ -2342,6 +2341,17 @@ final class FileActions {
             default: return a < b
             }
         }
+        return names.compactMap { name in
+            FileOperations.destination(for: name, slots: slots, imageURL: url).map {
+                (name, $0, "\(name)   \($0.lastPathComponent)  (\(slots[name]!))")
+            }
+        }
+    }
+
+    /// Slot picker: 1–9 (or the slot's key) choose, Return repeats the last destination. One that a command of another app
+    /// raised (#134) comes unasked, as its alerts do (`question`): no item has a key there.
+    private func askDestination(title: String, prompt: String, context: FileActionContext) -> Chosen? {
+        let slots = config().slots
         let picker = MenuPicker()
         let menu = NSMenu(title: title)
         menu.autoenablesItems = false
@@ -2357,10 +2367,8 @@ final class FileActions {
             choices.append(choice)
         }
         if let last = lastDestination { add("Last: \(last.lastPathComponent)", Chosen(folder: last), key: "\r") }
-        for name in names {
-            guard let url = FileOperations.destination(for: name, slots: slots, imageURL: context.file.url) else { continue }
-            add("\(name)   \(url.lastPathComponent)  (\(slots[name]!))", Chosen(folder: url, slot: name),
-                key: name.count == 1 ? name : "")
+        for slot in Self.slotChoices(slots, for: context.file.url) {
+            add(slot.title, Chosen(folder: slot.folder, slot: slot.name), key: slot.name.count == 1 ? slot.name : "")
         }
         menu.addItem(.separator())
         let other = menu.addItem(withTitle: "Other Folder…", action: #selector(MenuPicker.pick(_:)),
@@ -2983,6 +2991,36 @@ final class FileActions {
             group.wait()
             return found
         }
+    }
+
+    /// Asks what to export and how (`ExportQuestion`) in a sheet on `window`, built when used; `answer` gets the recipe, nil when
+    /// cancelled. Tests answer it themselves: a headless viewer never shows the sheet.
+    lazy var askExport: (_ question: ExportQuestion, _ window: NSWindow, _ answer: @escaping (ExportRecipe?) -> Void) -> Void = {
+        [unowned self] asked, window, answer in
+        let (alert, form) = exportSheet(asked)
+        alert.beginSheetModal(for: window) { answer($0 == .alertFirstButtonReturn ? self.exported(form) : nil) }
+    }
+
+    /// What Export in the sheet answers: what its fields hold then. A text that an assistive app has just set there may be a wrong
+    /// one before the sheet has seen it: nothing is exported, and a toast says why. The undos that wait are for something else.
+    func exported(_ form: ExportForm) -> ExportRecipe? {
+        form.look()
+        if form.recipe == nil { onLateResult?(.failed("Nothing exported: \(form.key.stringValue)", .incomplete, seconds: 6)) }
+        return form.recipe
+    }
+
+    /// The sheet of `askExport` and its controls, which only what waits for its answer holds. Making it shows nothing.
+    func exportSheet(_ asked: ExportQuestion) -> (alert: NSAlert, form: ExportForm) {
+        let alert = question(asked.title, asked.informative, "Export")
+        let form = ExportForm(asked, slots: { [config] in config().slots }, chooseFolder: FilesPane.chooseFolder)
+        let export = alert.buttons[0]
+        form.onChange = { [unowned form, weak export] in export?.isEnabled = form.recipe != nil }
+        form.onChange?()
+        alert.accessoryView = form.view
+        alert.window.initialFirstResponder = form.name
+        NotificationCenter.default.addObserver(form, selector: #selector(ExportForm.look), name: NSWindow.didUpdateNotification,
+                                               object: alert.window)
+        return (alert, form)
     }
 
     /// `file.export:<recipe>`: a new file made from `photo` on a queue of its own, after those asked for before. Until then nothing
