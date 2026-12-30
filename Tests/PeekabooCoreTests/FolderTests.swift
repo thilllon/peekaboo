@@ -246,6 +246,47 @@ final class FolderTests: XCTestCase {
         watcher.cancel()
     }
 
+    /// A folder that another app fills never rests as long as the debounce (here: for a minute): it is reported once in the
+    /// longest wait, counted from the first event since the report before.
+    func testAFolderThatNeverRestsIsReportedOnceASecond() throws {
+        var reports = [Trace.now()]
+        let watcher = try XCTUnwrap(FolderWatcher(directory: directory, debounce: 60, longestWait: 0.4) { reports.append(Trace.now()) })
+        defer { watcher.cancel() }
+        let deadline = giveUp(after: 1)
+        var files = 0
+        while reports.count < 4, Date() < deadline {
+            try touch("DSC\(files).jpg", bytes: 1)
+            files += 1
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(reports.count, 4, "photos came without a pause and nobody was told")
+        for (last, next) in zip(reports, reports.dropFirst()) {
+            XCTAssertGreaterThan(Double(next - last) / 1e6, 390, "reported before the longest wait was over")
+        }
+    }
+
+    /// The longest wait ends while the app writes a file of its own, as that lasts on a slow disk: the wait begins again, not in
+    /// every turn of the main thread, and what is only the app's own is not reported.
+    func testAWaitThatEndsDuringTheAppsOwnChangeBeginsAgain() throws {
+        var fired = 0
+        let watcher = try XCTUnwrap(FolderWatcher(directory: directory, debounce: 60, longestWait: 0.1) { fired += 1 })
+        defer { watcher.cancel() }
+        func cpu() -> Double { Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e6 }
+        watcher.ownChangeBegins()
+        let before = FolderWatcher.modificationTime(of: directory)
+        try touch("DSC1.xmp", bytes: 1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))  // its event came, and the wait has ended
+        let began = cpu()
+        for _ in 0..<5 { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
+        XCTAssertLessThan(cpu() - began, 200, "of the main thread in a second, for a change that is not reported yet")
+        XCTAssertEqual(fired, 0, "the app's own change was reported while it was being made")
+        watcher.ownChange(from: before, left: FolderWatcher.modificationTime(of: directory))
+        let deadline = giveUp(after: 1)
+        while watcher.ownChangesIgnored == 0, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertEqual(watcher.ownChangesIgnored, 1)
+        XCTAssertEqual(fired, 0)
+    }
+
     func testReadAheadAdvisesExistingFiles() throws {
         try touch("r.jpg", bytes: 300_000)
         XCTAssertTrue(ReadAhead.adviseNow(directory.appendingPathComponent("r.jpg"), length: ReadAhead.headBytes))
