@@ -9,11 +9,34 @@ public struct ImportReport: Sendable {
     public internal(set) var total = 0
     /// How many of them a destination still lacks, each counted once whatever the reasons; without those that Stop left.
     public internal(set) var missing = 0
+    /// The same with those that Stop left: what the next import of the same files has to bring.
+    public internal(set) var left = 0
     public internal(set) var seconds = 0.0
-    /// The files that were not copied, each with the reason: `EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`.
+    /// The files that were not copied, each with the reason: `EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`. Those
+    /// that one of two places alone did not get are in `places`.
     public internal(set) var failures: [String] = []
-    /// What else is to be known, a sentence each: photos without their Finder tags, a folder of a card that could not be listed.
+    /// What of the cards and folders could not even be listed, with the reason.
+    public var unread: [String] = []
+    /// What else is to be known, a sentence each: photos without their Finder tags, a disk that may not have kept everything.
     public var notes: [String] = []
+
+    /// One of two places.
+    public struct Place: Equatable, Sendable {
+        public let name: String
+        /// The files it lacked, and how many of them it got.
+        public let needed: Int
+        public let got: Int
+        /// Those it did not get though the card gave them, each with the reason; without the ones that the end of its disk left.
+        public let failures: [String]
+        /// Its disk did not fail to keep what it got.
+        public let isKept: Bool
+        /// It has every file.
+        public var isWhole: Bool { got == needed && isKept }
+    }
+    /// Where the files went, when there are two places.
+    public internal(set) var places: [Place] = []
+    /// The two are known to be on two drives.
+    public internal(set) var areTwoDisks = false
 
     /// Cards that were taken out, with the files that were not copied from them.
     public struct Gone: Equatable, Sendable {
@@ -27,6 +50,8 @@ public struct ImportReport: Sendable {
         public let name: String
         public let reason: String
         public var files: Int
+        /// The folder that lacks them: that place, when the disk has both, or `it`, when the folder itself ended.
+        public var folder: String?
     }
     public internal(set) var ended: [Ended] = []
 
@@ -49,7 +74,21 @@ public struct ImportReport: Sendable {
     }
     public internal(set) var timing = Timing()
 
-    public var isAllWell: Bool { missing == 0 && notes.isEmpty && !isStopped && refused == nil }
+    public var isAllWell: Bool { missing == 0 && unread.isEmpty && notes.isEmpty && !isStopped && refused == nil }
+
+    /// Places that lacked files and have all of them now.
+    private var whole: [Place] { places.filter { $0.isWhole && $0.got > 0 } }
+
+    /// Which of two places have everything that was copied: ` to 2 disks` (` to 2 places` when nothing says that they are on two
+    /// drives), or ` to Backup`, the only one that lacked files or that got them all; else empty. Both are never named when one
+    /// lacks a file or may not have kept it, nor when a part of a card could not be read: somebody may format the cards because
+    /// of it.
+    public var destination: String {
+        let whole = whole
+        if whole.count == 1, whole[0].got >= copied { return " to \(whole[0].name)" }
+        guard whole.count == 2, unread.isEmpty, whole.allSatisfy({ $0.got == copied }) else { return "" }
+        return " to 2 \(areTwoDisks ? "disks" : "places")"
+    }
 
     /// What the import window says at the end: what was copied, then disks, cards and files.
     public var text: String {
@@ -58,18 +97,32 @@ public struct ImportReport: Sendable {
         if isStopped {
             lines.append("Stopped: \(copied.formatted()) of \(Self.files(total)) copied and checked. Import goes on where it stopped.")
         } else {
-            lines.append("\(Self.files(copied)) copied and checked in \(Self.duration(seconds)).")
+            let whole = whole, destination = destination
+            // (A file that one place alone did not get does not count as copied.)
+            let count = whole.count == 1 && !destination.isEmpty ? whole[0].got : copied
+            let each = whole.count == 2 && unread.isEmpty && destination.isEmpty
+                ? ": " + whole.map { "\($0.got.formatted()) to \($0.name)" }.joined(separator: ", ") : ""
+            lines.append("\(Self.files(count)) copied\(destination) and checked in \(Self.duration(seconds))\(each).")
         }
-        for end in ended { lines.append("\(end.name) \(end.reason): \(Self.files(end.files)) \(end.files == 1 ? "is" : "are") not on it.") }
+        for end in ended {
+            lines.append("\(end.name) \(end.reason): \(Self.files(end.files)) \(end.files == 1 ? "is" : "are") not "
+                + (end.folder.map { "in \($0)." } ?? "on it."))
+        }
         for card in gone {
             lines.append("\(card.source) was taken out: \(Self.files(card.files)) not copied. Put it back and press Import: what is there "
                 + "already is skipped.")
         }
-        if !failures.isEmpty {
-            lines.append("\(Self.files(failures.count)) \(failures.count == 1 ? "was" : "were") not copied:")
+        for (failures, place) in [(failures, "")] + places.map({ ($0.failures, " to \($0.name)") }) where !failures.isEmpty {
+            lines.append("\(Self.files(failures.count)) \(failures.count == 1 ? "was" : "were") not copied\(place):")
             lines += failures
         }
-        return (lines + notes).joined(separator: "\n")
+        lines += notes
+        if !unread.isEmpty {
+            lines.append(unread.count == 1 ? "This could not be read, and nothing of it was copied:"
+                : "These could not be read, and nothing of them was copied:")
+            lines += unread
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// `1 file`, `2,226 files`.

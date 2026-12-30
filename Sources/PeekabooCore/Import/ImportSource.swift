@@ -41,14 +41,22 @@ public struct ImportSource: Equatable, Sendable {
 
     /// `sources`, with names that tell them apart: two folders called `DCIM` are `Canon/DCIM` and `Nikon/DCIM`.
     public static func apart(_ sources: [ImportSource]) -> [ImportSource] {
-        let paths = sources.map { $0.root.path.split(separator: "/") }
-        return sources.indices.map { n in
-            var source = sources[n], count = 1
+        zip(sources, ends(of: sources.map(\.root.path))).map { source, end in
+            var source = source
+            if end.contains("/") { source.name = end }
+            return source
+        }
+    }
+
+    /// The ends of `paths` that tell them apart: `DCIM` and `Shoots`, `Canon/DCIM` and `Nikon/DCIM`.
+    static func ends(of paths: [String]) -> [String] {
+        let paths = paths.map { $0.split(separator: "/") }
+        return paths.indices.map { n in
+            var count = 1
             while count < paths[n].count, paths.indices.contains(where: { $0 != n && paths[$0].suffix(count) == paths[n].suffix(count) }) {
                 count += 1
             }
-            if count > 1 { source.name = paths[n].suffix(count).joined(separator: "/") }
-            return source
+            return paths[n].suffix(count).joined(separator: "/")
         }
     }
 
@@ -82,10 +90,12 @@ public struct ImportSource: Equatable, Sendable {
     /// It is still what was found: a card that was taken out leaves nothing at its place, or a folder of another device.
     var isThere: Bool { Self.look(root.path).device == device }
 
-    /// `folder`, there or not, is this source's or inside it, by whatever path it is reached.
-    public func holds(_ folder: URL) -> Bool {
+    /// `folder`, there or not, is this source's or inside it, by whatever path it is reached: a link, another letter case.
+    public func holds(_ folder: URL) -> Bool { Self.isFolder(folder, in: root) }
+
+    static func isFolder(_ folder: URL, in other: URL) -> Bool {
         var own = stat(), st = stat()
-        guard stat(root.path, &own) == 0 else { return false }
+        guard stat(other.path, &own) == 0 else { return false }
         var path = folder.path
         while stat(path, &st) != 0, path.utf8.count > 1 { path = (path as NSString).deletingLastPathComponent }
         guard let resolved = realpath(path, nil) else { return false }

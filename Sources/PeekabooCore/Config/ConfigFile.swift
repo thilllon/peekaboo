@@ -157,6 +157,11 @@ public enum ConfigFile {
                 "the folder it makes there: {date} {year} {month} {day} {card}; / for one inside another (\"\": none)", generation: 32) {
             .string($0.importFolder)
         },
+        // Generation 35 (#131): full files written before get it appended once, at the end of [import].
+        Setting("import", "backup", "a second folder, best on another disk, that every photo is copied to as well (\"\": none)",
+                generation: 35) {
+            .string($0.importBackup)
+        },
         Setting("decode", "hdr", "gain-map and PQ / HLG photos in HDR (10-15x the SDR decode time; PEEKABOO_HDR=1 forces it)") {
             .bool($0.decodeHDR)
         },
@@ -214,7 +219,8 @@ public enum ConfigFile {
     /// 33: exporting's `cmd+e` (`file.export`) and `cmd+shift+e` (`batch.picks:file.export`, #127).
     /// 34: the thumbnail grid's selection, `cmd+a`, `cmd+shift+a`, `cmd+opt+i` and `cmd+opt+a` (`select.all`, `select.none`,
     /// `select.invert`, `select.again`, #115).
-    public static let generation = 34
+    /// 35: the second place of an import, `[import] backup` (#131).
+    public static let generation = 35
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

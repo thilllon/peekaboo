@@ -119,9 +119,9 @@ final class AppDelegateTests: ViewerTestCase {
     }
 
     /// A delegate whose import (#131) is at its second file of three, which waits for `hold`, and its viewer's window is open.
-    private func importing(_ mac: ImportMac, _ hold: Hold, work: URL) throws -> (AppDelegate, ImportWindowController) {
+    private func importing(_ mac: ImportMac, _ hold: Hold, work: URL, backup: String = "") throws -> (AppDelegate, ImportWindowController) {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        let delegate = try makeDelegate(toml: "[import]\nto = \"\(work.path)\"\n")
+        let delegate = try makeDelegate(toml: "[import]\nto = \"\(work.path)\"\nbackup = \"\(backup)\"\n")
         self.delegate = delegate
         delegate.importHooks = mac.hooks
         delegate.application(NSApp, open: [writeImage(folder.appendingPathComponent("a.jpg"), width: 90, height: 60, gray: 0.4)])
@@ -135,10 +135,11 @@ final class AppDelegateTests: ViewerTestCase {
         return (delegate, importer)
     }
 
-    /// A quit during an import (#131) asks. Stop and Quit ends the import at whole files, and the quit waits for that.
+    /// A quit during an import (#131) asks. Stop and Quit ends the import at whole files, on both disks, and the quit waits for that.
     func testAQuitAsksDuringAnImport() throws {
         let mac = ImportMac(root), hold = Hold(), to = root.appendingPathComponent("Pictures", isDirectory: true)
-        let (delegate, importer) = try importing(mac, hold, work: to)
+        let backup = try mac.setDisk("Backup", free: 2_000_000_000_000)
+        let (delegate, importer) = try importing(mac, hold, work: to, backup: backup.path)
         defer { hold.release() }
         var replies = 0
         delegate.replyToTerminate = { replies += 1 }
@@ -149,10 +150,12 @@ final class AppDelegateTests: ViewerTestCase {
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateCancel, "a second quit")
         spin(0.1)
         XCTAssertEqual(replies, 0, "the half copy is there still")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: to.path + "/.peekaboo-import"))
+        for place in [to, backup] { XCTAssertTrue(FileManager.default.fileExists(atPath: place.path + "/.peekaboo-import")) }
         hold.release()
         XCTAssertTrue(spin(30) { replies == 1 })
-        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: to.path).sorted(), ["2026-12-26", "2026-12-26/IMG_0001.CR3"])
+        for place in [to, backup] {
+            XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: place.path).sorted(), ["2026-12-26", "2026-12-26/IMG_0001.CR3"])
+        }
         XCTAssertTrue(spin(30) { !importer.isImporting })
         XCTAssertEqual(mac.questions.count, 1, "asked once")
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow, "nothing runs any more")

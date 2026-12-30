@@ -88,6 +88,7 @@ value it lists is the one in effect.
 | 32 | `[import]` `to = "~/Pictures"` and `folder = "{date}"`, and `"app.import" = "cmd+shift+i"`: where the [import window](#import) copies cards to, and its key |
 | 33 | `"file.export" = "cmd+e"` and `"batch.picks:file.export" = "cmd+shift+e"`, the keys of [exporting](#export) |
 | 34 | `"select.all" = "cmd+a"`, `"select.none" = "cmd+shift+a"`, `"select.invert" = "cmd+opt+i"` and `"select.again" = "cmd+opt+a"`, the keys of the [selection in the thumbnail grid](#selecting-in-the-grid) |
+| 35 | `[import]` `backup = ""`: a second folder that the [import window](#import) copies every photo to |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -219,9 +220,10 @@ shown and can be removed, but are written in the file.
 | `[slideshow]` `shuffle` | `false` | play the photos browsed in a random order, from the photo on screen (not in the [burst view](#bursts), which plays a burst in its order) |
 | `[import]` `to` | `"~/Pictures"` | the folder that the [import window](#import) copies photos to: a full path, or one in your home folder (`~/…`) |
 | `[import]` `folder` | `"{date}"` | the folder it makes there, from `{date}` (`2026-12-26`), `{year}`, `{month}`, `{day}` and `{card}` (the card's name); `/` makes a folder inside a folder, `""` makes none ([names](#import)) |
+| `[import]` `backup` | `""` | a second folder, best on another disk, that every photo is copied to as well, from the same read of the card ([two disks](#import)): a full path, or one in your home folder; `""`: none. The checkbox under **To** writes it |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`32` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`35` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `opt+d` (`view.hdr`) switches the photo on screen alone ([HDR for one photo](#hdr-for-one-photo)). `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -1821,7 +1823,7 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   A card put in meanwhile appears, one taken out goes. A card is a volume with a `DCIM` folder whose medium comes out, or that
   is formatted as cameras do (exFAT, FAT); disk images, network volumes and other accounts' disks are never looked at. Each
   says what it holds and how much of it is new (`2,310 files, 96.4 GB · 1,204 new`), and how many of its files and folders
-  cannot be read (`1 cannot be read`: a damaged card). The card that **To** is on is not ticked.
+  cannot be read (`1 cannot be read`: a damaged card). The card that **To** or the second place is on is not ticked.
   Two folders of one name show where they are too (`Canon/DCIM`, `Nikon/DCIM`).
 - **Import** copies what is there when you press it: everything ticked is listed again then, and so it is whenever the window
   comes to the front, something is ticked or added, and at the end of an import. Pressed while a card that was just put in is
@@ -1831,6 +1833,25 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   day the camera wrote a shot's oldest file, so a RAW and its JPEG on one card never part at midnight; a plain name (`Kim and
   Lee`) keeps a wedding that ends after midnight in one folder. Return in the field imports into the folder just typed. A
   **To** that is not there (its disk is not connected) is never made.
+- **Copy everything to a second place too** makes a second copy of every photo from the same read of the card, checked like the
+  first and under the same name (`[import] backup`). The first tick asks for the folder; unticked, it stays known. The import
+  does not go to one disk in silence: while the second place cannot be used, **Import** is off, and the window says why and what
+  to do (`Backup is not connected. Connect it, choose another folder, or untick it.`). It cannot be **To**, lie in it or
+  hold it. On one disk with **To**, also as another volume or partition of it, it helps against mistakes, not against a broken
+  disk: the window says so when it can tell.
+  - What is new, and what is there already, is about both places: a photo that only one of them lacks (the second place was
+    added later, or was full the last time) is copied to that one, under the name it has in the other, unless that is another
+    photo's there: then it gets one that is free in both. So a photo you trashed in **To** since the last import comes back
+    from the card, as long as it is on it.
+  - Each disk needs room for what it lacks. Two places that share their free space (on one volume, or on two of one APFS
+    container) need room for both.
+  - The places are called by their disks (`Backup is full`), or by their folders when one disk has both or both disks have
+    one name.
+  - A disk that is full, can only be read or is taken out in the middle does not stop the other one, which gets everything; the
+    progress says it at once. At the end `2,226 files copied to 2 disks and checked in 11 min.` stands there only when both have
+    every file (`2 places` when they are on one disk, or when nothing tells, as with a server). Otherwise it names the one that
+    has everything, and how many files are not on the other (`Backup is full: 812 files are not on it.`). **Import** then brings
+    what is missing.
 - **What is copied**: from a card every visible file in `DCIM`, and the clips that some cameras keep elsewhere
   (`PRIVATE/M4ROOT/CLIP`, `PRIVATE/AVCHD/BDMV/STREAM`); from a folder you add every visible file in it and its subfolders,
   also when it is a copied card with more than its `DCIM`, but for packages (a Photos library) and links. (Adding a card
@@ -1845,17 +1866,24 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   the time differs, or the size proves nothing since many files have it, the first and last 64 KB decide. The sidecar of a
   photo that is there stays as it is. A photo that was moved, renamed or trashed since the last import is new again, and so is
   every photo once **Folder** is changed.
-- **Each file is checked**: it is read once from the card, written, flushed to the disk, read back from the disk and compared,
-  and only then gets its name. Until then it is in the hidden folder `.peekaboo-import` in **To**, which goes at the end; so a
-  file with its name is whole, whatever happened. Each card is read at its own pace, all at once.
+- **Each file is checked**: it is read once from the card, written, flushed to the disk, read back from the disk and
+  compared, and only then gets its name. Until then it is in the hidden folder `.peekaboo-import`, in **To** and in the
+  second place alike, which goes at the end; so a file with its name is whole, whatever happened. Each card is read at its
+  own pace, all at once; with two places, the slower disk sets the pace.
 - **The card is only read**: nothing is written to it, renamed on it, deleted from it or formatted. There is no undo.
 - **Stop** ends it within about a second, at whole files, and so does **Stop and Quit**, which Peekaboo offers when you quit
   meanwhile. **Import** then goes on where it stopped. The window can be closed: the import goes on, and a toast says how it
   went. The Mac does not go to sleep meanwhile, unless its lid is closed.
 - **At the end** the window says how many files were copied and checked, and names every file that was not, with the
-  reason (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card or a disk that was taken out and a disk
-  that is full. A file or folder of a damaged card that macOS cannot even look up is named too. A bad file does not stop
-  the others. **Show Photos** opens the folders they went to.
+  reason (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card or a disk that was taken out, a folder that
+  was moved or renamed meanwhile and a disk that is full. A file or folder of a damaged card that macOS cannot even look up is
+  named too. A bad file does not stop the others. **Show Photos** opens the folders they went to in **To**, or in the second
+  place when only that one has them all.
+  This stays until you change something in the window. Once it shows something else (the next card, another place in
+  config.toml), or was closed, what is to be copied now comes first, and a second line says what the last import was about:
+  `Last import, from EOS_DIGITAL to Macintosh HD and Backup: 2,226 files copied to 2 disks and checked in 11 min.` When
+  **Import** is off though there is something to copy, the window says why here too, also after an import (`Not enough space on
+  Backup: …`).
 - 1 GB stays free on the startup disk: an import that would take it does not begin.
 - Only you import: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 

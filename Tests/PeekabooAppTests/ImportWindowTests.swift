@@ -4,10 +4,12 @@ import XCTest
 @testable import PeekabooApp
 @testable import PeekabooCore
 
-/// The Mac that an import asks (#131), made up: its cards are folders of the test, and nothing of the real one is looked at.
+/// The Mac that an import asks (#131), made up: its cards and disks are folders of the test, and nothing of the real one is
+/// looked at.
 final class ImportMac: @unchecked Sendable {
     private let lock = NSLock()
-    private var cards: [URL] = []
+    /// What is mounted, and which of it are disks and no cards, by name.
+    private var volumes: [URL] = [], disks: [String: ImportDisk] = [:]
     private var asked = 0
     let mounts: URL
     let center = NotificationCenter()
@@ -18,6 +20,10 @@ final class ImportMac: @unchecked Sendable {
     var willCopy: (ImportCopier) -> Void = { _ in }
     /// DiskArbitration is asked for the volume of that name: on the import's queue.
     var willDescribe: @Sendable (String) -> Void = { _ in }
+    /// The disk of a place is asked for, on that queue too.
+    var willAsk: @Sendable (URL) -> Void = { _ in }
+    /// The second place that was unticked, as the app's defaults have it.
+    var unticked: String?
 
     init(_ root: URL) { mounts = root.appendingPathComponent("Volumes", isDirectory: true) }
 
@@ -28,17 +34,22 @@ final class ImportMac: @unchecked Sendable {
         .init(volumes: { [self] in
             lock.withLock {
                 asked += 1
-                return cards.map { .init(url: $0, isReadOnly: false, isLocal: true, owner: getuid()) }
+                return volumes.map { .init(url: $0, isReadOnly: false, isLocal: true, owner: getuid()) }
             }
         }, disk: { [self] url in
             lock.withLock { asked += 1 }
-            willDescribe(url.lastPathComponent)
-            return DiskDescription(isDiskImage: false, isRemovable: true, fileSystem: "exfat", volumeName: url.lastPathComponent)
-        }, mounts: mounts.path + "/", notifications: { [center] in center }, chooseFolder: { [self] _, done in chosen.map(done) },
-              askQuit: { [self] question in
+            let name = url.lastPathComponent, isCard = lock.withLock { disks[name] == nil }
+            willDescribe(name)
+            return DiskDescription(isDiskImage: false, isRemovable: isCard, fileSystem: isCard ? "exfat" : "apfs", volumeName: name)
+        }, mounts: mounts.path + "/", destination: { [self] in willAsk($0); return disk(of: $0) }, notifications: { [center] in center },
+              chooseFolder: { [self] _, done in chosen.map(done) }, untickedBackup: { [self] in unticked },
+              keepUntickedBackup: { [self] in unticked = $0 }, askQuit: { [self] question in
             questions.append(question)
             return answer
-        }, bounce: { [self] in bounces += 1 }, willCopy: { [self] in willCopy($0) })
+        }, bounce: { [self] in bounces += 1 }, willCopy: { [self] copier in
+            copier.wentWithItsDisk = { [mounts] in $0.path.hasPrefix(mounts.path + "/") }
+            willCopy(copier)
+        })
     }
 
     /// The card `name` with files of random content at `paths`.
@@ -50,22 +61,53 @@ final class ImportMac: @unchecked Sendable {
         return card
     }
 
-    /// Random content, last changed on 26 December 2026 at noon.
-    func write(_ size: Int, to url: URL) throws {
+    /// Random content, last changed on 26 December 2026 at noon, or `seconds` later.
+    func write(_ size: Int, to url: URL, _ seconds: Double = 0) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data((0..<size).map { _ in UInt8.random(in: 0...255) }).write(to: url)
         let noon = DateComponents(calendar: .current, year: 2026, month: 12, day: 26, hour: 12).date!
-        try FileManager.default.setAttributes([.modificationDate: noon], ofItemAtPath: url.path)
+        try FileManager.default.setAttributes([.modificationDate: noon + seconds], ofItemAtPath: url.path)
     }
 
-    func plug(_ card: URL) {
-        lock.withLock { cards.append(card) }
-        center.post(name: NSWorkspace.didMountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: card])
+    func plug(_ volume: URL) {
+        lock.withLock { volumes.append(volume) }
+        center.post(name: NSWorkspace.didMountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: volume])
     }
 
-    func pull(_ card: URL) {
-        lock.withLock { cards.removeAll { $0 == card } }
-        center.post(name: NSWorkspace.didUnmountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: card])
+    /// The folder stays, as one can on the startup disk where a disk was mounted.
+    func pull(_ volume: URL) {
+        lock.withLock { volumes.removeAll { $0 == volume } }
+        center.post(name: NSWorkspace.didUnmountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: volume])
+    }
+
+    static let startupDisk = "Macintosh HD"
+
+    /// The disk `name` to copy photos to, on a drive of its own unless `drive` says another; `startupDisk` is there from the start,
+    /// as drive 1. Any other one is mounted as an empty folder unless it is there.
+    @discardableResult
+    func setDisk(_ name: String, free: Int64, drive: UInt64? = nil, pool: String? = nil) throws -> URL {
+        let folder = mounts.appendingPathComponent(name, isDirectory: true)
+        let isNew = lock.withLock {
+            let isNew = disks[name] == nil
+            disks[name] = ImportDisk(name: name, pool: pool ?? name, free: free, drives: [drive ?? (name == Self.startupDisk ? 1 : 2)])
+            return isNew
+        }
+        guard isNew, name != Self.startupDisk else { return folder }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        plug(folder)
+        return folder
+    }
+
+    private func disk(of folder: URL) -> ImportDisk? {
+        guard folder.hasDirectory else { return nil }
+        guard folder.path.hasPrefix(mounts.path + "/") else {
+            return lock.withLock { disks[Self.startupDisk] } ?? ImportDisk(name: Self.startupDisk, pool: "disk3", free: 500_000_000_000, drives: [1])
+        }
+        let name = String(folder.path.dropFirst(mounts.path.count + 1).prefix { $0 != "/" })
+        return lock.withLock {
+            guard volumes.contains(where: { $0.lastPathComponent == name }) else { return nil }
+            return disks[name] ?? ImportDisk(name: name, pool: name, free: 50_000_000_000, drives: [3])
+        }
     }
 }
 
@@ -136,6 +178,15 @@ final class ImportWindowTests: ViewerTestCase {
         controller.status.stringValue.components(separatedBy: " in ")[0]
     }
 
+    /// What the window says above its buttons, but for the time that an import took.
+    private func said(_ controller: ImportWindowController) -> String {
+        controller.status.stringValue.replacingOccurrences(of: "checked in [^:.]+", with: "checked in 1 s", options: .regularExpression)
+    }
+
+    private func waitToSay(_ controller: ImportWindowController, _ text: String, line: UInt = #line) {
+        XCTAssertTrue(spin(30) { self.said(controller) == text }, controller.status.stringValue, line: line)
+    }
+
     private func becomeKey(_ controller: ImportWindowController) {
         controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     }
@@ -154,9 +205,11 @@ final class ImportWindowTests: ViewerTestCase {
         return all(controller.window!.contentView!).compactMap { ($0 as? NSTextField)?.stringValue ?? ($0 as? NSTextView)?.string }
     }
 
-    /// Every file under To, by its path there.
-    private func there() -> [String] {
-        (try? FileManager.default.subpathsOfDirectory(atPath: to.path))?.filter { !to.appendingPathComponent($0).hasDirectory }.sorted() ?? []
+    /// Every file under To, or under another folder, by its path there.
+    private func there(_ folder: URL? = nil) -> [String] {
+        let folder = folder ?? to!
+        return (try? FileManager.default.subpathsOfDirectory(atPath: folder.path))?
+            .filter { !folder.appendingPathComponent($0).hasDirectory }.sorted() ?? []
     }
 
     // MARK: Launch and opening
@@ -539,7 +592,7 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertFalse(controller.isDrawn)
         XCTAssertEqual(toasts, ["1 file imported and checked"])
         controller.show()
-        XCTAssertEqual(copied(controller), "1 file copied and checked")
+        XCTAssertEqual(said(controller), "Last import, from EOS_DIGITAL to Pictures: 1 file copied and checked in 1 s.")
     }
 
     /// The plan of an import may name ten thousands of files: the thread that copied them gives it back, never the main thread.
@@ -592,6 +645,7 @@ final class ImportWindowTests: ViewerTestCase {
         mac.willCopy = { _ in }
         ready(controller)
         XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   4 files, 8 KB · 3 new"])
+        XCTAssertEqual(controller.status.stringValue, "Stopped: 1 of 4 files copied and checked. Import goes on where it stopped.")
         finish(controller)
         XCTAssertEqual(copied(controller), "3 files copied and checked")
         XCTAssertEqual(there().count, 4)
@@ -620,7 +674,8 @@ final class ImportWindowTests: ViewerTestCase {
         mac.willCopy = { _ in }
         controller.show()
         ready(controller)
-        XCTAssertEqual(copied(controller), "2 files copied and checked")
+        XCTAssertEqual(said(controller), "1 file to copy, 2 KB. 500 GB free on Macintosh HD.\n"
+            + "Last import, from EOS_DIGITAL to Pictures: 2 files copied and checked in 1 s.")
         XCTAssertTrue(labels(controller).contains("1 file was not copied:\nEOS_DIGITAL/DCIM/100CANON/IMG_0002.CR3: Input/output error"),
                       "\(labels(controller))")
         // Closed right after Import, while it still compares: it goes on too.
@@ -704,11 +759,603 @@ final class ImportWindowTests: ViewerTestCase {
         var compared: [ImportPlan.Pair: Bool] = [:]
         let plan = try XCTUnwrap(ImportPlan.make(.init(sources: [source], destinations: [to], folder: ImportFolder("")), files: [files],
                                                  compared: &compared))
-        func text(_ files: Int, _ bytes: Int64, _ speed: Double, _ left: Double?) -> String {
-            ImportWindowController.progressText(.init(files: files, bytes: bytes, bytesPerSecond: speed, secondsLeft: left), of: plan)
+        func text(_ files: Int, _ bytes: Int64, _ speed: Double, _ left: Double?, _ ended: [String] = []) -> String {
+            ImportWindowController.progressText(.init(files: files, bytes: bytes, bytesPerSecond: speed, secondsLeft: left, ended: ended), of: plan)
         }
         XCTAssertEqual(text(1, 17_000_000_000, 182_000_000, 408), "1 of 3 files · 17.0 of 91.2 GB · 182 MB/s · about 7 min left")
         XCTAssertEqual(text(0, 0, 0, nil), "0 of 3 files · 0.0 of 91.2 GB")
+        XCTAssertEqual(text(1, 17_000_000_000, 182_000_000, 408, ["Backup is full"]),
+                       "1 of 3 files · 17.0 of 91.2 GB · 182 MB/s · about 7 min left · Backup is full")
+    }
+
+    // MARK: The second place
+
+    /// A config with the disk Backup, of 2 TB, for a second place.
+    private func withBackup(_ folder: String = "") throws -> (toml: String, disk: URL) {
+        let disk = try mac.setDisk("Backup", free: 2_000_000_000_000)
+        return ("[import]\nto = \"\(to.path)\"\nbackup = \"\(disk.path)\(folder)\"\n", disk)
+    }
+
+    private static let away = "Backup is not connected. Connect it, choose another folder, or untick it."
+
+    /// The checkbox comes with the cards, to a place that is kept for it: the window does not jump.
+    func testTheCheckboxComesOnceTheCardsWereLookedFor() throws {
+        let controller = try makeController(), height = try XCTUnwrap(controller.window).frame.height
+        XCTAssertNil(controller.backupBox)
+        controller.show()
+        XCTAssertTrue(spin(30) { controller.backupBox != nil })
+        XCTAssertTrue(labels(controller).contains("No card found. Put one in, or add a folder."), "\(labels(controller))")
+        XCTAssertEqual(controller.window?.frame.height, height)
+        XCTAssertGreaterThan(height, 200)
+    }
+
+    /// The first tick asks where to; what is unticked stays known, to the next window too, and config.toml has no second place then.
+    func testTheSecondPlaceIsTickedAndUnticked() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let disk = try mac.setDisk("Backup", free: 2_000_000_000_000), controller = try open()
+        let one = "1 file to copy, 2 KB. 500 GB free on Macintosh HD.", two = "1 file to copy, 2 KB. 500 GB free on Macintosh HD, 2 TB on Backup."
+        XCTAssertEqual(controller.status.stringValue, one)
+        XCTAssertEqual(controller.backupBox.state, .off)
+        XCTAssertNil(controller.backupViews, "made when it is needed")
+        controller.backupBox.performClick(nil)
+        XCTAssertEqual(controller.backupBox.state, .off, "no folder was chosen")
+        XCTAssertNil(controller.backupViews)
+        mac.chosen = disk.path
+        controller.backupBox.performClick(nil)
+        XCTAssertEqual(controller.backupBox.state, .on)
+        let views = try XCTUnwrap(controller.backupViews)
+        XCTAssertEqual(views.path.stringValue, disk.path)
+        XCTAssertFalse(views.row.isHidden)
+        wait(controller, two)
+        XCTAssertTrue(views.note.isHidden)
+        XCTAssertTrue(spin(30) { controller.model.config.importBackup == disk.path })
+        mac.chosen = nil
+        controller.backupBox.performClick(nil)
+        wait(controller, one)
+        XCTAssertTrue(views.row.isHidden)
+        XCTAssertTrue(spin(30) { controller.model.config.importBackup == "" })
+        XCTAssertEqual(mac.unticked, disk.path)
+        XCTAssertTrue(try String(contentsOf: controller.model.store.url, encoding: .utf8).contains("backup = \"\""))
+        controller.backupBox.performClick(nil)
+        XCTAssertEqual(controller.backupBox.state, .on, "nothing is asked again")
+        wait(controller, two)
+        // Another folder, as Choose… beside it gives it.
+        let other = try mac.setDisk("Archive", free: 3_000_000_000_000)
+        mac.chosen = other.path
+        views.choose.performClick(nil)
+        wait(controller, "1 file to copy, 2 KB. 500 GB free on Macintosh HD, 3 TB on Archive.")
+        XCTAssertTrue(spin(30) { controller.model.config.importBackup == other.path })
+        controller.backupBox.performClick(nil)
+        XCTAssertTrue(spin(30) { controller.model.config.importBackup == "" })
+        controller.window?.close()
+        // The next start.
+        mac.chosen = nil
+        let next = try open()
+        XCTAssertEqual(next.backupBox.state, .off)
+        next.backupBox.performClick(nil)
+        wait(next, "1 file to copy, 2 KB. 500 GB free on Macintosh HD, 3 TB on Archive.")
+        XCTAssertEqual(there() + there(other) + there(disk), [])
+    }
+
+    func testAnImportToTwoDisksSaysSo() throws {
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/A.CR3", "DCIM/A.JPG", "DCIM/B.JPG"]), (toml, disk) = try withBackup()
+        let controller = try open(toml), files = ["2026-12-26/A.CR3", "2026-12-26/A.JPG", "2026-12-26/B.JPG"]
+        XCTAssertEqual(controller.backupBox.state, .on)
+        var controls: [Bool] = []
+        mac.willCopy = { [unowned controller] copier in
+            copier.afterFile = { _ in
+                DispatchQueue.main.sync { controls += [controller.backupBox.isEnabled, controller.backupViews!.choose.isEnabled] }
+            }
+        }
+        finish(controller)
+        XCTAssertEqual(copied(controller), "3 files copied to 2 disks and checked")
+        XCTAssertEqual(controls, Array(repeating: false, count: 6), "nothing can be changed meanwhile")
+        XCTAssertTrue(controller.backupBox.isEnabled)
+        for file in files {
+            let photo = try Data(contentsOf: card.appendingPathComponent("DCIM/" + (file as NSString).lastPathComponent))
+            for place in [to!, disk] { XCTAssertEqual(try Data(contentsOf: place.appendingPathComponent(file)), photo) }
+        }
+        XCTAssertEqual([there(), there(disk)], [files, files])
+        waitForRow(controller, "[x] EOS_DIGITAL   3 files, 6 KB · nothing new")
+        // What one of them lacks is new, and "Everything is there already" is about both.
+        try FileManager.default.removeItem(at: disk.appendingPathComponent(files[2]))
+        controller.boxes[0].performClick(nil)
+        controller.boxes[0].performClick(nil)
+        wait(controller, "1 file to copy to Backup, 2 KB. 500 GB free on Macintosh HD, 2 TB on Backup.")
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   3 files, 6 KB · 1 new"])
+        try FileManager.default.removeItem(at: to.appendingPathComponent(files[0]))
+        try FileManager.default.removeItem(at: to.appendingPathComponent(files[1]))
+        becomeKey(controller)
+        wait(controller, "3 files to copy, 6 KB: 2 to Macintosh HD, 1 to Backup. 500 GB free on Macintosh HD, 2 TB on Backup.")
+        mac.willCopy = { _ in }
+        controller.importButton.performClick(nil)
+        controller.window?.close()
+        XCTAssertTrue(spin(30) { self.toasts.count == 1 })
+        XCTAssertEqual(toasts, ["3 files imported and checked"])
+        controller.show()
+        XCTAssertTrue(controller.status.stringValue.hasSuffix(": 2 to Macintosh HD, 1 to Backup."), controller.status.stringValue)
+        waitForRow(controller, "[x] EOS_DIGITAL   3 files, 6 KB · nothing new")
+        controller.boxes[0].performClick(nil)
+        controller.boxes[0].performClick(nil)
+        wait(controller, "Everything is there already.")
+        XCTAssertEqual([there(), there(disk)], [files, files])
+    }
+
+    /// The disk of the second place is not there when the window opens, comes, and goes: Import never runs to To alone meanwhile, and
+    /// the window says which disk is missing and what to do.
+    func testTheBackupsDiskIsNamed() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let (toml, disk) = try withBackup("/Shoots"), shoots = disk.appendingPathComponent("Shoots", isDirectory: true)
+        mac.pull(disk)
+        let controller = try open(toml, status: Self.away)
+        XCTAssertFalse(controller.importButton.isEnabled)
+        controller.importButton.performClick(nil)
+        XCTAssertFalse(controller.isBusy)
+        // The folder it was mounted on stays, on the startup disk: it gets nothing, and Shoots is not made in it.
+        XCTAssertEqual(there(disk), [])
+        XCTAssertFalse(shoots.hasDirectory)
+        mac.plug(disk)
+        wait(controller, "Shoots is not there. Choose another folder, or untick it.")
+        try FileManager.default.createDirectory(at: shoots, withIntermediateDirectories: true)
+        becomeKey(controller)
+        ready(controller)
+        mac.pull(disk)
+        wait(controller, Self.away)
+        XCTAssertFalse(controller.importButton.isEnabled)
+        // It goes, or another folder comes to its place, without a word: Import looks again.
+        mac.plug(disk)
+        ready(controller)
+        try FileManager.default.removeItem(at: disk)
+        controller.importButton.performClick(nil)
+        wait(controller, Self.away)
+        XCTAssertFalse(controller.isBusy)
+        XCTAssertNil(controller.report)
+        XCTAssertFalse(disk.hasDirectory)
+        XCTAssertEqual(there(), [])
+        // Unticked, it is not needed.
+        controller.backupBox.performClick(nil)
+        ready(controller)
+        finish(controller)
+        XCTAssertEqual(copied(controller), "1 file copied and checked")
+        // After an import too, why Import is off is said beside how it went; not when there is nothing to import.
+        XCTAssertTrue(spin(30) { controller.isDrawn && controller.status.stringValue.hasSuffix(" s.") })
+        controller.backupBox.performClick(nil)
+        wait(controller, Self.away)
+    }
+
+    /// The disk is taken out after the import: how it went stays, and why nothing more can be imported is said as well.
+    func testADiskThatGoesAfterTheImport() throws {
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"]), (toml, disk) = try withBackup()
+        let controller = try open(toml)
+        finish(controller)
+        waitForRow(controller, "[x] EOS_DIGITAL   1 file, 2 KB · nothing new")
+        let end = controller.status.stringValue
+        XCTAssertTrue(end.hasPrefix("1 file copied to 2 disks and checked in "), end)
+        mac.pull(disk)
+        wait(controller, end + " " + Self.away)
+        mac.pull(card)
+        XCTAssertTrue(spin(30) { controller.boxes.isEmpty && controller.isDrawn })
+        XCTAssertEqual(controller.status.stringValue, end, "there is nothing to import")
+    }
+
+    /// One disk is full in the middle: the window says so at once and does not say that the photos are on both; the other one has all.
+    func testAFullBackupDoesNotStopThePhotos() throws {
+        try mac.put("EOS_DIGITAL", (1...4).map { "DCIM/IMG_000\($0).CR3" })
+        let (toml, disk) = try withBackup(), controller = try open(toml), hold = Hold(), all = (1...4).map { "2026-12-26/IMG_000\($0).CR3" }
+        defer { hold.release() }
+        mac.willCopy = { copier in
+            copier.writes = { copy, source in copy.path.contains("/Backup/") && source.lastPathComponent == "IMG_0002.CR3" ? ENOSPC : 0 }
+            copier.afterFile = { if $0.lastPathComponent == "IMG_0002.CR3" { hold.pass() } }
+        }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached && controller.isDrawn })
+        controller.tick()
+        XCTAssertTrue(controller.status.stringValue.hasSuffix(" · Backup is full"), controller.status.stringValue)
+        hold.release()
+        ended(controller)
+        XCTAssertEqual(copied(controller), "4 files copied to Macintosh HD and checked")
+        XCTAssertTrue(labels(controller).contains("Backup is full: 3 files are not on it."), "\(labels(controller))")
+        XCTAssertEqual([there(), there(disk)], [all, Array(all[..<1])])
+        // To is full instead, or taken out: the photos are shown where they are.
+        for reason in ["is full", "was moved or renamed"] {
+            for name in all where to.appendingPathComponent(name).isThere { try FileManager.default.removeItem(at: to.appendingPathComponent(name)) }
+            try FileManager.default.removeItem(at: disk.appendingPathComponent("2026-12-26"))
+            let away = root.appendingPathComponent("Away"), to = to!
+            mac.willCopy = {
+                $0.writes = { copy, _ in
+                    guard copy.path.contains("/Pictures/") else { return 0 }
+                    if reason != "is full" { try? FileManager.default.moveItem(at: to, to: away) }
+                    return ENOSPC
+                }
+            }
+            becomeKey(controller)
+            ready(controller)
+            controller.importButton.performClick(nil)
+            controller.window?.close()
+            XCTAssertTrue(spin(30) { !controller.isBusy && !self.toasts.isEmpty })
+            XCTAssertEqual(toasts.popLast(), "Import: 4 files were not copied to Macintosh HD (⇧⌘I shows them)")
+            controller.show()
+            XCTAssertEqual(said(controller), "Last import, from EOS_DIGITAL to Macintosh HD and Backup: 4 files copied to Backup and checked in 1 s.")
+            XCTAssertTrue(labels(controller).contains(reason == "is full" ? "Macintosh HD is full: 4 files are not on it."
+                : "Pictures was moved or renamed: 4 files are not in it."), "\(labels(controller))")
+            controller.showButton.performClick(nil)
+            XCTAssertEqual(opened.popLast()?.map(\.path), [disk.path + "/2026-12-26"])
+            if reason != "is full" { try FileManager.default.moveItem(at: away, to: to) }
+        }
+        mac.willCopy = { _ in }
+        becomeKey(controller)
+        ready(controller)
+        finish(controller)
+        XCTAssertEqual(copied(controller), "4 files copied to Macintosh HD and checked")
+        XCTAssertEqual([there(), there(disk)], [all, all])
+    }
+
+    /// What each disk needs is counted for itself, and together when one disk has both places, which is said as well.
+    func testTheSpaceOfTwoPlaces() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"], size: 2_000_000)
+        let (toml, disk) = try withBackup()
+        try mac.setDisk("Backup", free: 1_000_000)
+        let full = "Not enough space on Backup: 2 MB to copy, 1 MB free."
+        let controller = try open(toml, status: full), note = try XCTUnwrap(controller.backupViews?.note)
+        XCTAssertFalse(controller.importButton.isEnabled)
+        try mac.setDisk(ImportMac.startupDisk, free: 500_000)
+        becomeKey(controller)
+        wait(controller, "Not enough space on Macintosh HD: 2 MB to copy, 500 KB free. " + full)
+        XCTAssertTrue(note.isHidden)
+        // Two partitions of one drive, then two volumes of one APFS container, which share what is free.
+        try mac.setDisk(ImportMac.startupDisk, free: 5_000_000)
+        try mac.setDisk("Backup", free: 3_000_000, drive: 1)
+        becomeKey(controller)
+        wait(controller, "1 file to copy, 2 MB. 5 MB free on Macintosh HD, 3 MB on Backup.")
+        XCTAssertFalse(note.isHidden)
+        XCTAssertEqual(note.stringValue, "This is the same disk as the photos: it helps against mistakes, not against a broken disk.")
+        try mac.setDisk(ImportMac.startupDisk, free: 3_000_000, pool: "one")
+        try mac.setDisk("Backup", free: 3_000_000, drive: 1, pool: "one")
+        becomeKey(controller)
+        wait(controller, "Not enough space on Macintosh HD and Backup: 4 MB to copy, 3 MB free.")
+        XCTAssertFalse(note.isHidden)
+        try mac.setDisk(ImportMac.startupDisk, free: 9_000_000, pool: "one")
+        try mac.setDisk("Backup", free: 9_000_000, drive: 1, pool: "one")
+        becomeKey(controller)
+        ready(controller)
+        finish(controller)
+        XCTAssertEqual(copied(controller), "1 file copied to 2 places and checked", "one disk")
+        // The note is about the places shown.
+        mac.chosen = try mac.setDisk("Archive", free: 9_000_000).path
+        controller.backupViews?.choose.performClick(nil)
+        XCTAssertTrue(note.isHidden)
+        wait(controller, "1 file to copy to Archive, 2 MB. 9 MB free on Macintosh HD, 9 MB on Archive.")
+        XCTAssertTrue(note.isHidden)
+        XCTAssertEqual(there(disk), ["2026-12-26/A.JPG"])
+    }
+
+    /// The card that the second place lies on is not ticked by itself, and what makes no second place is said.
+    func testACardThatHoldsTheBackupIsNotTicked() throws {
+        let card = try mac.put("SHUTTLE", ["DCIM/A.JPG", "Copies/B.JPG"])
+        try mac.put("EOS_DIGITAL", ["DCIM/C.JPG"])
+        let controller = try open("[import]\nto = \"\(to.path)\"\nbackup = \"\(card.path)/Copies\"\n")
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[ ] SHUTTLE   1 file, 2 KB", "[x] EOS_DIGITAL   1 file, 2 KB · all new"] },
+                      "\(rows(controller))")
+        controller.boxes[0].performClick(nil)
+        wait(controller, "The second place is inside a folder the photos come from. Choose another folder, or untick it.")
+        controller.boxes[0].performClick(nil)
+        mac.chosen = to.path
+        controller.backupViews?.choose.performClick(nil)
+        wait(controller, "The second place is the same folder as To. Choose another folder, or untick it.")
+        XCTAssertFalse(controller.importButton.isEnabled)
+    }
+
+    /// What is written into config.toml counts, also while a folder is typed; during an import from its end on.
+    func testTheConfigsSecondPlaceShows() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let (toml, disk) = try withBackup(), controller = try open(), store = controller.model.store
+        func load(_ toml: String) throws {
+            try Data(toml.utf8).write(to: store.url)
+            store.load()
+        }
+        XCTAssertTrue(controller.window?.makeFirstResponder(controller.folderField) == true)
+        controller.folderField.currentEditor()?.string = "Kim"
+        try load(toml)
+        wait(controller, "1 file to copy, 2 KB. 500 GB free on Macintosh HD, 2 TB on Backup.")
+        XCTAssertEqual(controller.backupBox.state, .on)
+        XCTAssertEqual(controller.backupViews?.path.stringValue, disk.path)
+        XCTAssertEqual(controller.folderField.currentEditor()?.string, "Kim")
+        controller.folderField.currentEditor()?.string = "{date}"
+        controller.window?.makeFirstResponder(nil)
+        ready(controller)
+        let hold = Hold()
+        defer { hold.release() }
+        mac.willCopy = { $0.afterFile = { _ in hold.pass() } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        try load("[import]\nto = \"\(to.path)\"\nbackup = \"\"\n")
+        drainMainQueue()
+        XCTAssertEqual(controller.backupBox.state, .on, "it is what is copied to")
+        hold.release()
+        ended(controller)
+        waitToSay(controller, "Everything is there already.\nLast import, from EOS_DIGITAL to Macintosh HD and Backup: "
+            + "1 file copied to 2 disks and checked in 1 s.")
+        XCTAssertEqual(controller.backupBox.state, .off)
+        XCTAssertTrue(controller.backupViews?.row.isHidden == true)
+    }
+
+    /// The second place is ticked or changed, or To or Folder is, and its disk needs a while to answer: what the window said of the
+    /// places before is gone at once, also while somebody steps through photos in the viewer.
+    func testNothingOldIsSaidOfAnotherPlace() throws {
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/A.JPG", "DCIM/B.JPG"]), disk = try mac.setDisk("Backup", free: 2_000_000_000_000)
+        let other = root.appendingPathComponent("Other", isDirectory: true), controller = try open()
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        finish(controller)
+        let there = "[x] EOS_DIGITAL   2 files, 4 KB · nothing new", unknown = "[x] EOS_DIGITAL   2 files, 4 KB"
+        let store = controller.model.store, toml = "[import]\nto = \"\(to.path)\"\n"
+        func load(_ toml: String) throws {
+            try Data(toml.utf8).write(to: store.url)
+            store.load()
+        }
+        let changes: [(String, () throws -> Void)] = [
+            ("2 files to copy to Backup, 4 KB. 500 GB free on Macintosh HD, 2 TB on Backup.", { controller.backupBox.performClick(nil) }),
+            ("2 files to copy, 4 KB. 500 GB free on Macintosh HD.", { try self.button("Choose…", controller).performClick(nil) }),
+            ("2 files to copy, 4 KB. 500 GB free on Macintosh HD.", { try self.type("Kim", controller) }),
+            ("2 files to copy to Backup, 4 KB. 500 GB free on Macintosh HD, 2 TB on Backup.", { try load(toml + "backup = \"\(disk.path)\"\n") }),
+        ]
+        for (n, (new, change)) in changes.enumerated() {
+            try load(toml)
+            waitForRow(controller, there)
+            for _ in 0..<2 { controller.boxes[0].performClick(nil) }
+            wait(controller, "Everything is there already.")
+            spin(0.4)  // (past the look of the timer that was set before)
+            let hold = Hold()
+            mac.willAsk = { _ in hold.pass() }
+            mac.chosen = n == 1 ? other.path : disk.path
+            isQuiet = n == 3
+            try change()
+            if n == 3 { XCTAssertTrue(spin(30) { controller.isDrawn }) }
+            XCTAssertEqual(rows(controller), [unknown], "\(n)")
+            XCTAssertTrue([" ", "Comparing with what is there…"].contains(controller.status.stringValue), "\(n): \(controller.status.stringValue)")
+            isQuiet = true
+            XCTAssertTrue(spin(30) { hold.isReached })
+            mac.willAsk = { _ in }
+            hold.release()
+            wait(controller, new)
+            XCTAssertEqual(rows(controller), [unknown + " · all new"])
+            // (What the window writes into config.toml is there.)
+            XCTAssertTrue(spin(30) {
+                let config = store.config
+                return config.importTo == (n == 1 ? other : self.to).path && config.importFolder == (n == 2 ? "Kim" : AppConfig().importFolder)
+                    && config.importBackup == ([0, 3].contains(n) ? disk.path : "")
+            })
+        }
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: disk.path), [])
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: card.path).count, 3)
+        // Nor of a card that is ticked only now.
+        try load(toml)
+        waitForRow(controller, there)
+        try mac.put("NIKON", ["DCIM/C.JPG"])
+        XCTAssertTrue(spin(30) { controller.boxes.count == 2 })
+        ready(controller)
+        controller.boxes[1].performClick(nil)
+        wait(controller, "Everything is there already.")
+        XCTAssertTrue(spin(30) { self.rows(controller) == [there, "[ ] NIKON   1 file, 2 KB"] }, "\(rows(controller))")
+        let hold = Hold()
+        defer { hold.release() }
+        mac.willAsk = { _ in hold.pass() }
+        controller.boxes[1].performClick(nil)
+        XCTAssertEqual(controller.status.stringValue, " ")
+        XCTAssertTrue(spin(30) { hold.isReached })
+        XCTAssertTrue([" ", "Comparing with what is there…"].contains(controller.status.stringValue), controller.status.stringValue)
+        mac.willAsk = { _ in }
+        hold.release()
+        wait(controller, "1 file to copy, 2 KB. 500 GB free on Macintosh HD.")
+    }
+
+    /// The next card is put in after an import to two disks, as one does with one reader, or while the import runs: what is to be
+    /// copied of it comes first, and what is said of the last import says what that was about. So it is when config.toml names
+    /// another second place.
+    func testTheNextCardComesFirst() throws {
+        let first = try mac.put("EOS_A", ["DCIM/A.JPG", "DCIM/B.JPG"]), (toml, disk) = try withBackup(), controller = try open(toml)
+        let end = "2 files copied to 2 disks and checked in 1 s.", past = "\nLast import, from EOS_A to Macintosh HD and Backup: " + end
+        let free = "500 GB free on Macintosh HD, 2 TB on Backup."
+        finish(controller)
+        waitForRow(controller, "[x] EOS_A   2 files, 4 KB · nothing new")
+        XCTAssertEqual(said(controller), end)
+        mac.pull(first)
+        XCTAssertTrue(spin(30) { controller.boxes.isEmpty && controller.isDrawn })
+        XCTAssertEqual(said(controller), end, "how it went stays")
+        // (A card that comes in may be another one, also with this name and as many files.)
+        mac.plug(first)
+        waitToSay(controller, "Everything is there already." + past)
+        mac.pull(first)
+        XCTAssertTrue(spin(30) { controller.boxes.isEmpty && controller.isDrawn })
+        let second = try mac.put("EOS_B", ["DCIM/C.JPG", "DCIM/D.JPG", "DCIM/E.JPG"])
+        waitToSay(controller, "3 files to copy, 6 KB. " + free + past)
+        XCTAssertTrue(controller.importButton.isEnabled)
+        controller.window?.close()
+        controller.show()
+        waitToSay(controller, "3 files to copy, 6 KB. " + free + past)
+        // Another card of the first one's name, with as many files of the same sizes, while the window is closed: only the photos tell.
+        mac.pull(second)
+        XCTAssertTrue(spin(30) { controller.boxes.isEmpty && controller.isDrawn })
+        mac.plug(first)
+        waitToSay(controller, "Everything is there already." + past)
+        for name in ["A.JPG", "B.JPG"] { try mac.write(2_000, to: first.appendingPathComponent("DCIM/\(name)"), 60) }
+        becomeKey(controller)
+        ready(controller)
+        finish(controller)
+        waitForRow(controller, "[x] EOS_A   2 files, 4 KB · nothing new")
+        XCTAssertEqual(said(controller), end)
+        controller.window?.close()
+        for name in ["A.JPG", "B.JPG"] { try mac.write(2_000, to: first.appendingPathComponent("DCIM/\(name)"), 120) }
+        controller.show()
+        waitToSay(controller, "2 files to copy, 4 KB. " + free + past)
+        // One that is put in while the first is copied.
+        let hold = Hold()
+        defer { hold.release() }
+        mac.willCopy = { $0.afterFile = { _ in hold.pass() } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        mac.plug(second)
+        hold.release()
+        ended(controller)
+        waitToSay(controller, "3 files to copy, 6 KB. " + free + past)
+        XCTAssertEqual(rows(controller), ["[x] EOS_A   2 files, 4 KB · nothing new", "[x] EOS_B   3 files, 6 KB · all new"])
+        mac.pull(second)
+        // Another second place in config.toml, after an import and once it is gone.
+        controller.boxes[0].performClick(nil)
+        controller.boxes[0].performClick(nil)
+        wait(controller, "Everything is there already.")
+        try mac.write(2_000, to: first.appendingPathComponent("DCIM/F.JPG"))
+        becomeKey(controller)
+        ready(controller)
+        finish(controller)
+        waitForRow(controller, "[x] EOS_A   3 files, 6 KB · nothing new")
+        let one = "1 file copied to 2 disks and checked in 1 s.", pastOne = "Last import, from EOS_A to Macintosh HD and Backup: " + one
+        XCTAssertEqual(said(controller), one)
+        // More on the card: nothing is said of it before the disks have answered.
+        let more = first.appendingPathComponent("DCIM/G.JPG"), slow = Hold()
+        defer { slow.release() }
+        try mac.write(2_000, to: more)
+        mac.willAsk = { _ in slow.pass() }
+        becomeKey(controller)
+        waitForRow(controller, "[x] EOS_A   4 files, 8 KB")
+        XCTAssertTrue([pastOne, "Comparing with what is there…\n" + pastOne].contains(said(controller)), controller.status.stringValue)
+        mac.willAsk = { _ in }
+        slow.release()
+        waitToSay(controller, "1 file to copy, 2 KB. " + free + "\n" + pastOne)
+        try FileManager.default.removeItem(at: more)
+        let other = try mac.setDisk("Other", free: 3_000_000_000_000), store = controller.model.store
+        try Data("[import]\nto = \"\(to.path)\"\nbackup = \"\(other.path)\"\n".utf8).write(to: store.url)
+        store.load()
+        waitToSay(controller, "3 files to copy to Other, 6 KB. 500 GB free on Macintosh HD, 3 TB on Other.\n" + pastOne)
+        XCTAssertEqual(there(disk).count, 7)
+        XCTAssertEqual(there(other), [])
+    }
+
+    /// Another card of the same name that cannot be read: nobody may take it for the one that is on two disks. It comes while the
+    /// window is closed, and so quickly after the first one that the window never saw it without a card.
+    func testAnotherCardThatCannotBeRead() throws {
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"]), photos = card.appendingPathComponent("DCIM"), controller = try open(withBackup().toml)
+        func lock(_ isLocked: Bool) throws {
+            try FileManager.default.setAttributes([.posixPermissions: isLocked ? 0 : 0o755], ofItemAtPath: photos.path)
+        }
+        defer { try? lock(false) }
+        let end = "1 file copied to 2 disks and checked in 1 s.", past = "Last import, from EOS_DIGITAL to Macintosh HD and Backup: " + end
+        for isClosed in [true, false] {
+            finish(controller)
+            waitForRow(controller, "[x] EOS_DIGITAL   1 file, 2 KB · nothing new")
+            XCTAssertEqual(said(controller), end)
+            let hold = Hold()
+            defer { hold.release() }
+            mac.willAsk = { _ in hold.pass() }
+            if isClosed { controller.window?.close() } else {
+                becomeKey(controller)
+                XCTAssertTrue(spin(30) { hold.isReached })
+                mac.pull(card)
+            }
+            try mac.write(2_000, to: photos.appendingPathComponent("A.JPG"), isClosed ? 60 : 120)
+            try lock(true)
+            if isClosed { controller.show() } else { mac.plug(card) }
+            waitToSay(controller, past)
+            XCTAssertTrue(rows(controller)[0].hasSuffix("Looking…"), "\(rows(controller))")
+            hold.release()
+            mac.willAsk = { _ in }
+            waitForRow(controller, "[x] EOS_DIGITAL   ")
+            XCTAssertEqual(said(controller), past)
+            XCTAssertTrue(labels(controller).contains { $0.hasPrefix("Peekaboo cannot read this card.") }, "\(labels(controller))")
+            try lock(false)
+            becomeKey(controller)
+            ready(controller)
+            XCTAssertEqual(said(controller), "1 file to copy, 2 KB. 500 GB free on Macintosh HD, 2 TB on Backup.\n" + past)
+        }
+    }
+
+    /// The disk goes as the import begins, which is refused, and comes back: what can be done now comes first.
+    func testARefusedImportThatCanBegin() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let (toml, disk) = try withBackup(), controller = try open(toml), away = root.appendingPathComponent("away")
+        mac.willCopy = { _ in try? FileManager.default.moveItem(at: disk, to: away) }
+        finish(controller)
+        waitToSay(controller, Self.away)
+        XCTAssertFalse(controller.importButton.isEnabled)
+        mac.willCopy = { _ in }
+        try FileManager.default.moveItem(at: away, to: disk)
+        mac.plug(disk)
+        waitToSay(controller, "1 file to copy, 2 KB. 500 GB free on Macintosh HD, 2 TB on Backup.\n"
+            + "Last import, from EOS_DIGITAL to Macintosh HD and Backup: Backup is not there. Its disk may not be connected.")
+        finish(controller)
+        XCTAssertEqual(copied(controller), "1 file copied to 2 disks and checked")
+    }
+
+    /// After an import, too little space is said as any other reason why Import is off: for the next card, and for what the disk that
+    /// was full lacks.
+    func testNoRoomIsSaidAfterAnImport() throws {
+        let first = try mac.put("EOS_A", ["DCIM/A.JPG"]), (toml, _) = try withBackup()
+        try mac.setDisk("Backup", free: 5_000_000)
+        let controller = try open(toml)
+        finish(controller)
+        waitForRow(controller, "[x] EOS_A   1 file, 2 KB · nothing new")
+        mac.pull(first)
+        XCTAssertTrue(spin(30) { controller.boxes.isEmpty && controller.isDrawn })
+        try mac.put("EOS_B", (0..<8).map { "DCIM/B\($0).JPG" }, size: 1_000_000)
+        let full = "Not enough space on Backup: 8 MB to copy, 5 MB free."
+        waitToSay(controller, full + "\nLast import, from EOS_A to Macintosh HD and Backup: 1 file copied to 2 disks and checked in 1 s.")
+        XCTAssertFalse(controller.importButton.isEnabled)
+        // It has less room than it said, and is full in the middle.
+        try mac.setDisk("Backup", free: 9_000_000)
+        becomeKey(controller)
+        ready(controller)
+        mac.willCopy = { $0.writes = { copy, source in copy.path.contains("/Backup/") && source.lastPathComponent == "B3.JPG" ? ENOSPC : 0 } }
+        try mac.setDisk("Backup", free: 8_500_000)
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { controller.isImporting })
+        try mac.setDisk("Backup", free: 500_000)
+        ended(controller)
+        waitToSay(controller, "8 files copied to Macintosh HD and checked in 1 s. Not enough space on Backup: 5 MB to copy, 500 KB free.")
+        XCTAssertFalse(controller.importButton.isEnabled)
+        XCTAssertTrue(labels(controller).contains("Backup is full: 5 files are not on it."), "\(labels(controller))")
+    }
+
+    /// Tab goes through what was added to the window after it came up, with Keyboard Navigation on: AppKit made its round before.
+    func testTheKeysReachWhatComesLater() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let controller = try open(withBackup().toml), all = [controller.boxes[0], controller.backupBox!, controller.backupViews!.choose]
+        /// The controls after the folder field.
+        func round() -> [NSView] {
+            var views: [NSView] = [controller.folderField]
+            while let next = views.last?.nextKeyView, !views.contains(next) { views.append(next) }
+            return views
+        }
+        for view in all { XCTAssertTrue(round().contains(view), "\(view)") }
+        try mac.put("NIKON", ["DCIM/B.JPG"])
+        XCTAssertTrue(spin(30) { controller.boxes.count == 2 })
+        for view in controller.boxes + all.dropFirst() { XCTAssertTrue(round().contains(view), "\(view)") }
+        // A folder that is looked up when the window is closed already.
+        let drone = root.appendingPathComponent("Drone"), hold = try holdLook()
+        try mac.write(2_000, to: drone.appendingPathComponent("C.JPG"))
+        controller.add(drone.path)
+        XCTAssertTrue(spin(30) { controller.isDrawn })
+        controller.window?.close()
+        hold.release()
+        XCTAssertTrue(spin(30) { controller.boxes.count == 3 || !controller.isDrawn }, "it is known")
+        controller.show()
+        XCTAssertTrue(spin(30) { controller.boxes.count == 3 && controller.isDrawn })
+        for view in controller.boxes + all.dropFirst() { XCTAssertTrue(round().contains(view), "\(view)") }
+    }
+
+    /// A folder is asked for: a press on Import that has not begun is taken back, or it would copy to the places before.
+    func testChoosingAPlaceTakesAPressBack() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        let controller = try open()
+        for choose in [try button("Choose…", controller), controller.backupBox!] {
+            let hold = try holdLook()
+            controller.importButton.performClick(nil)
+            XCTAssertTrue(controller.isBusy)
+            choose.performClick(nil)  // (nothing is chosen)
+            XCTAssertFalse(controller.isBusy, choose.title)
+            hold.release()
+            ready(controller)
+        }
+        XCTAssertNil(controller.report)
+        XCTAssertEqual(there(), [])
     }
 
     // MARK: What cannot be imported
@@ -881,6 +1528,18 @@ final class ImportWindowTests: ViewerTestCase {
             (report.copied, report.missing, report.failures) = (2_226, 4, ["a", "b"])
             report.ended = [.init(name: "Shoots", reason: "is full", files: 4)]
         }, "Import: 4 files were not copied (⇧⌘I shows them)", "two of the four that are not on it are named too")
+        // Two places.
+        func place(_ name: String, _ got: Int, isKept: Bool = true) -> ImportReport.Place {
+            .init(name: name, needed: 2_226, got: got, failures: [], isKept: isKept)
+        }
+        let photos = place("Macintosh HD", 2_226)
+        XCTAssertEqual(toast { ($0.places, $0.areTwoDisks) = ([photos, place("Backup", 2_226)], true) }, "2,226 files imported to 2 disks and checked")
+        XCTAssertEqual(toast { ($0.places, $0.missing) = ([photos, place("Backup", 1_414)], 812) },
+                       "Import: 812 files were not copied to Backup (⇧⌘I shows them)")
+        XCTAssertEqual(toast { ($0.places, $0.missing) = ([place("Macintosh HD", 2_225), place("Backup", 1_414)], 813) },
+                       "Import: 813 files were not copied (⇧⌘I shows them)")
+        XCTAssertEqual(toast { ($0.places, $0.notes) = ([photos, place("Backup", 2_226, isKept: false)], ["a"]) },
+                       "Import: 2,226 files copied and checked (⇧⌘I shows more)")
         XCTAssertEqual(toast { $0.notes = ["a"] }, "Import: 2,226 files copied and checked (⇧⌘I shows more)")
         XCTAssertEqual(toast { $0.refused = "Shoots is not there." }, "Import: Shoots is not there.")
         XCTAssertEqual(toast { $0.isStopped = true }, "Import: 2,226 files copied and checked, then stopped (⇧⌘I shows more)")
@@ -902,5 +1561,9 @@ final class Hold: @unchecked Sendable {
 }
 
 private extension URL {
-    var hasDirectory: Bool { (try? resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+    var hasDirectory: Bool {
+        var isDirectory: ObjCBool = false  // (a URL keeps the values it was asked for)
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+    var isThere: Bool { FileManager.default.fileExists(atPath: path) }
 }
