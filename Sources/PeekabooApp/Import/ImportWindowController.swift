@@ -43,7 +43,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     /// What the import asks of the app.
     struct App {
-        /// Open folders in the viewer.
+        /// Show folders in the viewer.
         var open: ([URL]) -> Void = { _ in }
         var toast: (String) -> Void = { _ in }
         var openConfigFile: () -> Void = {}
@@ -193,7 +193,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// is to be copied now comes first: nobody may read of the card before that everything is on two disks, and format this one.
     private var outcome: Outcome?
     /// The folders its photos went to.
-    private var folders: [URL] = []
+    private var lastFolders: [URL] = []
+    /// What Show Photos shows: of an import that goes on, the folders that have photos so far.
+    private var folders: [URL] { copier?.folders() ?? lastFolders }
     /// Between the window's opening and its closing; also while it is in the Dock.
     private var isOpen = false
     /// The window shows what is known; false: `redraw` is to show it.
@@ -335,8 +337,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         bar.isIndeterminate = false
         bar.isHidden = true
         showButton = form.button("Show Photos") { [weak self] in
-            guard let self else { return }
-            app.open(folders)
+            // (To may be full or gone since the button was drawn, and the second place without a photo yet.)
+            if let self, !folders.isEmpty { app.open(folders) }
         }
         importButton = form.button(Self.importTitle) { [weak self] in
             guard let self else { return }
@@ -936,7 +938,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
         if Self.set(bar, \.isHidden, !isImporting) { isNew = true }
         for control in [addButton, chooseButton, folderField] as [NSControl] { _ = Self.set(control, \.isEnabled, !isImporting) }
-        _ = Self.set(showButton, \.isEnabled, !isImporting && !folders.isEmpty)
+        _ = Self.set(showButton, \.isEnabled, !folders.isEmpty)
         _ = Self.set(importButton, \.title, isBusy ? "Stop" : Self.importTitle)
         // Stop has no key: a stray one stops nothing.
         _ = Self.set(importButton, \.keyEquivalent, isBusy ? "" : "\r")
@@ -992,7 +994,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         hooks.willCopy(copier)
         self.copier = copier
         isStarting = false
-        folders = []
+        lastFolders = []
         startTimer()
         redraw()
         let work = app.work(), unread = unlisted
@@ -1001,7 +1003,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Importing photos")
         DispatchQueue(label: "peekaboo.import.copy", qos: .utility).async { [weak self] in
             var report = copier.run()
-            let folders = Self.folders(of: plan, in: report.places.firstIndex { $0.isWhole } ?? 0)
+            let folders = copier.folders(in: report.places.firstIndex { $0.isWhole }).filter { access($0.path, F_OK) == 0 }
             ProcessInfo.processInfo.endActivity(activity)
             work?.end()
             report.unread = unread
@@ -1009,15 +1011,6 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             // (Waits for it: so the plan, which may name ten thousands of files, is given back here and not on the main thread.)
             DispatchQueue.main.sync { self?.ended(outcome, folders) }
         }
-    }
-
-    /// The folders that the photos of `plan` went to in the `place`th destination. Looks at the disk.
-    private static func folders(of plan: ImportPlan, in place: Int) -> [URL] {
-        let root = plan.request.destinations[place]
-        var seen: Set<String> = []
-        return plan.items.map(\.folder).filter { seen.insert($0).inserted }.map {
-            $0.isEmpty ? root : root.appendingPathComponent($0, isDirectory: true)
-        }.filter { access($0.path, F_OK) == 0 }
     }
 
     private func stop() {
@@ -1035,7 +1028,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         timer?.invalidate()
         timer = nil
         (self.outcome, hasDetails) = (outcome, false)
-        self.folders = outcome.report.copied > 0 ? folders : []
+        lastFolders = folders
         offer = nil
         if window?.isVisible != true { app.toast(Self.toast(outcome.report, key: key)) }
         hooks.bounce()
@@ -1077,6 +1070,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         let progress = copier.progress
         status.stringValue = Self.progressText(progress, of: copier.plan)
         bar.doubleValue = Double(progress.bytes)
+        _ = Self.set(showButton, \.isEnabled, !folders.isEmpty)
     }
 
     /// `412 of 2,226 files · 17.0 of 91.2 GB · 182 MB/s · about 7 min left`, and `Backup is full` while the other place still gets

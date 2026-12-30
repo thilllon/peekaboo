@@ -361,6 +361,98 @@ final class ImportWindowTests: ViewerTestCase {
         wait(controller, "Everything is there already.")
     }
 
+    /// The first photo that has its name can be looked at, not a clip or a sidecar alone. The window stays and the import goes on.
+    /// Pressed again, the button shows the folders there are by then.
+    func testShowPhotosOpensTheFolderWhileTheRestArrives() throws {
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/C0001.MP4", "DCIM/IMG_0002.CR3", "DCIM/IMG_0003.JPG"])
+        try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0002.CR3"), 10)
+        try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0003.JPG"), 86_400)
+        let controller = try open(), names = ["C0001.MP4", "IMG_0002.CR3", "IMG_0003.JPG"], days = ["/2026-12-26", "/2026-12-27"].map { to.path + $0 }
+        let holds = Dictionary(uniqueKeysWithValues: names.map { ($0, Hold()) })
+        defer { holds.values.forEach { $0.release() } }
+        mac.willCopy = { $0.afterFile = { holds[$0.lastPathComponent]?.pass() } }
+        controller.importButton.performClick(nil)
+        for (name, folders) in zip(names, [[], [days[0]], days]) {
+            XCTAssertTrue(spin(30) { holds[name]!.isReached && controller.isDrawn }, name)
+            isQuiet = false
+            let before = controller.showButton.isEnabled
+            controller.tick()
+            XCTAssertEqual(controller.showButton.isEnabled, before, "\(name): drawn while somebody steps")
+            isQuiet = true
+            controller.tick()
+            XCTAssertEqual(controller.showButton.isEnabled, !folders.isEmpty, name)
+            opened = []
+            controller.showButton.performClick(nil)
+            XCTAssertEqual(opened.map { $0.map(\.path) }, folders.isEmpty ? [] : [folders], name)
+            XCTAssertTrue(controller.isImporting && controller.window?.isVisible == true, name)
+            XCTAssertEqual(controller.importButton.title, "Stop", name)
+            holds[name]!.release()
+        }
+        ended(controller)
+        XCTAssertEqual(copied(controller), "3 files copied and checked")
+        controller.showButton.performClick(nil)
+        XCTAssertEqual(opened.last?.map(\.path), days)
+        // The next import has no photo to show before its own first one.
+        try mac.put("SECOND", ["DCIM/IMG_0009.JPG"])
+        ready(controller)
+        let hold = Hold()
+        mac.willCopy = { $0.beforeNaming = { _ in hold.pass() } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached && controller.isImporting && controller.isDrawn })
+        XCTAssertFalse(controller.showButton.isEnabled)
+        hold.release()
+        ended(controller)
+        XCTAssertTrue(controller.showButton.isEnabled)
+    }
+
+    /// Show Photos in the viewer: it opens the folder at its first photo. Pressed again it only comes to the front, on the photo it
+    /// is on, with its filter, and what came since is there; a second folder joins the first, and the photo stays.
+    func testShowPhotosAgainKeepsTheViewerWhereItIs() throws {
+        let delegate = try launch(), card = mac.mounts.appendingPathComponent("EOS_DIGITAL", isDirectory: true)
+        let noon = DateComponents(calendar: .current, year: 2026, month: 12, day: 26, hour: 12).date!
+        try FileManager.default.createDirectory(at: card.appendingPathComponent("DCIM"), withIntermediateDirectories: true)
+        for n in 1...6 {
+            let photo = writeImage(card.appendingPathComponent("DCIM/IMG_000\(n).JPG"), width: 90, height: 60, gray: 0.1 * CGFloat(n))
+            try FileManager.default.setAttributes([.modificationDate: noon + (n < 5 ? 0 : 86_400)], ofItemAtPath: photo.path)
+        }
+        mac.plug(card)
+        delegate.showImport()
+        let controller = try XCTUnwrap(delegate.importer), viewer: ViewerWindowController = try XCTUnwrap(property(delegate, "viewer"))
+        ready(controller)
+        let holds = [2, 4, 5].map { ("IMG_000\($0).JPG", Hold()) }
+        defer { holds.forEach { $0.1.release() } }
+        mac.willCopy = { $0.afterFile = { url in holds.first { $0.0 == url.lastPathComponent }?.1.pass() } }
+        controller.importButton.performClick(nil)
+        func show(_ n: Int, files: Int, at name: String, line: UInt = #line) {
+            XCTAssertTrue(spin(30) { holds[n].1.isReached && controller.isDrawn }, line: line)
+            controller.tick()
+            controller.showButton.performClick(nil)
+            XCTAssertTrue(spin(30) {
+                viewer.pipeline.files.count == files && viewer.displayedFile?.name == name && !viewer.isListingPendingForTests
+            }, "\(viewer.pipeline.files.map(\.name)) \(viewer.displayedFile?.name ?? "")", line: line)
+            XCTAssertEqual(viewer.pipeline.currentFile?.name, name, line: line)
+        }
+        show(0, files: 2, at: "IMG_0001.JPG")
+        viewer.perform(.next)
+        let opens: Int? = property(viewer, "openGeneration")
+        holds[0].1.release()
+        show(1, files: 4, at: "IMG_0002.JPG")
+        XCTAssertEqual(property(viewer, "openGeneration"), opens, "the folder was opened again")
+        holds[1].1.release()
+        show(2, files: 5, at: "IMG_0002.JPG")
+        XCTAssertNotEqual(property(viewer, "openGeneration"), opens)
+        XCTAssertEqual(viewer.pipeline.files.map { $0.url.deletingLastPathComponent().lastPathComponent },
+                       Array(repeating: "2026-12-26", count: 4) + ["2026-12-27"])
+        holds[2].1.release()
+        XCTAssertTrue(spin(30) { viewer.pipeline.files.count == 6 }, "what comes into the second folder does not show")
+        ended(controller)
+        let last: Int? = property(viewer, "openGeneration")
+        controller.showButton.performClick(nil)
+        drainMainQueue()
+        XCTAssertEqual(property(viewer, "openGeneration"), last)
+        XCTAssertEqual(viewer.pipeline.currentFile?.name, "IMG_0002.JPG")
+    }
+
     /// Photos that come into a folder while the window is open are seen when it comes to the front, when the folder is ticked or
     /// added again and at the end of an import: the window never says that everything is there because it once was.
     func testPhotosThatComeLaterAreSeen() throws {
@@ -988,6 +1080,36 @@ final class ImportWindowTests: ViewerTestCase {
         finish(controller)
         XCTAssertEqual(copied(controller), "4 files copied to Macintosh HD and checked")
         XCTAssertEqual([there(), there(disk)], [all, all])
+    }
+
+    /// To is full early, and no place has everything in the end, as the card has a bad file or somebody stops: Show Photos opens the
+    /// second place all the same, as it did while the rest was copied.
+    func testShowPhotosAtTheEndGoesWhereThePhotosAre() throws {
+        try mac.put("EOS_DIGITAL", (1...6).map { "DCIM/IMG_000\($0).CR3" })
+        let (toml, disk) = try withBackup(), controller = try open(toml), day = "2026-12-26", there = [disk.path + "/" + day]
+        for isStopped in [false, true] {
+            let hold = Hold()
+            defer { hold.release() }
+            mac.willCopy = { copier in
+                copier.reads = { !isStopped && $0.lastPathComponent == "IMG_0004.CR3" ? EIO : 0 }
+                copier.writes = { copy, source in copy.path.contains("/Pictures/") && source.lastPathComponent == "IMG_0002.CR3" ? ENOSPC : 0 }
+                copier.afterFile = { if $0.lastPathComponent == "IMG_0005.CR3" { hold.pass() } }
+            }
+            becomeKey(controller)
+            ready(controller)
+            controller.importButton.performClick(nil)
+            XCTAssertTrue(spin(30) { hold.isReached && controller.isDrawn })
+            controller.tick()
+            controller.showButton.performClick(nil)
+            XCTAssertEqual(opened.popLast()?.map(\.path), there)
+            if isStopped { controller.importButton.performClick(nil) }
+            hold.release()
+            ended(controller)
+            XCTAssertEqual(controller.report?.places.map(\.isWhole), [false, false], "\(isStopped)")
+            controller.showButton.performClick(nil)
+            XCTAssertEqual(opened.popLast()?.map(\.path), there, "stopped: \(isStopped)")
+            for place in [to!, disk] { try FileManager.default.removeItem(at: place.appendingPathComponent(day)) }
+        }
     }
 
     /// What each disk needs is counted for itself, and together when one disk has both places, which is said as well.

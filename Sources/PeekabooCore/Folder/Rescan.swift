@@ -155,6 +155,14 @@ public struct Rescan: Sendable {
         return set != nil
     }
 
+    /// The folders, by path, with photos of the new set that were written less than `seconds` before `now`: the app that brings
+    /// one may not be through with it. Linear in the files: off the main thread.
+    public func folders(writtenWithin seconds: Double, now: Double) -> Set<String> {
+        guard case .changed(let files, _) = outcome else { return [] }
+        let written = files.lazy.filter { FileStamp($0)?.written(within: seconds, now: now) == true }
+        return Set(written.map { $0.url.deletingLastPathComponent().path })
+    }
+
     /// `a` and `b` list the same files (paths) in the same versions (`FileStamp`: also a file saved anew with the size and
     /// date it had is another one), with the same companions (#107: a RAW or a sidecar that came or went), in the same
     /// order: the test of a folder's listing.

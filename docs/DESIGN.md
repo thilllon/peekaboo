@@ -283,6 +283,25 @@ time-to-sharp equal to no-prefetch.
   cost it ~1 µs (comparing there cost 7 ms for 5k files, 13 ms for 10k), else the new set (1.4 ms for 10k: the
   pipeline's `setFiles`, the HUD). A file action during the listing makes it stale: it lists again. A batch of many
   files (every reject, its undo) holds the rescans until it ends, then lists the folder once.
+  A folder that another app fills (an import, #131) is listed at a pace (`RescanPace`), and so are the folders of a set and
+  those of a tree: the first changes at once, up to three listings, then one every 2 s on average, and only at a pause, 0.5 s
+  (`quietTime`) after the last step. Three, because what a hand does in Finder comes one by one: up to five changes a second
+  apart show as fast as before, the later ones of a longer row up to a second later.
+  Somebody who never pauses (a key held, a slideshow of half a second) gets them after 10 s, or at once within 10 photos of the
+  end, in a turn of its own right after a step, when the next one is farthest. What asks for a listing itself (the end of a
+  batch, a folder that may be read now, another order) gets it at once. So does what an `exec:` command did, which only the
+  folder tells: the pace starts anew as the command begins and as it ends, and for 2 s from there (`ownTime`) nothing waits for a
+  pause, as the next key may be meant for the photo that comes then. `FolderWatcher` waits for 50 ms without an event, and
+  reports a folder that never rests once a second all the same, and at once when such a command has ended (`reportNow`).
+  Each listing goes on where the ones before were: the pipeline keeps what is decoded, the metadata sweep what it has read, and
+  a read of the tags runs to its end before the one for the photos that came since begins (`readNewPicks`; on a server it takes
+  longer than the 2 s between two listings, and would begin again with each). In the order of capture a photo that came gets its
+  place once its time is read, at the same pace. A photo written less than 2 s before the listing (`settleMs`) may still be
+  written, and no event tells of its end: the folder is listed once more after that time (`lookAgain`), or the last photo of all
+  would keep the size, the time and the small picture of a part. One that is still being written then is looked at again, after
+  five looks in a row each time 2 s later than the time before, until something else changes in the folder: a program may write
+  its picture anew for as long as it runs. These listings of the viewer's own (`RescanPace.followUp`) wait like the others but do
+  not count: a photo every few seconds shows at once, though each brings two or three listings.
 - `F_RDADVISE` read-ahead when a file enters a prefetch window.
 - **Metadata sweep** (#168): the capture metadata of the whole browsing set (`CaptureMetadata`: `DateTimeOriginal` with
   `SubSecTimeOriginal` and `OffsetTimeOriginal`; the rating, `xmp:Rating` as ImageIO reports it in IPTC `StarRating`,
@@ -978,6 +997,11 @@ viewers score 21–26 dB and alias 10–25× more.
   with the number of photos (showing a report does with the files it names). What changes is drawn once, in a turn of its
   own, only the controls that say something else, never while somebody steps through photos (`isQuiet`) nor while the window
   is closed; so is the progress, twice a second (0.3 ms).
+  Show Photos is on from the first photo that has its name: the copier knows the folders of the plan with one so far, by
+  destination (`ImportCopier.folders(in:)`), and the button opens those of the first destination that still takes files, or in
+  the end of the first that has everything; when none has, of the one with the most photos. Pressed again
+  (`ViewerWindowController.open(imported:)`), it leaves a viewer that is on a photo of theirs and browses them, or a tree that
+  lists them, as it is; folders that came since join them, around the photo on screen.
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the

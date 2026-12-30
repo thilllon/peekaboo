@@ -409,6 +409,8 @@ final class FileActions {
     var onLateResult: ((FileActionResult) -> Void)?
     /// Main thread: the last file operation running in the background has ended, after its late result.
     var onIdle: (() -> Void)?
+    /// Main thread: a command of `exec:` has ended, however it did (a batch of them says `.batchEnded`).
+    var onCommandEnded: (() -> Void)?
     /// File operations running in the background (main thread): copies, moves to another volume, undos and redos that
     /// copy across volumes or are batches, copying the picks, trashing or moving the rejects, XMP sidecar writes.
     private var running = 0
@@ -2806,8 +2808,9 @@ final class FileActions {
         let owner = WeakFileActions(self)
         let command = FileOperations.runExec(template, file: url, index: context.index,
                                              count: context.count) { status, stderr in
-            guard status != 0 else { return }
             DispatchQueue.main.async {
+                owner.value?.onCommandEnded?()
+                guard status != 0 else { return }
                 let detail = stderr.isEmpty ? "exit status \(status)" : stderr
                 owner.value?.onLateResult?(FileActionResult(toast: "Command failed: \(detail)"))
             }
