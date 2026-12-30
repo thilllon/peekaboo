@@ -289,7 +289,9 @@ Shot RAW+JPEG, a RAW and a JPEG with the same name stem (`IMG_0042.CR3` and `IMG
 step, one decision. The JPEG is the one shown: the camera's JPEG decodes at the screen's size at once, while the RAW's
 embedded preview is the same JPEG behind the RAW's container, or a smaller one. `j` (`view.raw`) shows the RAW's decode
 instead (see [RAW at 100 %](#raw-at-100-)). Opening the RAW from Finder opens the pair, set to its RAW's decode. The HUD,
-the image list and the counters name the JPEG; Finder tags (ratings, labels, Pick and Reject) are written to it.
+the image list and the counters name the JPEG; Finder tags (ratings, labels, Pick and Reject) are written to it. A RAW you
+marked before its JPEG came (from the other card, during an [import](#import)) keeps its marks: the JPEG gets its
+tags, unless it has its own.
 
 An `.xmp` sidecar goes with the photo it describes, paired or not: `IMG_0042.xmp` with the pair, else with the RAW of
 that stem, else with the one image of that stem; `IMG_0042.CR3.xmp` with that file (its pair, when it has one).
@@ -1893,13 +1895,18 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
 - **At the end** the window says how many files were copied and checked, and names every file that was not, with the
   reason (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card or a disk that was taken out, a folder that
   was moved or renamed meanwhile and a disk that is full. A file or folder of a damaged card that macOS cannot even look up is
-  named too. A bad file does not stop the others. **Show Photos** opens the folders they went to in **To**, or in the second
-  place when only that one has them all.
+  named too. A bad file does not stop the others.
   This stays until you change something in the window. Once it shows something else (the next card, another place in
   config.toml), or was closed, what is to be copied now comes first, and a second line says what the last import was about:
   `Last import, from EOS_DIGITAL to Macintosh HD and Backup: 2,226 files copied to 2 disks and checked in 11 min.` When
   **Import** is off though there is something to copy, the window says why here too, also after an import (`Not enough space on
   Backup: …`).
+- **Show Photos** opens the folders that the photos went to, in **To**, or in the second place when To takes nothing more or
+  only that one has them all. It works from the first photo on: begin to look through them, and to mark them, while the rest is
+  copied (the window stays, and the import goes on). The new ones join within a few seconds, whenever you pause for half a
+  second, or after ten seconds without a pause; the photo on screen, its zoom, the filter and the selection stay as they are.
+  Pressed again it brings the viewer back as you left it. When the photos have gone to another folder since (`{date}`: the next
+  day), it opens that one too, at the photo you were at.
 - 1 GB stays free on the startup disk: an import that would take it does not begin.
 - Only you import: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
 
