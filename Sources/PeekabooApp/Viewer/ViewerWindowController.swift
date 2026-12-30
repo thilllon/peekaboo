@@ -1461,6 +1461,25 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return statfs(path, &volume) == 0 && volume.f_flags & UInt32(MNT_LOCAL) == 0
     }
 
+    /// Show Photos of an import (#131), which may go on: `folders` have photos by now. Those browsed get what comes by themselves,
+    /// so the viewer only comes to the front, as it is. When the import has made another one since, it joins them (a set of several
+    /// is opened), and the photo on screen stays there.
+    func open(imported folders: [URL]) {
+        let browsed: [URL] = switch browseSource {
+        case .none: []
+        case .folder(let folder): [folder]
+        case .set(let set): set.tree.map { [$0.root] } ?? set.folders.map(\.url)
+        }
+        let photo = pipeline.currentFile?.url, paths = Set(browsed.map(\.path))
+        if photo != nil, folders.allSatisfy({ paths.contains($0.path) }) {
+            wakeFromClosed()
+            showWindow(nil)
+            return makeKeyAndOrderFront()
+        }
+        let stays = folders.count > 1 && folders.contains { $0.path == photo?.deletingLastPathComponent().path }
+        open((stays ? [photo!] : []) + folders)
+    }
+
     /// Index of `url` in the browsing set (`browsingSet`) when it is a listed file of the folder (or set) being browsed.
     private func indexInBrowsingSet(_ url: URL) -> Int? {
         guard !listingPending else { return nil }

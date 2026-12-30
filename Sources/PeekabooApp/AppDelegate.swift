@@ -326,13 +326,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return true
     }
 
-    private func open(_ urls: [URL]) {
+    /// `imported`: folders that an import copies photos to (`ViewerWindowController.open(imported:)`).
+    private func open(_ urls: [URL], imported: Bool = false) {
         guard !urls.isEmpty else { return }
         openedPaths.formUnion(urls.map(\.standardizedFileURL.path))
         openedSomething = true
         if viewer == nil { viewer = makeViewer() }
         if viewer?.presentsSynchronously == true { activate() }
-        viewer?.open(urls)
+        if imported { viewer?.open(imported: urls) } else { viewer?.open(urls) }
         noteRecent(urls)
     }
 
@@ -420,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     private var importsApp: ImportWindowController.App {
-        .init(open: { [weak self] in self?.open($0) }, toast: { [weak self] in self?.viewer?.toast($0, seconds: 6) },
+        .init(open: { [weak self] in self?.open($0, imported: true) }, toast: { [weak self] in self?.viewer?.toast($0, seconds: 6) },
               openConfigFile: { [weak self] in self?.viewer?.perform(.configFile) },
               isQuiet: { [weak self] in self?.viewer?.isQuiet ?? true }, work: { [weak self] in self?.viewer?.fileWork },
               ended: { [weak self] in self?.diskImageUpdate?.fileOperationsEnded() })
