@@ -12,12 +12,15 @@ public struct PicksRead: Sendable, Equatable {
     /// The JPEGs that got the tags of their RAWs (`FileOperations.copyTags`): what else was read of them meanwhile may be from
     /// before.
     public var given: Set<URL>
+    /// The RAWs that give their tags to no JPEG from now on (`FileOperations.readPicks`).
+    public var settled: Set<URL>
 
-    public init(marks: PickSet, listing: [ImageFile], read: Int, given: Set<URL> = []) {
+    public init(marks: PickSet, listing: [ImageFile], read: Int, given: Set<URL> = [], settled: Set<URL> = []) {
         self.marks = marks
         self.listing = listing
         self.read = read
         self.given = given
+        self.settled = settled
     }
 
     /// The picked files of the listing.

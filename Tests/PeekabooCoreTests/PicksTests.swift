@@ -199,8 +199,21 @@ final class PicksTests: XCTestCase {
             marks.finishRead(read)
             XCTAssertEqual(marks.marks(of: pairs[0]), after)
         }
+        // The JPEGs go, and come back without tags (written anew): the RAW has given its marks, and one that was in a pair, which
+        // may have had others since, gives none.
+        XCTAssertEqual(read.settled, [raws[0]])
+        let alone = FileOperations.readPicks(of: raws.map(file), previous: read.listing, known: read.marks, settled: read.settled)
+        XCTAssertEqual(alone.settled, Set(raws[..<3]))
+        for (settled, given) in [(Set(), Set([a, b, c])), (alone.settled, Set())] {
+            for jpeg in [a, b, c] {
+                try fm.removeItem(at: jpeg)
+                try Data("new".utf8).write(to: jpeg)
+            }
+            let back = FileOperations.readPicks(of: pairs, previous: alone.listing, known: alone.marks, settled: settled)
+            XCTAssertEqual(back.given, given)
+            XCTAssertEqual(back.picks, given)
+        }
         // Opened again, nothing is known of the RAWs: their tags alone say nothing.
-        try tag(a, [])
         XCTAssertEqual(FileOperations.readPicks(of: pairs).picks, [])
     }
 

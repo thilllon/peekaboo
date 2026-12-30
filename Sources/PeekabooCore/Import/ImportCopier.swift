@@ -62,9 +62,9 @@ public final class ImportCopier: @unchecked Sendable {
         var gone: [Int: Int] = [:]
         /// Files that are through, copied or not, and those of them that every destination which lacked them got.
         var through = 0, whole = 0
-        /// The folders of the plan, and by destination those of them that have a photo of it, copied there or there before.
+        /// The folders of the plan, and by destination how many of its photos each has, copied there or there before.
         var folders: [String] = []
-        var withPhotos: [Set<String>]
+        var photos: [[String: Int]]
         var lanes: [Load] = []
         var report = ImportReport()
 
@@ -72,7 +72,14 @@ public final class ImportCopier: @unchecked Sendable {
             placed = Array(repeating: 0, count: destinations)
             failures = Array(repeating: [], count: destinations)
             ends = Array(repeating: nil, count: destinations)
-            withPhotos = Array(repeating: [], count: destinations)
+            photos = Array(repeating: [:], count: destinations)
+        }
+
+        /// The destination to look through the photos in: the first that still takes files, else the one that has the most.
+        var toLookAt: Int {
+            if let open = ends.firstIndex(where: { $0 == nil }) { return open }
+            let counts = zip(photos, ends).map { $1?.isGone == true ? 0 : $0.values.reduce(0, +) }
+            return counts.firstIndex(of: counts.max() ?? 0) ?? 0
         }
     }
 
@@ -115,11 +122,12 @@ public final class ImportCopier: @unchecked Sendable {
     }
 
     /// The folders with photos that Peekaboo shows, in the order of the plan: those of the `place`th destination so far, or of the
-    /// first one that still takes files. No look at the disk: one may have gone since.
+    /// first one that still takes files (once none does, of the one with the most photos). No look at the disk: one may have gone
+    /// since.
     public func folders(in place: Int? = nil) -> [URL] {
         state.withLock { state in
-            let n = place ?? state.ends.firstIndex { $0 == nil } ?? 0, root = plan.request.destinations[n]
-            return state.folders.filter(state.withPhotos[n].contains).map {
+            let n = place ?? state.toLookAt, root = plan.request.destinations[n]
+            return state.folders.filter { state.photos[n][$0] != nil }.map {
                 $0.isEmpty ? root : root.appendingPathComponent($0, isDirectory: true)
             }
         }
@@ -652,7 +660,7 @@ public final class ImportCopier: @unchecked Sendable {
                     placed += 1
                     copier.state.withLock { state in
                         state.placed[n] += 1
-                        if isPhoto { state.withPhotos[n].insert(item.folder) }
+                        if isPhoto { state.photos[n][item.folder, default: 0] += 1 }
                         guard let withoutAttributes else { return }
                         let onto = copier.destinations.count > 1 ? " to \(place.name)" : ""
                         state.report.notes.append("\(title): copied\(onto) without its Finder tags (\(reason(withoutAttributes)))")
@@ -670,7 +678,7 @@ public final class ImportCopier: @unchecked Sendable {
             copier.state.withLock { [problems, placed] state in
                 state.through += 1
                 if isWhole { state.whole += 1 }
-                for n in item.needs.indices where isPhoto && !item.needs[n] { state.withPhotos[n].insert(item.folder) }
+                for n in item.needs.indices where isPhoto && !item.needs[n] { state.photos[n][item.folder, default: 0] += 1 }
                 for (n, problem) in problems {
                     if state.failures.count > 1 { state.failures[n].append("\(title): \(problem)") } else {
                         state.report.failures.append("\(title): \(problem)")

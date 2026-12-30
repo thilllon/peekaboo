@@ -287,6 +287,32 @@ final class FolderTests: XCTestCase {
         XCTAssertEqual(fired, 0)
     }
 
+    /// What a folder that never rests has to tell can be had now; when there is nothing, or only the app's own change, nothing is.
+    func testABurstIsReportedOnRequest() throws {
+        var fired = 0
+        let watcher = try XCTUnwrap(FolderWatcher(directory: directory, debounce: 3600, longestWait: 3600) { fired += 1 })
+        defer { watcher.cancel() }
+        func turn() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            watcher.reportNow()
+        }
+        for _ in 0..<5 { turn() }
+        XCTAssertEqual(fired, 0)
+        try touch("DSC1.jpg", bytes: 1)
+        let deadline = giveUp(after: 1)
+        while fired == 0, Date() < deadline { turn() }
+        XCTAssertEqual(fired, 1)
+        for _ in 0..<20 { turn() }  // (other events of the same file)
+        let before = fired
+        watcher.ownChangeBegins()
+        let time = FolderWatcher.modificationTime(of: directory)
+        try touch("DSC1.xmp", bytes: 1)
+        for _ in 0..<20 { turn() }
+        watcher.ownChange(from: time, left: FolderWatcher.modificationTime(of: directory))
+        while watcher.ownChangesIgnored == 0, Date() < deadline { turn() }
+        XCTAssertEqual(fired, before, "the app's own change is reported")
+    }
+
     func testReadAheadAdvisesExistingFiles() throws {
         try touch("r.jpg", bytes: 300_000)
         XCTAssertTrue(ReadAhead.adviseNow(directory.appendingPathComponent("r.jpg"), length: ReadAhead.headBytes))

@@ -842,6 +842,23 @@ final class ImportCopierTests: ImportTestCase {
         }
         XCTAssertEqual(seen.withLock { $0 }, [[here], [there], [there]])
         XCTAssertEqual([copier?.folders(in: 0), copier?.folders(in: 1)], [[here], [there]])
+        // Both take nothing more in the end: the one with the most photos, unless it is gone.
+        for (ends, expected) in [((2, 3), there), ((3, 2), here), ((3, 0), there)] {
+            for folder in [here, there] { try? FileManager.default.removeItem(at: folder) }
+            let away = root.appendingPathComponent("Away"), to = to!
+            copy(try plan(["CARD"], onto: [to, backup])) {
+                $0.writes = { copy, source in
+                    let isTo = copy.path.contains("/Pictures/"), end = isTo ? ends.0 : ends.1
+                    guard source.lastPathComponent == "IMG_000\(end > 0 ? end : 2).CR3" else { return 0 }
+                    if isTo, ends.1 == 0 { try? FileManager.default.moveItem(at: to, to: away) }
+                    return ENOSPC
+                }
+                copier = $0
+            }
+            XCTAssertEqual(copier?.folders(), [expected], "\(ends)")
+            if ends.1 == 0 { try FileManager.default.moveItem(at: away, to: to) }
+        }
+        for folder in [here, there] { try? FileManager.default.removeItem(at: folder) }
         // The photos are in To, and only the second place lacks them.
         try copy(plan(["CARD"], onto: [to, backup]))
         try FileManager.default.removeItem(at: there)

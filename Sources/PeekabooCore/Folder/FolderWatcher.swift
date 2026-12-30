@@ -75,6 +75,9 @@ public final class FolderWatcher {
         known = after
     }
 
+    /// Reports a burst that waits for its end now: nobody need wait for another app that goes on filling the folder.
+    public func reportNow() { if burst != nil { fire() } }
+
     /// The modification time of the directory at `url` (nil: it cannot be `stat`ed).
     public static func modificationTime(of url: URL) -> timespec? {
         var st = stat()
