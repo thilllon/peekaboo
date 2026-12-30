@@ -313,6 +313,22 @@ final class FolderTests: XCTestCase {
         XCTAssertEqual(fired, before, "the app's own change is reported")
     }
 
+    /// A burst reported on request is not reported again when its wait would have ended.
+    func testABurstReportedOnRequestIsReportedOnce() throws {
+        var fired = 0
+        let watcher = try XCTUnwrap(FolderWatcher(directory: directory, debounce: 0.05, longestWait: 1) { fired += 1 })
+        defer { watcher.cancel() }
+        try touch("DSC1.jpg", bytes: 1)
+        let deadline = giveUp(after: 1)
+        while fired == 0, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.001))
+            watcher.reportNow()
+        }
+        XCTAssertEqual(fired, 1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(fired, 1)
+    }
+
     func testReadAheadAdvisesExistingFiles() throws {
         try touch("r.jpg", bytes: 300_000)
         XCTAssertTrue(ReadAhead.adviseNow(directory.appendingPathComponent("r.jpg"), length: ReadAhead.headBytes))

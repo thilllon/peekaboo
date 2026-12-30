@@ -111,7 +111,7 @@ public final class FolderWatcher {
     private func schedule() {
         if timer == nil {
             let timer = DispatchSource.makeTimerSource(queue: .main)
-            timer.setEventHandler { [weak self] in self?.fire() }
+            timer.setEventHandler { [weak self] in self?.reportNow() }  // (nothing when the burst was reported on request)
             timer.resume()
             self.timer = timer
         }
