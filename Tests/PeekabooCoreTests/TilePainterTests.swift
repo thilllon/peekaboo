@@ -463,6 +463,37 @@ final class TilePainterTests: XCTestCase {
         }
     }
 
+    /// Many threads paint one tile, each some columns of it, beside each other in any order: it is as if one had painted it all, the
+    /// ground after the last photo too. Painted roughly, only those with a picture of another size say so.
+    func testManyThreadsPaintTheColumnsOfOneTile() throws {
+        for (side, scale) in [(96, 1), (113, 1), (113, 2), (160, 2)] as [(Int, Int)] {
+            let style = TileStyle.grid(side: CGFloat(side)), painter = TilePainter(style: style, scale: CGFloat(scale))
+            let place = style.picture(CGSize(width: 3, height: 2), in: .zero).size
+            let exact = noise(Int((place.width * CGFloat(scale)).rounded()), Int((place.height * CGFloat(scale)).rounded())), other = noise(70, 40)
+            for count in [0, 1, 7, 12] {
+                let cells = (0..<count).map { n in
+                    TileCell(name: names[n % names.count], picture: n % 4 == 3 ? nil : n % 4 == 1 ? other : exact,
+                             badge: n % 3 == 0 ? .raw : .none, marks: CullMarks(pick: n % 2 == 0, reject: n % 5 == 1, rating: n % 6),
+                             burst: .init(number: n + 1, count: 12), isSelected: n % 3 != 1)
+                }
+                for roughly in [false, true] {
+                    let whole = try XCTUnwrap(TilePainter.surface(width: 12 * side * scale, height: side * scale))
+                    XCTAssertEqual(painter.paint(cells, into: whole, roughly: roughly), roughly && count > 1)
+                    for share in [1, 5, 40] {
+                        let surface = try XCTUnwrap(TilePainter.surface(width: 12 * side * scale, height: side * scale))
+                        let parts = stride(from: 0, to: max(1, count), by: share).map { $0 ..< $0 + share }
+                        let rough = LockedValue<Set<Int>>([])
+                        DispatchQueue.concurrentPerform(iterations: parts.count) { part in
+                            if painter.paint(cells, columns: parts[part], into: surface, roughly: roughly) { rough.mutate { _ = $0.insert(part) } }
+                        }
+                        XCTAssertTrue(Pixels(surface) == Pixels(whole), "\(count) of \(side) pt by \(share) at \(scale)x")
+                        XCTAssertEqual(rough.value, !roughly ? [] : Set(parts.indices.filter { part in cells.indices.contains { $0 % 4 == 1 && parts[part].contains($0) } }))
+                    }
+                }
+            }
+        }
+    }
+
     /// Core Text autoreleases a kilobyte and a half a cell for some names, and a worker thread may not drain its pool for
     /// long. So the painter does: a pool around many paintings has nothing left to free.
     func testNothingIsLeftInTheThreadsPool() throws {

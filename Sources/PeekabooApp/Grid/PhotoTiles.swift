@@ -198,6 +198,9 @@ final class PhotoTiles {
         }
     }
 
+    /// Whether a photo has a number in its burst, or will once its row is painted.
+    var showsBursts: Bool { tiles.values.contains { $0.cells.contains { $0.burst != nil } } }
+
     /// The photos in view, and those of them that show, or will once their row is painted, neither a picture nor that they have
     /// none (the self-test).
     var picturesInView: (photos: Int, missing: Int) {
@@ -361,16 +364,11 @@ final class PhotoTiles {
         stats.painted += now.count + later.count
         if !now.isEmpty {
             stats.paintedInTurn += now.count
-            var isRough = [Bool](repeating: false, count: now.count)
-            isRough.withUnsafeMutableBufferPointer { isRough in
-                DispatchQueue.concurrentPerform(iterations: now.count) {
-                    isRough[$0] = painter.paint(now[$0].cells, into: now[$0].surface, roughly: true)
-                }
-            }
+            let rough = paintInTurn(now, with: painter)
             finish(now)
-            for (painting, isRough) in zip(now, isRough) where isRough {
-                tiles[painting.tile]?.isRough = true
-                landed.insert(painting.tile)
+            for index in rough {
+                tiles[index]?.isRough = true
+                landed.insert(index)
             }
         }
         guard !later.isEmpty else { return }
@@ -378,6 +376,25 @@ final class PhotoTiles {
             DispatchQueue.concurrentPerform(iterations: later.count) { painter.paint(later[$0].cells, into: later[$0].surface) }
             DispatchQueue.main.async { self?.finish(later) }
         }
+    }
+
+    /// All of it at once on every core, which the main thread waits for: in parts of a row, two a core, as there are fewer large
+    /// rows than cores, and a slow core may have the last one. Returns the tiles whose pictures were scaled roughly.
+    private func paintInTurn(_ paintings: [Painting], with painter: TilePainter) -> Set<Int> {
+        let cells = paintings.reduce(0) { $0 + $1.cells.count }
+        let share = max(1, cells / (2 * ProcessInfo.processInfo.activeProcessorCount))
+        let parts = paintings.indices.flatMap { i in
+            // (A tile without photos is ground.)
+            stride(from: 0, to: max(1, paintings[i].cells.count), by: share).map { (painting: i, columns: $0 ..< $0 + share) }
+        }
+        var isRough = [Bool](repeating: false, count: parts.count)
+        isRough.withUnsafeMutableBufferPointer { isRough in
+            DispatchQueue.concurrentPerform(iterations: parts.count) {
+                let painting = paintings[parts[$0].painting]
+                isRough[$0] = painter.paint(painting.cells, columns: parts[$0].columns, into: painting.surface, roughly: true)
+            }
+        }
+        return Set(zip(parts, isRough).filter(\.1).map { paintings[$0.0.painting].tile })
     }
 
     /// Shows what was painted, all of it in one transaction, but for a tile that has gone or is painted anew since.
