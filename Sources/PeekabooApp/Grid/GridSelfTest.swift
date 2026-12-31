@@ -121,14 +121,13 @@ final class GridSelfTest {
 
     // MARK: Windows
 
-    /// Where the viewer is: behind the grid, 60 points smaller on every side; beside it; behind it and just as large.
-    enum Place { case behind, beside, behindAsLarge }
+    /// Where the viewer is: behind the grid, 60 points smaller on every side, or beside it.
+    enum Place { case behind, beside }
 
     /// The windows on a screen whose free part is `free`.
     static func frames(in free: CGRect, _ place: Place) -> (viewer: CGRect, grid: CGRect) {
         switch place {
         case .behind: return (free.insetBy(dx: 60, dy: 60), free)
-        case .behindAsLarge: return (free, free)
         case .beside:
             let sides = free.divided(atDistance: (free.width / 2).rounded(.down), from: .minXEdge)
             return (sides.slice, sides.remainder)
@@ -290,13 +289,8 @@ final class GridSelfTest {
         ]) { $1 }
         results["steps"] = steps
         if place == .behind { return self.steps(.beside) }
-        // A window with round corners may not count as covering one of its size.
-        self.place(.behindAsLarge)
-        after(rest) {
-            $0.results["viewer_seen_as_large"] = $0.isSeen($0.viewer.window)
-            $0.place(.behind)
-            $0.after($0.rest) { $0.goBack() }
-        }
+        self.place(.behind)
+        after(rest) { $0.goBack() }
     }
 
     // MARK: The way back

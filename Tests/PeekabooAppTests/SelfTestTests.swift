@@ -160,8 +160,6 @@ final class SelfTestTests: ViewerTestCase {
             if viewer.pipeline.index != index, returns == 0, steps?["beside"] == nil {
                 places[steps == nil ? .behind : .beside, default: []].append(sizes)
                 if steps == nil { usleep(4000) }
-            } else if steps?["beside"] != nil, test.results["viewer_seen_as_large"] == nil {
-                places[.behindAsLarge] = [sizes]
             }
             index = viewer.pipeline.index
             if wasInFront, !viewer.gridInFront {
@@ -232,12 +230,11 @@ final class SelfTestTests: ViewerTestCase {
         }
         XCTAssertGreaterThanOrEqual(parts["covered"]?["stood_still"] as? Int ?? 0, 2, "each step stood still for 4 ms")
         XCTAssertGreaterThanOrEqual(numbers(parts["covered"] ?? [:])["stood_still_max_ms"] ?? 0, 4)
-        XCTAssertNotNil(grid["viewer_seen_as_large"] as? Bool)
         let free = try XCTUnwrap((viewer?.window?.screen ?? .main)?.visibleFrame)
-        for (place, count) in [(GridSelfTest.Place.behind, 2), (.beside, 2), (.behindAsLarge, 1)] {
+        for place in [GridSelfTest.Place.behind, .beside] {
             let expected = GridSelfTest.frames(in: free, place), seen = places[place] ?? []
-            XCTAssertEqual(seen.map(\.viewer), Array(repeating: expected.viewer.size, count: count), "\(place)")
-            XCTAssertEqual(seen.map(\.grid), Array(repeating: expected.grid.size, count: count), "\(place)")
+            XCTAssertEqual(seen.map(\.viewer), Array(repeating: expected.viewer.size, count: 2), "\(place)")
+            XCTAssertEqual(seen.map(\.grid), Array(repeating: expected.grid.size, count: 2), "\(place)")
         }
 
         let back = numbers(try XCTUnwrap(grid["back"] as? [String: Any]))
@@ -318,8 +315,6 @@ final class SelfTestTests: ViewerTestCase {
         XCTAssertTrue(covered.grid.contains(covered.viewer))
         XCTAssertFalse(beside.grid.intersects(beside.viewer))
         XCTAssertEqual(beside.grid.union(beside.viewer), free)
-        XCTAssertEqual(GridSelfTest.frames(in: free, .behindAsLarge).viewer, free)
-        XCTAssertEqual(GridSelfTest.frames(in: free, .behindAsLarge).grid, free)
     }
 
     func testWhatIsToldOfAScroll() {
