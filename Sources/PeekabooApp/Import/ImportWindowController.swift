@@ -34,13 +34,31 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         var bounce: () -> Void = {}
         /// An import is about to begin.
         var willCopy: (ImportCopier) -> Void = { _ in }
+        /// Ejects the volume at a URL and all else that is on its card, and returns once it may be taken out. Asked for on the main
+        /// thread, and called on another one. nil: nothing can be ejected, and there is no button for it.
+        var ejector: () -> ((URL) throws -> Void)? = { nil }
+        /// A card in use is tried again after this many seconds.
+        var ejectAgainAfter = 1.0
+
+        /// `disk`, asked once for each volume.
+        func describing() -> (URL) -> DiskDescription? {
+            var known: [URL: DiskDescription?] = [:]
+            return { url in
+                if let disk = known[url] { return disk }
+                let disk = disk(url)
+                known[url] = .some(disk)
+                return disk
+            }
+        }
 
         static let live = Hooks(
             volumes: { AppInstall.mountedVolumes() }, disk: { DiskDescription($0) },
             destination: { ImportDisk(folder: $0) }, record: .standard, notifications: { NSWorkspace.shared.notificationCenter },
             chooseFolder: FilesPane.chooseFolder, untickedBackup: { UserDefaults.standard.string(forKey: untickedBackupKey) },
             keepUntickedBackup: { UserDefaults.standard.set($0, forKey: untickedBackupKey) },
-            askQuit: { $0.run() }, bounce: { if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) } })
+            askQuit: { $0.run() }, bounce: { if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) } },
+            // (Never in a test's process, whoever asks.)
+            ejector: { NSApp.activationPolicy() == .prohibited ? nil : { try NSWorkspace.shared.unmountAndEjectDevice(at: $0) } })
     }
 
     /// What the import asks of the app.
@@ -55,6 +73,11 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         var work: () -> FileActions.FileWork? = { nil }
         /// The import has ended, or a press on Import led to none.
         var ended: () -> Void = {}
+        /// These volumes are about to be ejected: have the viewer and its file actions let go of all that is on them, and say when
+        /// that is so, or what still reads or writes there (`copying the picks`).
+        var letGo: ([URL], @escaping (String?) -> Void) -> Void = { $1(nil) }
+        /// What came of it.
+        var ejected: ([URL], CardEjector.End) -> Void = { _, _ in }
     }
 
     enum QuitChoice { case keep, stop }
@@ -68,6 +91,11 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             case listed(Listed)
             /// Why it cannot be listed.
             case failed(String)
+            /// It is being ejected, and not read any more.
+            case ejecting(Ejection)
+            /// It was ejected. The row says so (`farewell`) until another card is put in or the window closes, and keeps its place: no
+            /// other card's button comes under the pointer.
+            case out
         }
 
         let source: ImportSource
@@ -75,8 +103,40 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         let isAdded: Bool
         var isTicked: Bool
         var state = State.looking
+        /// The volumes that go when it is ejected (`ImportSource.ejected`); none: it has no button for that.
+        var ejects: [URL] = []
+        /// Why it, or something else on it, could not be ejected.
+        var stays = ""
+        /// What it says of its photos once it was ejected.
+        var farewell = ""
 
+        var path: String { source.root.path }
         var isLooking: Bool { if case .looking = state { true } else { false } }
+        var isOut: Bool { if case .out = state { true } else { false } }
+        var isLeaving: Bool { if case .ejecting = state { true } else { isOut } }
+        /// It may be taken out: nothing on it is mounted any more.
+        var isFree: Bool { isOut && stays.isEmpty }
+    }
+
+    /// A card that is being ejected, with all that is on it.
+    private final class Ejection {
+        let volumes: [URL]
+        /// What was known of the cards and folders on it, by their paths: it counts again when the card stays.
+        let states: [String: Row.State]
+        /// macOS has not answered for a while.
+        var isSlow = false
+
+        init(_ volumes: [URL], _ rows: [Row]) {
+            self.volumes = volumes
+            states = Dictionary(rows.map { ($0.path, $0.state) }, uniquingKeysWith: { first, _ in first })
+        }
+
+        static func ~= (ejection: Ejection, other: Ejection) -> Bool { ejection === other }
+
+        /// `EOS_DIGITAL and DATA`
+        static func name(_ volumes: [URL]) -> String {
+            volumes.map(\.lastPathComponent).formatted(.list(type: .and).locale(.init(identifier: "en")))
+        }
     }
 
     // What the main thread knows of a listing, a plan and a report. The files, maybe ten thousands, stay on the threads that
@@ -196,6 +256,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// The listing and comparing for the window as it is; `isComparing` until the offer is there, `isSlow` from 0.3 s on.
     private var planning: Flag?
     private var isComparing = false, isSlow = false
+    /// The cards that are being ejected, by their paths: a listing of one ends here, also while photos of others are copied. Any thread.
+    private let ejecting = OSAllocatedUnfairLock(initialState: Set<String>())
     /// Import was pressed: the first offer for all that is ticked begins, also when a card came in meanwhile, unless the user
     /// changes something before.
     private var isStarting = false {
@@ -219,7 +281,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// What Show Photos shows: of an import that goes on, the folders that have photos so far.
     private var folders: [URL] { copier?.folders() ?? lastFolders }
     /// Between the window's opening and its closing; also while it is in the Dock.
-    private var isOpen = false
+    private(set) var isOpen = false
     /// The window shows what is known; false: `redraw` is to show it.
     private(set) var isDrawn = false
     private var isDrawing = false
@@ -247,12 +309,17 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     private let banner: ConfigProblemBanner
     private let sourceList = NSStackView()
     private(set) var boxes: [NSButton] = []
+    /// Beside each checkbox: nil where macOS cannot eject what it is.
+    private(set) var ejectButtons: [NSButton?] = []
     private var notes: [NSTextField] = []
     private let toLabel = ImportWindowController.pathLabel()
     private var chooseButton: NSButton!
     /// Made once the cards were looked for: the first checkbox of a process takes 4 ms, which the opening does not wait for.
     private(set) var backupBox: NSButton!
     private let backupStack = NSStackView()
+    /// Made then too.
+    private(set) var openBox: NSButton?
+    private let openStack = NSStackView()
     /// Where the second place is, and that it is on the disk of the photos: made when it is first ticked.
     private(set) var backupViews: (row: NSStackView, path: NSTextField, choose: NSButton, note: NSTextField)?
     private var addButton: NSButton!
@@ -372,7 +439,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             if importButton.title == Self.importTitle { startImport() } else { stop() }
         }
         for view in [NSView(), showButton, importButton] as [NSView] { buttons.addArrangedSubview(view) }
-        for view in [status, bar, buttons] { bottom.addArrangedSubview(view) }
+        openStack.heightAnchor.constraint(equalToConstant: 16).isActive = true  // the checkbox's place
+        for view in [status, bar, buttons, openStack] { bottom.addArrangedSubview(view) }
         bottom.orientation = .vertical
         bottom.alignment = .leading
         bottom.edgeInsets = NSEdgeInsets(top: 0, left: 30, bottom: 20, right: 30)
@@ -397,8 +465,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         return event.clickCount > 1 && ProcessInfo.processInfo.systemUptime - event.timestamp < 2
     }
 
-    /// Bring the window to the front, and look for cards when it was closed; headless: order it in out of sight.
-    func show() {
+    /// Bring the window to the front, and look for cards when it was closed; headless: order it in out of sight. `byItself`: nobody
+    /// asked for it (`CardWatch`), so it takes no key and no focus, from no app, and does not cover a window that is typed in.
+    func show(byItself: Bool = false) {
         if !isOpen {
             isOpen = true
             // Before the first look, so that no card comes in between.
@@ -412,7 +481,11 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             draw()
         }
         let wasVisible = window?.isVisible == true
-        if presentation == .headless { window?.orderInOutOfSight() } else {
+        if presentation == .headless { window?.orderInOutOfSight() } else if byItself {
+            if let key = NSApp.keyWindow, !(key.windowController is ViewerWindowController) {
+                window?.order(.below, relativeTo: key.windowNumber)
+            } else { window?.orderFrontRegardless() }
+        } else {
             showWindow(nil)
             window?.makeKeyAndOrderFront(nil)
             NSApp.activate()
@@ -426,6 +499,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         isOpen = false
         timer?.invalidate()
         timer = nil
+        rows.removeAll(where: \.isOut)
         // An import that was just begun goes on, also while it still compares.
         if !isBusy { rest() }
     }
@@ -444,6 +518,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func showProblem() {
+        openBox?.state = store.config.importOpenOnCard ? .on : .off
         if banner.show(model.problem) { window?.fitContent() }
     }
 
@@ -452,21 +527,30 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// Look for the cards on the queue. While photos are copied the window stays as it is: it looks again at the end.
     private func look() {
         guard isOpen, !isImporting else { return }
-        let hooks = hooks, destinations = destinations
+        let hooks = hooks, destinations = destinations, canEject = hooks.ejector() != nil
         queue.async { [weak self] in
-            let cards = ImportSource.cards(in: hooks.volumes(), under: hooks.mounts, disk: hooks.disk).map { card in
-                (card, destinations.contains(where: card.holds))
+            let volumes = hooks.volumes(), disk = hooks.describing()
+            let cards = ImportSource.cards(in: volumes, under: hooks.mounts, disk: disk).map { card in
+                Row(source: card, isAdded: false, isTicked: !destinations.contains(where: card.holds),
+                    ejects: canEject ? card.ejected(among: volumes, disk: disk) : [])
             }
             DispatchQueue.main.async { self?.found(cards) }
         }
     }
 
-    private func found(_ cards: [(card: ImportSource, getsPhotos: Bool)]) {
+    private func found(_ cards: [Row]) {
         guard isOpen || isStarting, !isImporting else { return }
         let before = rows
-        rows = cards.map { card, getsPhotos in
-            before.first { $0.source == card && !$0.isAdded } ?? Row(source: card, isAdded: false, isTicked: !getsPhotos)
-        } + before.filter { row in row.isAdded && !cards.contains { $0.card.root.path == row.source.root.path } }
+        var now = cards.map { card in
+            // (Where a card was that could be taken out, another one is in.)
+            guard var row = before.first(where: { $0.source == card.source && !$0.isAdded && !$0.isOut }) else { return card }
+            row.ejects = card.ejects
+            return row
+        }
+        for (index, row) in before.enumerated() where row.isLeaving && !now.contains(where: { $0.path == row.path }) {
+            now.insert(row, at: min(index, now.count))
+        }
+        rows = now + before.filter { row in row.isAdded && !now.contains { $0.path == row.path } }
         hasLooked = true
         // A card that comes in is another one, whatever its name.
         if rows.contains(where: { row in row.isTicked && !before.contains { $0.source == row.source } }) { outcome?.isPast = true }
@@ -498,7 +582,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     private var named: [ImportSource] { ImportSource.apart(rows.map(\.source)) }
 
     private func listed(_ path: String, _ state: Row.State, _ flag: Flag) {
-        guard !flag.isUp, let index = rows.firstIndex(where: { $0.source.root.path == path }) else { return }
+        guard !flag.isUp, let index = rows.firstIndex(where: { $0.path == path && !$0.isLeaving }) else { return }
         rows[index].state = state
         redraw()
     }
@@ -518,7 +602,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// ends here.
     private func forgetListings(on volume: String? = nil) {
         planning?.raise()
-        for index in rows.indices where volume.map({ Self.isOn($0, rows[index].source.root.path) }) != false { rows[index].state = .looking }
+        for index in rows.indices where !rows[index].isLeaving && volume.map({ Self.isOn($0, rows[index].path) }) != false {
+            rows[index].state = .looking
+            rows[index].stays = ""
+        }
     }
 
     /// The card or folder at `path` is the volume at `volume`, or lies on it.
@@ -536,6 +623,11 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                     let volume = (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.standardizedFileURL.path
                     DispatchQueue.main.async {
                         guard let self, self.isOpen else { return }
+                        // Also while photos are copied: this one may have the name of the one that was to be taken out.
+                        if name == NSWorkspace.didMountNotification, self.rows.contains(where: \.isOut) {
+                            self.rows.removeAll(where: \.isOut)
+                            self.redraw()
+                        }
                         if let volume {
                             self.forgetListings(on: volume)
                             self.anyway = self.anyway.filter { !Self.isOn(volume, $0) }
@@ -577,6 +669,126 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         guard let index = rows.firstIndex(where: { $0.source.root.path == path }) else { return }
         rows[index].isTicked = isTicked
         changed()
+    }
+
+    // MARK: Ejecting a card
+
+    /// How many cards and folders the rows say this import is done with.
+    private var shownDone = 0
+    /// How long macOS may take to eject a card until the row says that it takes long. Internal for tests.
+    var ejectPatience = 10.0
+
+    private static let slow = "macOS is not done with it yet. Leave it in until it says here that it can be taken out."
+
+    /// The import that goes on, or is about to, reads nothing more from there: it never did, or it has copied all that it is to copy
+    /// (`ImportCopier.done`): how many files. nil: it does.
+    private func copied(from row: Row) -> Int? {
+        if isStarting { return row.isTicked ? nil : 0 }
+        guard let copier, let n = copier.plan.request.sources.firstIndex(where: { $0.root == row.source.root }) else { return 0 }
+        return copier.done[n]
+    }
+
+    /// Why the card cannot be ejected now, with all that is on it: photos are copied from there, or go there. What could not be read of
+    /// it is said at the end of the import: until then it is not done with.
+    private func whyNotEject(_ row: Row) -> String? {
+        let volumes = row.ejects.map(\.path)
+        func isOnIt(_ path: String) -> Bool { volumes.contains { Self.isOn($0, path) } }
+        if destinations.contains(where: { isOnIt($0.path) }) { return "Photos are copied to \(Ejection.name(row.ejects))" }
+        guard isBusy else { return nil }
+        let isRead = rows.contains { other in
+            guard isOnIt(other.path) else { return false }
+            if other.isTicked, case .listed(let listing) = other.state, !listing.unread.isEmpty { return true }
+            return copied(from: other) == nil
+        }
+        return isRead ? "Photos are copied from \(Ejection.name(row.ejects))" : nil
+    }
+
+    /// Eject the card at `path`: macOS ejects all that is on it. Whatever Peekaboo reads there ends first, but for an import, which
+    /// has the button off; nobody waits for it. Asked no question though photos may not be copied yet: they stay on the card, and the
+    /// row says so. What the window said of the last import stays.
+    private func eject(_ path: String) {
+        // (The second click of a double click may come to what the first one led to.)
+        guard !Self.isSecondClick(NSApp.currentEvent), let eject = hooks.ejector(),
+              let row = rows.first(where: { $0.path == path && !$0.isLeaving && !$0.ejects.isEmpty }), whyNotEject(row) == nil else { return }
+        let card = row.source, volumes = row.ejects, hooks = hooks, destinations = destinations
+        let read = isBusy ? rows.filter { copied(from: $0) == nil }.map(\.source.root) : []
+        func isOnIt(_ row: Row) -> Bool { volumes.contains { Self.isOn($0.path, row.path) } }
+        let ejection = Ejection(volumes, rows.filter(isOnIt))
+        ejecting.withLock { $0.formUnion(ejection.states.keys) }
+        for index in rows.indices where isOnIt(rows[index]) {
+            rows[index].farewell = farewell(to: rows[index])
+            rows[index].stays = ""
+            rows[index].state = .ejecting(ejection)
+        }
+        queue.async { [weak self] in
+            // Nothing on this queue reads the card any more. Only what the button said is ejected, and never what photos are copied to or
+            // from, also through a link.
+            let disk = hooks.describing(), all = card.ejected(among: hooks.volumes(), disk: disk), media = disk(card.root)?.media ?? []
+            func has(_ folders: [URL]) -> Bool { all.contains { volume in folders.contains { ImportSource.isFolder($0, in: volume) } } }
+            let reason = !Set(all).isSubset(of: volumes) ? "another volume of it was mounted meanwhile"
+                : has(destinations) ? "photos are copied to it" : has(read) ? "photos are copied from it" : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if all.isEmpty { return self.ended(ejection, of: path, .gone) }
+                if let reason { return self.ended(ejection, of: path, .failed(reason)) }
+                self.app.letGo(volumes) { use in
+                    if let use { return self.ended(ejection, of: path, .failed("Peekaboo is still " + use)) }
+                    let ejector = CardEjector(volumes: volumes, media: media, hooks: hooks, eject: eject)
+                    DispatchQueue(label: "peekaboo.import.eject", qos: .userInitiated).async {
+                        let end = ejector.run()
+                        DispatchQueue.main.async { self.ended(ejection, of: path, end) }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + ejectPatience) { [weak self] in
+            guard let self, rows.contains(where: { if case .ejecting(ejection) = $0.state { true } else { false } }) else { return }
+            ejection.isSlow = true
+            redraw()
+        }
+        replan()  // of the others
+        draw()
+    }
+
+    /// `1,204 of 2,310 files not copied · 3 cannot be read`: all that is known of what is only on this card. Somebody may format it
+    /// because of what it says here.
+    private func farewell(to row: Row) -> String {
+        guard case .listed(let listing) = row.state else { return "not looked at" }
+        let all = ImportReport.files(listing.files), unread = Self.unread(listing)
+        guard let news = news(of: row, listing) else { return (listing.files == 0 ? "No photos" : all + ", not compared") + unread }
+        let new = news.copied > 0 ? "\(news.copied.formatted()) copied and checked" : news.new == 0 ? "nothing new"
+            : (news.new == listing.files ? all : "\(news.new.formatted()) of \(all)") + " not copied"
+        return Self.joined(new, news) + unread
+    }
+
+    /// macOS has answered, or it was not asked after all.
+    private func ended(_ ejection: Ejection, of path: String, _ end: CardEjector.End) {
+        let name = Ejection.name(ejection.volumes), its = rows.filter { if case .ejecting(ejection) = $0.state { !$0.isAdded } else { false } }
+        var said: String?
+        ejecting.withLock { $0.subtract(ejection.states.keys) }
+        for index in rows.indices.reversed() {
+            guard case .ejecting(ejection) = rows[index].state else { continue }
+            switch end {
+            case .failed(let reason):
+                rows[index].state = ejection.states[rows[index].path] ?? .looking
+                guard rows[index].path == path else { continue }
+                rows[index].stays = "\(name) could not be ejected: \(reason)."
+                said = rows[index].stays
+            case .gone: rows.remove(at: index)
+            case .out, .partly:
+                said = "\(name) \(Self.free) · "
+                    + its.map { (its.count > 1 ? $0.source.name + ": " : "") + $0.farewell }.joined(separator: ", ")
+                if case .partly(let reason, let other) = end {
+                    rows[index].stays = "Leave it in: \(other.lastPathComponent) on it could not be ejected: \(reason)."
+                    said = rows[index].stays
+                }
+                if isOpen, !rows[index].isAdded { rows[index].state = .out } else { rows.remove(at: index) }
+            }
+        }
+        app.ejected(ejection.volumes, end)
+        if window?.isVisible != true, let said { app.toast(said) }
+        look()
+        redraw()
     }
 
     // MARK: To, the second place and Folder
@@ -675,17 +887,19 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         guard hasLooked else { return }  // `found` goes on
         let flag = Flag(), destinations = destinations, folder = folder, hooks = hooks, starts = isStarting
         let anyway = starts ? anyway : []
-        let ticked = zip(rows, named).filter { $0.0.isTicked && place != nil }.map(\.1)
-        let others = zip(rows, named).filter { !$0.0.isTicked || place == nil }.map(\.1)
+        let all = zip(rows, named).filter { !$0.0.isLeaving }
+        let ticked = all.filter { $0.0.isTicked && place != nil }.map(\.1)
+        let others = all.filter { !$0.0.isTicked || place == nil }.map(\.1)
         planning = flag
         isComparing = place != nil
         isSlow = false
-        queue.async { [compared, weak self] in
+        queue.async { [compared, ejecting, weak self] in
             func list(_ source: ImportSource) -> (ImportSource, [ImageFile])? {
+                let path = source.root.path
                 let source = source.refreshed(), state: Row.State
                 var files: [ImageFile]?
                 do {
-                    guard let listing = try source.list(isStopped: { flag.isUp }) else { return nil }
+                    guard let listing = try source.list(isStopped: { flag.isUp || ejecting.withLock { $0.contains(path) } }) else { return nil }
                     files = listing.files
                     state = .listed(Listed(listing))
                 } catch {
@@ -756,7 +970,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             switch row.state {
             case .listed(let listing): return listing.unread
             case .failed(let reason): return ["\(source.name): \(reason)"]
-            case .looking: return []
+            case .looking, .ejecting, .out: return []
             }
         }
     }
@@ -773,7 +987,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             let count = counts[row.source.root.path]
             return switch row.state {
             case _ where !row.isTicked: false
-            case .looking: false
+            case .looking, .ejecting, .out: false
             case .listed(let listing): count.map { Self.isOld($0, listing) } ?? true
             case .failed: count != nil
             }
@@ -849,7 +1063,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         guard offer.files > 0 else {
             guard before.isEmpty else { return before }
             guard offer.counts.values.contains(where: { $0.files > 0 }) else { return " " }
-            return unlisted.isEmpty ? "Everything is there already." : "Everything that could be read is there already."
+            // (Nor may that be read of a card that is not counted any more, as it is ejected.)
+            return !unlisted.isEmpty ? "Everything that could be read is there already."
+                : rows.contains(where: \.isLeaving) ? "Everything that is ticked is there already." : "Everything is there already."
         }
         if let noSpace = offer.noSpace { return noSpace + (before.isEmpty ? "" : " " + before) }
         let free = offer.spaces.enumerated().map { "\(Self.size($1.free))\($0 == 0 ? " free" : "") on \($1.volume)" }.joined(separator: ", ")
@@ -902,60 +1118,86 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     /// `2,310 files, 96.4 GB · 1,204 new · 84 imported before, not found`, or why there is nothing.
     private func text(of row: Row) -> String {
-        guard case .listed(let listing) = row.state else { return row.isLooking ? "Looking…" : "" }
-        var parts = [listing.files == 0 ? "No photos" : "\(ImportReport.files(listing.files)), \(Self.size(listing.bytes))"]
-        if listing.files > 0, row.isTicked, let offer, isForPlaces(offer), let count = offer.counts[row.source.root.path],
-           !Self.isOld(count, listing) {
-            if count.new > 0 || count.before == 0 {
-                parts.append(count.new == 0 ? "nothing new" : count.new == count.files ? "all new" : "\(count.new.formatted()) new")
-            }
-            if count.before > 0 { parts.append("\(count.before.formatted()) imported before, not found") }
+        switch row.state {
+        case .looking: return "Looking…"
+        case .failed: return ""
+        case .ejecting: return "Ejecting…"
+        case .out: return row.farewell
+        case .listed(let listing):
+            let all = listing.files == 0 ? "No photos" : "\(ImportReport.files(listing.files)), \(Self.size(listing.bytes))"
+            guard let news = news(of: row, listing) else { return all + Self.unread(listing) }
+            let new = news.copied > 0 ? "\(news.copied.formatted()) copied and checked" : news.new == 0 ? "nothing new"
+                : news.new == listing.files ? "all new" : "\(news.new.formatted()) new"
+            return all + " · " + Self.joined(new, news) + Self.unread(listing)
         }
-        if !listing.unread.isEmpty { parts.append("\(listing.unread.count.formatted()) cannot be read") }  // files and folders
-        return parts.joined(separator: " · ")
     }
 
-    /// The paths that have a checkbox, or what is said instead of them.
+    /// What of a listed card or folder is new, was copied and checked by the import that goes on, or was there before; nil when that is
+    /// not known, and when it has no file.
+    private func news(of row: Row, _ listing: Listed) -> (new: Int, copied: Int, before: Int)? {
+        guard listing.files > 0, row.isTicked, let offer, isForPlaces(offer), let count = offer.counts[row.path],
+              !Self.isOld(count, listing) else { return nil }
+        let copied = copied(from: row) ?? 0
+        // (Import Anyway has copied those too.)
+        return (count.new, copied, copied > 0 && offer.isAnyway ? 0 : count.before)
+    }
+
+    /// `new`, unless there is only what was there before, and that.
+    private static func joined(_ new: String, _ news: (new: Int, copied: Int, before: Int)) -> String {
+        guard news.before > 0 else { return new }
+        return (news.new == 0 && news.copied == 0 ? "" : new + " · ") + "\(news.before.formatted()) imported before, not found"
+    }
+
+    /// Files and folders.
+    private static func unread(_ listing: Listed) -> String {
+        listing.unread.isEmpty ? "" : " · \(listing.unread.count.formatted()) cannot be read"
+    }
+
+    /// The paths that have a checkbox and whether each has a button beside it, or what is said instead of them.
     private var shown: [String] = []
 
     /// A checkbox for each card and folder, built again only when others are there. True when the window may need another height.
     private func showRows() -> Bool {
-        let paths = rows.map(\.source.root.path), hint = hasLooked ? "No card found. Put one in, or add a folder." : "Looking…"
+        shownDone = copier?.done.count ?? 0
+        let paths = rows.map(\.path), hint = hasLooked ? "No card found. Put one in, or add a folder." : "Looking…"
+        let all = paths.isEmpty ? [hint] : rows.map { $0.path + ($0.ejects.isEmpty ? "" : "/⏏") }
         var isNew = false
-        if shown != (paths.isEmpty ? [hint] : paths) {
+        if shown != all {
             (isNew, hasNewViews) = (true, true)
-            shown = paths.isEmpty ? [hint] : paths
+            shown = all
             for view in sourceList.arrangedSubviews { view.removeFromSuperview() }
             boxes = []
             notes = []
-            for path in paths {
+            ejectButtons = []
+            for (path, row) in zip(paths, rows) {
                 let target = ControlAction { [weak self] box in self?.tick(path, (box as? NSButton)?.state == .on) }
                 let box = NSButton(checkboxWithTitle: "", target: target, action: #selector(ControlAction.fire(_:)))
                 objc_setAssociatedObject(box, &Self.targetKey, target, .OBJC_ASSOCIATION_RETAIN)
                 box.lineBreakMode = .byTruncatingMiddle
-                box.widthAnchor.constraint(lessThanOrEqualToConstant: 508).isActive = true
+                box.widthAnchor.constraint(lessThanOrEqualToConstant: Self.rowWidth - (row.ejects.isEmpty ? 0 : 30)).isActive = true
                 box.toolTip = path
+                let button = row.ejects.isEmpty ? nil : makeEject(path)
                 let note = SettingsForm.noteLabel("")
                 note.isHidden = true
                 boxes.append(box)
                 notes.append(note)
-                sourceList.addArrangedSubview(box)
+                ejectButtons.append(button)
+                sourceList.addArrangedSubview(button.map { Self.line(box, $0) } ?? box)
                 sourceList.addArrangedSubview(note)
             }
             if paths.isEmpty { sourceList.addArrangedSubview(NSTextField(labelWithString: hint)) }
         }
         for (n, (row, source)) in zip(rows, named).enumerated() {
             _ = Self.set(boxes[n], \.state, row.isTicked ? .on : .off)
-            _ = Self.set(boxes[n], \.isEnabled, !isImporting)
+            _ = Self.set(boxes[n], \.isEnabled, !isImporting && !row.isLeaving)
+            if let button = ejectButtons[n] { show(button, row, source.name) }
             let text = text(of: row), title = source.name + "   " + text
-            var reason = ""
-            if case .failed(let why) = row.state { reason = why }
+            var reason = row.stays
+            if case .failed(let why) = row.state { reason = [why, reason].filter { !$0.isEmpty }.joined(separator: "\n") }
+            if case .ejecting(let ejection) = row.state, ejection.isSlow { reason = Self.slow }
             guard boxes[n].title != title || notes[n].stringValue != reason else { continue }
             isNew = true
-            let styled = NSMutableAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: NSFont.systemFontSize), .foregroundColor: NSColor.secondaryLabelColor])
-            styled.addAttribute(.foregroundColor, value: NSColor.controlTextColor, range: NSRange(location: 0, length: source.name.utf16.count))
-            boxes[n].attributedTitle = styled
+            boxes[n].attributedTitle = Self.styled(title, source.name)
             boxes[n].setAccessibilityLabel([source.name, text, reason].filter { !$0.isEmpty }.joined(separator: ", "))
             notes[n].stringValue = reason
             notes[n].isHidden = reason.isEmpty
@@ -963,7 +1205,73 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         return isNew
     }
 
+    /// `title`, which begins with `name`.
+    private static func styled(_ title: String, _ name: String) -> NSAttributedString {
+        let styled = NSMutableAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize), .foregroundColor: NSColor.secondaryLabelColor])
+        styled.addAttribute(.foregroundColor, value: NSColor.controlTextColor, range: NSRange(location: 0, length: name.utf16.count))
+        return styled
+    }
+
     private static var targetKey = 0
+    private static let rowWidth: CGFloat = 508
+
+    /// The row of a card: its checkbox, and the button at the end. (No stack view: one in each row makes the window's `fitContent` cost
+    /// half as much again.) The label before the rows is on the line of the first one's text.
+    private final class Line: NSView {
+        override var firstBaselineOffsetFromTop: CGFloat { subviews[0].firstBaselineOffsetFromTop }
+    }
+
+    private static func line(_ box: NSButton, _ button: NSButton) -> NSView {
+        let line = Line(), isLow = line.heightAnchor.constraint(equalToConstant: 0)
+        isLow.priority = .defaultLow
+        put(box, in: line, box.leadingAnchor.constraint(equalTo: line.leadingAnchor))
+        put(button, in: line, button.trailingAnchor.constraint(equalTo: line.trailingAnchor))
+        NSLayoutConstraint.activate([isLow, line.widthAnchor.constraint(equalToConstant: rowWidth)])
+        return line
+    }
+
+    /// `view` at the place that `x` says, in the middle of `line`, which is as high as its highest view.
+    private static func put(_ view: NSView, in line: NSView, _ x: NSLayoutConstraint) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        line.addSubview(view)
+        NSLayoutConstraint.activate([x, view.centerYAnchor.constraint(equalTo: line.centerYAnchor),
+                                     line.heightAnchor.constraint(greaterThanOrEqualTo: view.heightAnchor)])
+    }
+
+    private func makeEject(_ path: String) -> NSButton {
+        let target = ControlAction { [weak self] _ in self?.eject(path) }
+        let button = NSButton(image: Self.ejectSymbol, target: target, action: #selector(ControlAction.fire(_:)))
+        objc_setAssociatedObject(button, &Self.targetKey, target, .OBJC_ASSOCIATION_RETAIN)
+        button.isBordered = false
+        return button
+    }
+
+    private static let ejectSymbol = NSImage(systemSymbolName: "eject.fill", accessibilityDescription: "Eject") ?? NSImage()
+
+    private static let free = "can be taken out now"
+
+    /// The button says which card it ejects, or why it does not. Of a card that was ejected nothing can be ticked or pressed: the row
+    /// says what is known of its photos, as clearly as before, and where the button was that the card may be taken out.
+    private func show(_ button: NSButton, _ row: Row, _ name: String) {
+        if let line = button.superview, row.isOut || line.subviews.count > 2 {
+            if line.subviews.count == 2 {
+                let label = NSTextField(wrappingLabelWithString: ""), free = NSTextField(labelWithString: Self.free)
+                label.preferredMaxLayoutWidth = Self.rowWidth - 167
+                Self.put(label, in: line, label.leadingAnchor.constraint(equalTo: line.leadingAnchor, constant: 22))  // the checkbox's
+                Self.put(free, in: line, free.trailingAnchor.constraint(equalTo: line.trailingAnchor))
+            }
+            let views = line.subviews, said = row.isOut ? Self.styled(name + "   " + row.farewell, name) : NSAttributedString()
+            _ = Self.set(views[2] as! NSTextField, \.attributedStringValue, said)
+            for (view, isShown) in zip([views[0], views[2], views[3]], [!row.isOut, row.isOut, row.isFree]) {
+                _ = Self.set(view, \.isHidden, !isShown)
+            }
+        }
+        let reason = whyNotEject(row), title = "Eject " + Ejection.name(row.ejects)
+        _ = Self.set(button, \.isHidden, row.isOut)
+        _ = Self.set(button, \.isEnabled, reason == nil && !row.isLeaving)
+        if Self.set(button, \.toolTip, reason ?? title) { button.setAccessibilityLabel(title) }
+    }
 
     /// The second place's checkbox and, while it is ticked, where it is. True when the window may need another height.
     private func showBackup() -> Bool {
@@ -974,7 +1282,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             backupBox = NSButton(checkboxWithTitle: "Copy everything to a second place too", target: ticked,
                                  action: #selector(ControlAction.fire(_:)))
             backupStack.addArrangedSubview(backupBox)
-            hasNewViews = true
+            let box = form.checkbox("Open this window when a card is put in", "import", "open_on_card", default: false)
+            box.state = store.config.importOpenOnCard ? .on : .off
+            openStack.setViews([box, SettingsForm.noteLabel("while Peekaboo is running")], in: .leading)
+            (openBox, hasNewViews) = (box, true)
         }
         _ = Self.set(backupBox, \.state, isBackedUp ? .on : .off)
         _ = Self.set(backupBox, \.isEnabled, !isImporting)
@@ -1169,6 +1480,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// Twice a second while photos are copied and the window is open; nothing while the viewer is being used.
     func tick() {
         guard let copier, !isStopping, isDrawn, window?.isVisible == true, app.isQuiet() else { return }
+        if copier.done.count != shownDone { draw() }  // all of a card is copied: it may be ejected
         let progress = copier.progress
         status.stringValue = Self.progressText(progress, of: copier.plan)
         bar.doubleValue = Double(progress.bytes)

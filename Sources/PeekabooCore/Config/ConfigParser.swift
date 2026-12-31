@@ -197,6 +197,7 @@ private struct ConfigReader {
                         : "import.to must be the path of a folder, e.g. \"~/Pictures\"")
                 }
             case "import.folder": if let v = string(entry) { config.importFolder = v }
+            case "import.open_on_card": if let v = bool(entry) { config.importOpenOnCard = v }
             case "keymap.defaults": if let v = bool(entry) { config.keymapDefaults = v }
             case "keymap.vim": if let v = bool(entry) { config.vimKeys = v }
             case "keymap.generation": if let v = integer(entry, 1...1_000_000) { generation = v }

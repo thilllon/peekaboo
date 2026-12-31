@@ -105,7 +105,8 @@ mise run deps      # static libjpeg-turbo and libwebp for the deployment target 
   window, which writes config.toml through `ConfigEditor` (minimal text edits) and is built on first use only; `Print/`
   is the pages of a print, which AppKit asks for on a thread of its own, and Peekaboo's section of the print panel;
   `Grid/` is the thumbnail grid's window (`PhotoTiles`: a layer per row of photos, painted off the main thread);
-  `Import/` is the import window, built on first use only.
+  `Import/` is the import window, built on first use only, how it ejects a card, and what hears of cards that are put in
+  (`CardWatch`: made only with `[import] open_on_card`).
 - `Sources/PeekabooBench` — `peekaboo-bench` performance regression CLI.
 - `Resources/Info.plist` — bundle metadata and document types; `Resources/peekaboo` — CLI launcher shipped in the bundle; `Resources/Peekaboo.sdef` — the commands of AppleScript and Shortcuts (`Sources/PeekabooApp/Commands.swift`); `.mise/tasks/` — dependency, app bundle, DMG, install and release tasks (`.mise/lib/signing.sh`: signing and notarization helpers; `.mise/lib/version.sh`: version and build number of `HEAD`); `.deps/` (gitignored) — what `mise run deps` builds.
 
@@ -252,7 +253,8 @@ never show one (`InstallAlertTests` builds each alert without running it). To tr
   installation, a headless app delegate never ejects, and tests of that flow fake the `Installation`,
   `DiskImageUpdate` and `DiskImageEjector` hooks, answering the install questions
   themselves. They never look for cards: `AppDelegate.importHooks` asks nothing headless, and a test
-  of an import (`ImportMac`) makes its cards, its disks and its record of earlier imports from folders and files of its own.
+  of an import (`ImportMac`) makes its cards, its disks and its record of earlier imports from folders and files of its own, and ejects
+  them itself: the real `ejector` is nil in a test's process.
   They never copy to the user's pasteboard: a headless viewer has one of its own (`FileActions.pasteboard`), and the user's
   stops a test's process. They never begin a drag (`beginDragOut`), nor show files in Finder (`revealFiles`). They never
   print, nor show the print panel: `FileActions.runPrint` stops a test's process, and `PrintTests.savePDF` alone runs a

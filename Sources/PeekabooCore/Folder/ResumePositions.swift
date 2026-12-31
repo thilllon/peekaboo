@@ -128,7 +128,7 @@ public struct ResumePositions: Sendable, Equatable {
     }
 
     /// The UUID of the volume that the item at `path` is on; nil when it has none.
-    static func uuid(ofVolumeAt path: String) -> String? {
+    public static func uuid(ofVolumeAt path: String) -> String? {
         var request = attrlist()
         request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
         request.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_UUID)

@@ -106,7 +106,8 @@ public struct ImportSource: Equatable, Sendable {
     /// `folder`, there or not, is this source's or inside it, by whatever path it is reached: a link, another letter case.
     public func holds(_ folder: URL) -> Bool { Self.isFolder(folder, in: root) }
 
-    static func isFolder(_ folder: URL, in other: URL) -> Bool {
+    /// The same of any two folders. Asks their volumes: not on the main thread.
+    public static func isFolder(_ folder: URL, in other: URL) -> Bool {
         var own = stat(), st = stat()
         guard stat(other.path, &own) == 0 else { return false }
         var path = folder.path
