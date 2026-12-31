@@ -64,18 +64,19 @@ class ImportTestCase: XCTestCase {
         try XCTUnwrap(ImportSource(folder: root.appendingPathComponent(name, isDirectory: true)))
     }
 
-    func plan(_ names: [String], folder: String = "{date}", onto destinations: [URL]? = nil, isAnyway: Bool = false,
+    /// `anyway`: those of `names` that Import Anyway was pressed for.
+    func plan(_ names: [String], folder: String = "{date}", onto destinations: [URL]? = nil, anyway: [String] = [],
               reads: Bool = true) throws -> ImportPlan {
         var compared: [ImportPlan.Pair: Bool] = [:]
-        return try plan(names, folder: folder, onto: destinations, isAnyway: isAnyway, reads: reads, compared: &compared)
+        return try plan(names, folder: folder, onto: destinations, anyway: anyway, reads: reads, compared: &compared)
     }
 
-    func plan(_ names: [String], folder: String = "{date}", onto destinations: [URL]? = nil, isAnyway: Bool = false, reads: Bool = true,
+    func plan(_ names: [String], folder: String = "{date}", onto destinations: [URL]? = nil, anyway: [String] = [], reads: Bool = true,
               compared: inout [ImportPlan.Pair: Bool]) throws -> ImportPlan {
         let sources = try names.map(source)
         let files = try sources.map { try XCTUnwrap($0.list()).files }
         let request = ImportPlan.Request(sources: sources, destinations: destinations ?? [to], folder: try ImportFolder(folder),
-                                         isAnyway: isAnyway)
+                                         anyway: Set(names.indices.filter { anyway.contains(names[$0]) }))
         let plan = try ImportPlan.make(request, files: files, compared: &compared, record: record, reads: reads,
                                        mounts: root.path + "/", disk: disk)
         return try XCTUnwrap(plan)

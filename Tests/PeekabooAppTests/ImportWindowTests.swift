@@ -1500,16 +1500,23 @@ final class ImportWindowTests: ViewerTestCase {
         return card
     }
 
+    /// What is said of the first two photos of that card, before an import and at its end.
+    private static let two = "2 files were imported into Pictures before, but are not found in Pictures/2026-12-26, the only folder looked into"
+    private static let twoLeft = "2 files were imported into Pictures before, but were not found in Pictures/2026-12-26, the only folder looked "
+        + "into, and were not copied again."
+
     /// A card with nothing but photos that To has or had: nothing says that they are there. Import Anyway copies them, once.
     func testImportedBeforeCanBeCopiedAgain() throws {
         _ = try putCulledCard()
-        let all = "2 files were imported into Pictures before, but are not found there any more"
-        let controller = try open(status: all + ": Import Anyway copies them there again.")
-        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   3 files, 6 KB · 2 not there any more"])
+        let controller = try open(status: Self.two + ": Import Anyway copies them there.")
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   3 files, 6 KB · 2 imported before, not found"])
+        XCTAssertEqual(controller.boxes[0].accessibilityLabel(), "EOS_DIGITAL, 3 files, 6 KB · 2 imported before, not found")
         XCTAssertFalse(controller.importButton.isEnabled)
         let anyway = try XCTUnwrap(controller.anywayButton)
         XCTAssertEqual([anyway.title, anyway.keyEquivalent], ["Import Anyway", ""])
         XCTAssertFalse(anyway.isHidden)
+        XCTAssertEqual([anyway.toolTip, anyway.accessibilityHelp()],
+                       Array(repeating: "Also copies the files that were imported into Pictures before", count: 2))
         XCTAssertTrue(controller.window?.defaultButtonCell === controller.importButton.cell)
         let hold = Hold()
         defer { hold.release() }
@@ -1530,8 +1537,9 @@ final class ImportWindowTests: ViewerTestCase {
         // Nothing of it is on for the next import.
         try FileManager.default.removeItem(at: to.appendingPathComponent("2026-12-26/IMG_0003.JPG"))
         becomeKey(controller)
-        waitForRow(controller, "[x] EOS_DIGITAL   3 files, 6 KB · 1 not there any more")
-        let one = "1 file was imported into Pictures before, but is not found there any more: Import Anyway copies it there again."
+        waitForRow(controller, "[x] EOS_DIGITAL   3 files, 6 KB · 1 imported before, not found")
+        let one = "1 file was imported into Pictures before, but is not found in Pictures/2026-12-26, the only folder looked into: Import "
+            + "Anyway copies it there."
         waitToSay(controller, one + "\nLast import, from EOS_DIGITAL to Pictures: 2 files copied and checked in 1 s.")
         controller.importButton.performClick(nil)
         folderReturn(controller)
@@ -1549,16 +1557,15 @@ final class ImportWindowTests: ViewerTestCase {
     func testNewPhotosBesideThoseOfBefore() throws {
         let card = try putCulledCard()
         try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0004.JPG"), 4)
-        let controller = try open(status: "1 file to copy, 2 KB. 500 GB free on Macintosh HD. 2 files were imported into Pictures before, but are "
-            + "not found there any more: Import Anyway copies them there too.")
-        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   4 files, 8 KB · 1 new · 2 not there any more"])
+        let controller = try open(status: "1 file to copy, 2 KB. 500 GB free on Macintosh HD. " + Self.two
+            + ": Import Anyway copies them there too.")
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   4 files, 8 KB · 1 new · 2 imported before, not found"])
         finish(controller)
-        let first = "1 file copied and checked in 1 s. 2 files were imported into Pictures before, but are not found there any more, and were not "
-            + "copied there again."
+        let first = "1 file copied and checked in 1 s. " + Self.twoLeft
         waitToSay(controller, first + " Import Anyway copies them there.")
         XCTAssertEqual(there(), ["2026-12-26/IMG_0003.JPG", "2026-12-26/IMG_0004.JPG"])
         XCTAssertEqual(ImportWindowController.toast(try XCTUnwrap(controller.report), key: "⇧⌘I"),
-                       "1 file imported and checked; 2 imported before are not found in Pictures any more")
+                       "1 file imported and checked; 2 imported before were not found in Pictures/2026-12-26")
         try mac.put("SECOND", ["DCIM/B.JPG"])
         XCTAssertTrue(spin(30) { self.said(controller).hasSuffix("\nLast import, from EOS_DIGITAL to Pictures: " + first) }, said(controller))
         XCTAssertTrue(said(controller).hasPrefix("1 file to copy, "), said(controller))
@@ -1574,8 +1581,7 @@ final class ImportWindowTests: ViewerTestCase {
         let card = try putCulledCard()
         try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0004.JPG"), 4)
         try mac.setDisk(ImportMac.startupDisk, free: 5_000)
-        let before = " 2 files were imported into Pictures before, but are not found there any more"
-        let text = "1 file to copy, 2 KB. 5 KB free on Macintosh HD." + before + ". There is not enough space to copy them there too."
+        let text = "1 file to copy, 2 KB. 5 KB free on Macintosh HD. \(Self.two). There is not enough space to copy them there too."
         let controller = try open(status: text)
         XCTAssertTrue(controller.importButton.isEnabled)
         XCTAssertNotEqual(controller.anywayButton?.isHidden, false)
@@ -1589,6 +1595,213 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertFalse(controller.isBusy)
         XCTAssertTrue(controller.importButton.isEnabled)
         XCTAssertEqual(there(), ["2026-12-26/IMG_0003.JPG"])
+        // Import takes the room, and what it left out is no longer offered: why is said at the end as well.
+        try mac.setDisk(ImportMac.startupDisk, free: 500_000_000_000)
+        mac.willCopy = { [mac] in $0.afterFile = { _ in _ = try? mac?.setDisk(ImportMac.startupDisk, free: 5_000) } }
+        finish(controller)
+        waitToSay(controller, "1 file copied and checked in 1 s. \(Self.twoLeft) There is not enough space to copy them there.")
+        XCTAssertEqual(controller.anywayButton?.isHidden, true)
+    }
+
+    /// Stopped, and the disk has no room for the rest by now: each thing is said once.
+    func testStoppedAndThenFull() throws {
+        let card = try putCulledCard()
+        for n in 4...6 { try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_000\(n).JPG"), Double(n)) }
+        let controller = try open()
+        mac.willCopy = { [mac] copier in
+            copier.afterFile = { [unowned copier] _ in
+                _ = try? mac?.setDisk(ImportMac.startupDisk, free: 1_000)
+                copier.stop()
+            }
+        }
+        finish(controller)
+        waitToSay(controller, "Stopped: 1 of 3 files copied and checked. Import goes on where it stopped. \(Self.twoLeft) Not enough space on "
+            + "Macintosh HD: 8 KB to copy, 1 KB free.")
+    }
+
+    /// Folder is another one now, and every photo is where it was: nobody is told that they are gone.
+    func testAnotherFolderSaysWhereItLooked() throws {
+        mac.record = ImportRecord(root.appendingPathComponent("imported"))
+        try mac.put("EOS_DIGITAL", (1...3).map { "DCIM/IMG_000\($0).JPG" })
+        let controller = try open()
+        finish(controller)
+        try type("Kim and Lee", controller)
+        waitToSay(controller, "3 files were imported into Pictures before, but are not found in Pictures/Kim and Lee, the only folder looked into: "
+            + "Import Anyway copies them there.")
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   3 files, 6 KB · 3 imported before, not found"])
+    }
+
+    /// Photos that come back to To after an import, from the Trash: what its end says of them stays true.
+    func testPhotosPutBackAfterTheImport() throws {
+        let card = try putCulledCard(), photo = to.appendingPathComponent("2026-12-26/IMG_0001.JPG")
+        try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0004.JPG"), 4)
+        let controller = try open(), end = "1 file copied and checked in 1 s. " + Self.twoLeft
+        finish(controller)
+        waitToSay(controller, end + " Import Anyway copies them there.")
+        try FileManager.default.copyItem(at: card.appendingPathComponent("DCIM/IMG_0001.JPG"), to: photo)
+        becomeKey(controller)
+        waitToSay(controller, end + " Import Anyway copies 1 file there.")
+        try FileManager.default.copyItem(at: card.appendingPathComponent("DCIM/IMG_0002.JPG"),
+                                         to: to.appendingPathComponent("2026-12-26/IMG_0002.JPG"))
+        becomeKey(controller)
+        waitToSay(controller, end)
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   4 files, 8 KB · nothing new"])
+    }
+
+    /// A press on Import Anyway is taken back while it still compares, in every way there is: what it would have copied never stands in the
+    /// window as what Import does.
+    func testImportAnywayIsTakenBack() throws {
+        let card = try putCulledCard(), asks = OSAllocatedUnfairLock(initialState: 0)
+        try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0004.JPG"), 4)
+        let controller = try open(), text = said(controller), row = rows(controller), choose = try button("Choose…", controller)
+        let anyway = try XCTUnwrap(controller.anywayButton), nowhere = root.appendingPathComponent("nowhere").path
+        for (name, back) in [("Stop", { controller.importButton.performClick(nil) }), ("Choose…", { choose.performClick(nil) }),
+                             ("Add Folder…", { controller.add(nowhere) })] as [(String, () -> Void)] {
+            let hold = Hold()
+            defer { hold.release() }
+            asks.withLock { $0 = 0 }
+            mac.willAsk = { _ in
+                asks.withLock { $0 += 1 }
+                hold.pass()
+            }
+            anyway.performClick(nil)
+            XCTAssertTrue(spin(30) { hold.isReached }, name)
+            back()
+            XCTAssertFalse(controller.isBusy, name)
+            hold.release()
+            XCTAssertTrue(spin(30) { asks.withLock { $0 } > 1 }, "\(name): nobody asks what Import would copy")
+            XCTAssertTrue(spin(30) { controller.isDrawn && !anyway.isHidden && controller.importButton.isEnabled }, name)
+            XCTAssertEqual(said(controller), text, name)
+            XCTAssertEqual(rows(controller), row, name)
+        }
+        finish(controller)
+        XCTAssertEqual(copied(controller), "1 file copied and checked")
+        XCTAssertEqual(there(), ["2026-12-26/IMG_0003.JPG", "2026-12-26/IMG_0004.JPG"])
+    }
+
+    /// What Import Anyway did not come to is new alone, once the photos of before are there again: Import goes on then, and so say the
+    /// window and the question of a quit.
+    func testImportGoesOnAfterImportAnyway() throws {
+        let card = try putCulledCard(), holds = [Hold(), Hold()]
+        defer { holds.forEach { $0.release() } }
+        for n in 4...5 { try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_000\(n).JPG"), Double(n)) }
+        let controller = try open(), files = ["IMG_0001.JPG", "IMG_0002.JPG"]
+        mac.willCopy = { $0.afterFile = { file in files.firstIndex(of: file.lastPathComponent).map { holds[$0].pass() } } }
+        controller.anywayButton?.performClick(nil)
+        for (hold, text) in zip(holds, ["3 of 4 files are not copied yet. Import Anyway goes on where this one stopped.",
+                                        "2 of 4 files are not copied yet. The next import goes on where this one stopped."]) {
+            XCTAssertTrue(spin(30) { hold.isReached })
+            XCTAssertFalse(controller.mayQuit())
+            XCTAssertEqual(mac.questions.last?.information, text)
+            if hold === holds[1] { controller.importButton.performClick(nil) }
+            hold.release()
+        }
+        ended(controller)
+        waitForRow(controller, "[x] EOS_DIGITAL   5 files, 10 KB · 2 new")
+        XCTAssertEqual(said(controller), "Stopped: 2 of 4 files copied and checked. Import goes on where it stopped.")
+        XCTAssertEqual(controller.anywayButton?.isHidden, true)
+        finish(controller)
+        XCTAssertEqual(copied(controller), "2 files copied and checked")
+        XCTAssertEqual(there().count, 5)
+    }
+
+    /// Stopped with a second place, the end stays: a photo that both lack is one, and nothing is new.
+    func testImportAnywayStoppedWithASecondPlace() throws {
+        _ = try putCulledCard()
+        let controller = try open(withBackup().toml)
+        mac.willCopy = { copier in copier.afterFile = { [unowned copier] _ in copier.stop() } }
+        controller.anywayButton?.performClick(nil)
+        ended(controller)
+        waitForRow(controller, "[x] EOS_DIGITAL   3 files, 6 KB · 1 new · 1 imported before, not found")
+        XCTAssertEqual(said(controller), "Stopped: 1 of 3 files copied and checked. Import Anyway goes on where it stopped.")
+    }
+
+    /// To is away as Import Anyway begins, and comes back: that it is not there is no longer said beside a button that works.
+    func testARefusedImportAnywayThatCanBegin() throws {
+        _ = try putCulledCard()
+        let controller = try open(status: Self.two + ": Import Anyway copies them there."), away = root.appendingPathComponent("away")
+        mac.willCopy = { [to] _ in try? FileManager.default.moveItem(at: to!, to: away) }
+        controller.anywayButton?.performClick(nil)
+        let gone = "Pictures is not there. Its disk may not be connected."
+        waitToSay(controller, gone)
+        XCTAssertEqual(controller.anywayButton?.isHidden, true)
+        mac.willCopy = { _ in }
+        try FileManager.default.moveItem(at: away, to: to)
+        becomeKey(controller)
+        waitToSay(controller, Self.two + ": Import Anyway copies them there.\nLast import, from EOS_DIGITAL to Pictures: " + gone)
+        XCTAssertEqual(controller.anywayButton?.isHidden, false)
+    }
+
+    /// Another card comes in while Import Anyway still compares: it brings what is new on that one, and not what nobody asked for.
+    func testACardThatComesDuringImportAnyway() throws {
+        let nikon = try mac.put("NIKON", (5...6).map { "DCIM/IMG_000\($0).JPG" })
+        _ = try putCulledCard()
+        try FileManager.default.removeItem(at: to.appendingPathComponent("2026-12-26/IMG_0005.JPG"))
+        try mac.write(2_000, to: nikon.appendingPathComponent("DCIM/IMG_0007.JPG"), 7)
+        mac.pull(nikon)
+        let controller = try open(status: Self.two + ": Import Anyway copies them there."), hold = Hold()
+        defer { hold.release() }
+        mac.willAsk = { _ in hold.pass() }
+        controller.anywayButton?.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        mac.plug(nikon)
+        drainMainQueue()  // it is heard of
+        hold.release()
+        ended(controller)
+        XCTAssertEqual(copied(controller), "3 files copied and checked")
+        XCTAssertEqual(there(), [1, 2, 3, 6, 7].map { "2026-12-26/IMG_000\($0).JPG" })
+        XCTAssertEqual(controller.report?.before, 1)
+    }
+
+    /// The card is taken out while Import Anyway still compares, and one of its name comes: that may be any card.
+    func testAnotherCardOfTheNameDuringImportAnyway() throws {
+        let card = try putCulledCard(), controller = try open(status: Self.two + ": Import Anyway copies them there."), hold = Hold()
+        defer { hold.release() }
+        mac.willAsk = { _ in hold.pass() }
+        controller.anywayButton?.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        mac.pull(card)
+        mac.plug(card)
+        drainMainQueue()
+        hold.release()
+        XCTAssertTrue(spin(30) { !controller.isBusy && controller.isDrawn && controller.anywayButton?.isHidden == false }, said(controller))
+        XCTAssertNil(controller.report)
+        XCTAssertEqual(there(), ["2026-12-26/IMG_0003.JPG"])
+    }
+
+    /// A folder is added while the card is read for what was imported before, seconds for a full one: it does not wait for that. What was
+    /// read of a card stays known until that card goes.
+    func testAnAddedFolderDoesNotWaitForTheCard() throws {
+        let card = try putCulledCard(), first = Hold(), second = Hold(), holds = ["IMG_0001.JPG": first, "IMG_0002.JPG": second]
+        defer { holds.values.forEach { $0.release() } }
+        try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0002.JPG"))  // another photo by all that the list tells
+        let reads = OSAllocatedUnfairLock(initialState: [String]()), drone = root.appendingPathComponent("Drone")
+        try mac.write(2_000, to: drone.appendingPathComponent("A.JPG"))
+        mac.record?.willRead = { file in
+            reads.withLock { $0.append(file.lastPathComponent) }
+            holds[file.lastPathComponent]?.pass()
+        }
+        let controller = try open(status: Self.two + ": Import Anyway copies them there.")
+        XCTAssertTrue(spin(30) { first.isReached })
+        controller.add(drone.path)
+        first.release()
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_DIGITAL   3 files, 6 KB · 2 imported before, not found",
+                                                           "[x] Drone   1 file, 2 KB · all new"] }, "\(rows(controller))")
+        // One that is not there changes nothing, and what it interrupted goes on.
+        XCTAssertTrue(spin(30) { second.isReached })
+        controller.add(root.appendingPathComponent("nowhere").path)
+        second.release()
+        XCTAssertTrue(spin(30) { self.rows(controller).first == "[x] EOS_DIGITAL   3 files, 6 KB · 1 new · 1 imported before, not found" },
+                      "\(rows(controller))")
+        try mac.put("NIKON", ["DCIM/B.JPG"])
+        XCTAssertTrue(spin(30) { controller.boxes.count == 3 && controller.importButton.isEnabled }, "\(rows(controller))")
+        finish(controller)
+        XCTAssertEqual(copied(controller), "3 files copied and checked")
+        XCTAssertEqual(reads.withLock { $0 }, ["IMG_0001.JPG", "IMG_0002.JPG"], "once")
+        mac.pull(card)
+        XCTAssertTrue(spin(30) { controller.boxes.count == 2 })
+        mac.plug(card)
+        XCTAssertTrue(spin(30) { reads.withLock { $0 } == ["IMG_0001.JPG", "IMG_0002.JPG", "IMG_0001.JPG"] }, "\(reads.withLock { $0 })")
     }
 
     /// What was imported before is said before the card is read for it, which can take seconds; what turns out to be another photo is
@@ -1598,13 +1811,12 @@ final class ImportWindowTests: ViewerTestCase {
         defer { hold.release() }
         try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0001.JPG"))  // another photo by all that the list tells
         mac.record?.willRead = { if $0.lastPathComponent == "IMG_0001.JPG" { hold.pass() } }
-        let controller = try open(status: "2 files were imported into Pictures before, but are not found there any more: Import Anyway copies "
-            + "them there again.")
+        let controller = try open(status: Self.two + ": Import Anyway copies them there.")
         XCTAssertTrue(spin(30) { hold.isReached })
         XCTAssertFalse(controller.importButton.isEnabled)
         hold.release()
         ready(controller)
-        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   3 files, 6 KB · 1 new · 1 not there any more"])
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   3 files, 6 KB · 1 new · 1 imported before, not found"])
         finish(controller)
         XCTAssertEqual(there(), ["2026-12-26/IMG_0001.JPG", "2026-12-26/IMG_0003.JPG"])
     }
@@ -1617,7 +1829,7 @@ final class ImportWindowTests: ViewerTestCase {
         try mac.write(2_000, to: card.appendingPathComponent("DCIM/IMG_0004.JPG"), 4)
         mac.record?.willRead = { if $0.lastPathComponent == "IMG_0001.JPG" { hold.pass() } }
         let controller = try open()
-        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   4 files, 8 KB · 1 new · 2 not there any more"])
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   4 files, 8 KB · 1 new · 2 imported before, not found"])
         XCTAssertTrue(spin(30) { hold.isReached })
         controller.importButton.performClick(nil)
         hold.release()
@@ -1630,14 +1842,14 @@ final class ImportWindowTests: ViewerTestCase {
     func testANewSecondPlaceGetsThemAll() throws {
         _ = try putCulledCard()
         let (toml, disk) = try withBackup(), controller = try open(toml), day = "2026-12-26"
-        XCTAssertEqual(controller.status.stringValue, "3 files to copy to Backup, 6 KB. 500 GB free on Macintosh HD, 2 TB on Backup. 2 files were "
-            + "imported into Pictures before, but are not found there any more: Import Anyway copies them there too.")
-        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   3 files, 6 KB · 1 new · 2 not there any more"])
+        XCTAssertEqual(controller.status.stringValue, "3 files to copy to Backup, 6 KB. 500 GB free on Macintosh HD, 2 TB on Backup. "
+            + Self.two + ": Import Anyway copies them there too.")
+        XCTAssertEqual(rows(controller), ["[x] EOS_DIGITAL   3 files, 6 KB · 1 new · 2 imported before, not found"])
         let hold = Hold()
         defer { hold.release() }
         try FileManager.default.removeItem(at: to.appendingPathComponent(day))
         becomeKey(controller)
-        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_DIGITAL   3 files, 6 KB · 3 not there any more"] }, "\(rows(controller))")
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_DIGITAL   3 files, 6 KB · 3 imported before, not found"] }, "\(rows(controller))")
         mac.willCopy = { $0.afterFile = { _ in hold.pass() } }
         controller.importButton.performClick(nil)
         XCTAssertTrue(spin(30) { hold.isReached && controller.isDrawn })
@@ -1837,6 +2049,10 @@ final class ImportWindowTests: ViewerTestCase {
                        "Import: 2,226 files copied and checked (⇧⌘I shows more)")
         XCTAssertEqual(toast { $0.notes = ["a"] }, "Import: 2,226 files copied and checked (⇧⌘I shows more)")
         XCTAssertEqual(toast { $0.refused = "Shoots is not there." }, "Import: Shoots is not there.")
+        XCTAssertEqual(toast { $0.before = 84 },
+                       "2,226 files imported and checked; 84 imported before were not found in the folders they would go to")
+        XCTAssertEqual(toast { ($0.before, $0.beforeFolder) = (1, "Pictures/Kim and Lee") },
+                       "2,226 files imported and checked; 1 imported before was not found in Pictures/Kim and Lee")
         XCTAssertEqual(toast { $0.isStopped = true }, "Import: 2,226 files copied and checked, then stopped (⇧⌘I shows more)")
     }
 }

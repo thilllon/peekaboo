@@ -69,8 +69,8 @@ final class ImportRecordTests: ImportTestCase {
         XCTAssertEqual(names(next), ["\(day)/IMG_0007.CR3"])
         XCTAssertEqual(next.counts, [.init(files: 7, bytes: 700_000, new: 1, before: 4)])
         let report = copy(next)
-        XCTAssertEqual(report.text, "1 file copied and checked in 1 s. 4 files were imported into Pictures before, but are not found there "
-            + "any more, and were not copied there again.")
+        XCTAssertEqual(report.text, "1 file copied and checked in 1 s. 4 files were imported into Pictures before, but were not found in "
+            + "Pictures/2026-12-26, the only folder looked into, and were not copied again.")
         XCTAssertEqual([report.before, report.missing, report.left], [4, 0, 0])
         XCTAssertTrue(contents(to).filter { $0.key != "\(day)/IMG_0007.CR3" } == before)
         XCTAssertEqual(try data("Pictures/\(day)/IMG_0007.CR3"), try Data(contentsOf: new))
@@ -82,27 +82,85 @@ final class ImportRecordTests: ImportTestCase {
         try trash("\(day)/IMG_0001.CR3")
         try trash("\(day)/IMG_0002.CR3")
         photos["\(day)/IMG_0004.CR3"] = try Data(contentsOf: write("CARD/DCIM/100CANON/IMG_0004.CR3", Self.random(100_000)))
-        let anyway = try plan(["CARD"], isAnyway: true)
+        let anyway = try plan(["CARD"], anyway: ["CARD"])
         XCTAssertEqual(names(anyway), [1, 2, 4].map { "\(day)/IMG_000\($0).CR3" })
         XCTAssertEqual(anyway.before, 0)
+        XCTAssertEqual(anyway.counts, [.init(files: 4, bytes: 400_000, new: 1, before: 2)], "what they are stays")
         // It says how to go on, as Import would leave them out.
         let stopped = copy(anyway) { copier in copier.afterFile = { [unowned copier] _ in copier.stop() } }
         XCTAssertEqual(stopped.text, "Stopped: 1 of 3 files copied and checked. Import Anyway goes on where it stopped.")
-        XCTAssertEqual(copy(try plan(["CARD"], isAnyway: true)).text, "2 files copied and checked in 1 s.")
+        XCTAssertEqual(copy(try plan(["CARD"], anyway: ["CARD"])).text, "2 files copied and checked in 1 s.")
         assertFiles(to, photos)
         try trash("\(day)/IMG_0001.CR3")
         XCTAssertEqual(names(try plan(["CARD"])), [], "the next import is one like any other")
     }
 
-    /// Where the folder of To that a photo goes to is another one now, it stays away all the same: it was in To.
+    /// After Import Anyway was cut short, by Stop or by a card that was taken out, the report names the button that goes on: Import, once
+    /// To has again all that it had before, also when the second place has not.
+    func testTheButtonThatGoesOnIsNamed() throws {
+        let away = root.appendingPathComponent("away"), whole = root!.appendingPathComponent("CARD")
+        for (through, button) in [(1, "Import Anyway"), (2, "Import")] {
+            let folder = "\(through)"
+            try shoot(2)
+            copy(try plan(["CARD"], folder: folder))
+            try trash(folder)
+            for n in 3...4 { try write("CARD/DCIM/100CANON/IMG_000\(n).CR3", at: noon + Double(n)) }
+            var copier: ImportCopier!, done = 0
+            let stopped = copy(try plan(["CARD"], folder: folder, anyway: ["CARD"])) { made in
+                copier = made
+                made.afterFile = { [unowned made] _ in
+                    done += 1
+                    if done == through { made.stop() }
+                }
+            }
+            XCTAssertEqual(stopped.text, "Stopped: \(through) of 4 files copied and checked. \(button) goes on where it stopped.")
+            XCTAssertEqual(copier.needsAnyway, through == 1, "for the question of a quit")
+            try trash(folder)
+            let gone = copy(try plan(["CARD"], folder: folder, anyway: ["CARD"])) {
+                $0.reads = { file in
+                    guard file.lastPathComponent == "IMG_000\(through + 1).CR3" else { return 0 }
+                    try? FileManager.default.moveItem(at: whole, to: away)
+                    return ENXIO
+                }
+            }
+            XCTAssertEqual(gone.text, "\(ImportReport.files(through)) copied and checked in 1 s.\nCARD was taken out: "
+                + "\(ImportReport.files(4 - through)) not copied. Put it back and press \(button): what is there already is skipped.")
+            try FileManager.default.removeItem(at: away)
+        }
+        try shoot(2)
+        copy(try plan(["CARD"], folder: "Two"))
+        try trash("Two")
+        var copier: ImportCopier!
+        let report = copy(try plan(["CARD"], folder: "Two", onto: [to, folder(named: "Backup")], anyway: ["CARD"])) {
+            copier = $0
+            $0.writes = { copy, _ in copy.path.contains("/Backup/") ? ENOSPC : 0 }
+        }
+        XCTAssertEqual(report.left, 2)
+        XCTAssertFalse(copier.needsAnyway, "Import brings the second place what To has")
+    }
+
+    /// Where the folder of To that a photo goes to is another one now, it stays away all the same: it was in To. It may still be there,
+    /// as nobody looks into the folders of To that nothing goes to: that is said, and not that it is gone.
     func testAnotherFolderInToBringsNothingBack() throws {
         try shoot(2)
         copy(try plan(["CARD"], folder: "Kim and Lee"))
         let plan = try plan(["CARD"], folder: "Park and Choi")
         XCTAssertEqual(names(plan), [])
         XCTAssertEqual(plan.before, 2)
-        XCTAssertEqual(names(try self.plan(["CARD"], folder: "Park and Choi", isAnyway: true)),
+        XCTAssertEqual(names(try self.plan(["CARD"], folder: "Park and Choi", anyway: ["CARD"])),
                        ["Park and Choi/IMG_0001.CR3", "Park and Choi/IMG_0002.CR3"])
+        // A third photo, of the next day.
+        try write("CARD/DCIM/100CANON/IMG_0003.CR3", at: noon + 86_400)
+        copy(try self.plan(["CARD"], folder: "Kim and Lee"))
+        for (folder, count, looked) in [("Park and Choi", 3, "Pictures/Park and Choi, the only folder looked into"),
+                                        ("", 3, "Pictures, the only folder looked into"),
+                                        ("{date}", 3, "the folders they would go to, the only ones looked into")] {
+            let plan = try self.plan(["CARD"], folder: folder)
+            XCTAssertEqual(plan.before, count)
+            XCTAssertEqual(ImportReport.before(count, "Pictures", plan.beforeFolder),
+                           "\(count) files were imported into Pictures before, but are not found in \(looked)")
+        }
+        XCTAssertNil(try self.plan(["CARD"], folder: "Kim and Lee").beforeFolder)
     }
 
     func testAPairIsKnownByFile() throws {
@@ -143,6 +201,24 @@ final class ImportRecordTests: ImportTestCase {
         XCTAssertEqual(names(try plan(["CARD"], folder: "Shoot")), ["Shoot/IMG_0001.CR3"])
     }
 
+    /// Import Anyway was pressed for one card, and another one came in: what To had before of that one stays away, but for a photo that is
+    /// on both.
+    func testImportAnywayIsForSomeCards() throws {
+        let photos = try shoot(3)
+        copy(try plan(["CARD"]))
+        try trash(day)
+        let fm = FileManager.default, other = root.appendingPathComponent("AFTER")
+        try fm.copyItem(at: root.appendingPathComponent("CARD"), to: other)
+        try fm.removeItem(at: card.appendingPathComponent("IMG_0003.CR3"))
+        for order in [["CARD", "AFTER"], ["AFTER", "CARD"]] {
+            let plan = try plan(order, anyway: ["CARD"])
+            XCTAssertEqual(names(plan), ["\(day)/IMG_0001.CR3", "\(day)/IMG_0002.CR3"], "\(order)")
+            XCTAssertEqual(plan.before, 1, "\(order)")
+        }
+        XCTAssertEqual(copy(try plan(["AFTER", "CARD"], anyway: ["CARD"])).before, 1)
+        assertFiles(to, photos.filter { !$0.key.hasSuffix("3.CR3") })
+    }
+
     // MARK: What is copied all the same
 
     /// Formatted, a card begins with the same names again, and some cameras write every photo in one size.
@@ -170,7 +246,7 @@ final class ImportRecordTests: ImportTestCase {
                 try trash(place)
                 XCTAssertEqual(try plan(["CARD"], folder: place).before, 1, ext)
                 data[offset] ^= 1
-                record?.forgetCards()
+                record?.forget()
                 try write("CARD/DCIM/100CANON/IMG_0001.\(ext)", data)
                 XCTAssertEqual(try plan(["CARD"], folder: place).items.count, isNoticed ? 1 : 0, "\(ext) \(offset)")
             }
@@ -216,6 +292,17 @@ final class ImportRecordTests: ImportTestCase {
         XCTAssertEqual(try plan(["CARD"], onto: [folder(named: "Desk/Photos")]).items.count, 2)
     }
 
+    /// A FAT disk keeps local times: all of its folders were made at another time once the clocks change, or on a trip.
+    func testAPlaceIsKnownInAnotherTimeZone() throws {
+        var st = stat()
+        XCTAssertEqual(stat(to.path, &st), 0)
+        let place = try XCTUnwrap(ImportRecord.place(volume: "disk", st)), made = st.st_birthtimespec.tv_sec
+        for (seconds, isSame) in [(3600, true), (-7 * 3600, true), (5 * 3600 + 2700, true), (61, false), (-1, false)] {
+            st.st_birthtimespec.tv_sec = made + seconds
+            XCTAssertEqual(ImportRecord.place(volume: "disk", st) == place, isSame, "\(seconds)")
+        }
+    }
+
     /// A server that does not say which one it is.
     func testADiskWithoutANumberIsNeverKnown() throws {
         volumes["Pictures"] = .some(nil)
@@ -231,8 +318,15 @@ final class ImportRecordTests: ImportTestCase {
         copy(try plan(["CARD"]))
         try trash(day)
         chmod(card.appendingPathComponent("IMG_0001.CR3").path, 0)
+        var read: [String] = []
+        record?.willRead = { read.append($0.lastPathComponent) }
         let plan = try plan(["CARD"])
         XCTAssertEqual(names(plan), ["\(day)/IMG_0001.CR3"])
+        // It is tried once: a bad file can take seconds, and the window would say another thing each time it comes to the front.
+        let next = try self.plan(["CARD"], reads: false)
+        XCTAssertEqual(names(next), names(plan))
+        XCTAssertFalse(next.isUnread)
+        XCTAssertEqual(read, ["IMG_0001.CR3", "IMG_0002.CR3"])
         let report = copy(plan)
         XCTAssertEqual(report.failures, ["CARD/DCIM/100CANON/IMG_0001.CR3: Permission denied"])
         XCTAssertEqual(report.before, 1)
@@ -249,10 +343,26 @@ final class ImportRecordTests: ImportTestCase {
         XCTAssertEqual(plan.items.map(\.needs), Array(repeating: [false, true], count: 3))
         XCTAssertEqual(plan.places.map(\.needs), [0, 3])
         XCTAssertEqual(plan.counts, [.init(files: 3, bytes: 300_000, new: 2, before: 1)])
-        XCTAssertEqual(copy(plan).text, "3 files copied to Backup and checked in 1 s. 1 file was imported into Pictures before, but is not found "
-            + "there any more, and was not copied there again.")
+        XCTAssertEqual(copy(plan).text, "3 files copied to Backup and checked in 1 s. 1 file was imported into Pictures before, but was not found "
+            + "in Pictures/2026-12-26, the only folder looked into, and was not copied again.")
         assertFiles(backup, photos)
         assertFiles(to, photos.filter { !$0.key.hasSuffix("1.CR3") })
+    }
+
+    /// A culled photo that Stop kept from a new second place is one of before, not one more that is left: by both, the window tells whether
+    /// anything came since.
+    func testWhatIsLeftForANewBackup() throws {
+        try shoot(3)
+        copy(try plan(["CARD"]))
+        for (culled, left) in [(1, 2), (3, 1)] {
+            let photo = to.appendingPathComponent("\(day)/IMG_000\(culled).CR3"), away = root.appendingPathComponent("away.CR3")
+            try FileManager.default.moveItem(at: photo, to: away)
+            let onto = [to!, try folder(named: "Backup \(culled)")]
+            let report = copy(try plan(["CARD"], onto: onto)) { made in made.afterFile = { [unowned made] _ in made.stop() } }
+            XCTAssertEqual([report.copied, report.left, report.before], [1, left, 1], "without \(culled)")
+            XCTAssertEqual(try plan(["CARD"], onto: onto).lacking, left + 1, "without \(culled)")
+            try FileManager.default.moveItem(at: away, to: photo)
+        }
     }
 
     func testACulledPhotoThatTheBackupHasStaysAway() throws {
@@ -275,7 +385,7 @@ final class ImportRecordTests: ImportTestCase {
         XCTAssertEqual(try plan(["CARD"], onto: [backup]).before, 3)
         // A new To gets everything, though the second place had it.
         XCTAssertEqual(try plan(["CARD"], onto: [folder(named: "New"), backup]).items.map(\.needs), Array(repeating: [true, true], count: 3))
-        XCTAssertEqual(try plan(["CARD"], onto: [to, backup], isAnyway: true).items.map(\.needs),
+        XCTAssertEqual(try plan(["CARD"], onto: [to, backup], anyway: ["CARD"]).items.map(\.needs),
                        [[true, true], [false, true], [false, true]])
     }
 
@@ -433,9 +543,14 @@ final class ImportRecordTests: ImportTestCase {
             XCTAssertEqual(read, ["IMG_0002.CR3"], "once")
         }
         XCTAssertFalse(try plan(["CARD"], folder: "With", reads: false).isUnread)
-        // Another card may be at that place.
-        record?.forgetCards()
+        // Another card may be at that place; what was read of others stays.
+        record?.forget { $0.path.hasPrefix(self.root.path + "/OTHER/") }
+        XCTAssertFalse(try plan(["CARD"], folder: "With", reads: false).isUnread)
+        record?.forget { $0.path.hasPrefix(self.root.path + "/CARD/") }
         XCTAssertTrue(try plan(["CARD"], folder: "With", reads: false).isUnread)
+        // Import Anyway reads nothing for it.
+        XCTAssertFalse(try plan(["CARD"], folder: "With", anyway: ["CARD"]).isUnread)
+        XCTAssertEqual(read, ["IMG_0002.CR3"])
     }
 
     /// Until it is read, another photo of that name, size and time counts as known, and never as there.
@@ -482,13 +597,18 @@ final class ImportRecordTests: ImportTestCase {
         copy(try plan(["CARD"]))
         try trash(day)
         let whole = try Data(contentsOf: url)
-        var later = whole
-        later[15] = UInt8(ascii: "2")
+        func changed(_ byte: Int, _ value: UInt8) -> Data {
+            var data = whole
+            data[byte] = value
+            return data
+        }
         // What is in the file, how many photos it knows, and how many entries it has after two more files.
         let cases: [(name: String, data: Data, before: Int, entries: Int?)] = [
             ("cut in the middle of an entry", whole.dropLast(7), 2, 2 + 1), ("cut after an entry", whole.dropLast(16), 2, 2 + 1),
             ("empty", Data(), 0, 3), ("half a beginning", whole.prefix(9), 0, 3), ("only the beginning", whole.prefix(16), 0, 3),
-            ("no record", Self.random(1_000), 0, 3), ("zeros", Data(count: 4_096), 0, 3), ("a later version's", later, 0, nil),
+            ("no record", Self.random(1_000), 0, 3), ("zeros", Data(count: 4_096), 0, 3), ("a damaged beginning", changed(0, 0), 0, 3),
+            ("a damaged version", changed(14, 0), 0, 3), ("another one", changed(15, 0xFF), 0, 3), ("version 0", changed(15, 0x30), 0, 3),
+            ("a later version's", changed(15, UInt8(ascii: "2")), 0, nil), ("the last one's", changed(15, UInt8(ascii: "9")), 0, nil),
         ]
         for (name, data, before, count) in cases {
             try data.write(to: url)
@@ -613,7 +733,9 @@ final class ImportRecordTests: ImportTestCase {
                 for _ in 0..<Int.random(in: 1...3, using: &chance) {
                     clock += [1, 900, 3600, 7].randomElement(using: &chance)!
                     let name = "IMG_\(Int.random(in: 1...4, using: &chance))." + ["CR3", "JPG", "TIF"].randomElement(using: &chance)!
-                    if cards[card]![name] == nil { try put(Shot(name: name, content: Self.random(400), time: clock), card) }
+                    let shot = Shot(name: name, content: Self.random(400), time: clock), isDouble = Int.random(in: 0..<4, using: &chance) == 0
+                    // (Some cameras write each photo to two cards.)
+                    for card in isDouble ? ["A", "B"] : [card] where cards[card]![name] == nil { try put(shot, card) }
                 }
                 log.append("shoot \(card)")
             case 5:
@@ -658,16 +780,23 @@ final class ImportRecordTests: ImportTestCase {
                 let from = [["A"], ["B"], ["A", "B"]].randomElement(using: &chance)!.filter { !cards[$0]!.isEmpty }
                 guard !from.isEmpty else { continue }
                 let onto = Array(places.shuffled(using: &chance).prefix(Bool.random(using: &chance) ? 1 : 2)), to = onto[0]
-                let isAnyway = Int.random(in: 0..<6, using: &chance) == 0, end = Int.random(in: 0..<12, using: &chance)
-                log.append("import \(from) onto \(onto.map(\.lastPathComponent))" + (isAnyway ? " anyway" : ""))
-                record?.forgetCards()
-                let plan = try plan(from, folder: "Shoot", onto: onto, isAnyway: isAnyway), story = "seed \(seed): \(log)"
+                // (Import Anyway is of one card when the other came in after the press.)
+                let count = Int.random(in: 0..<6, using: &chance) == 0 ? Int.random(in: 1...2, using: &chance) : 0
+                let anyway = Array(from.shuffled(using: &chance).prefix(count))
+                let end = Int.random(in: 0..<12, using: &chance)
+                log.append("import \(from) onto \(onto.map(\.lastPathComponent))" + (anyway.isEmpty ? "" : " anyway \(anyway)"))
+                record?.forget()
+                // (The window has read the cards for its offer, as a rule, before Import Anyway is pressed.)
+                if !anyway.isEmpty { _ = try self.plan(from, folder: "Shoot", onto: onto) }
+                let plan = try plan(from, folder: "Shoot", onto: onto, anyway: anyway), story = "seed \(seed): \(log)"
                 func shot(_ item: ImportPlan.Item) -> Shot {
                     cards[from[item.source]]![item.file.name]!
                 }
-                var left: Set<Shot> = []
+                var left: Set<Shot> = [], lacking: Set<Shot> = []
                 for (n, name) in from.enumerated() {
+                    for shot in cards[name]!.values where onto.contains(where: { !has($0, shot) }) { lacking.insert(shot) }
                     for shot in cards[name]!.values where !has(to, shot) {
+                        let isAnyway = anyway.contains { cards[$0]![shot.name] == shot }
                         let items = plan.items.filter { $0.file.name == shot.name && cards[from[$0.source]]![$0.file.name] == shot }
                         if items.contains(where: { $0.needs[0] }) {
                             XCTAssertTrue(isAnyway || known[to]?.contains(shot) != true, "\(shot.name) of \(name) comes back. \(story)")
@@ -682,11 +811,14 @@ final class ImportRecordTests: ImportTestCase {
                     }
                 }
                 XCTAssertEqual(plan.before, left.count, story)
+                XCTAssertEqual(plan.lacking, lacking.count, story)
                 for item in plan.items {
                     for (d, place) in onto.enumerated() where item.needs[d] { XCTAssertFalse(has(place, shot(item)), story) }
                 }
                 let copied = OSAllocatedUnfairLock(initialState: 0)
+                var made: ImportCopier!
                 let report = copy(plan) { copier in
+                    made = copier
                     copier.keepsAfter = end % 2 == 0 ? 0 : 60_000
                     copier.afterFile = { [unowned copier] _ in
                         if copied.withLock({ $0 += 1; return $0 }) == end { copier.stop() }
@@ -700,7 +832,14 @@ final class ImportRecordTests: ImportTestCase {
                     }
                 }
                 XCTAssertEqual(report.before, left.count, story)
-                if left.isEmpty != !report.text.contains("not found there any more") { XCTFail(report.text + story) }
+                if left.isEmpty != !report.text.contains("not found in \(to.lastPathComponent)/Shoot, the only folder looked into") {
+                    XCTFail(report.text + story)
+                }
+                // What is left, as the plan of the next import counts it, and whether Import brings all of that.
+                record?.forget()
+                let next = try self.plan(from, folder: "Shoot", onto: onto)
+                XCTAssertEqual(report.left + report.before, next.lacking, story)
+                XCTAssertEqual(made.needsAnyway, next.before > left.count, story)
             }
         }
     }

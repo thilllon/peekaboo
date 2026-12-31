@@ -1870,9 +1870,9 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
 - **From**: every card that is in, and folders you add (**Add Folder…**: a copied card, a folder of a drive; not remembered).
   A card put in meanwhile appears, one taken out goes. A card is a volume with a `DCIM` folder whose medium comes out, or that
   is formatted as cameras do (exFAT, FAT); disk images, network volumes and other accounts' disks are never looked at. Each
-  says what it holds and how much of it is new (`2,310 files, 96.4 GB · 1,204 new`), how many files were
-  [imported before](#imported-before) and are gone since (`84 not there any more`), and how many of its files and folders
-  cannot be read (`1 cannot be read`: a damaged card). The card that **To** or the second place is on is not ticked.
+  says what it holds and how much of it is new (`2,310 files, 96.4 GB · 1,204 new`), how many of its files were
+  [imported before](#imported-before) and are not found now (`84 imported before, not found`), and how many of its files and
+  folders cannot be read (`1 cannot be read`: a damaged card). The card that **To** or the second place is on is not ticked.
   Two folders of one name show where they are too (`Canon/DCIM`, `Nikon/DCIM`).
 - **Import** copies what is there when you press it: everything ticked is listed again then, and so it is whenever the window
   comes to the front, something is ticked or added, and at the end of an import. Pressed while a card that was just put in is
@@ -1915,15 +1915,16 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
 - **What is there already** is skipped: a file in that folder with the same name (or the numbered one), size and time. When
   the time differs, or the size proves nothing since many files have it, the first and last 64 KB decide. The sidecar of a
   photo that is there stays as it is. Nothing is looked for in other folders. What was
-  [imported before](#imported-before) and is not there any more is not copied again, and never said to be there.
+  [imported before](#imported-before) and is not found in that folder is not copied again, and never said to be there.
 - **Each file is checked**: it is read once from the card, written, flushed to the disk, read back from the disk and
   compared, and only then gets its name. Until then it is in the hidden folder `.peekaboo-import`, in **To** and in the
   second place alike, which goes at the end; so a file with its name is whole, whatever happened. Each card is read at its
   own pace, all at once; with two places, the slower disk sets the pace.
 - **The card is only read**: nothing is written to it, renamed on it, deleted from it or formatted. There is no undo.
 - **Stop** ends it within about a second, at whole files, and so does **Stop and Quit**, which Peekaboo offers when you quit
-  meanwhile. **Import** then goes on where it stopped (**Import Anyway**, if it was that). The window can be closed: the import
-  goes on, and a toast says how it went. The Mac does not go to sleep meanwhile, unless its lid is closed.
+  meanwhile. **Import** then goes on where it stopped (**Import Anyway**, when it was that and photos are left that only it
+  copies: the window names the button). The window can be closed: the import goes on, and a toast says how it went. The Mac
+  does not go to sleep meanwhile, unless its lid is closed.
 - **At the end** the window says how many files were copied and checked, and names every file that was not, with the
   reason (`EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`), a card or a disk that was taken out, a folder that
   was moved or renamed meanwhile and a disk that is full. A file or folder of a damaged card that macOS cannot even look up is
@@ -1949,23 +1950,26 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
 
 A photo that you trashed, renamed, edited or moved to another folder in **To** since it was imported does not come back from a
 card that was not emptied, and no photo that is in **To** comes a second time once **Folder** is changed. The window says how
-many files those are: in the row of the card (`84 not there any more`), above the buttons and at the end (`84 files were
-imported into Pictures before, but are not found there any more`).
+many files those are: in the row of the card (`84 imported before, not found`), above the buttons (`84 files were imported
+into Pictures before, but are not found in Pictures/2026-12-26, the only folder looked into`) and at the end.
 
-- **That is all it knows.** Peekaboo does not look for them anywhere else, so they may be in no other place than on the card:
-  look for them yourself before you format it. It never says of them that they are there.
+- **That is all it knows.** Peekaboo looks only into the folder that each photo would go to now, and for the file as it came from
+  the card. It may be there under another name or edited, or in another folder of **To**, when you moved it, renamed the folder
+  or changed **Folder**; or in no other place than on the card: look for it yourself before you format that. Peekaboo never says
+  of such a file that it is there.
 - **Import Anyway** stands at the left of the buttons while there are such files. It copies them with everything that is new,
-  in this one import; the next one leaves out again what is not there by then. It is missing when there is no room for them,
-  which the window says.
+  in this one import, also when another folder of **To** has them; the next one leaves out again what is not found by then. Of
+  a card that comes in after the press it copies only what is new. It is missing when there is no room for them, which the
+  window says.
 - It is about this **To**, the folder itself, whatever it is called and wherever it is on its disk. Any other place gets
   everything that is not there: another disk, also under the same name, another Mac's, a folder inside **To** and the one
   around it. A second place is remembered for itself, as **To** is.
 - The same photo is one with the same name, size and time on the card (but for a whole number of quarters of an hour, by which
-  a time zone moves the times of a FAT card) and the same content: the first 64 KB of a RAW, a JPEG and a HEIF, which hold
+  a time zone moves the times of a FAT disk) and the same content: the first 64 KB of a RAW, a JPEG and a HEIF, which hold
   when and by what camera it was taken, and the first, the middle and the last 64 KB of every other file. Everything else is
   copied, such as the photos of a formatted card that counts from the same number again and a sidecar that changed since.
   To compare thousands of files takes a card seconds: the window says at once how many there are by name, size and time, and
-  puts it right when they are read; a press on **Import** waits for it.
+  puts it right when they are read, once while the card is in and the window open; a press on **Import** waits for it.
 - For this Peekaboo keeps the file `~/Library/Application Support/com.thilllon.Peekaboo/imported`, on this Mac and for you
   alone: 16 bytes for each copy, two hashes (of the folder with the file's name, size and time, and of its content), without
   any name, path, date or picture. 100,000 photos take 1.6 MB; it only grows.

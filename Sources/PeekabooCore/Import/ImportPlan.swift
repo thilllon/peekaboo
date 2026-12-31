@@ -34,14 +34,14 @@ public struct ImportPlan: Sendable {
         /// To, and a second place for the same photos when there is to be one.
         public var destinations: [URL]
         public var folder: ImportFolder
-        /// Import Anyway: also what To had before.
-        public var isAnyway: Bool
+        /// Import Anyway: the sources, by their place in `sources`, of which also those files come that To had before.
+        public var anyway: Set<Int>
 
-        public init(sources: [ImportSource], destinations: [URL], folder: ImportFolder, isAnyway: Bool = false) {
+        public init(sources: [ImportSource], destinations: [URL], folder: ImportFolder, anyway: Set<Int> = []) {
             self.sources = sources
             self.destinations = destinations
             self.folder = folder
-            self.isAnyway = isAnyway
+            self.anyway = anyway
         }
     }
 
@@ -55,8 +55,12 @@ public struct ImportPlan: Sendable {
         public let name: String
         /// Which destinations are to get it.
         public let needs: [Bool]
-        /// To had it before, lacks it now and is not to get it again: only the second place is.
-        let isGone: Bool
+        /// To had it before and lacks it now.
+        let wasBefore: Bool
+        /// To is not to get it again: only the second place is to have it.
+        var isGone: Bool { wasBefore && !needs[0] }
+        /// To gets it again.
+        var isAgain: Bool { wasBefore && needs[0] }
     }
 
     /// A folder that photos are copied to.
@@ -91,13 +95,16 @@ public struct ImportPlan: Sendable {
         public let bytes: Int64
         /// Neither there already nor on a source before it, nor in To before.
         public let new: Int
-        /// To had them before and lacks them now.
+        /// To had them before and lacks them now, whether they are left out or not.
         public var before = 0
     }
 
     /// Two files whose content was compared: their paths and times.
     public struct Pair: Hashable, Sendable {
-        let a: URL, aTime: Double, b: URL, bTime: Double
+        public let a: URL
+        let aTime: Double
+        public let b: URL
+        let bTime: Double
     }
 
     /// Why nothing can be imported as requested.
@@ -117,9 +124,15 @@ public struct ImportPlan: Sendable {
     public let spaces: [Space]
     /// Whether two destinations lie on one drive, also as two volumes of it; nil when nothing tells, and for one.
     public let isOneDisk: Bool?
-    /// What To had before (`ImportRecord`) and lacks now: it was trashed, moved, renamed or edited there since, or `folder` was
-    /// another one. It does not come back by itself, and nothing says that it is anywhere else. A file on two cards is one.
+    /// What To had before (`ImportRecord`), lacks now and does not get again: it was trashed, moved, renamed or edited there since, or
+    /// `folder` was another one. Nothing says whether it is anywhere else. A file on two cards is one.
     public let before: Int
+    /// The only folder where those were looked for, the one they would go to: `Pictures/2026-12-26`; nil: there are several.
+    public let beforeFolder: String?
+    /// How many files a destination lacks or To had before, each once.
+    public let lacking: Int
+    /// How many of the items To had before and gets again (Import Anyway).
+    let again: Int
     /// The disks have room for these too, as Import Anyway copies them.
     public let hasSpaceForBefore: Bool
     /// The record knows some of these by name, size and time only, as the card was not read (`make` without `reads`): one may be new.
@@ -143,13 +156,13 @@ public struct ImportPlan: Sendable {
             for (d, name) in names(of: disks, folders).enumerated() { disks[d].name = name }
             // (One disk has both: the folders tell them apart.)
             let names = disks.count > 1 && disks[0].name != disks[1].name ? disks.map(\.name) : folders
-            var planner = Planner(request: request, places: names, ids: found.map(\.id), compared: compared,
-                                  record: request.isAnyway ? nil : record, reads: reads)
+            var planner = Planner(request: request, places: names, ids: found.map(\.id), compared: compared, record: record, reads: reads)
             defer { compared = planner.compared }
             let named = files.map { $0.map(Named.init) }
             for list in named { planner.vague.formUnion(vagueSizes(list)) }
-            for (n, list) in named.enumerated() {
-                for shot in shots(list) {
+            // (Those of Import Anyway first: what they bring is there for the others, which would leave it out.)
+            for n in named.indices.filter(request.anyway.contains) + named.indices.filter({ !request.anyway.contains($0) }) {
+                for shot in shots(named[n]) {
                     if isStopped() { return nil }
                     try planner.add(shot, from: n)
                 }
@@ -158,7 +171,7 @@ public struct ImportPlan: Sendable {
             return ImportPlan(
                 request: request, items: items, example: example.map { $0.0.isEmpty ? $0.1 : $0.0 + "/" + $0.1 },
                 counts: files.enumerated().map { n, list in
-                    Count(files: list.count, bytes: list.reduce(0) { $0 + $1.byteSize }, new: items.count { $0.source == n && !$0.isGone },
+                    Count(files: list.count, bytes: list.reduce(0) { $0 + $1.byteSize }, new: items.count { $0.source == n && !$0.wasBefore },
                           before: planner.before[n] ?? 0)
                 },
                 places: found.enumerated().map { d, found in
@@ -167,6 +180,8 @@ public struct ImportPlan: Sendable {
                 },
                 spaces: spaces(for: items, on: disks), isOneDisk: disks.count == 2 ? areOne(disks[0], disks[1]) : nil,
                 before: planner.gone.count,
+                beforeFolder: planner.goneFolders.count == 1 ? planner.goneFolders.first.map { folders[0] + ($0.isEmpty ? "" : "/" + $0) } : nil,
+                lacking: items.count { !$0.isGone } + planner.gone.count, again: items.count(where: \.isAgain),
                 hasSpaceForBefore: spaces(for: items + planner.left, on: disks).allSatisfy(\.isEnough), isUnread: planner.isUnread,
                 bytes: items.reduce(0) { $0 + $1.file.byteSize })
         }
@@ -356,8 +371,10 @@ public struct ImportPlan: Sendable {
         private let record: ImportRecord?, reads: Bool
         /// What the record says; read once a file is lacking.
         private var known: ImportRecord.Known?
-        /// What To had before and lacks now: by source, each file once, and those with the destinations that they are kept from.
-        private(set) var before: [Int: Int] = [:], gone: Set<ImportRecord.Entry> = [], left: [Item] = [], isUnread = false
+        /// What To had before and lacks now, by source. What of it does not come again: each file once, the folders they would go to, and
+        /// the files with the destinations that they are kept from.
+        private(set) var before: [Int: Int] = [:], gone: Set<ImportRecord.Entry> = [], goneFolders: Set<String> = [], left: [Item] = []
+        private(set) var isUnread = false
         var vague: Set<Int64> = []
         var items: [Item] = []
         /// The folder and the name of the first file, new or not.
@@ -436,19 +453,20 @@ public struct ImportPlan: Sendable {
             return same
         }
 
-        /// The destination `d` lacks `file`, but had it before: what the record knows of that, else nil.
-        private mutating func hadBefore(_ file: ImageFile, _ d: Int) -> ImportRecord.Entry? {
+        /// The destination `d` lacks `file`, but had it before: what the record knows of that, else nil. A file that comes all the same
+        /// (`isAnyway`) is not read for it: if it was not yet, its name, size and time say so.
+        private mutating func hadBefore(_ file: ImageFile, _ d: Int, isAnyway: Bool = false) -> ImportRecord.Entry? {
             guard let record, let id = ids[d] else { return nil }
             let known = known ?? record.read(), key = ImportRecord.key(file, in: id)
             self.known = known
             guard known.has(key) else { return nil }
-            guard let content = record.content(of: file, reads: reads) else {
-                // (One that cannot be read is copied, or named by the copier.)
-                guard !reads else { return nil }
-                isUnread = true
+            switch record.content(of: file, reads: reads && !isAnyway) {
+            case .content(let content): return known.has(key, content) ? .init(file: key, content: content) : nil
+            case .cannotBeRead: return nil  // it is copied, or named by the copier
+            case .notYet:
+                if !isAnyway { isUnread = true }
                 return .init(file: key, content: 0)
             }
-            return known.has(key, content) ? .init(file: key, content: content) : nil
         }
 
         /// Gives what the destinations lack of `shot` a stem that nothing there has but its own files.
@@ -472,18 +490,21 @@ public struct ImportPlan: Sendable {
                 return isCopy(file.file, other) || file.isSidecar && holds(d, n)
             }
             var lacks = there.indices.map { d in shot.filter { file in !used.contains { has(d, $0, file) } } }
-            // What To had before does not come back to it. The second place gets it all the same, as if it had been there from the start,
-            // unless it had it before as well.
+            // What To had before does not come back to it by itself. The second place gets it all the same, as if it had been there from the
+            // start, unless it had it before as well.
             func isLacking(_ file: Named, _ d: Int) -> Bool { lacks[d].contains { $0.extKey == file.extKey } }
-            var gone: Set<String> = []
+            var wereBefore: Set<String> = []
+            let isAnyway = request.anyway.contains(source)
             for file in lacks[0] {
-                guard let entry = hadBefore(file.file, 0) else { continue }
-                gone.insert(file.extKey)
+                guard let entry = hadBefore(file.file, 0, isAnyway: isAnyway) else { continue }
+                wereBefore.insert(file.extKey)
                 before[source, default: 0] += 1
+                guard !isAnyway else { continue }
                 let isLeft = lacks.indices.map { d in d == 0 || isLacking(file, d) && hadBefore(file.file, d) != nil }
                 for d in lacks.indices where isLeft[d] { lacks[d].removeAll { $0.extKey == file.extKey } }
                 if self.gone.insert(entry).inserted {
-                    left.append(Item(source: source, file: file.file, folder: folder, name: file.file.name, needs: isLeft, isGone: true))
+                    if left.last?.folder != folder { goneFolders.insert(folder) }
+                    left.append(Item(source: source, file: file.file, folder: folder, name: file.file.name, needs: isLeft, wasBefore: true))
                 }
             }
             let new = shot.filter { file in there.indices.contains { isLacking(file, $0) } }
@@ -517,7 +538,7 @@ public struct ImportPlan: Sendable {
                 let needs = there.indices.map { isLacking(file, $0) }
                 items.append(Item(source: source, file: file.file, folder: folder,
                                   name: file.name(number == 1 ? file.stem : "\(file.stem) \(number)"), needs: needs,
-                                  isGone: gone.contains(file.extKey)))
+                                  wasBefore: wereBefore.contains(file.extKey)))
                 for d in needs.indices where needs[d] { there[d].add(file.file, keyed(number), file.extKey) }
             }
         }

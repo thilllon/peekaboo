@@ -19,9 +19,9 @@ public final class ImportRecord: @unchecked Sendable {
     }
 
     private let url: URL
-    /// What was read of a file on a card, and as which one: another can come to its place.
+    /// What was read of a file on a card, nil when it could not be, and as which one: another can come to its place.
     private struct Content {
-        let size: Int64, time: Double, id: UInt64, content: UInt64
+        let size: Int64, time: Double, id: UInt64, content: UInt64?
 
         func isOf(_ file: ImageFile) -> Bool { (size, time, id) == (file.byteSize, file.modified, file.fileID) }
     }
@@ -41,19 +41,19 @@ public final class ImportRecord: @unchecked Sendable {
     // MARK: Entries
 
     /// What tells the folder of `st` from every other one, also when it was renamed or moved on its disk: the volume's own number,
-    /// the folder's there and when it was made. A disk that takes the place of another, and a folder that takes that of another, are
-    /// other places. nil where the volume has no number, or no such time (some servers): then nothing is known.
+    /// the folder's there and when it was made (as in `key`). A disk that takes the place of another, and a folder that takes that of
+    /// another, are other places. nil where the volume has no number, or no such time (some servers): then nothing is known.
     static func place(volume: String?, _ st: stat) -> UInt64? {
         guard var volume, st.st_birthtimespec.tv_sec > 0 else { return nil }
         var hash = SHA256()
-        let folder = (UInt64(st.st_ino), Int64(st.st_birthtimespec.tv_sec), Int64(st.st_birthtimespec.tv_nsec))
+        let folder = (UInt64(st.st_ino), Int64(st.st_birthtimespec.tv_sec % 900), Int64(st.st_birthtimespec.tv_nsec))
         withUnsafeBytes(of: folder) { hash.update(bufferPointer: $0) }
         volume.withUTF8 { hash.update(bufferPointer: UnsafeRawBufferPointer($0)) }
         return half(hash)
     }
 
     /// The name, size and time of `file` on the card, and where it goes. The time without its whole quarters of an hour, by which that
-    /// of a FAT card moves with the Mac's time zone.
+    /// of a FAT disk moves with the Mac's time zone.
     static func key(_ file: ImageFile, in place: UInt64) -> UInt64 {
         var hash = SHA256(), name = file.name
         withUnsafeBytes(of: (place, file.byteSize, file.modified.truncatingRemainder(dividingBy: 900))) { hash.update(bufferPointer: $0) }
@@ -93,10 +93,20 @@ public final class ImportRecord: @unchecked Sendable {
         var content: UInt64 { half(hash) }
     }
 
-    /// What the card gives of `file`, read once: nil when it cannot be read, or was not yet and `reads` is false.
-    func content(of file: ImageFile, reads: Bool) -> UInt64? {
-        if let known = contents[file.url], known.isOf(file) { return known.content }
-        guard reads else { return nil }
+    /// What is known of the content of a file on a card.
+    enum Reading: Equatable { case content(UInt64), cannotBeRead, notYet }
+
+    /// What the card gives of `file`, read once, also when it cannot be read: a bad file can take seconds. `notYet` only without `reads`.
+    func content(of file: ImageFile, reads: Bool) -> Reading {
+        func reading(_ content: UInt64?) -> Reading { content.map(Reading.content) ?? .cannotBeRead }
+        if let known = contents[file.url], known.isOf(file) { return reading(known.content) }
+        guard reads else { return .notYet }
+        let content = read(file)
+        contents[file.url] = Content(size: file.byteSize, time: file.modified, id: file.fileID, content: content)
+        return reading(content)
+    }
+
+    private func read(_ file: ImageFile) -> UInt64? {
         willRead?(file.url)
         let descriptor = open(FileOperations.Item(file.url, name: file.name).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
@@ -109,18 +119,19 @@ public final class ImportRecord: @unchecked Sendable {
             guard pread(descriptor, memory.baseAddress, part.count, off_t(part.lowerBound)) == part.count else { return nil }
             sample.add(UnsafeRawBufferPointer(memory), at: part.lowerBound)
         }
-        let content = sample.content
-        contents[file.url] = Content(size: file.byteSize, time: file.modified, id: file.fileID, content: content)
-        return content
+        return sample.content
     }
 
-    /// Another card may have come to the place of the one that was read, with files that all these numbers fit.
-    public func forgetCards() { contents = [:] }
+    /// Another card may have come to the place of one that was read, with files that all these numbers fit: those that `isGone` says.
+    public func forget(_ isGone: (URL) -> Bool = { _ in true }) { contents = contents.filter { !isGone($0.key) } }
 
     // MARK: The file
 
-    /// How it begins, as long as an entry. What begins so but for the end is another version's.
-    private static let start = Array("PeekabooImport 1".utf8), anyStart = start.dropLast(2)
+    /// How it begins, as long as an entry; that of a later version ends in another digit.
+    private static let start = Array("PeekabooImport 1".utf8)
+    private static func isLater(_ start: [UInt8]) -> Bool {
+        start.dropLast() == Self.start.dropLast() && (UInt8(ascii: "2")...UInt8(ascii: "9")).contains(start[Self.start.count - 1])
+    }
 
     /// What it knows, to be looked up.
     struct Known {
@@ -190,7 +201,7 @@ public final class ImportRecord: @unchecked Sendable {
         let got = pread(file, &start, start.count, 0)
         guard got >= 0, fstat(file, &st) == 0 else { return Trace.log("import record: \(String(cString: strerror(errno)))") }
         let isWhole = got == start.count, isOwn = isWhole && start == Self.start
-        guard isOwn || !isWhole || !start.starts(with: Self.anyStart) else { return Trace.log("import record: of another version") }
+        guard !isWhole || !Self.isLater(start) else { return Trace.log("import record: of a later version") }
         // Half an entry, of a crash or a full disk, goes; what is no record is begun anew.
         let end = isOwn ? st.st_size - st.st_size % off_t(start.count) : 0
         if end != st.st_size { ftruncate(file, end) }

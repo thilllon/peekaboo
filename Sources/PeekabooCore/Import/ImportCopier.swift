@@ -69,6 +69,8 @@ public final class ImportCopier: @unchecked Sendable {
         var gone: [Int: Int] = [:]
         /// Files that are through, copied or not, and those of them that every destination which lacked them got.
         var through = 0, whole = 0
+        /// Of the whole ones, those that To does not get again (`Item.isGone`); and how many it got again, whatever the second place did.
+        var wholeGone = 0, again = 0
         /// The folders of the plan, and by destination how many of its photos each has, copied there or there before.
         var folders: [String] = []
         var photos: [[String: Int]]
@@ -128,6 +130,9 @@ public final class ImportCopier: @unchecked Sendable {
         }
     }
 
+    /// To still lacks some of the files that it is to get again: only Import Anyway goes on with those.
+    public var needsAnyway: Bool { state.withLock { $0.again < plan.again } }
+
     /// The folders with photos that Peekaboo shows, in the order of the plan: those of the `place`th destination so far, or of the
     /// first one that still takes files (once none does, of the one with the most photos). No look at the disk: one may have gone
     /// since.
@@ -152,7 +157,7 @@ public final class ImportCopier: @unchecked Sendable {
         }
         var seen: Set<String> = []
         let folders = plan.items.map(\.folder).filter { seen.insert($0).inserted }
-        state.withLock { ($0.report.total, $0.report.left, $0.folders) = (plan.items.count, plan.items.count, folders) }
+        state.withLock { ($0.report.total, $0.report.left, $0.folders) = (plan.items.count, plan.lacking - plan.before, folders) }
         for (n, destination) in destinations.enumerated() {
             guard let refused = destination.begin() else { continue }
             destinations[...n].forEach { _ = $0.end() }
@@ -179,11 +184,12 @@ public final class ImportCopier: @unchecked Sendable {
         let notes = zip(destinations, gone).map { $0.end(isKnownGone: $1) }
         return state.withLock { state in
             state.report.notes += notes.compactMap { $0 }
-            (state.report.before, state.report.to, state.report.isAnyway) = (plan.before, plan.places[0].folder, plan.request.isAnyway)
+            (state.report.before, state.report.beforeFolder, state.report.to) = (plan.before, plan.beforeFolder, plan.places[0].folder)
+            state.report.needsAnyway = state.again < plan.again
             // (What Stop left is not missing, unless there was no place for it any more.)
             let isLeft = state.isStopped && state.ends.contains { $0 == nil }
             state.report.missing = (isLeft ? state.through : plan.items.count) - state.whole
-            state.report.left = plan.items.count - state.whole
+            state.report.left = plan.lacking - plan.before - (state.whole - state.wholeGone)
             state.report.isStopped = state.isStopped && state.through < plan.items.count
             for (n, end) in state.ends.enumerated() {
                 guard let end else { continue }
@@ -705,6 +711,7 @@ public final class ImportCopier: @unchecked Sendable {
                     placed += 1
                     copier.state.withLock { state in
                         state.placed[n] += 1
+                        if n == 0, item.isAgain { state.again += 1 }
                         if isPhoto { state.photos[n][item.folder, default: 0] += 1 }
                         guard let withoutAttributes else { return }
                         let onto = copier.destinations.count > 1 ? " to \(place.name)" : ""
@@ -724,6 +731,7 @@ public final class ImportCopier: @unchecked Sendable {
             copier.state.withLock { [problems, placed] state in
                 state.through += 1
                 if isWhole { state.whole += 1 }
+                if isWhole, item.isGone { state.wholeGone += 1 }
                 for n in item.needs.indices where isPhoto && !item.needs[n] && !(n == 0 && item.isGone) {
                     state.photos[n][item.folder, default: 0] += 1
                 }

@@ -9,14 +9,16 @@ public struct ImportReport: Sendable {
     public internal(set) var total = 0
     /// How many of them a destination still lacks, each counted once whatever the reasons; without those that Stop left.
     public internal(set) var missing = 0
-    /// The same with those that Stop left: what the next import of the same files has to bring.
+    /// The same with those that Stop left, but without those of `before`, which only the second place was to get.
     public internal(set) var left = 0
     public internal(set) var seconds = 0.0
-    /// How many files To had before and lacks now, which it did not get again (`ImportPlan.before`), and what To is called.
+    /// How many files To had before and lacks now, which it did not get again, where they were looked for (`ImportPlan`), and what To is
+    /// called.
     public internal(set) var before = 0
+    public internal(set) var beforeFolder: String?
     public internal(set) var to = ""
-    /// Import Anyway was pressed.
-    var isAnyway = false
+    /// Import Anyway left some of the files that To had before: Import would not go on with those.
+    var needsAnyway = false
     /// The files that were not copied, each with the reason: `EOS_DIGITAL/DCIM/100CANON/IMG_0042.CR3: Input/output error`. Those
     /// that one of two places alone did not get are in `places`.
     public internal(set) var failures: [String] = []
@@ -99,7 +101,7 @@ public struct ImportReport: Sendable {
     public var text: String {
         if let refused { return refused }
         var lines: [String] = []
-        let button = isAnyway ? Self.anyway : "Import"
+        let button = needsAnyway ? Self.anyway : "Import"
         if isStopped {
             lines.append("Stopped: \(copied.formatted()) of \(Self.files(total)) copied and checked. \(button) goes on where it stopped.")
         } else {
@@ -111,7 +113,9 @@ public struct ImportReport: Sendable {
             lines.append("\(Self.files(count)) copied\(destination) and checked in \(Self.duration(seconds))\(each).")
         }
         // (In the first line, which is what stays of an import when the window shows the next card.)
-        if before > 0 { lines[0] += " \(Self.before(before, to)), and \(before == 1 ? "was" : "were") not copied there again." }
+        if before > 0 {
+            lines[0] += " \(Self.before(before, to, beforeFolder, isPast: true)), and \(before == 1 ? "was" : "were") not copied again."
+        }
         for end in ended {
             lines.append("\(end.name) \(end.reason): \(Self.files(end.files)) \(end.files == 1 ? "is" : "are") not "
                 + (end.folder.map { "in \($0)." } ?? "on it."))
@@ -136,12 +140,17 @@ public struct ImportReport: Sendable {
     /// The button that copies also what To had before.
     public static let anyway = "Import Anyway"
 
-    /// `84 files were imported into Pictures before, but are not found there any more`. That is all that is known: nobody may take them
-    /// for being there, or anywhere.
-    public static func before(_ count: Int, _ to: String) -> String {
-        let (were, are) = count == 1 ? ("was", "is") : ("were", "are")
-        return "\(files(count)) \(were) imported into \(to) before, but \(are) not found there any more"
+    /// `84 files were imported into Pictures before, but are not found in Pictures/2026-12-26, the only folder looked into`. That is all
+    /// that is known: nobody may take them for being there or anywhere, nor for being gone, as another folder of To may have them.
+    /// `folder` nil: there are several; `isPast`: when an import began.
+    public static func before(_ count: Int, _ to: String, _ folder: String?, isPast: Bool = false) -> String {
+        let were = count == 1 ? "was" : "were", are = isPast ? were : count == 1 ? "is" : "are"
+        return "\(files(count)) \(were) imported into \(to) before, but \(are) not found in \(folder ?? anyFolder), the only "
+            + (folder == nil ? "ones looked into" : "folder looked into")
     }
+
+    /// Where files of before were looked for, when that is no single folder.
+    public static let anyFolder = "the folders they would go to"
 
     /// `1 file`, `2,226 files`.
     public static func files(_ count: Int) -> String { count == 1 ? "1 file" : "\(count.formatted()) files" }
