@@ -245,8 +245,8 @@ public final class TilePainter: Sendable {
         return isRough
     }
 
-    /// Each pixel of `place` is the nearest one of the picture: what `interpolationQuality` `.none` gives, for a sixth of the
-    /// time. False for a picture whose pixels are not as a thumbnail's: nothing is drawn.
+    /// Each pixel of `place` is the nearest one of the picture: what `interpolationQuality` `.none` gives, for a third of the
+    /// time or less. False for a picture whose pixels are not as a thumbnail's: nothing is drawn.
     private func drawRoughly(_ picture: CGImage, in place: CGRect, of context: CGContext) -> Bool {
         let (width, height) = (Int(place.width), Int(place.height))
         guard picture.bitsPerPixel == 32, picture.byteOrderInfo == .order32Little, picture.alphaInfo == .premultipliedFirst,

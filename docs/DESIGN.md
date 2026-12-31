@@ -1394,16 +1394,17 @@ viewers score 21–26 dB and alias 10–25× more.
   - *Sizes.* A size change is laid out in the turn of its key, around the photo with the border, the first one in view or the one
     under a pinch. Where that photo stood on the screen is remembered (`Stay`) until the page is scrolled or the border moves:
     in and out again ends where it began, at the ends of the page too, where the photo cannot stand still. The rows in view are painted
-    in that turn with the pictures there are, whatever their size. To scale them smoothly is most of what that costs, so that turn
-    takes the nearest pixel (0.3 instead of 3.8 M instructions for one from 160 to 200 pt; Core Graphics takes 2 for the nearest
-    pixel), and the next one paints these rows again on other threads. The loader keeps
-    a picture while it has nine tenths of the pixels of its new place and no more than twice as many a side, so nothing is read twice
+    in that turn with the pictures there are, whatever their size. To scale them smoothly would be most of its cost, so that turn
+    takes the nearest pixel (0.4 instead of 3.8 M instructions for one from 160 to 200 pt; Core Graphics takes 2 for the nearest
+    pixel), and the next one paints these rows again on other threads. It takes 3 to 4 ms in a window of 1728×1080 pt at 2×, 4 to 7 ms
+    in one of 2560×1440 pt (102 M instructions there at first, 25 now). The loader keeps
+    a picture while it has nine tenths of the pixels of its new place and less than twice as many a side, so nothing is read twice
     on the way there and back. One that is too small goes on to a better one at once, never back to the preview in the file. Rows and
     pictures ahead go by points and by bytes, not by a number of rows: ten rows of 512 pt would be 210 MB on a large screen. The whole
     set in view (`zoom.fit`) is a state, not a size: each new layout asks for the largest whole number of points that fits
     (`TileLayout.side(fitting:in:)`).
-  - *Bursts.* Capture times are read of every folder anyway (the metadata sweep); what the numbers add is the walk over them (1 ms for 5,000
-    photos, on another thread), and nothing before the first row is painted. The tiles ask for the bursts as they are painted and show
+  - *Bursts.* Capture times are read of every folder anyway (the metadata sweep); what the numbers add is the walk over them (1 to 2 ms for
+    5,000 photos, on another thread), begun in a turn after the one that opens the grid. The tiles ask for the bursts as they are painted and show
     none while there are none; when they come, only rows whose cells differ are painted. In the next set each photo has the number of the one
     before until the new ones are there, so a filter does not make them blink. Closed or covered, the grid asks for nothing.
   - *VoiceOver.* The page is a list whose children are the cells in view, made as VoiceOver asks for them: a photo keeps its element
