@@ -12,6 +12,8 @@ final class CardWatchTests: ViewerTestCase {
     /// What the hooks of the watch answer: on its queue.
     private var slept = 0.0, isOnScreen = true, ids: [String: String] = [:]
     private var isActive = false, isHidden = false, isSeen = true
+    /// How often the watch wanted to know whose session is on the screen, and the app whether it is hidden.
+    private let asked = OSAllocatedUnfairLock(initialState: 0)
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -30,9 +32,15 @@ final class CardWatchTests: ViewerTestCase {
         delegate = try makeDelegate(toml: toml(isOn))
         delegate.importHooks = mac.hooks
         delegate.cardHooks = CardWatch.Hooks(id: { [self] in ids[$0.lastPathComponent] ?? $0.lastPathComponent }, slept: { [self] in slept },
-                                             isOnScreen: { [self] in isOnScreen }, delay: delay, again: 0.05)
+                                             isOnScreen: { [self] in
+            defer { asked.withLock { $0 += 1 } }
+            return isOnScreen
+        }, delay: delay, again: 0.05)
         delegate.isActive = { [self] in isActive }
-        delegate.isHidden = { [self] in isHidden }
+        delegate.isHidden = { [self] in
+            defer { asked.withLock { $0 += 1 } }
+            return isHidden
+        }
         delegate.isViewerSeen = { [self] in isSeen && $0.isVisible }
         let arguments = CommandLine.arguments
         CommandLine.arguments = [arguments.first ?? "Peekaboo"]
@@ -149,14 +157,21 @@ final class CardWatchTests: ViewerTestCase {
         staysClosed("a disk")
         try mac.put("USB", ["Documents/A.JPG"])
         staysClosed("no camera's card")
-        mac.pull(try mac.put("EOS_B", ["DCIM/B.JPG"]))
+        mac.tells = false
+        let pulled = try mac.put("EOS_B", ["DCIM/B.JPG"])
+        mac.pull(pulled)
+        mac.tells = true
+        mac.center.post(name: NSWorkspace.didMountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: pulled])
         staysClosed("pulled at once")
+        XCTAssertEqual(asked.withLock { $0 }, 0)
         isHidden = true
         try mac.put("EOS_C", ["DCIM/C.JPG"])
+        XCTAssertTrue(spin(30) { asked.withLock { $0 } == 2 }, "the session, then the app")
         staysClosed("Peekaboo is hidden")
         isHidden = false
         isOnScreen = false
         try mac.put("EOS_D", ["DCIM/D.JPG"])
+        XCTAssertTrue(spin(30) { asked.withLock { $0 } == 3 })
         staysClosed("somebody else's session")
         isOnScreen = true
         staysClosed("nor later")

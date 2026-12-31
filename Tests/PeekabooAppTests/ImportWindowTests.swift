@@ -223,6 +223,14 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertTrue(spin(30) { controller.status.stringValue == status }, controller.status.stringValue, line: line)
     }
 
+    /// Choose… `folder` for To. The next change waits until config.toml has this one: a change that comes sooner may meet the load of the
+    /// one before it, which has the old folder.
+    private func choose(_ folder: String, _ controller: ImportWindowController, line: UInt = #line) throws {
+        mac.chosen = folder
+        try button("Choose…", controller).performClick(nil)
+        XCTAssertTrue(spin(30) { controller.model.config.importTo == folder }, controller.model.config.importTo, line: line)
+    }
+
     private func finish(_ controller: ImportWindowController, line: UInt = #line) {
         controller.importButton.performClick(nil)
         ended(controller, line: line)
@@ -2403,20 +2411,18 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertTrue(spin(30) { hold.isReached && self.labels(controller).contains("It is on EOS_A, which is being ejected") }, "\(labels(controller))")
         wait(controller, "1 file to copy, 2 KB. 500 GB free on Macintosh HD.")
         // To, and the second place.
-        mac.chosen = card.path
-        try button("Choose…", controller).performClick(nil)
+        try choose(card.path, controller)
         wait(controller, "EOS_A is being ejected. Choose another folder.")
         XCTAssertFalse(controller.importButton.isEnabled)
         controller.importButton.performClick(nil)
-        mac.chosen = link.path
-        try button("Choose…", controller).performClick(nil)
+        try choose(link.path, controller)
         wait(controller, "Link is on EOS_A, which is being ejected. Choose another folder.")
-        mac.chosen = to.path
-        try button("Choose…", controller).performClick(nil)
+        try choose(to.path, controller)
         ready(controller)
         mac.chosen = link.path + "/DCIM"
         controller.backupBox.performClick(nil)
         wait(controller, "DCIM is on EOS_A, which is being ejected. Choose another folder, or untick it.")
+        XCTAssertTrue(spin(30) { controller.model.config.importBackup == link.path + "/DCIM" })
         XCTAssertFalse(controller.isBusy)
         // It stays after all: then both are what they were.
         controller.backupBox.performClick(nil)
@@ -2491,19 +2497,18 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertFalse(controller.ejectButtons[0]!.isEnabled)
         controller.backupBox.performClick(nil)
         XCTAssertTrue(controller.ejectButtons[0]!.isEnabled)
+        XCTAssertTrue(spin(30) { controller.model.config.importBackup == "" })
         // To leads there through a link: nobody knows before the disk is asked.
         let link = root.appendingPathComponent("Link")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: shuttle)
-        mac.chosen = link.path
-        try button("Choose…", controller).performClick(nil)
+        try choose(link.path, controller)
         XCTAssertTrue(controller.ejectButtons[0]!.isEnabled)
         eject(0, controller)
         XCTAssertTrue(spin(30) { self.labels(controller).contains("SHUTTLE and DATA could not be ejected: photos are copied to it.") },
                       "\(labels(controller))")
         XCTAssertEqual(mac.ejects, [])
         // Both go together.
-        mac.chosen = to.path
-        try button("Choose…", controller).performClick(nil)
+        try choose(to.path, controller)
         XCTAssertTrue(spin(30) { controller.isDrawn && self.rows(controller) == ["[x] SHUTTLE   1 file, 2 KB · all new"] }, "\(rows(controller))")
         eject(0, controller)
         waitForRow(controller, "SHUTTLE   1 file not copied | can be taken out now")
