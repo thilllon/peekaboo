@@ -1876,8 +1876,8 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   says what it holds and how much of it is new (`2,310 files, 96.4 GB · 1,204 new`), how many of its files were
   [imported before](#imported-before) and are not found now (`84 imported before, not found`), and how many of its files and
   folders cannot be read (`1 cannot be read`: a damaged card). Photos that are on two cards, as from the two slots of a camera,
-  are new on both until they are copied: the second one says `all new, also on EOS_A`. The card that **To** or the second place is on is not ticked.
-  Two folders of one name show where they are too (`Canon/DCIM`, `Nikon/DCIM`).
+  are new on both until they are copied: the second one says `all new, also on EOS_A`. The card that **To** or the second place
+  is on is not ticked. Two folders of one name show where they are too (`Canon/DCIM`, `Nikon/DCIM`).
 - **Eject** (the button at the end of a card's row) has macOS eject it; see [below](#eject-a-card).
 - **Import** copies what is there when you press it: everything ticked is listed again then, and so it is whenever the window
   comes to the front, something is ticked or added, and at the end of an import. Pressed while a card that was just put in is
@@ -1957,8 +1957,9 @@ The button at the end of a card's row ejects it, with every volume that is on it
 VoiceOver call it. **Take the card out when the row says `can be taken out now`**, not before. Beside that it says what is known of
 its photos: `2,310 copied and checked`, `1,106 of 2,310 files not copied`, `84 imported before, not found`, `nothing new`, or that
 they were not compared. Photos that another card has too are copied from one of the two: the other one says `2,310 files not
-copied, also on EOS_A` until they are, and then `2,310 copied and checked from EOS_A`. Ejecting deletes nothing and asks nothing, also when photos are not copied yet, and what the window says of
-the last import stays. The row stays too, until another card is put in or the window is closed.
+copied, also on EOS_A` until they are, and then `2,310 copied and checked from EOS_A`. Ejecting deletes nothing and asks
+nothing, also when photos are not copied yet, and what the window says of the last import stays. The row stays too, until
+another card is put in or the window is closed.
 
 - A folder that you added has no button, nor has a card that macOS cannot eject, or a drive with other volumes that is no card.
 - It is off while photos are copied from the card or to it (**To** or the second place is on it), and while photos that it has too
