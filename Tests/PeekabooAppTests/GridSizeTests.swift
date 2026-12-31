@@ -237,31 +237,35 @@ final class GridSizeTests: GridMouseCase {
             XCTAssertLessThanOrEqual(clip.bounds.maxY, grid.page.frame.height, message, line: line)
             assertInStep(viewer, message, line: line)
         }
+        func go(to wanted: CGFloat) { while side(grid) != wanted { viewer.run([side(grid) < wanted ? .zoomIn : .zoomOut]) } }
         for (height, border) in [(521, 299), (521, 280), (521, 0), (673, 299), (673, 270), (673, 0)] as [(CGFloat, Int)] {
-            scroll(grid, to: 0)
-            grid.window?.setContentSize(NSSize(width: 895, height: height))
-            while side(grid) > 96 { viewer.run([.zoomOut]) }
-            viewer.run([.jump(border - viewer.pipeline.index)])
-            scroll(grid, to: grid.page.frame.height - clip.bounds.height)
-            let start = y(grid)
-            assertEnds("\(height), \(border)")
-            for larger in [true, true, true, false, false, false] {
-                viewer.run([larger ? .zoomIn : .zoomOut])
-                assertEnds("\(height), \(border) at \(side(grid))")
-            }
-            XCTAssertEqual(side(grid), 96)
-            XCTAssertEqual(y(grid), start, "\(height), \(border)")
+            for first in [96, 128, 200] as [CGFloat] {
+                let message = "\(first) in \(height), \(border)"
+                scroll(grid, to: 0)
+                grid.window?.setContentSize(NSSize(width: 895, height: height))
+                go(to: first)
+                viewer.run([.jump(border - viewer.pipeline.index)])
+                scroll(grid, to: grid.page.frame.height - clip.bounds.height)
+                let start = y(grid)
+                assertEnds(message)
+                for next in [128, 160, 128, 96, 256, 160, 96] as [CGFloat] {
+                    go(to: next)
+                    assertEnds("\(message), at \(next)")
+                }
+                go(to: first)
+                XCTAssertEqual(y(grid), start, message)
 
-            viewer.run([.selectAll])
-            scroll(grid, to: grid.page.frame.height - clip.bounds.height)
-            scroll(grid, to: grid.page.frame.height - clip.bounds.height)
-            viewer.run([.selectNone])
-            let below = y(grid)
-            XCTAssertGreaterThan(below, start, "nothing jumps")
-            viewer.run([.zoomIn])
-            assertEnds("\(height), \(border), nothing selected any more")
-            viewer.run([.zoomOut])
-            XCTAssertEqual(y(grid), below, "\(height), \(border)")
+                viewer.run([.selectAll])
+                scroll(grid, to: grid.page.frame.height - clip.bounds.height)
+                scroll(grid, to: grid.page.frame.height - clip.bounds.height)
+                viewer.run([.selectNone])
+                let below = y(grid)
+                XCTAssertGreaterThan(below, start, "nothing jumps, \(message)")
+                go(to: 160)
+                assertEnds("\(message), nothing selected any more")
+                go(to: first)
+                XCTAssertEqual(y(grid), below, message)
+            }
         }
     }
 
