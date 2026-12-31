@@ -170,8 +170,8 @@ public final class TilePainter: Sendable {
     }
 
     /// Paints `cells` side by side, the first one at the left, and the ground behind and after them. On any thread; the
-    /// surface must not be on screen. `roughly`: pictures smaller than their places are drawn with hard edges, for a tenth of
-    /// the time. Returns whether there were any, to be painted again.
+    /// surface must not be on screen. `roughly`: pictures of another size than their places are drawn with hard edges, for a
+    /// tenth of the time. Returns whether there were any, to be painted again.
     @discardableResult
     public func paint(_ cells: [TileCell], into surface: IOSurface, roughly: Bool = false) -> Bool {
         var isRough = false
@@ -216,7 +216,7 @@ public final class TilePainter: Sendable {
                            width: size.width, height: size.height)
         var isRough = false
         if let picture = cell.picture {
-            isRough = roughly && size.width > pixels.width && enlarge(picture, to: place, in: context)
+            isRough = roughly && size != pixels && drawRoughly(picture, in: place, of: context)
             if !isRough {
                 context.interpolationQuality = size == pixels ? .none : .medium
                 context.draw(picture, in: place)
@@ -247,7 +247,7 @@ public final class TilePainter: Sendable {
 
     /// Each pixel of `place` is the nearest one of the picture: what `interpolationQuality` `.none` gives, for a sixth of the
     /// time. False for a picture whose pixels are not as a thumbnail's: nothing is drawn.
-    private func enlarge(_ picture: CGImage, to place: CGRect, in context: CGContext) -> Bool {
+    private func drawRoughly(_ picture: CGImage, in place: CGRect, of context: CGContext) -> Bool {
         let (width, height) = (Int(place.width), Int(place.height))
         guard picture.bitsPerPixel == 32, picture.byteOrderInfo == .order32Little, picture.alphaInfo == .premultipliedFirst,
               picture.colorSpace == Self.displayP3, let (columns, rows) = pixels(in: place, of: context),

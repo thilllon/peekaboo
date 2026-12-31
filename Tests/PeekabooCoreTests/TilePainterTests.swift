@@ -77,10 +77,10 @@ final class TilePainterTests: XCTestCase {
         XCTAssertGreaterThan(Set(try paint([TileCell(name: "", picture: small)]).part(12, 60, 296, 1)).count, 4)
     }
 
-    /// Roughly painted, a picture smaller than its place is there in its own colours alone, each pixel the nearest one of its, and
-    /// the painter says so. All others are as they always are: larger ones, those of the size of their place, and what is not as a
+    /// Roughly painted, a picture of another size than its place is there in its own colours alone, each pixel the nearest one of
+    /// its, and the painter says so. All others are as they always are: one of the size of its place, and one that is not as a
     /// thumbnail is.
-    func testASmallPictureIsPaintedRoughlyIfAsked() throws {
+    func testAScaledPictureIsPaintedRoughlyIfAsked() throws {
         let style = TileStyle.grid(side: 160), painter = TilePainter(style: style, scale: 2)
         func paint(_ picture: CGImage?, roughly: Bool) throws -> (pixels: Pixels, isRough: Bool) {
             let surface = try XCTUnwrap(TilePainter.surface(width: 640, height: 320))
@@ -89,18 +89,18 @@ final class TilePainterTests: XCTestCase {
             return (Pixels(surface), isRough)
         }
         let place = CGRect(x: 332, y: 41, width: 296, height: 197)
-        for (width, height) in [(6, 4), (240, 160)] {
-            let small = noise(width, height), rough = try paint(small, roughly: true), smooth = try paint(small, roughly: false)
+        for (width, height) in [(6, 4), (240, 160), (450, 300)] {
+            let scaled = noise(width, height), rough = try paint(scaled, roughly: true), smooth = try paint(scaled, roughly: false)
             XCTAssertTrue(rough.isRough, "\(width)x\(height)")
             XCTAssertFalse(smooth.isRough)
-            let own = values(small)
+            let own = values(scaled)
             XCTAssertEqual(rough.pixels.part(332, 41, 296, 197), (0..<197 * 296).map { n in
                 own[(2 * (n / 296) + 1) * height / 394 * width + (2 * (n % 296) + 1) * width / 592]
             })
             XCTAssertTrue(place.contains(rough.pixels.changes(from: smooth.pixels)), "\(width)x\(height)")
         }
         let black = Color(0, 0, 0), white = Color(255, 255, 255)
-        for picture in [nil, noise(296, 197), noise(450, 300), picture(30, 20, black, topLeft: white, space: CGColorSpace.sRGB)] {
+        for picture in [nil, noise(296, 197), picture(30, 20, black, topLeft: white, space: CGColorSpace.sRGB)] {
             let rough = try paint(picture, roughly: true)
             XCTAssertFalse(rough.isRough)
             XCTAssertTrue(rough.pixels.changes(from: try paint(picture, roughly: false).pixels).isEmpty)
