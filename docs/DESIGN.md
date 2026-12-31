@@ -1404,7 +1404,7 @@ viewers score 21–26 dB and alias 10–25× more.
     on other threads. It takes 2.5 to 4.5 ms in a window of 1728×1080 pt at 2×, 4.3 to 6.2 ms in one of 2560×1440 pt (102 M
     instructions there at first, 25 now). A row is painted by one thread: parts of rows, two a core, made the turn on the larger
     window 1.6 to 2.4 times as long (all surfaces are new in it, and threads that write to one for the first time seem to wait for
-    each other in the kernel). Those of the size before are let go on another thread, which was up to 1 ms of it. The loader keeps a
+    each other in the kernel). Those of the size before are let go on another thread after it, which was up to 1 ms of it. The loader keeps a
     picture while it has nine tenths of the pixels of its new place and less than twice as many a side, so nothing is read twice on
     the way there and back, nor a file again for a larger box once it had nothing large enough: that is decoded. One that is too
     small goes on to a better one at once, never back to the preview in the file. Rows and pictures ahead go by points and by bytes,
