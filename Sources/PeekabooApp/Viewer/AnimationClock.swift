@@ -36,8 +36,7 @@ final class AnimationClock: NSObject {
     }
 
     func screenChanged() {
-        guard let link, let fps = view?.window?.screen?.maximumFramesPerSecond, fps > 0 else { return }
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(fps, 60)), maximum: Float(fps), preferred: Float(fps))
+        guard let fps = link?.follow(view?.window?.screen) else { return }
         period = 1 / Double(fps)
     }
 

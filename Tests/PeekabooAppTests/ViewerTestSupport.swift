@@ -413,9 +413,7 @@ extension ViewerWindowController {
         Mirror(reflecting: self).children.first { $0.label == "shownTier" }?.value as? Tier
     }
 
-    var isListingPendingForTests: Bool {
-        (Mirror(reflecting: self).children.first { $0.label == "listingPending" }?.value as? Bool) ?? false
-    }
+    var isListingPendingForTests: Bool { listingPending }
 
     /// A listing of the folder (or folders) browsed is under way or due, after the open's own.
     var isListingAgainForTests: Bool {
