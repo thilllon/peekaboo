@@ -2,7 +2,7 @@ import AppKit
 import PeekabooCore
 
 /// Wraps an `Action` for `NSMenuItem.representedObject`.
-final class ActionBox: NSObject {
+class ActionBox: NSObject {
     let action: Action
     init(_ action: Action) { self.action = action }
 }

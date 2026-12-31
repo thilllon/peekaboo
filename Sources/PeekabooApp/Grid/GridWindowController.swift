@@ -22,9 +22,12 @@ final class GridWindow: NSWindow {
 final class GridWindowController: NSWindowController, NSWindowDelegate {
     /// The name the interactive window's frame is saved and restored under; a headless one keeps none (#182).
     static let frameAutosaveName = "PeekabooGrid"
-    /// The pictures kept, in bytes: some 600 at 2x.
+    /// The pictures kept, in bytes: some 600 of the first size at 2x.
     static let pictureBytes = 128 << 20
-    private static let side: CGFloat = 160
+    /// The sizes of the cells, in points, that `zoom.in`, `zoom.out` and a pinch go through, and the first one. `zoom.fit` takes
+    /// whatever is between them.
+    static let sides: [CGFloat] = [96, 128, 160, 200, 256, 320, 400, 512]
+    static let firstSide: CGFloat = 160
 
     let presentation: Presentation
     let tiles: PhotoTiles
@@ -41,9 +44,15 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
     }
     /// Where a photo is in the browsing set by now; nil: gone.
     var position: (ImageFile) -> Int? = { _ in nil }
+    /// The photo that a context menu a key asks for is beside.
+    var photoForMenu: (() -> Int?)?
     /// It became the window with the keys, and is that no more.
     var onFront: (() -> Void)?, onKeysGone: (() -> Void)?
     var onClose: (() -> Void)?
+    /// Other cells are in view, or may be.
+    var onShow: (() -> Void)?
+    /// A size was chosen, one of `sides`: the next grid begins with it.
+    var onSide: ((CGFloat) -> Void)?
 
     let host = GridHost()
     let page: GridPage
@@ -58,18 +67,21 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
     /// The clip view is moved here, not by the user.
     private var isLayingOut = false
 
-    init(tiles: PhotoTiles, beside viewer: NSWindow?, textSize: HUDStyle, presentation: Presentation) {
+    /// `side`: the size chosen last (0: none was).
+    init(tiles: PhotoTiles, beside viewer: NSWindow?, textSize: HUDStyle, side: CGFloat = 0, presentation: Presentation) {
         self.tiles = tiles
         self.textSize = textSize
+        let side = side > 0 ? Self.sides.min { abs($0 - side) < abs($1 - side) } ?? Self.firstSide : Self.firstSide
+        self.side = side
         self.presentation = presentation
         page = GridPage(tiles.layer)
         let screen = (viewer?.screen ?? .main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let window = GridWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                 backing: .buffered, defer: true)
-        tiles.warmUp(style: .grid(side: Self.side, text: textSize.scaled(1)), scale: window.backingScaleFactor)
+        tiles.warmUp(style: .grid(side: side, text: textSize.scaled(1)), scale: window.backingScaleFactor)
         window.staysOffScreen = presentation == .headless
         window.setFrame(screen.insetBy(dx: 40, dy: 40), display: false)
-        window.contentMinSize = NSSize(width: 2 * Self.side, height: Self.side)
+        window.contentMinSize = NSSize(width: 2 * Self.firstSide, height: Self.firstSide)
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(cgColor: TilePainter.ground)
         window.isReleasedWhenClosed = false
@@ -86,6 +98,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         if presentation == .headless {
             observers.append(window.keepOffScreen())
             page.beginDragOut = { _, _ in }
+            page.popUpMenu = { _, _, _ in }
         }
     }
 
@@ -113,6 +126,23 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         for box in [toast.box, count.box] {
             box.zPosition = 1
             host.layer?.addSublayer(box)
+        }
+        page.onPinch = { [weak self] in self?.pinch(by: $0, phase: $1, at: $2) }
+        page.onMenuKey = { [weak self] in
+            guard let self, let photo = self.photoForMenu?() else { return .null }
+            self.reveal(photo)
+            return self.tiles.layout.frame(of: photo)
+        }
+        window.initialFirstResponder = page
+        page.photosInView = { [weak self] in self?.tiles.photosInView.map(\.file) ?? [] }
+        page.photoWithBorder = { [weak self] in
+            guard let self, self.isUpToDate, let cursor = self.tiles.cursor else { return nil }
+            return self.tiles.files()[cursor]
+        }
+        page.photoAt = { [weak self] in self?.tiles.photo(at: $0) }
+        page.cell = { [weak self] photo in
+            guard let self, self.isUpToDate, let index = self.position(photo) else { return nil }
+            return (self.tiles.layout.frame(of: index), self.tiles.isSelected(index))
         }
         window.contentView = host
         host.onResize = { [weak self] in self?.layOutBoxes() }
@@ -201,8 +231,10 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         page.finishRectangle()
         page.endPull()
+        page.forgetElements()
         onClose?()
         tiles.close()
+        showsWholeSet = false
         shownRevision = nil
         scrollPending = false
         isCovered = false
@@ -291,68 +323,129 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
 
     private var scale: CGFloat { window?.backingScaleFactor ?? 2 }
 
-    /// The rows for the set, the width and the size of the letters there are now.
-    private func layOut() {
-        let clip = scroll.contentView, view = clip.bounds, before = tiles.layout, old = tiles.cursor
+    /// A photo that stays where it is on screen while the cells get another size, the window another width or the set other
+    /// photos.
+    private struct Stay {
+        /// The middle of its cell was so far below the top of what is in view, with cells of `side`.
+        var photo: Int, middle: CGFloat, side: CGFloat
+        /// The border then, and the pointer of the pinch that chose the photo.
+        var cursor: Int?, pointer: CGPoint?
+        /// The border is in view, as it was then or as the last size chosen has it.
+        var showsBorder: Bool
+        /// What was in view reached so far below the last row (`pageHeight`).
+        var room: CGFloat
+        /// Where the page has stood since.
+        var y: CGFloat = 0
+    }
+    /// Of the last change. The next one goes on with it unless the page was scrolled since or the border moved: however often the
+    /// cells grow and shrink, at an end of the page too, it is where it was once they have the size they had. (A size may bring the
+    /// border into view and the next one take it out again. After another window, another set or the whole set the border counts
+    /// by where it is.)
+    private var stay: Stay?
+
+    /// The photo under the `pointer` of a pinch, else the one with the border if it is in view, else the first one there that is
+    /// still in the set (one whose upper half is out of view only if there is no other).
+    private func photoThatStays(isNewSet: Bool, cursor: Int?, pointer: CGPoint?) -> Stay? {
+        guard shownRevision != nil else { return nil }
+        let view = scroll.contentView.bounds, before = tiles.layout, side = before.cell.height
+        let border = tiles.cursor.flatMap { $0 < before.count ? before.frame(of: $0) : nil }.flatMap { $0.intersects(view) ? $0 : nil }
+        if !isNewSet, let stay, stay.y == view.minY, stay.cursor == tiles.cursor, stay.pointer == pointer,
+           stay.showsBorder == (border != nil) { return stay }
+        let rows = before.size.height, room = rows > view.height ? max(0, min(view.maxY, page.frame.height) - rows) : 0
+        func stays(_ photo: Int, _ cell: CGRect) -> Stay {
+            Stay(photo: photo, middle: cell.midY - view.minY, side: side, cursor: cursor, pointer: pointer, showsBorder: border != nil,
+                 room: room)
+        }
+        if !isNewSet, let photo = pointer.flatMap({ before.index(at: page.convert($0, from: nil)) }) {
+            return stays(photo, before.frame(of: photo))
+        }
+        if let border, let cursor { return stays(cursor, border) }
+        let there = tiles.photosInView.lazy.compactMap { photo in
+            self.position(photo.file).map { stays($0, CGRect(x: 0, y: photo.top, width: side, height: side)) }
+        }
+        return there.first { $0.middle >= 0 } ?? there.first
+    }
+
+    /// The rows for so many photos. They have the whole width if all of them are in view, else what a scroller leaves of it (all but
+    /// where a mouse is attached or scroll bars always show). No cell is wider than that: in the whole width it would be larger
+    /// than beside the scroller, and too large for the window to do without one.
+    private func layout(of count: Int) -> TileLayout {
+        let room = scroll.bounds.size
+        let beside = NSScrollView.contentSize(forFrameSize: room, horizontalScrollerClass: nil, verticalScrollerClass: NSScroller.self,
+                                              borderType: .noBorder, controlSize: .regular, scrollerStyle: scroll.scrollerStyle).width
+        let side = showsWholeSet ? TileLayout.side(fitting: count, in: room) : min(side, max(Self.sides[0], beside.rounded(.down)))
+        let layout = TileLayout.grid(count: count, side: side, width: room.width)
+        guard beside < room.width, layout.size.height > room.height else { return layout }
+        return .grid(count: count, side: side, width: beside)
+    }
+
+    /// The rows for the set, the size of the cells and of the letters, and the width there are now. `pointer`: of a pinch, in the
+    /// window.
+    private func layOut(around pointer: CGPoint? = nil) {
+        let clip = scroll.contentView, view = clip.bounds
         let isNewSet = latest.revision != shownRevision
         let count = tiles.files().count, cursor = latest.cursor < count ? max(0, latest.cursor) : nil
-        let layout = TileLayout.grid(count: count, side: Self.side, width: view.width)
-        // What stays where it is on screen: the border if it is in view, else the first photo there that is still in the
-        // set. Neither (the grid opens, or another folder): the border comes into the middle.
-        var kept: (photo: Int, offset: CGFloat)?
-        if shownRevision != nil {
-            if let old, let cursor, old < before.count, before.frame(of: old).intersects(view) {
-                kept = (cursor, before.frame(of: old).minY - view.minY)
-            } else {
-                kept = tiles.photosInView.lazy.compactMap { photo in
-                    self.position(photo.file).map { ($0, photo.top - view.minY) }
-                }.first
-            }
-        }
+        let layout = layout(of: count), side = layout.cell.height
+        // Without one (the grid opens, or another folder) the border comes into the middle.
+        stay = photoThatStays(isNewSet: isNewSet, cursor: cursor, pointer: pointer)
         shownRevision = latest.revision
-        tiles.set(layout: layout, style: .grid(side: Self.side, text: textSize.scaled(1)), scale: scale, isNewSet: isNewSet)
+        tiles.set(layout: layout, style: .grid(side: side, text: textSize.scaled(1)), scale: scale, isNewSet: isNewSet)
         tiles.setCursor(cursor)
         pause()
         var y = view.minY
-        if let kept {
-            y = layout.frame(of: kept.photo).minY - kept.offset
+        if let stay {
+            let cell = layout.frame(of: stay.photo)
+            y = cell.midY - stay.middle
+            // In another size all of it is in view, or its upper edge where it is higher than that.
+            if side != stay.side { y = min(max(y, cell.maxY - view.height), cell.minY) }
         } else if let cursor {
             y = layout.frame(of: cursor).midY - view.height / 2
         }
-        // On a whole point: the middle of the window may be between two, which at one pixel a point blurs every name.
-        y = max(0, y.rounded())
-        let height = pageHeight(layout, CGRect(x: 0, y: y, width: view.width, height: view.height))
+        // On a whole point: the middle of the window may be between two, which at one pixel a point blurs every name. (On a pixel
+        // while only the cells and the width change: a wheel may have left the page there.)
+        let unit = isNewSet || stay == nil ? 1 : scale
+        y = max(0, (y * unit).rounded() / unit)
+        let room = stay.map { $0.side == side ? $0.room : 0 } ?? 0
+        let height = pageHeight(layout, CGRect(x: 0, y: y, width: view.width, height: view.height), atMost: layout.size.height + room)
         y = min(y, height - view.height)
         isLayingOut = true
-        page.setFrameSize(NSSize(width: view.width, height: height))
+        page.setFrameSize(NSSize(width: layout.size.width, height: height))
         clip.scroll(to: NSPoint(x: 0, y: y))
         scroll.reflectScrolledClipView(clip)
         isLayingOut = false
+        stay?.y = clip.bounds.minY
         tiles.show(clip.bounds, heading: heading(to: y))
-        // Rows more than fit bring a scroller, and fewer take it away.
-        if clip.bounds.width != view.width { return layOut() }
+        onShow?()
         if scrollPending, let cursor { reveal(cursor) }
     }
 
     /// The page is as long as its rows, or as what is in view. While photos are selected it ends below the box that says how many,
-    /// or the names of the last row would stay under that; and until somebody scrolls away from there, or the photos would jump.
+    /// or the names of the last row would stay under that; and until somebody scrolls away from there, or the photos would jump
+    /// (`atMost`: as long as the page is, or was in this size).
     /// Another length is 0.26 M instructions of work: only once the end is a screenful away. (Not where every row is in view: a page a
     /// little longer may bring a scroller, and rows of fewer photos with it.)
-    private func pageHeight(_ layout: TileLayout, _ view: CGRect) -> CGFloat {
+    private func pageHeight(_ layout: TileLayout, _ view: CGRect, atMost: CGFloat) -> CGFloat {
         let rows = layout.size.height
         guard rows > view.height else { return view.height }
         let whole = rows + count.box.bounds.height + 20
-        guard selected > 0 else { return max(rows, min(view.maxY, page.frame.height, whole)) }
+        guard selected > 0 else { return max(rows, min(view.maxY, atMost, whole)) }
         return page.frame.height == whole || view.maxY > rows - view.height ? whole : rows
     }
 
     private func makeRoom() {
         guard !isLayingOut, shownRevision == latest.revision else { return }  // (else its rows are laid out soon)
-        let height = pageHeight(tiles.layout, scroll.contentView.bounds)
+        let height = pageHeight(tiles.layout, scroll.contentView.bounds, atMost: page.frame.height)
         guard page.frame.height != height else { return }
         page.setFrameSize(NSSize(width: page.frame.width, height: height))
         scroll.reflectScrolledClipView(scroll.contentView)
     }
+
+    /// The cells are those of the viewer's set of now: not for the moment until they are laid out for a new one.
+    private var isUpToDate: Bool { shownRevision == latest.revision }
+
+    /// The cells in view: others are other elements for VoiceOver.
+    struct Cells: Equatable { var rows: Range<Int>, layout: TileLayout, revision: Int? }
+    var cells: Cells { Cells(rows: tiles.layout.tiles(in: scroll.contentView.bounds), layout: tiles.layout, revision: shownRevision) }
 
     /// Whether any of the photo is in view.
     func shows(_ photo: Int) -> Bool { tiles.layout.frame(of: photo).intersects(scroll.contentView.bounds) }
@@ -383,8 +476,60 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         let view = scroll.contentView.bounds
         tiles.show(view, heading: heading(to: view.minY))
         makeRoom()
+        onShow?()
     }
 
     /// The whole rows in view.
-    var rowsInView: Int { max(1, Int(scroll.contentView.bounds.height / Self.side)) }
+    var rowsInView: Int { max(1, Int(scroll.contentView.bounds.height / tiles.layout.cell.height)) }
+
+    // MARK: Sizes
+
+    /// The size chosen last.
+    private var side: CGFloat
+    /// The cells are as large as has every photo of the set in view, whichever these are and however large the window is by then:
+    /// until a size is chosen or the grid closes.
+    private(set) var showsWholeSet = false
+
+    /// `zoom.in` (`larger`) and `zoom.out`: the next of `sides` from the size there is.
+    func zoom(larger: Bool) {
+        let now = tiles.layout.cell.height
+        if let next = larger ? largerSides.first : Self.sides.last(where: { $0 < now }) { choose(next) }
+    }
+
+    /// Those larger than the cells are; none when these are as wide as the window and would be larger in a wider one.
+    private var largerSides: ArraySlice<CGFloat> {
+        let now = tiles.layout.cell.height
+        return !showsWholeSet && now < side ? [] : Self.sides.drop { $0 <= now }
+    }
+
+    private func choose(_ side: CGFloat, around pointer: CGPoint? = nil) {
+        self.side = side
+        showsWholeSet = false
+        onSide?(side)
+        layOut(around: pointer)
+        stay?.showsBorder = tiles.cursor.map(shows) ?? false
+        page.cellsMoved()
+    }
+
+    /// `zoom.fit`. False when there are too many photos for that: then the cells are the smallest.
+    func showWholeSet() -> Bool {
+        showsWholeSet = true
+        layOut()
+        page.cellsMoved()
+        return tiles.layout.size.height <= scroll.contentView.bounds.height
+    }
+
+    /// The size the fingers of a pinch are at.
+    private var pinched: CGFloat?
+
+    /// A pinch goes through `sides`, and to each once the fingers are there: to go back they have to come back all the way, so that
+    /// a hand that is never quite still does not have the page jump between two sizes.
+    func pinch(by amount: CGFloat, phase: NSEvent.Phase, at pointer: CGPoint) {
+        guard shownRevision != nil, !page.isDrawing, window?.attachedSheet == nil else { return }
+        let now = tiles.layout.cell.height, from = phase.contains(.began) ? now : pinched ?? now
+        let asked = min(max(from * (1 + amount), Self.sides[0]), Self.sides[Self.sides.count - 1])
+        pinched = phase.contains(.ended) || phase.contains(.cancelled) ? nil : asked
+        let next = asked > now ? largerSides.last { $0 <= asked } : Self.sides.first { $0 < now && $0 >= asked }
+        if let next { choose(next, around: pointer) }
+    }
 }

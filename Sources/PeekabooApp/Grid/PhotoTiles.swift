@@ -3,6 +3,7 @@ import Foundation
 import IOSurface
 import PeekabooCore
 import QuartzCore
+import os
 
 /// Photos on a layer (#115): a layer per row of them ("tile") that shows a surface `TilePainter` painted, for the rows in
 /// view and the next ones alone, whatever the number of photos. A scrolled frame moves nothing here and paints the rows that
@@ -21,6 +22,9 @@ final class PhotoTiles {
     var marks: (ImageFile) -> CullMarks = { _ in CullMarks() }
     /// Whether the photo at a position of `files` is selected.
     var isSelected: (Int) -> Bool = { _ in false }
+    /// The bursts of `files`, asked for as tiles are painted, so never while nobody sees them; nil: they are not made yet, and
+    /// `marksChanged` says when they are. Until then a photo keeps the number it had.
+    var bursts: () -> Bursts? = { nil }
     let loader: ThumbnailLoader
 
     private(set) var layout = TileLayout.grid(count: 0, side: 1, width: 0)
@@ -43,6 +47,8 @@ final class PhotoTiles {
         var surface: IOSurface?
         /// Of the painting begun last, over all tiles: an earlier one that lands is not shown.
         var painting = 0
+        /// Its pictures were scaled in a turn, with hard edges: it is painted again right after.
+        var isRough = false
 
         init(_ layer: CALayer) { self.layer = layer }
     }
@@ -148,6 +154,9 @@ final class PhotoTiles {
         }
     }
 
+    /// Since the page was scrolled or laid out.
+    var msSinceMoved: Double { Trace.ms(since: movedAt) }
+
     /// The photo on screen: only the border moves.
     private(set) var cursor: Int?
     func setCursor(_ photo: Int?) {
@@ -162,7 +171,7 @@ final class PhotoTiles {
         border.isHidden = false
     }
 
-    /// Marks changed, or the selection: the tiles they are on are painted again, once in the next turn however much did.
+    /// Marks changed, the selection or the bursts: the tiles they are on are painted again, once in the next turn however much did.
     func marksChanged() { needsUpdate(.marks) }
 
     /// Nothing is painted: nobody sees the tiles, or `files` are others by now than the layout is made for. What changed
@@ -190,6 +199,9 @@ final class PhotoTiles {
         }
     }
 
+    /// Whether a photo has a number in its burst, or will once its row is painted.
+    var showsBursts: Bool { tiles.values.contains { $0.cells.contains { $0.burst != nil } } }
+
     /// The photos in view, and those of them that show, or will once their row is painted, neither a picture nor that they have
     /// none (the self-test).
     var picturesInView: (photos: Int, missing: Int) {
@@ -204,6 +216,7 @@ final class PhotoTiles {
     func close() {
         for index in Array(tiles.keys) { remove(index) }
         pool.size = (0, 0)
+        pool.letGoOfOthers()
         painter = nil
         change = []
         pictured = (0..<0, 0)
@@ -247,9 +260,13 @@ final class PhotoTiles {
         }
     }
 
-    /// The tiles there should be: those in view, and beyond them two the way it goes and one behind (`jumps`: none).
+    /// So many tiles beyond those in view are painted before a fast scroll comes to them: 320 points of them, two of the first
+    /// size.
+    private var tilesAhead: Int { max(1, Int((320 / layout.cell.height).rounded(.up))) }
+
+    /// The tiles there should be: those in view, and beyond them `tilesAhead` the way it goes and one behind (`jumps`: none).
     private func wantedTiles(_ inView: Range<Int>) -> Range<Int> {
-        let ahead = rests ? 1 : 2, up = heading > 0 ? 1 : ahead, down = heading > 0 ? ahead : 1
+        let ahead = rests ? 1 : tilesAhead, up = heading > 0 ? 1 : ahead, down = heading > 0 ? ahead : 1
         guard !inView.isEmpty, !jumps else { return inView }
         return max(0, inView.lowerBound - up) ..< min(layout.tiles, inView.upperBound + down)
     }
@@ -262,21 +279,27 @@ final class PhotoTiles {
         self.change = []
         self.landed = []
         updatedAt = Trace.now()
+        // Asked for once, by the first tile that needs them.
+        var set: (files: [ImageFile], bursts: Bursts?)?, numbers: [ThumbnailLoader.Key: TileCell.Burst] = [:]
+        if change.contains(.photos) {
+            let bursts = bursts()
+            set = (files(), bursts)
+            if bursts == nil { numbers = self.numbers }
+        }
         for index in tiles.keys where !wanted.contains(index) { remove(index) }
         var now: [Painting] = [], later: [Painting] = []
         /// Three pages: the one in view, and those of the frames before that the window server still shows. (In a low window
         /// a surface to show and one to paint for each row beyond.)
-        let bound = max(3 * inView.count, inView.count + 6)
-        var files: [ImageFile]?
+        let bound = max(3 * inView.count, inView.count + 2 * (tilesAhead + 1))
         for index in Array(inView) + wanted.filter({ !inView.contains($0) }) {
             let tile = tiles[index] ?? add(index), isInView = inView.contains(index)
             // (One whose painting is under way comes into view: it is painted here, not waited for.)
             let isBlank = tile.surface == nil && (isInView || tile.painting == 0)
             guard isBlank || !change.isSubset(of: .pictures) || landed.contains(index) else { continue }
-            let set = files ?? self.files()
-            files = set
-            let cells = cells(of: index, on: tile, in: set, isNewSet: change.contains(.photos))
-            guard isBlank || change.contains(.painter) || cells != tile.cells else { continue }
+            let asked = set ?? (files(), bursts())
+            set = asked
+            let cells = cells(of: index, on: tile, in: asked.files, asked.bursts, numbers, isNewSet: change.contains(.photos))
+            guard isBlank || tile.isRough || change.contains(.painter) || cells != tile.cells else { continue }
             if change.contains(.photos), !isInView { clear(tile) }  // it may come into view before it is painted
             tile.cells = cells
             let isNow = isInView && (tile.surface == nil || change.contains(.photos))
@@ -289,6 +312,7 @@ final class PhotoTiles {
             }
             paintings += 1
             tile.painting = paintings
+            tile.isRough = false
             let painting = Painting(tile: index, number: paintings, cells: cells, surface: surface)
             if isNow { now.append(painting) } else { later.append(painting) }
         }
@@ -304,8 +328,19 @@ final class PhotoTiles {
     /// Paintings begun.
     private var paintings = 0
 
-    /// What the tile shows of each photo now. Names and badges stay as they are in the same set.
-    private func cells(of index: Int, on tile: Tile, in set: [ImageFile], isNewSet: Bool) -> [TileCell] {
+    /// The numbers in their bursts that the photos of the tiles show.
+    private var numbers: [ThumbnailLoader.Key: TileCell.Burst] {
+        var numbers: [ThumbnailLoader.Key: TileCell.Burst] = [:]
+        for tile in tiles.values {
+            for (file, cell) in zip(tile.files, tile.cells) where cell.burst != nil { numbers[ThumbnailLoader.Key(file)] = cell.burst }
+        }
+        return numbers
+    }
+
+    /// What the tile shows of each photo now. Names and badges stay as they are in the same set, and the numbers in a burst while
+    /// there are no `bursts`: in another set (`numbers`) those of the one before.
+    private func cells(of index: Int, on tile: Tile, in set: [ImageFile], _ bursts: Bursts?,
+                       _ numbers: [ThumbnailLoader.Key: TileCell.Burst], isNewSet: Bool) -> [TileCell] {
         // (Until the layout follows a set that is shorter.)
         let photos = layout.photos(on: index).clamped(to: set.indices)
         let known = isNewSet || tile.files.count != photos.count ? nil : tile.cells
@@ -315,8 +350,14 @@ final class PhotoTiles {
         return tile.files.enumerated().map { column, file in
             let (name, badge) = known.map { ($0[column].name, $0[column].badge) } ?? describe(file)
             let picture = loader.picture(of: file)
+            var burst = known?[column].burst
+            if let bursts {
+                burst = TileCell.Burst(first + column, in: bursts)
+            } else if !numbers.isEmpty {
+                burst = numbers[ThumbnailLoader.Key(file)]
+            }
             return TileCell(name: name, picture: picture, isUnreadable: picture == nil && loader.isUnreadable(file),
-                            badge: badge, marks: marks(file), isSelected: isSelected(first + column))
+                            badge: badge, marks: marks(file), burst: burst, isSelected: isSelected(first + column))
         }
     }
 
@@ -325,8 +366,17 @@ final class PhotoTiles {
         stats.painted += now.count + later.count
         if !now.isEmpty {
             stats.paintedInTurn += now.count
-            DispatchQueue.concurrentPerform(iterations: now.count) { painter.paint(now[$0].cells, into: now[$0].surface) }
+            var isRough = [Bool](repeating: false, count: now.count)
+            isRough.withUnsafeMutableBufferPointer { isRough in
+                DispatchQueue.concurrentPerform(iterations: now.count) {
+                    isRough[$0] = painter.paint(now[$0].cells, into: now[$0].surface, roughly: true)
+                }
+            }
             finish(now)
+            for (painting, isRough) in zip(now, isRough) where isRough {
+                tiles[painting.tile]?.isRough = true
+                landed.insert(painting.tile)
+            }
         }
         guard !later.isEmpty else { return }
         queue.async { [weak self] in
@@ -347,6 +397,7 @@ final class PhotoTiles {
             tile.surface = painting.surface
             tile.layer.contents = painting.surface
         }
+        pool.letGoOfOthers()
         scheduleTrim()
     }
 
@@ -383,17 +434,19 @@ final class PhotoTiles {
 
     // MARK: At rest
 
-    /// A second after the last scroll the surfaces of the rows gone by are let go, and later those that pictures which
-    /// landed since were painted into.
-    private func scheduleTrim(after seconds: Double = 1) {
+    /// How many seconds after the last scroll the page rests. Internal for tests.
+    var restsAfter = 1.0
+
+    /// Then the surfaces of the rows gone by are let go, and later those that pictures which landed since were painted into.
+    private func scheduleTrim(after seconds: Double? = nil) {
         guard !trimScheduled, !rests || pool.free > 1 else { return }
         trimScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (seconds ?? restsAfter)) { [weak self] in
             guard let self else { return }
             self.trimScheduled = false
             guard self.painter != nil else { return }
-            let since = Trace.ms(since: self.movedAt) / 1000
-            if since < 1 { self.scheduleTrim(after: 1.01 - since) } else { self.trim() }
+            let left = self.restsAfter - Trace.ms(since: self.movedAt) / 1000
+            if left > 0 { self.scheduleTrim(after: left + 0.01) } else { self.trim() }
         }
     }
 
@@ -407,9 +460,12 @@ final class PhotoTiles {
 
     // MARK: Pictures
 
-    /// The photos in view, then a page the way it goes, then one behind.
+    /// The photos in view, then a page the way it goes, then one behind: fewer rows of them where the loader could not keep so
+    /// many pictures (large ones on a large screen).
     private func wantedPictures() -> ThumbnailLoader.Wanted {
-        let files = files(), inView = layout.tiles(in: rect), page = inView.count
+        let files = files(), inView = layout.tiles(in: rect)
+        let rows = loader.cacheBytes / max(1, layout.perTile * loader.box.width * loader.box.height * 4)
+        let page = min(inView.count, max(1, (rows - inView.count) / 2))
         func photos(_ tiles: Range<Int>) -> Range<Int> {
             let tiles = tiles.clamped(to: 0..<layout.tiles)
             guard !tiles.isEmpty else { return 0..<0 }
@@ -436,12 +492,14 @@ private struct SurfacePool {
     private var surfaces: [IOSurface] = []
     /// Those a tile or a painting has.
     private var lent: Set<ObjectIdentifier> = []
+    /// Those of another size that came back since `letGoOfOthers`.
+    private var others: [IOSurface] = []
 
     /// Pixels. Those of another size are let go: the ones here now, the others when they come back.
     var size = (width: 0, height: 0) {
         didSet {
             guard size != oldValue else { return }
-            surfaces = []
+            letGo(surfaces.count)
             lent = []
         }
     }
@@ -462,8 +520,27 @@ private struct SurfacePool {
     }
 
     mutating func give(_ surface: IOSurface) {
-        if lent.remove(ObjectIdentifier(surface)) != nil { surfaces.append(surface) }
+        if lent.remove(ObjectIdentifier(surface)) != nil { surfaces.append(surface) } else { others.append(surface) }
     }
 
-    mutating func trim(to limit: Int) { surfaces.removeFirst(max(0, surfaces.count - limit)) }
+    mutating func trim(to limit: Int) { letGo(max(0, surfaces.count - limit)) }
+
+    /// Once what is shown is of the size of now.
+    mutating func letGoOfOthers() {
+        free(others)
+        others = []
+    }
+
+    private mutating func letGo(_ count: Int) {
+        free(Array(surfaces.prefix(count)))
+        surfaces.removeFirst(count)
+    }
+
+    /// To give back the memory of a page takes up to a millisecond: another thread does, once the turn that took them off their layers
+    /// is over, and nothing here has them any more.
+    private func free(_ old: [IOSurface]) {
+        guard !old.isEmpty else { return }
+        let last = OSAllocatedUnfairLock(initialState: old)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) { last.withLock { $0 = [] } }
+    }
 }

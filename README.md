@@ -91,10 +91,11 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   image is sharp); thumbnails come from what the viewer already decoded or the files' embedded previews, in the
   background, for the rows on screen and, once the image on screen is next to their edge, the row on each side, and a
   file is decoded for one only when the viewer has nothing else to decode.
-- A thumbnail grid in a window of its own (`⇧T`): every photo browsed in rows, with its name, marks and a RAW badge, the
-  photo on screen with a border. It is the same place in the same set as the viewer: arrows, marks, filters, moves and the
-  Trash work on the photo with the border, a double click or anything about the picture (zoom, full screen, compare)
-  brings the viewer forward. Click, ⌘-click, ⇧-click, ⇧ with an arrow, ⌘A or draw a rectangle to select photos: one key then
+- A thumbnail grid in a window of its own (`⇧T`): every photo browsed in rows, with its name, marks, number in its burst and a
+  RAW badge, the photo on screen with a border. It is the same place in the same set as the viewer: arrows, marks, filters,
+  moves and the Trash work on the photo with the border, a double click or anything about the picture (100 %, full screen,
+  compare) brings the viewer forward. `=`, `-` or a pinch makes the photos small to find a scene or large to compare
+  expressions, and ⌘0 shows the 40 that are left all at once. Click, ⌘-click, ⇧-click, ⇧ with an arrow, ⌘A or draw a rectangle to select photos: one key then
   rates, rejects, moves, copies, exports, prints or trashes them all, one ⌘Z takes it back, ⇧S or ⇧D compares them side by
   side and steps through them alone, and ⌥⌘A brings back the selections let go by mistake, one after the other. The rows are
   painted on other threads before they scroll into view, 100,000 photos scroll like 100, and closed it costs nothing.
@@ -115,8 +116,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
 - Pinch/scroll zoom around the pointer, pixel-exact 100 %, and a pixel grid when you zoom in to 800 % or more (`'`
   turns it off and on); never at fit or fill, so an icon enlarged that far to fit the window opens without it.
 - A choice of resampling kernel for the sharp re-render (Lanczos-3, crisp or soft), with sharpness and anti-ringing.
-- VoiceOver reads the photo on screen (its name, position, stars, flag and label), each photo of the side-by-side view
-  and the help, and says the next photo once you stop on it; the size of the overlay's text is a setting.
+- VoiceOver reads the photo on screen (its name, position, stars, flag and label), each photo of the side-by-side view and
+  of the thumbnail grid, and the help, and says the next photo once you stop on it; the size of the overlay's text is a setting.
 - Face zoom for checking focus on the eyes: ⇧F shows the photo's first face at 100 %, ⇧F again the next one. Faces are
   found in the background (Vision, on the pixels already decoded for the photo on screen and the two on each side,
   never while you skim); `[view] face_zoom = false` turns it off.
@@ -194,6 +195,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⇧⌘⌫ | every reject to the Trash (asks first; ⌘Z puts them all back) |
 | `t` | image list at the right edge (a click shows that image) |
 | ⇧T | thumbnail grid, and back to the viewer (arrows go by rows, a double click shows the photo, Esc closes it) |
+| `=` `-` · ⌘0 | in the grid: larger · smaller photos · all of them in view |
 | ⌘A · ⇧⌘A · ⌥⌘I · ⌥⌘A | in the grid: select all · none · the others · those selected before |
 | ⇧S · ⇧D | compare 2 · 4 photos side by side, zoom and pan locked; marks apply to the selected pane (Esc: one photo). In the grid with photos selected: those alone |
 | ⇧⌘F | slideshow of the photos browsed (picks, a filter, a burst), looping, shuffled if set; any key stops it |
@@ -203,7 +205,7 @@ File › Open Recent and the Dock menu list what you opened lately. A photo open
 | ⌘C · ⌥⌘C · ⇧⌘R · `e` | copy image · copy path · reveal in Finder · open in editor |
 | ⌘E · ⇧⌘E | export the photo · every pick as a JPEG or HEIC: size, quality, metadata, folder and name in one sheet |
 | ⌘P · ⇧⌘P | print the photo · every pick, on contact sheets or one a page, or save them as a PDF |
-| ⇧⌘S · ⌥-drag · right-click | share sheet (File › Share All Picks… shares every pick) · drag the photo out into Finder or another app · file actions and marks. In the grid a plain drag takes out all the photos selected, and ⇧⌘S, ⌘C, ⌥⌘C and ⇧⌘R are for them all |
+| ⇧⌘S · ⌥-drag · right-click | share sheet (File › Share All Picks… shares every pick) · drag the photo out into Finder or another app · file actions and marks. In the grid a plain drag takes out all the photos selected, and ⇧⌘S, ⌘C, ⌥⌘C, ⇧⌘R and a right-click on one of them are for them all |
 
 Every binding is configurable, and swipes, clicks and mouse buttons can be bound like keys (`swipe_left`, `mouse4`;
 none is by default); the full table is in [docs/CONFIG.md](docs/CONFIG.md#default-keymap).

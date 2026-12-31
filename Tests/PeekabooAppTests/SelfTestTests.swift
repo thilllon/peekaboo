@@ -91,10 +91,11 @@ final class SelfTestTests: ViewerTestCase {
     /// The self-test of the grid with four frames a scroll; `refreshes` stands for its display link, which is given up after
     /// `patience`. (On slow cores a turn may take longer than a short one.)
     private func runGrid(_ photos: Int, steps: Int = 1, returns: Int = 1, patience: TimeInterval = 30, pagePatience: TimeInterval = 60,
-                         thumbnailMaker: ThumbnailLoader.Maker? = nil, prepare: (ViewerWindowController, [URL]) throws -> Void = { _, _ in },
+                         uiState: ViewerUIState = .inMemory(), thumbnailMaker: ThumbnailLoader.Maker? = nil,
+                         prepare: (ViewerWindowController, [URL]) throws -> Void = { _, _ in },
                          refreshes: @escaping (NSView, @escaping (CFTimeInterval, CFTimeInterval) -> Void) -> () -> Void,
                          line: UInt = #line) throws -> [String: Any] {
-        let viewer = try makeViewer(uiState: .inMemory(), thumbnailMaker: thumbnailMaker)
+        let viewer = try makeViewer(uiState: uiState, thumbnailMaker: thumbnailMaker)
         let photosFolder = folder.appendingPathComponent("\(photos)", isDirectory: true)
         let urls = writeSequence(photos, in: photosFolder, width: 120, height: 80)
         let grid = GridSelfTest(viewer: viewer)
@@ -151,14 +152,21 @@ final class SelfTestTests: ViewerTestCase {
     func testTheGridIsOpenedScrolledAndSteppedThrough() throws {
         var pages: [[CGFloat]] = [], length: CGFloat = 0, inView = 0, onEfficiency = 0, hasMoved = false
         var places: [GridSelfTest.Place: [(viewer: CGSize, grid: CGSize)]] = [:]
-        var index = 0, wasInFront = false, returns = 0
+        var index = 0, wasInFront = false, returns = 0, sizes: [CGFloat] = []
+        let remembered = ViewerUIState.inMemory()
+        remembered.setGridCellSide(320)
         let end = atTheEndOfTurns { [unowned self] in
             guard let viewer, let test = gridTest, let grid = viewer.grid, let window = viewer.window, let gridWindow = grid.window else { return }
             if test.results["first_page_ms"] == nil { inView = grid.tiles.photosInView.count }
+            let side = grid.tiles.layout.cell.height
+            if sizes.last != side {
+                sizes.append(side)
+                if sizes.count > 1 { XCTAssertNotNil(test.results["back"], "the parts before are as they were without the sizes") }
+            }
             let steps = test.results["steps"] as? [String: Any]
-            let sizes = (window.frame.size, gridWindow.frame.size)
+            let frames = (window.frame.size, gridWindow.frame.size)
             if viewer.pipeline.index != index, returns == 0, steps?["beside"] == nil {
-                places[steps == nil ? .behind : .beside, default: []].append(sizes)
+                places[steps == nil ? .behind : .beside, default: []].append(frames)
                 if steps == nil { usleep(4000) }
             }
             index = viewer.pipeline.index
@@ -171,7 +179,7 @@ final class SelfTestTests: ViewerTestCase {
         }
         defer { end() }
         // (More than a page of any display has: 32 columns and 18 rows at 5120 x 2880 points.)
-        let grid = try runGrid(700, steps: 2, returns: 3, prepare: { _, urls in
+        let grid = try runGrid(700, steps: 2, returns: 3, uiState: remembered, prepare: { _, urls in
             for photo in [10, 13] { try Data("no picture".utf8).write(to: urls[photo]) }
         }, refreshes: { [unowned self] _, tick in
             guard let grid = viewer?.grid else { return {} }
@@ -220,6 +228,21 @@ final class SelfTestTests: ViewerTestCase {
             }
         }
         if !hasMoved { XCTAssertEqual(scrolls.reduce(0) { $0 + (numbers($1)["e_start_frames"] ?? -1) }, Double(onEfficiency)) }
+
+        let resized = try XCTUnwrap(grid["sizes"] as? [String: [[String: Any]]])
+        XCTAssertEqual(resized.mapValues(\.count), ["larger": 2, "smaller": 2, "whole": 1])
+        for (name, times) in resized {
+            for time in times.map(numbers) {
+                XCTAssertGreaterThan(time["main_cpu_ms"] ?? 0, 0, name)
+                XCTAssertGreaterThanOrEqual(time["main_ms"] ?? 0, (time["main_cpu_ms"] ?? 0) - 0.01, name)
+                XCTAssertNotNil(time["e_start"], name)
+                XCTAssertGreaterThanOrEqual(time["sharp_ms"] ?? 0, time["main_ms"] ?? 0, name)
+            }
+        }
+        XCTAssertEqual(Array(sizes.dropLast()), [160, 200, 160, 200, 160], "from the first size, though another was chosen last")
+        XCTAssertLessThan(try XCTUnwrap(sizes.last), 160, "all of them, or as many as fit")
+        XCTAssertEqual(viewer?.uiState.gridCellSide(), 0)
+        XCTAssertEqual(remembered.gridCellSide(), 320, "nor is any remembered")
 
         let parts = try XCTUnwrap(grid["steps"] as? [String: [String: Any]])
         XCTAssertEqual(parts.keys.sorted(), ["beside", "covered"])

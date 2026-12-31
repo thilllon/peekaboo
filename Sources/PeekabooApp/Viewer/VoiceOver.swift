@@ -17,6 +17,8 @@ final class VoiceOver {
         var awaits: Awaited = []
         /// Counts the steps from photo to photo.
         var step: UInt64 = 0
+        /// The cells of the thumbnail grid in view, if it is in front (#115): the elements of its page.
+        var cells: GridWindowController.Cells?
 
         func shows(as other: Scene) -> Bool {
             photo == other.photo && message == other.message && panes == other.panes && help == other.help
@@ -29,7 +31,9 @@ final class VoiceOver {
         static let count = Awaited(rawValue: 1), marks = Awaited(rawValue: 2)
     }
 
-    enum Event: Equatable { case announcement(String), layoutChanged }
+    /// `focusMoved`: the photo with the border in the thumbnail grid is another one, which is the focus of its page: VoiceOver's
+    /// cursor follows it there, so that a press or a menu is for the photo that is said.
+    enum Event: Equatable { case announcement(String), layoutChanged, focusMoved }
 
     /// How long stepping, and toasts, must pause before anything is said: longer than a held key takes to repeat, so that
     /// a skim says the photo it ends on, and a toast shown at every repeat (`Last image`) is said once (tests on a busy
@@ -37,7 +41,7 @@ final class VoiceOver {
     var quietTime: TimeInterval = 0.25
 
     /// The scene on screen now (nil: nobody sees it, the window is closed), its photo in words, and the milliseconds
-    /// since the last step.
+    /// since the last step, or since the grid was scrolled.
     private let scene: () -> Scene?, photo: () -> String, sinceStep: () -> Double
     private let post: (Event) -> Void
     /// The scene as it was said last.
@@ -113,7 +117,9 @@ final class VoiceOver {
         if let selection { parts.append(selection) }
         let before = said, isNew = before.map { !scene.shows(as: $0) } ?? true
         said = scene
-        if scene.panes != before?.panes || scene.help != before?.help { post(.layoutChanged) }
+        if scene.panes != before?.panes || scene.help != before?.help || scene.cells != before?.cells { post(.layoutChanged) }
+        // (Before its words, which are said in full whatever VoiceOver begins to say of what has the focus.)
+        if scene.cells != nil, scene.photo != before?.photo { post(.focusMoved) }
         if scene.help, before?.help != true {
             parts.append("Keyboard shortcuts")
         } else if isNew || unfinished.map({ !$0.awaits.isSubset(of: scene.awaits) }) == true {
@@ -129,6 +135,9 @@ final class VoiceOver {
         switch event {
         case .layoutChanged:
             NSAccessibility.post(element: view, notification: .layoutChanged)
+        case .focusMoved:
+            guard let photo = view.accessibilityFocusedUIElement as? GridElement else { return }  // (out of view it has none)
+            NSAccessibility.post(element: photo, notification: .focusedUIElementChanged)
         case .announcement(let text):
             guard let window = view.window else { return }
             NSAccessibility.post(element: window, notification: .announcementRequested,

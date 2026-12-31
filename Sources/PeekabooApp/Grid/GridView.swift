@@ -26,8 +26,21 @@ final class GridPage: NSView, NSDraggingSource {
     /// Replaces the drag session of photos dragged out (nil: `beginDraggingSession`): a headless grid never begins one, and tests
     /// see what it would drag.
     var beginDragOut: ((_ items: [NSDraggingItem], _ event: NSEvent) -> Void)?
-    /// The photo with the border, when VoiceOver asks.
-    var photoInWords: (() -> PhotoInWords)?
+    /// What VoiceOver asks for (#115): the photos in view, the one with the border and the one at a point; where a photo is and
+    /// whether it is selected, and what is to say of it (nil: it has gone); and what is said when there is none.
+    var photosInView: (() -> [ImageFile])?, photoWithBorder: (() -> ImageFile?)?, photoAt: ((CGPoint) -> ImageFile?)?
+    var cell: ((ImageFile) -> (frame: CGRect, isSelected: Bool)?)?
+    var inWords: ((ImageFile) -> PhotoInWords?)?, messageInWords: (() -> String?)?
+    /// The photo is pressed with VoiceOver: the border goes there, and those selected stay so.
+    var onChoose: ((ImageFile) -> Void)?
+    /// The elements VoiceOver was given last (`accessibilityChildren`).
+    private var elements: [GridElement] = []
+    /// The context menu for the photo at a point of the page, nil where there is none; without a point a key asks for it.
+    var onMenu: ((CGPoint?) -> NSMenu?)?
+    /// The cell with the border, for that menu to be beside, which comes into view.
+    var onMenuKey: (() -> CGRect)?
+    /// Two fingers were moved apart by so much of the distance they had (negative: together), with the pointer there in the window.
+    var onPinch: ((CGFloat, NSEvent.Phase, CGPoint) -> Void)?
     /// The photo the first of two clicks showed. The second one is for it too, wherever it is by then: showing it may have
     /// scrolled the page by a part of a row.
     private var clicked: ImageFile?
@@ -70,6 +83,30 @@ final class GridPage: NSView, NSDraggingSource {
     override func prepareContent(in rect: NSRect) { super.prepareContent(in: visibleRect) }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // For the key that asks for a context menu (macOS 15): AppKit asks the view with the keys for it.
+    override var acceptsFirstResponder: Bool { true }
+    private var menuKeyRect: CGRect?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onMenu?(menuKeyRect == nil ? convert(event.locationInWindow, from: nil) : nil)
+    }
+
+    /// Shows a menu at a point of the page (a headless grid: none).
+    var popUpMenu: (NSMenu, CGPoint, NSView) -> Void = { $0.popUp(positioning: nil, at: $1, in: $2) }
+
+    /// The context menu for the photo of a cell, which VoiceOver asks for: at its name, which is there whatever the picture's shape.
+    fileprivate func showMenu(forCell frame: CGRect) {
+        let point = CGPoint(x: frame.midX, y: frame.maxY - 16)
+        if let menu = onMenu?(point) { popUpMenu(menu, point, self) }
+    }
+
+    @available(macOS 15, *)
+    override func showContextMenuForSelection(_ sender: Any?) {
+        menuKeyRect = onMenuKey?()
+        defer { menuKeyRect = nil }
+        super.showContextMenuForSelection(sender)
+    }
 
     override func mouseDown(with event: NSEvent) {
         finishRectangle()  // the mouse was let go where nobody saw it (a question came up)
@@ -118,6 +155,13 @@ final class GridPage: NSView, NSDraggingSource {
         guard let held else { return }
         (self.held, pulled) = (nil, nil)
         if !finishRectangle(), !held.isDrag, press == .plain, held.since > keySince { onClick?() }
+    }
+
+    override func magnify(with event: NSEvent) { onPinch?(event.magnification, event.phase, event.locationInWindow) }
+
+    /// The cells have another size with the mouse pressed: a rectangle still to be drawn begins where that was in the window.
+    func cellsMoved() {
+        if let held, !held.isDrag { self.held?.start = convert(held.at, from: nil) }
     }
 
     /// The rectangle from where the mouse was pressed to where it is.
@@ -212,11 +256,89 @@ final class GridPage: NSView, NSDraggingSource {
         (scrolling, newest) = (nil, nil)
     }
 
-    // What VoiceOver reads: the photo with the border, as the viewer's view reads its own (#128).
+    // MARK: VoiceOver
+
+    // What VoiceOver finds (#115): a list of the photos in view, whatever there are beyond. Worked out when it asks: nothing here
+    // is made or kept up to date before. The keys and a scroll bring others into view, which it is told at a pause.
     override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .list }
+    override func accessibilityLabel() -> String? { messageInWords?() ?? "Photos" }
+
+    /// The same element for a photo as long as it is in view: VoiceOver's cursor stays on it.
+    override func accessibilityChildren() -> [Any]? {
+        let photos = photosInView?() ?? []
+        guard photos != elements.map(\.photo) else { return elements }
+        let known = Dictionary(elements.map { ($0.photo.url, $0) }, uniquingKeysWith: { first, _ in first })
+        elements = photos.map { photo in
+            guard let element = known[photo.url], element.photo == photo else { return GridElement(photo, on: self) }
+            return element
+        }
+        return elements
+    }
+
+    /// The grid closes: none is kept, nor its photo. (One that VoiceOver still has says nothing.)
+    func forgetElements() { elements = [] }
+
+    override func accessibilityVisibleChildren() -> [Any]? { accessibilityChildren() }
+    override func accessibilitySelectedChildren() -> [Any]? {
+        _ = accessibilityChildren()
+        return elements.filter { $0.isAccessibilitySelected() }
+    }
+
+    private func element(of photo: ImageFile?) -> GridElement? {
+        guard let photo else { return nil }
+        _ = accessibilityChildren()
+        return elements.first { $0.photo == photo }
+    }
+
+    override var accessibilityFocusedUIElement: Any? { element(of: photoWithBorder?()) ?? self }
+
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        guard let window else { return self }
+        return element(of: photoAt?(convert(window.convertPoint(fromScreen: point), from: nil))) ?? self
+    }
+}
+
+/// A photo in view of the thumbnail grid, as VoiceOver reads it: in the words of the viewer's own (`PhotoInWords`).
+final class GridElement: NSAccessibilityElement {
+    let photo: ImageFile
+    private weak var page: GridPage?
+
+    init(_ photo: ImageFile, on page: GridPage) {
+        self.photo = photo
+        self.page = page
+        super.init()
+        setAccessibilityParent(page)
+    }
+
     override func accessibilityRole() -> NSAccessibility.Role? { .image }
-    override func accessibilityLabel() -> String? { photoInWords?().name }
-    override func accessibilityValue() -> Any? { photoInWords?().state }
+    override func accessibilityLabel() -> String? { page?.inWords?(photo)?.name }
+    override func accessibilityValue() -> Any? { page?.inWords?(photo)?.state }
+    override func isAccessibilitySelected() -> Bool { page?.cell?(photo)?.isSelected ?? false }
+    override func isAccessibilityFocused() -> Bool { page?.photoWithBorder?() == photo }
+    override func accessibilityFrame() -> NSRect {
+        guard let page, let cell = page.cell?(photo) else { return .zero }
+        return NSAccessibility.screenRect(fromView: page, rect: cell.frame)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let page, page.cell?(photo) != nil else { return false }
+        page.onChoose?(photo)
+        return true
+    }
+
+    /// Its context menu, beside it. (In a turn of its own: it holds the main thread until it is closed, and VoiceOver waits for the
+    /// answer.)
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard let page, let cell = page.cell?(photo) else { return false }
+        DispatchQueue.main.async { page.showMenu(forCell: cell.frame) }
+        return true
+    }
+}
+
+extension GridPage: NSViewContentSelectionInfo {
+    @available(macOS 15, *)
+    var selectionAnchorRect: NSRect { menuKeyRect ?? .null }
 }
 
 /// What the window of the thumbnail grid holds: the scroll view, and its toasts above it.

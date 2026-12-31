@@ -3,8 +3,8 @@ import PeekabooCore
 import QuartzCore
 
 /// `--selftest <folder> --grid` (#115): the thumbnail grid on a real screen. It opens after the listing, is scrolled at every
-/// refresh of its screen, photos are gone through from it with the viewer covered by it and beside it, and the viewer is brought
-/// forward from behind it.
+/// refresh of its screen, photos are gone through from it with the viewer covered by it and beside it, the viewer is brought
+/// forward from behind it, and its cells get other sizes: last, so that the parts before are as they were in earlier versions.
 ///
 /// The app sees its own part alone: when its main thread was done with a frame, not whether the window server showed it in time
 /// (Instruments' Animation Hitches do), nor what a photo that was uncovered looked like for a refresh (a camera does). A page
@@ -65,6 +65,9 @@ final class GridSelfTest {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         turnObserver = observer
         viewer.window?.setFrameAutosaveName("")  // where the windows are put is not remembered
+        // The cells have their first size, whichever was chosen last, and that one stays the one remembered.
+        viewer.uiState.gridCellSide = { 0 }
+        viewer.uiState.setGridCellSide = { _ in }
         place(.behind)
         after(rest) { $0.open() }
     }
@@ -100,6 +103,10 @@ final class GridSelfTest {
         if let started = opening {
             if results["open_turn_ms"] == nil { results["open_turn_ms"] = SelfTest.number(Trace.ms(since: started)) }
             if let page = grid?.tiles.picturesInView, page.photos > 0, page.missing == 0 { pageIsWhole(after: Trace.ms(since: started)) }
+        }
+        if let grid, let size = resizing {
+            if size.turn == nil { resizing?.turn = (Trace.ms(since: size.began), Double(CPUClusters.threadNanos() &- size.cpu) / 1e6) }
+            if grid.tiles.loader.pendingCount == 0 { resized(sharpAfter: Trace.ms(since: size.began)) }
         }
         if let started = returning {
             returning = nil
@@ -269,6 +276,39 @@ final class GridSelfTest {
         ]
     }
 
+    // MARK: Sizes
+
+    /// From 160 points to 200 and back, twice; then every photo of the folder in view, as far as they fit.
+    private var sizesLeft: [(name: String, action: Action)]
+        = [("larger", .zoomIn), ("smaller", .zoomOut), ("larger", .zoomIn), ("smaller", .zoomOut), ("whole", .zoomFit)]
+    /// The size the cells just got: when, on which core, and how long until the main thread waited again (`turn`), and how much of
+    /// that it worked.
+    private var resizing: (began: UInt64, cpu: UInt64, isOnEfficiencyCore: Bool, turn: (ms: Double, cpuMs: Double)?)?
+
+    private func resize() {
+        guard let size = sizesLeft.first else { return end() }
+        after(rest) {
+            let count = $0.sizesLeft.count
+            $0.resizing = (Trace.now(), CPUClusters.threadNanos(), CPUClusters.isEfficiency(CPUClusters.current()), nil)
+            $0.viewer.run([size.action])
+            $0.after($0.pagePatience) { if $0.resizing != nil, $0.sizesLeft.count == count { $0.resized(sharpAfter: nil) } }
+        }
+    }
+
+    /// Every picture wanted for the size is there (nil: not in `pagePatience`).
+    private func resized(sharpAfter ms: Double?) {
+        guard let size = resizing else { return }
+        let name = sizesLeft.removeFirst().name
+        resizing = nil
+        var sizes = results["sizes"] as? [String: [[String: Any]]] ?? [:]
+        sizes[name, default: []].append([
+            "main_ms": SelfTest.number(size.turn?.ms ?? 0), "main_cpu_ms": SelfTest.number(size.turn?.cpuMs ?? 0),
+            "e_start": size.isOnEfficiencyCore, "sharp_ms": ms.map { SelfTest.number($0) } ?? NSNull(),
+        ])
+        results["sizes"] = sizes
+        resize()
+    }
+
     // MARK: Steps
 
     private func steps(_ place: Place) {
@@ -350,7 +390,7 @@ final class GridSelfTest {
 
     private func backEnded() {
         results["back"] = Self.summary(of: ways)
-        end()
+        resize()
     }
 
     static func summary(of ways: [Return]) -> [String: Any] {

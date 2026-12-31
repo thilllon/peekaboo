@@ -97,12 +97,15 @@ final class ThumbnailRecorder: @unchecked Sendable {
     var mostAtOnce: Int { lock.withLock { most } }
     func count(_ name: String) -> Int { made.filter { $0.name == name }.count }
 
+    /// Its halves are two greys: scaled, there is an edge to see.
     static func image(_ width: Int, _ height: Int) -> CGImage {
         let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: CGColorSpace(name: CGColorSpace.displayP3)!,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
         context.setFillColor(gray: 0.5, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(gray: 0.8, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width / 2, height: height))
         return context.makeImage()!
     }
 }
@@ -466,8 +469,8 @@ final class ThumbnailLoaderTests: XCTestCase {
 
     // MARK: Boxes
 
-    /// Another box: a sharp picture that is larger is drawn smaller without the file, one that is not is made again, and the
-    /// old one stands in until then.
+    /// Another box: a sharp picture that is much larger is drawn smaller without the file, one that is smaller is made again, and
+    /// the old one stands in until then.
     func testANewBoxRedrawsALargerPictureWithoutTheFile() {
         let recorder = ThumbnailRecorder()
         let loader = loader(recorder.maker), files = files(6)
@@ -499,13 +502,13 @@ final class ThumbnailLoaderTests: XCTestCase {
     /// The box changes and changes back while pictures for the one in between are being made: a photo that is done keeps its
     /// picture of the right size, and what was made for one that is not is drawn smaller.
     func testABoxThatComesBackIsNotLeftWithPicturesOfTheOneBetween() {
-        let small = PictureBox(width: 160, height: 160), large = PictureBox(width: 296, height: 296)
+        let small = PictureBox(width: 120, height: 120), large = PictureBox(width: 296, height: 296)
         let recorder = ThumbnailRecorder()
         let loader = loader(recorder.maker), files = files(10)
         loader.box = small
         want(loader, files, 0..<6)
         XCTAssertTrue(spin(5) { loader.pendingCount == 0 && loader.made == 6 })
-        for (wanted, started) in [(0..<8, 2), (8..<10, 4)] {
+        for (wanted, started) in [(0..<6, 2), (6..<10, 4)] {
             recorder.hold()
             want(loader, files, wanted)
             loader.box = large
@@ -515,8 +518,9 @@ final class ThumbnailLoaderTests: XCTestCase {
             recorder.release()
             XCTAssertTrue(spin(5) { loader.pendingCount == 0 })
         }
-        XCTAssertEqual(files.map { loader.picture(of: $0)?.width ?? 0 }, files.map { _ in 160 })
-        XCTAssertEqual(recorder.jobs.filter { $0.box == small }.map(\.name).sorted(), files[0..<8].map(\.name), "made again from the file")
+        XCTAssertEqual(files.map { loader.picture(of: $0)?.width ?? 0 }, files.map { _ in 120 })
+        XCTAssertEqual(recorder.jobs.filter { $0.box == small }.map(\.name).sorted(), (files[0..<6] + files[8...]).map(\.name),
+                       "those with a large picture are drawn from it")
 
         // A decode for the box between that lands once the photo is done for this one: here its small picture needs none.
         let goes = DispatchSemaphore(value: 0), idle = IdleWork()
@@ -532,12 +536,12 @@ final class ThumbnailLoaderTests: XCTestCase {
         XCTAssertTrue(spin(5) { idle.waiting.count == 1 })
         idle.runOne()
         decoding.box = small
-        XCTAssertTrue(spin(5) { decoding.picture(of: files[0])?.width == 160 })
+        XCTAssertTrue(spin(5) { decoding.picture(of: files[0])?.width == 120 })
         decoding.refresh()  // done: in no queue
         spin(0.02)
         goes.signal()
         XCTAssertTrue(spin(5) { decoding.madeByDecoding == 1 && decoding.pendingCount == 0 })
-        XCTAssertEqual(decoding.picture(of: files[0])?.width, 160)
+        XCTAssertEqual(decoding.picture(of: files[0])?.width, 120)
     }
 
     /// A photo whose file is being decoded for the box before when another comes: the picture is drawn again, smaller, without
@@ -552,11 +556,139 @@ final class ThumbnailLoaderTests: XCTestCase {
         recorder.hold()
         idle.runOne()
         XCTAssertTrue(spin(5) { recorder.jobs.last?.decoded == true })
-        loader.box = PictureBox(width: 160, height: 160)
+        loader.box = PictureBox(width: 120, height: 120)
         spin(0.02)
         recorder.release()
-        XCTAssertTrue(spin(5) { loader.picture(of: file)?.width == 160 }, "\(loader.picture(of: file)?.width ?? 0) px")
+        XCTAssertTrue(spin(5) { loader.picture(of: file)?.width == 120 }, "\(loader.picture(of: file)?.width ?? 0) px")
         XCTAssertEqual(recorder.jobs.filter(\.decoded).count, 1, "decoded again")
+    }
+
+    /// Boxes that grow, as the cells of the grid do: each photo gets one sharp picture more, never a blurred one in place of what it
+    /// has. As they shrink again nothing is read, decoded or drawn: what is there is large enough, until it has four times the
+    /// pixels, and then it is drawn smaller.
+    func testBoxesThatGrowAndShrinkAgainReadNothingTwice() {
+        let recorder = ThumbnailRecorder(needsDecode: { $0 == "p001.jpg" }, isBlurred: { _ in true }), idle = IdleWork()
+        let counting = CountingMaker(recorder.maker), loader = loader(counting.maker), files = files(4)
+        idle.attach(to: loader)
+        var least = files.map { _ in 0 }
+        loader.onLoaded = { file in
+            let i = files.firstIndex(of: file)!, width = loader.picture(of: file)?.width ?? 0
+            XCTAssertGreaterThanOrEqual(width, least[i], "\(file.name) has a worse picture than before")
+            least[i] = width
+        }
+        func settle(_ side: Int, line: UInt = #line) {
+            loader.box = PictureBox(width: side, height: side)
+            loader.refresh()
+            XCTAssertTrue(spin(5) {
+                if !idle.waiting.isEmpty { idle.runOne() }
+                return loader.pendingCount == 0 && idle.waiting.isEmpty
+            }, line: line)
+        }
+        want(loader, files)
+        for side in [200, 250, 300] {
+            settle(side)
+            XCTAssertEqual(files.map { loader.picture(of: $0)?.width }, files.map { _ in side })
+        }
+        let made = recorder.jobs.count
+        XCTAssertEqual(recorder.jobs.filter { $0.box.width > 200 && !$0.sharp }.count, 0, "a first picture once there is a sharp one")
+        XCTAssertEqual(counting.decodes.value, ["p001.jpg": 3])
+        XCTAssertEqual(counting.cheap.value, ["p000.jpg": 4, "p001.jpg": 2, "p002.jpg": 4, "p003.jpg": 4],
+                       "a file that has to be decoded says so once")
+        for side in [250, 200, 151, 200, 330] {
+            settle(side)
+            XCTAssertEqual(files.map { loader.picture(of: $0)?.width }, files.map { _ in 300 }, "\(side)")
+        }
+        XCTAssertEqual(recorder.jobs.count, made, "read again")
+        least = files.map { _ in 0 }
+        settle(150)
+        XCTAssertEqual(files.map { loader.picture(of: $0)?.width }, files.map { _ in 150 }, "four times the pixels are kept")
+        XCTAssertEqual(recorder.jobs.count, made, "read again to be smaller")
+        settle(200)
+        XCTAssertEqual(files.map { loader.picture(of: $0)?.width }, files.map { _ in 200 })
+    }
+
+    /// What a file has is too small for one box and large enough for another: it is read for the smaller one, though it said for the
+    /// larger one that it has to be decoded.
+    func testAFileIsReadForABoxItHasAPictureFor() {
+        let idle = IdleWork(), files = files(1), reads = Locked<[Int]>([])
+        let loader = loader(ThumbnailLoader.Maker(cheap: { _, _, box, _ in
+            reads.mutate { $0.append(box.longSide) }
+            return box.longSide > 300 ? .needsDecode : .picture(ThumbnailRecorder.image(box.width, box.width * 2 / 3), isSharp: true)
+        }, decode: { _, box in ThumbnailRecorder.image(box.width, box.width * 2 / 3) }))
+        idle.attach(to: loader)
+        want(loader, files)
+        for (side, read) in [(200, [200]), (400, [200, 400]), (280, [200, 400, 280]), (500, [200, 400, 280])] {
+            loader.box = PictureBox(width: side, height: side)
+            loader.refresh()
+            XCTAssertTrue(spin(5) { side > 300 ? idle.waiting.count == 1 : loader.pendingCount == 0 }, "\(side)")
+            XCTAssertEqual(loader.picture(of: files[0])?.width, [200: 200, 400: 200, 280: 280, 500: 280][side], "\(side)")
+            XCTAssertEqual(reads.value, read, "\(side)")
+        }
+    }
+
+    /// The viewer decodes a photo that was scrolled past while it waited for its decode, and then the box grows: what the viewer has is too
+    /// small for that one, and the photo is decoded, with those after it.
+    func testATierForTheBoxBeforeHoldsUpNoDecode() throws {
+        let tier = try makeTier(.bgra8, width: 480, height: 320), idle = IdleWork(), files = files(3), others = (10..<13).map { file("o\($0).jpg", id: $0) }
+        let loader = loader(ThumbnailLoader.Maker(cheap: { _, _, box, _ in
+            box.longSide > 300 ? .needsDecode : .picture(ThumbnailRecorder.image(box.width, box.width * 2 / 3), isSharp: true)
+        }, decode: { _, box in ThumbnailRecorder.image(box.width, box.width * 2 / 3) }))
+        idle.attach(to: loader)
+        func box(_ side: Int) {
+            loader.box = PictureBox(width: side, height: side)
+            loader.refresh()
+        }
+        want(loader, files)
+        box(300)
+        XCTAssertTrue(spin(5) { loader.pendingCount == 0 })
+        box(400)
+        XCTAssertTrue(spin(5) { idle.waiting.count == 2 })
+        want(loader, others)
+        loader.tier = { file, _, _ in file == files[0] ? tier : nil }
+        loader.tierLanded(files[0])
+        XCTAssertTrue(spin(5) { idle.names == ["o10.jpg", "o11.jpg"] }, "\(idle.names)")
+        box(800)
+        want(loader, files)
+        XCTAssertTrue(spin(5) {
+            if !idle.waiting.isEmpty { idle.runOne() }
+            return loader.pendingCount == 0
+        }, "\(loader.pendingCount) pending")
+        XCTAssertEqual(files.map { loader.picture(of: $0)?.width }, [800, 800, 800])
+    }
+
+    /// A box that grows and shrinks again before the decode for it began: what is there was sharp in it and is not decoded again.
+    func testABoxThatGrewForAMomentDecodesNothing() {
+        let recorder = ThumbnailRecorder(needsDecode: { _ in true }), idle = IdleWork()
+        let loader = loader(recorder.maker), files = files(1)
+        idle.attach(to: loader)
+        loader.box = PictureBox(width: 200, height: 200)
+        want(loader, files)
+        XCTAssertTrue(spin(5) { idle.waiting.count == 1 })
+        idle.runOne()
+        XCTAssertTrue(spin(5) { loader.picture(of: files[0])?.width == 200 })
+        loader.box = PictureBox(width: 300, height: 300)
+        XCTAssertTrue(spin(5) { idle.waiting.count == 1 }, "a sharper one is to be decoded")
+        loader.box = PictureBox(width: 200, height: 200)
+        XCTAssertTrue(spin(5) { idle.waiting.isEmpty && loader.pendingCount == 0 })
+        loader.box = PictureBox(width: 210, height: 210)
+        XCTAssertTrue(spin(5) { loader.pendingCount == 0 })
+        XCTAssertEqual(recorder.jobs.filter(\.decoded).count, 1)
+    }
+
+    /// A picture for the box before that lands late, for a photo that has a larger one: that one is what is drawn smaller.
+    func testASmallPictureThatLandsLateReplacesNoLargerOne() {
+        let recorder = ThumbnailRecorder(), loader = loader(recorder.maker), files = files(1)
+        loader.box = PictureBox(width: 800, height: 800)
+        want(loader, files)
+        XCTAssertTrue(spin(5) { loader.pendingCount == 0 && loader.made == 1 })
+        // Drawn for 100 while the box goes to 300, for both of which it is much too large.
+        loader.box = PictureBox(width: 100, height: 100)
+        loader.box = PictureBox(width: 300, height: 300)
+        var widths: [Int] = []
+        loader.onLoaded = { widths.append(loader.picture(of: $0)?.width ?? 0) }
+        XCTAssertTrue(spin(5) { loader.pendingCount == 0 && loader.picture(of: files[0])?.width == 300 }, "\(widths)")
+        XCTAssertFalse(widths.contains(100), "\(widths)")
+        XCTAssertEqual(recorder.jobs.count, 1, "read again")
     }
 
     // MARK: Files

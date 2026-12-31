@@ -7,13 +7,13 @@ import XCTest
 /// A headless viewer with the thumbnail grid in front (#115), five photos a row and three rows in view, and a mouse for it.
 class GridMouseCase: ViewerTestCase {
     /// `count` small photos, the viewer on `current`, sharp, their tags read, and the grid.
-    func openFolder(_ count: Int, at current: Int = 0, toml: String? = nil, pick: (Int) -> Bool = { _ in false },
-                    line: UInt = #line) throws -> (ViewerWindowController, GridWindowController) {
+    func openFolder(_ count: Int, at current: Int = 0, toml: String? = nil, uiState: ViewerUIState = .inMemory(),
+                    pick: (Int) -> Bool = { _ in false }, line: UInt = #line) throws -> (ViewerWindowController, GridWindowController) {
         let urls = writeSequence(count, width: 120, height: 80)
         let picks = urls.indices.filter(pick).map { urls[$0] }
         for url in picks { try FileOperations.write(FileOperations.flag("pick", in: FileOperations.tags(of: url)), to: url) }
         guard picks.allSatisfy(FileOperations.isPicked) else { throw XCTSkip("volume does not store Finder tags") }
-        let viewer = try makeViewer(toml: toml)
+        let viewer = try makeViewer(toml: toml, uiState: uiState)
         openAndWait(viewer, [urls[current]], line: line)
         waitForPhoto(viewer, line: line)
         XCTAssertTrue(spin(10) { (self.property(viewer, "picks") as PickSet?)?.isReading == false }, line: line)
@@ -943,13 +943,14 @@ final class GridSelectionTests: GridMouseCase {
         let (viewer, grid) = try openFolder(15)
         var said: [String] = []
         viewer.setVoiceOver(true) { if case .announcement(let text) = $0 { said.append(text) } }
+        func focused() -> String? { (grid.page.accessibilityFocusedUIElement as? GridElement)?.accessibilityValue() as? String }
         click(grid, 3, .shift)
         XCTAssertTrue(spin(10) { said.contains { $0.hasPrefix("4 selected") } }, "\(said)")
-        XCTAssertEqual(grid.page.accessibilityValue() as? String, "selected, 4 of 15")
+        XCTAssertEqual(focused(), "selected, 4 of 15")
         said = []
         click(grid, 5)
         XCTAssertTrue(spin(10) { said.contains { $0.hasPrefix("Nothing selected") } }, "\(said)")
-        XCTAssertEqual(grid.page.accessibilityValue() as? String, "6 of 15")
+        XCTAssertEqual(focused(), "6 of 15")
         viewer.run([.selectAll])
         XCTAssertTrue(spin(10) { said.contains { $0.hasPrefix("15 selected") } }, "\(said)")
         said = []

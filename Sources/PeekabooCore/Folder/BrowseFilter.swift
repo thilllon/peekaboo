@@ -20,6 +20,9 @@ public struct ColorLabels: OptionSet, Hashable, Sendable {
     /// The colours' names, in Finder's order (`Action.labels`: red, orange, yellow, green, blue, purple, gray).
     public var colors: [String] { Action.labels.filter { ColorLabels(color: $0).map(contains) ?? false } }
 
+    /// The colours' label numbers, in the same order.
+    public var numbers: [Int] { isEmpty ? [] : colors.compactMap { FileOperations.labelNumbers[$0] } }
+
     /// Each label with its colour as the system draws it on a dark ground, in Finder's order: the dots of the thumbnail grid
     /// and of a contact sheet.
     static let paint: [(label: ColorLabels, color: CGColor)] = [
