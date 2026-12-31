@@ -2079,7 +2079,9 @@ final class ImportWindowTests: ViewerTestCase {
         controller.boxes[2].performClick(nil)
         XCTAssertTrue(spin(30) { controller.status.stringValue.hasPrefix("3 files to copy") }, controller.status.stringValue)
         mac.willCopy = { $0.afterFile = { holds[$0.lastPathComponent]?.pass() } }
-        // (The one that is not ticked is listed last, while photos are copied already.)
+        // (The one that is not ticked is listed last, while photos are copied already. First its listing from before has to end.)
+        let queue: DispatchQueue = try XCTUnwrap(property(controller, "queue"))
+        queue.sync {}
         let listing = Hold(), listed = OSAllocatedUnfairLock(initialState: 0)
         ImportSource.names = { folder, names in
             if folder.path.contains("/EOS_C") {
