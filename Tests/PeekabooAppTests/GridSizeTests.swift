@@ -302,6 +302,16 @@ final class GridSizeTests: GridMouseCase {
 
     /// The whole set is in view if it is without the scroll bar there was.
     func testTheWholeSetWhereThereWasAScrollBar() throws {
+        // As large as the window allows, not as the width beside a scroll bar would.
+        let (few, page) = try openFolder(10)
+        page.scroll.scrollerStyle = .legacy
+        few.run([.zoomIn, .zoomIn, .zoomIn])
+        XCTAssertEqual(page.scroll.contentView.bounds.width, 863)
+        few.run([.zoomFit])
+        XCTAssertEqual(side(page), 176, "five in a row")
+        assertInStep(few)
+        few.window?.close()
+
         let (viewer, grid) = try openFolder(45, at: 44)
         grid.scroll.scrollerStyle = .legacy
         viewer.run([.zoomIn])
@@ -312,15 +322,6 @@ final class GridSizeTests: GridMouseCase {
         XCTAssertEqual(grid.scroll.contentView.bounds.width, 880)
         XCTAssertFalse(toast(viewer).contains("fit"), toast(viewer))
         assertInStep(viewer)
-        viewer.window?.close()
-        // As large as the window allows, not as the width beside a scroll bar would.
-        let (few, page) = try openFolder(10)
-        page.scroll.scrollerStyle = .legacy
-        few.run([.zoomIn, .zoomIn, .zoomIn])
-        XCTAssertEqual(page.scroll.contentView.bounds.width, 863)
-        few.run([.zoomFit])
-        XCTAssertEqual(side(page), 176, "five in a row")
-        assertInStep(few)
     }
 
     // MARK: Pictures

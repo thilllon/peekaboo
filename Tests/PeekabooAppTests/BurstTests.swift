@@ -308,6 +308,7 @@ final class BurstTests: ViewerTestCase {
         viewer.run([.filter("rejects")])
         XCTAssertTrue(spin(20) { viewer.pipeline.files.map(\.name) == ["shot00.jpg", "shot03.jpg", "shot05.jpg"] })
         XCTAssertTrue(tiles.showsBursts, "they keep the numbers they had")
+        XCTAssertTrue(spin(20) { self.property(viewer, "makingBursts") == true }, "nobody asks for those of this set")
         viewer.run([.filter("picks")])
         XCTAssertTrue(spin(20) { viewer.pipeline.files.map(\.name) == ["shot00.jpg", "shot04.jpg", "shot06.jpg"] })
         // (A picture that lands paints its row again, with the numbers there are by then.)
