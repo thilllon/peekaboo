@@ -174,7 +174,7 @@ final class ImportWindowTests: ViewerTestCase {
     private var to: URL!
     private var delegate: AppDelegate?
     private var controller: ImportWindowController?
-    private var toasts: [String] = [], opened: [[URL]] = [], isQuiet = true, ends = 0
+    private var toasts: [String] = [], left: [String] = [], opened: [[URL]] = [], isQuiet = true, ends = 0
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -197,7 +197,11 @@ final class ImportWindowTests: ViewerTestCase {
         let store = ConfigStore(url: config)
         store.load()
         let app = ImportWindowController.App(open: { [weak self] in self?.opened.append($0) }, toast: { [weak self] in self?.toasts.append($0) },
-                                             isQuiet: { [weak self] in self?.isQuiet ?? true }, ended: { [weak self] in self?.ends += 1 })
+                                             isQuiet: { [weak self] in self?.isQuiet ?? true }, ended: { [weak self] in self?.ends += 1 },
+                                             letGo: { [weak self] volumes, done in
+                                                 self?.left += volumes.map(\.lastPathComponent)
+                                                 done(nil)
+                                             })
         let controller = ImportWindowController(store: store, app: app, hooks: mac.hooks, presentation: .headless)
         self.controller = controller
         return controller
@@ -2252,8 +2256,14 @@ final class ImportWindowTests: ViewerTestCase {
             }
             try FileManager.default.removeItem(at: card)
             try mac.put("EOS_DIGITAL", (1...5).map { "DCIM/\(n)NEW_\($0).JPG" })
-            if closes { controller.show() }
-            XCTAssertTrue(spin(30) { controller.isDrawn && self.rows(controller) == ["[x] NIKON   1 file, 2 KB · all new"] }, "\(what) \(rows(controller))")
+            let left = ["[x] NIKON   1 file, 2 KB · all new"]
+            if closes, tells {
+                // It is right at once.
+                XCTAssertTrue(spin(30) { (self.property(controller, "rows") as [Any]?)?.count == 1 }, what)
+                controller.show()
+                XCTAssertEqual(rows(controller), left)
+            } else if closes { controller.show() }
+            XCTAssertTrue(spin(30) { controller.isDrawn && self.rows(controller) == left }, "\(what) \(rows(controller))")
             hold.release()
             mac.tells = true
             XCTAssertTrue(spin(30) { !controller.isBusy })
@@ -2334,6 +2344,7 @@ final class ImportWindowTests: ViewerTestCase {
         ImportSource.names = nil
         hold.release()
         waitForRow(controller, "[x] EOS_DIGITAL   2 files, 4 KB · all new")
+        XCTAssertEqual(left, [], "nor does the viewer leave its photos")
         XCTAssertEqual(mac.ejects, [])
     }
 
@@ -2835,6 +2846,15 @@ final class ImportWindowTests: ViewerTestCase {
             shows(viewer, order[1] == 0 ? "A2.JPG" : "B1.JPG", of: 2)
             viewer.close()
         }
+        // A set of two photos alone does not become the folder of the one that stays.
+        let viewer = try makeViewer()
+        viewer.open(zip(folders, ["A1.JPG", "B1.JPG"]).map { $0.appendingPathComponent($1) })
+        shows(viewer, "A1.JPG", of: 2)
+        viewer.letGo(of: [cards[1]]) { _ in }
+        XCTAssertTrue(spin(30) { !viewer.isListingPendingForTests })
+        shows(viewer, "A1.JPG", of: 1)
+        viewer.ejected([cards[1]], stays)
+        shows(viewer, "A1.JPG", of: 2)
     }
 
     /// The viewer's window was closed on a photo of the card: opened again, it shows that photo when the card stays, and what is not on the

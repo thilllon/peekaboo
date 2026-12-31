@@ -1011,22 +1011,31 @@ viewers score 21–26 dB and alias 10–25× more.
   button names all of these volumes: those whose whole media in the I/O registry are the card's (`DiskDescription.media`: a
   card that is put in gets another number there, while the reader stays the same drive). They are looked up again when it is
   pressed, and before each try, so that neither a volume that the button did not name nor another card that came to its place is
-  ejected, nor one that holds a destination, by whatever path. The window first ends its own reading of the card (listing,
-  comparing: one file at most is waited for, on the queue), then the app lets go of it (`App.letGo`): the viewer opens nothing, or what it
-  browses elsewhere, says which operation still has files there (`FileActions.using`, by paths: no disk is asked) and waits for
+  ejected, nor one that holds a destination, by whatever path. The number is the one that the row was made with (`Row.mount`), and
+  it tells during an import, too, which cards are still in: at each mount and unmount, also with the window closed, `check` drops the row
+  of a card with another one at its place, and says `taken out` in that of one without. The window first ends its own reading of the card (listing,
+  comparing: one file at most is waited for, on the queue), then the app lets go of it (`App.letGo`): `CardWatch` ends its listing, the
+  viewer opens nothing, or what it browses elsewhere, says which operation still has files there (`FileActions.using`, by paths: no disk is asked) and waits for
   sidecar writes. A card in use is tried three times, a second apart: Spotlight or a decode may just have a file open. One
-  that is not mounted any more after an error was pulled out: its row goes, and nothing says that it may be taken out. `ImportCopier.done`
+  that is not mounted any more after an error was pulled out: its row goes, and nothing says that it may be taken out. If its medium is still in
+  the I/O registry (`ImportDisk.isIn`), macOS has unmounted it and then failed: the row stays, with that error. Until macOS is done
+  with a card, no plan reads it or takes a place on it, by whatever path (`ImportSource.place`). `ImportCopier.done`
   has the cards that an import is through with: after a card's last file, when all of them have their names, the folders are
-  flushed and `F_FULLFSYNC` is asked for then, for the import goes on; an error keeps the card in until the report. What a row says after
+  flushed and `F_FULLFSYNC` is asked for then, for the import goes on; an error keeps the card in until the report. A file that is on
+  two cards is copied from the first: the plan knows which of them the other one waits for (`ImportPlan.relies`), and `Count.shared`
+  has the window call them new there, never there already. What a row says after
   that is made from what was known of the card when the button was pressed; the report is not touched.
   `[import] open_on_card` makes a `CardWatch`, a second after launch or when the setting changes, and nothing without it: one observer of
   mounts, registered on a utility queue. A second after a mount it looks for cards there as the window does. A wake and a
   reader that is plugged in mount the same cards again, which macOS does not tell from a card that is put in: so each is
   remembered by its volume's UUID with the drive it was in, how long the Mac had slept by then (`CLOCK_MONOTONIC_RAW` less
-  `CLOCK_UPTIME_RAW`) and its newest photo. The same drive without a sleep since is a hand; otherwise only another newest photo is news.
-  The app then decides on the main thread (`AppDelegate.cameIn`, `ViewerWindowController.letsImportOpen`): open, say it in a toast, or be asked
-  again in half a second. The window is ordered in without becoming key and without activating the app, below a key window that is not the
-  viewer's.
+  `CLOCK_UPTIME_RAW`) and its newest photo or clip. The same drive without a sleep since is a hand; otherwise only a newer photo is
+  news. Each card is asked and listed on a thread of its own, so that one that is slow, or silent for ever, holds up no other; the
+  listing ends with the setting, and before the card is ejected.
+  The app then decides on the main thread (`AppDelegate.cameIn`, `ViewerWindowController.letsImportOpen`): open, say it in a toast where the
+  viewer can be seen (`isViewerSeen`: the Space and the occlusion of its window), or be asked again in half a second. The window is ordered
+  in without becoming key and without activating the app, below a key window that is not the viewer's
+  (`ImportWindowController.Rise`).
   What was imported before is in a file of its own (`ImportRecord`), as the folders cannot tell it: 16 bytes for each
   copy, only ever appended to. 8 are of a hash of the destination and of the file's name, size and time on the card, 8
   of one of its content: no name and no path is in it, and what is damaged in it matches nothing. The destination counts
