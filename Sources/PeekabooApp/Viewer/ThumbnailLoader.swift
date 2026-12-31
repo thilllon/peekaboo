@@ -77,9 +77,14 @@ final class ThumbnailLoader {
     /// `first` and `better` jobs running at once, and decodes handed to the pipeline at once.
     static let lanes = 2
 
-    /// The size pictures are made for, in pixels. Those of another box stay until they are replaced.
+    /// The size pictures are made for, in pixels. One made for another box stands in until there is a better one, and stays if
+    /// it is large enough (`step`).
     var box = PictureBox(width: 96, height: 96) {
-        didSet { if box != oldValue, !isCleared { refresh() } }
+        didSet {
+            guard box != oldValue, !isCleared else { return }
+            tickets.removeAll { cancelIdle($0.ticket) }  // another decode may be needed now, or none
+            refresh()
+        }
     }
     /// What the view wants, asked when a thread is free after a `refresh` (main thread).
     var wanted: () -> Wanted = { Wanted() }
@@ -114,7 +119,9 @@ final class ThumbnailLoader {
     private final class Entry {
         let key: Key
         var picture: CGImage?
-        /// The box of `picture`, or for which there is none.
+        /// `picture` was made from enough pixels for its size.
+        var isSharp = false
+        /// The box that `next` is for.
         var box: PictureBox
         /// Nil: `picture` is the best there is, or there is none.
         var next: Step?
@@ -141,7 +148,7 @@ final class ThumbnailLoader {
     private enum Pixels: @unchecked Sendable {
         case file(sharp: Bool)
         case tier(DecodedImage, sharp: Bool)
-        /// The picture of a larger box.
+        /// The picture of a much larger box.
         case picture(CGImage)
     }
 
@@ -154,7 +161,7 @@ final class ThumbnailLoader {
     }
 
     private let maker: Maker
-    private let cacheBytes: Int
+    let cacheBytes: Int
     private let jobs = DispatchQueue(label: "peekaboo.thumbnails", qos: .utility, attributes: .concurrent)
     private var entries: [Key: Entry] = [:]
     /// The photos wanted at the last `ask` that were not done then, in order.
@@ -165,8 +172,9 @@ final class ThumbnailLoader {
     /// The names the photos in `queue` had then (`FileActions.listing`).
     private var listing = 0
     private var asks = 0
-    /// Cheap jobs on `jobs`, and decodes handed to the pipeline: waiting for it to be idle, or running.
-    private var running: Set<Key> = []
+    /// Cheap jobs on `jobs`, with the box each draws for, and decodes handed to the pipeline: waiting for it to be idle, or
+    /// running.
+    private var running: [Key: PictureBox] = [:]
     private var tickets: [(key: Key, ticket: Int)] = []
     /// `wanted` is to be asked anew.
     private var isStale = false
@@ -230,7 +238,7 @@ final class ThumbnailLoader {
     var pendingCount: Int {
         let toCome = queue.indices.filter { i in
             let key = queue[i].key
-            guard !running.contains(key), !tickets.contains(where: { $0.key == key }) else { return false }
+            guard running[key] == nil, !tickets.contains(where: { $0.key == key }) else { return false }
             switch step(entries[key]) {
             case .first: return i >= at.first
             case .better: return i >= at.better
@@ -278,11 +286,17 @@ final class ThumbnailLoader {
         tickets.removeAll { entries[$0.key]?.asked != asks && cancelIdle($0.ticket) }
     }
 
-    /// The step the photo of `entry` is at; nil when it is done. A picture of another box is made again, but that a file has
-    /// none, or none without a decode, holds for every box.
+    /// The step the photo of `entry` is at; nil when it is done. That a file has no picture, or none without a decode, holds for
+    /// every box. A sharp picture of another box is kept while it is no smaller than nine tenths of its size in this one, and
+    /// less than twice as large: so a grid whose cells grow and shrink again reads nothing twice. A larger one is drawn smaller,
+    /// for the memory; for a smaller one a better one is made, never a first one, which would be worse than what is there.
     private func step(_ entry: Entry?) -> Step? {
-        guard let entry, entry.box == box || entry.picture == nil else { return .first }
-        return entry.next
+        guard let entry else { return .first }
+        guard entry.box != box, let picture = entry.picture else { return entry.next }
+        let size = box.fit(picture.width, picture.height)
+        let share = Double(max(picture.width, picture.height)) / Double(max(size.width, size.height))
+        guard entry.isSharp else { return share > 1 ? .first : entry.next ?? .better }
+        return share < 0.9 ? .better : share < 2 ? nil : .first
     }
 
     /// Start `first` and `better` jobs while a thread is free: one is left for `better` only once every photo has had its
@@ -291,14 +305,14 @@ final class ThumbnailLoader {
         while running.count < Self.lanes, at.first < queue.count {
             let item = queue[at.first]
             at.first += 1
-            guard !running.contains(item.key) else { continue }
+            guard running[item.key] == nil else { continue }
             let entry = entries[item.key], step = step(entry)
             if step == .decode, let entry, entry.hasTier {
                 // Its tier, unless it is gone or too small: then `decode`, which waits at this photo, goes on.
                 entry.hasTier = false
                 if let tier = usableTier(item, sharp: true) { start(item, .tier(tier, sharp: true)) }
             } else if step == .first {
-                if let entry, let picture = entry.picture, entry.next == nil, isLarger(picture, than: box) {
+                if let entry, let picture = entry.picture, entry.isSharp {
                     start(item, .picture(picture))
                 } else {
                     start(item, usableTier(item, sharp: false).map { .tier($0, sharp: false) } ?? .file(sharp: false))
@@ -307,9 +321,10 @@ final class ThumbnailLoader {
         }
         while running.count < Self.lanes, at.better < queue.count {
             let item = queue[at.better]
-            guard !running.contains(item.key) else { return }  // its first picture is on the way
+            let made = running[item.key]
+            guard made != box else { return }  // its first picture is on the way
             at.better += 1
-            guard step(entries[item.key]) == .better else { continue }
+            guard made == nil, step(entries[item.key]) == .better else { continue }
             start(item, usableTier(item, sharp: true).map { .tier($0, sharp: true) } ?? .file(sharp: true))
         }
     }
@@ -318,7 +333,7 @@ final class ThumbnailLoader {
     private func handDecodes() {
         while tickets.count < Self.lanes, at.decode < at.better {
             let item = queue[at.decode]
-            guard !running.contains(item.key), entries[item.key]?.hasTier != true else { return }
+            guard running[item.key] == nil, entries[item.key]?.hasTier != true else { return }
             at.decode += 1
             guard step(entries[item.key]) == .decode, !tickets.contains(where: { $0.key == item.key }) else { continue }
             let url = item.file.url, listing = listing, box = box, decode = maker.decode
@@ -343,13 +358,8 @@ final class ThumbnailLoader {
         usableTier(item.file, at: item.position, sharp: sharp)
     }
 
-    private func isLarger(_ picture: CGImage, than box: PictureBox) -> Bool {
-        let size = box.fit(picture.width, picture.height)
-        return picture.width >= size.width && picture.height >= size.height
-    }
-
     private func start(_ item: Item, _ pixels: Pixels) {
-        running.insert(item.key)
+        running[item.key] = box
         let url = item.file.url, listing = listing, box = box, cheap = maker.cheap
         // A tier is let go on the queue, after the draw: a screen tier the cache dropped meanwhile is freed there.
         jobs.async { [weak self] in
@@ -386,8 +396,9 @@ final class ThumbnailLoader {
 
     /// `delivery` is nil when the photos were listed by new names meanwhile (`timed`): the view is asked for them.
     private func finished(_ item: Item, _ delivery: Delivery?, fromTier: Bool, for box: PictureBox) {
-        running.remove(item.key)
+        running[item.key] = nil
         guard let delivery else { return askAgain() }
+        if box != self.box { at = (0, 0, 0) }  // made for the box before: its next step may have passed it while it ran
         guard !isTooLate(item, for: box) else { return startJobs() }
         switch delivery.made {
         case .picture(_, let isSharp):
@@ -404,7 +415,6 @@ final class ThumbnailLoader {
         case .unreadable:
             store(item, delivery, for: box, next: nil, source: "the file")
         }
-        if box != self.box { at.first = 0 }  // made for the box before: `first` passed it while it ran
         if delivery.isMissing { lookAgain(item) }
         startJobs()
     }
@@ -413,9 +423,9 @@ final class ThumbnailLoader {
         tickets.removeAll { $0.key == item.key }
         guard let delivery else { return askAgain() }
         madeByDecoding += 1
+        if box != self.box { at = (0, 0, 0) }
         guard !isTooLate(item, for: box) else { return startJobs() }
         store(item, delivery, for: box, next: nil, source: "the file decoded")
-        if box != self.box { at.first = 0 }
         if delivery.isMissing { lookAgain(item) }
         startJobs()
     }
@@ -425,9 +435,11 @@ final class ThumbnailLoader {
     }
 
     /// What a job made for the box before is not kept once the photo is done for this one (the box changed and changed back
-    /// while it ran): the photo is in no queue any more, and nothing would replace that picture.
+    /// while it ran): the photo is in no queue any more, and nothing would replace that picture. Nor is a small one, for a box
+    /// that has grown since, in place of a larger one that was to be drawn smaller.
     private func isTooLate(_ item: Item, for box: PictureBox) -> Bool {
-        box != self.box && step(entries[item.key]) == nil
+        guard box != self.box, let entry = entries[item.key] else { return false }
+        return step(entry) == nil || box.longSide < self.box.longSide && entry.picture.map { max($0.width, $0.height) > box.longSide } ?? false
     }
 
     /// The file was not there under the name the job had. Where the photo is wanted under another one by now (another app
@@ -449,8 +461,8 @@ final class ThumbnailLoader {
         entry.box = box
         entry.next = next
         entry.hasTier = false
-        if case .picture(let image, _) = delivery.made {
-            entry.picture = image
+        if case .picture(let image, let isSharp) = delivery.made {
+            (entry.picture, entry.isSharp) = (image, isSharp)
             let size = Entry.emptyBytes + image.bytesPerRow * image.height
             bytes += size - entry.bytes
             entry.bytes = size
