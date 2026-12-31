@@ -172,7 +172,8 @@ final class SelfTestTests: ViewerTestCase {
             wasInFront = viewer.gridInFront
         }
         defer { end() }
-        let grid = try runGrid(120, steps: 2, returns: 3, prepare: { _, urls in
+        // (More than a page of any display has: 32 columns and 18 rows at 5120 x 2880 points.)
+        let grid = try runGrid(700, steps: 2, returns: 3, prepare: { _, urls in
             for photo in [10, 13] { try Data("no picture".utf8).write(to: urls[photo]) }
         }, refreshes: { [unowned self] _, tick in
             guard let grid = viewer?.grid else { return {} }
