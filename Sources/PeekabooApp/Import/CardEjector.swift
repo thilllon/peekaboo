@@ -47,6 +47,7 @@ struct CardEjector {
             if let error, let said, !DiskImageEjector.isBusy(error) { (reason, tries) = (said, 3) }
             if tries == 3 { return left.contains(volumes[0]) ? .failed(reason) : .partly(reason, left[0]) }
             Thread.sleep(forTimeInterval: hooks.ejectAgainAfter)
+            left = mounted
         }
         return .gone
     }

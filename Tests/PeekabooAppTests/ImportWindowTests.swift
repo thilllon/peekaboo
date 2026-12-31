@@ -2358,6 +2358,25 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertEqual(mac.ejects, [])
     }
 
+    /// The card is in use, and before the next try another one, of the same name, is at its place: that one is not ejected.
+    func testTheNextCardIsNotEjectedByTheNextTry() {
+        let card = mac.mounts.appendingPathComponent("EOS_DIGITAL", isDirectory: true)
+        let asked = OSAllocatedUnfairLock(initialState: 0), ejects = OSAllocatedUnfairLock(initialState: 0)
+        var hooks = mac.hooks
+        hooks.volumes = { [.init(url: card, isReadOnly: false, isLocal: true, owner: getuid())] }
+        // (It is the same card before the first try and after it.)
+        hooks.disk = { _ in
+            let n = asked.withLock { $0 += 1; return $0 }
+            return DiskDescription(isRemovable: true, fileSystem: "exfat", volumeName: "EOS_DIGITAL", isEjectable: true, media: [n <= 2 ? 1 : 2])
+        }
+        let end = CardEjector(volumes: [card], media: [1], hooks: hooks) { _ in
+            ejects.withLock { $0 += 1 }
+            throw ImportMac.isBusy
+        }.run()
+        XCTAssertEqual(ejects.withLock { $0 }, 1)
+        XCTAssertEqual(end, .gone)
+    }
+
     /// Import Anyway was pressed for the first card, and the second one, which has photos of before too, came in while it was still
     /// compared: these are not copied, and its row says so, also once it is ejected.
     func testWhatIsSaidOfACardThatCameDuringImportAnyway() throws {
