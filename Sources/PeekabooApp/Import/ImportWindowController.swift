@@ -19,6 +19,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         var mounts = "/Volumes/"
         /// The disk of a folder that photos are to go to; nil when the folder or its disk is not there. Asked on the utility queue.
         var destination: (URL) -> ImportDisk? = { _ in nil }
+        /// What was imported before; nil: nothing is known of it, and nothing kept.
+        var record: ImportRecord?
         /// Where the mount and unmount notifications come from; asked on the utility queue.
         var notifications: () -> NotificationCenter = { .default }
         /// Ask for a folder; its path, `~/…` in the home folder.
@@ -35,7 +37,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
         static let live = Hooks(
             volumes: { AppInstall.mountedVolumes() }, disk: { DiskDescription($0) },
-            destination: { ImportDisk(folder: $0) }, notifications: { NSWorkspace.shared.notificationCenter },
+            destination: { ImportDisk(folder: $0) }, record: .standard, notifications: { NSWorkspace.shared.notificationCenter },
             chooseFolder: FilesPane.chooseFolder, untickedBackup: { UserDefaults.standard.string(forKey: untickedBackupKey) },
             keepUntickedBackup: { UserDefaults.standard.set($0, forKey: untickedBackupKey) },
             askQuit: { $0.run() }, bounce: { if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) } })
@@ -99,17 +101,34 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         let places: [ImportPlan.Place]
         let spaces: [ImportPlan.Space]
         let isOneDisk: Bool?
+        /// What To had before and lacks now, and where that was looked for: Import leaves it out, and Import Anyway does not.
+        let before: Int
+        let beforeFolder: String?
+        let hasSpaceForBefore: Bool
+        /// Files that a place lacks or that To had before, each once.
+        let lacking: Int
+        /// It is what a press on Import Anyway copies, and nothing to show: Import would copy less.
+        let isAnyway: Bool
         /// By the path of each card and folder.
         let counts: [String: ImportPlan.Count]
 
         init(_ plan: ImportPlan, folder: String) {
             (destinations, self.folder) = (plan.request.destinations, folder)
             (files, bytes, example, places, spaces) = (plan.items.count, plan.bytes, plan.example, plan.places, plan.spaces)
-            isOneDisk = plan.isOneDisk
+            (isOneDisk, before, beforeFolder) = (plan.isOneDisk, plan.before, plan.beforeFolder)
+            (hasSpaceForBefore, lacking, isAnyway) = (plan.hasSpaceForBefore, plan.lacking, !plan.request.anyway.isEmpty)
             counts = plan.countsByPath
         }
 
         var canStart: Bool { files > 0 && spaces.allSatisfy(\.isEnough) }
+
+        /// `Not enough space on Backup: 8 MB to copy, 5 MB free.`
+        var noSpace: String? {
+            let full = spaces.filter { !$0.isEnough }, size = ImportWindowController.size
+            return files == 0 || full.isEmpty ? nil : full.map {
+                "Not enough space on \($0.volume): \(size($0.needed)) to copy, \(size(max(0, $0.free))) free."
+            }.joined(separator: " ")
+        }
     }
 
     /// How an import went: the report, its first line, the others and how many those are.
@@ -186,6 +205,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             if !isOpen { rest() }
         }
     }
+    /// The last press was on Import Anyway: the cards and folders, by their paths, of which it brings all that To lacks. One that comes
+    /// in while it still compares is none of them: nobody asked for what To had before of that one.
+    private var anyway: Set<String> = []
     /// The import that runs.
     private var copier: ImportCopier?
     private var isStopping = false
@@ -245,6 +267,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     private let bottom = NSStackView()
     private(set) var showButton: NSButton!
     private(set) var importButton: NSButton!
+    private let buttons = NSStackView()
+    /// Copies also what To had before, once: made when a card first has such photos, and there only while one does.
+    private(set) var anywayButton: NSButton?
     private static let width: CGFloat = 620
     private static let importTitle = "Import"
 
@@ -346,7 +371,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             guard !Self.isSecondClick(NSApp.currentEvent) else { return }
             if importButton.title == Self.importTitle { startImport() } else { stop() }
         }
-        let buttons = NSStackView(views: [NSView(), showButton, importButton])
+        for view in [NSView(), showButton, importButton] as [NSView] { buttons.addArrangedSubview(view) }
         for view in [status, bar, buttons] { bottom.addArrangedSubview(view) }
         bottom.orientation = .vertical
         bottom.alignment = .leading
@@ -447,14 +472,27 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         if rows.contains(where: { row in row.isTicked && !before.contains { $0.source == row.source } }) { outcome?.isPast = true }
         let isOther = rows.map(\.source) != before.map(\.source)
         if isOther { offer = nil }
-        if isOther || rows.contains(where: \.isLooking) { forgetComparisons() }
+        // Another card of the same name may come to the same place, with other photos under the same paths.
+        forgetComparisons(under: before.filter { old in !rows.contains { $0.source == old.source } }
+            + rows.filter { row in row.isLooking || !before.contains { $0.source == row.source } })
         // (Always: the disk of To or of the second place may be what came or went.)
         replan()
         redraw()
     }
 
-    /// Another card of the same name may come to the same place, with other photos under the same paths.
-    private func forgetComparisons() { queue.async { [compared] in compared.pairs = [:] } }
+    /// What was read of `rows` counts no more. (What is known of the other cards stays: to read it again can take seconds.)
+    private func forgetComparisons(under rows: [Row]) {
+        guard !rows.isEmpty else { return }
+        let paths = rows.map { $0.source.root.path + "/" }
+        queue.async { [compared, record = hooks.record] in
+            func isUnder(_ file: URL) -> Bool {
+                let path = file.path
+                return paths.contains(where: path.hasPrefix)
+            }
+            compared.pairs = compared.pairs.filter { !isUnder($0.key.a) && !isUnder($0.key.b) }
+            record?.forget(isUnder)
+        }
+    }
 
     /// The rows' cards and folders, with names that tell them apart.
     private var named: [ImportSource] { ImportSource.apart(rows.map(\.source)) }
@@ -476,11 +514,15 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// What is shown of them may be another card's now. To be followed by a `look`, as the listing under way ends here.
-    private func forgetListings(at path: String? = nil) {
+    /// What is shown of them, or of those on `volume`, may be another card's now. To be followed by a `look`, as the listing under way
+    /// ends here.
+    private func forgetListings(on volume: String? = nil) {
         planning?.raise()
-        for index in rows.indices where path == nil || rows[index].source.root.path == path { rows[index].state = .looking }
+        for index in rows.indices where volume.map({ Self.isOn($0, rows[index].source.root.path) }) != false { rows[index].state = .looking }
     }
+
+    /// The card or folder at `path` is the volume at `volume`, or lies on it.
+    private static func isOn(_ volume: String, _ path: String) -> Bool { path == volume || path.hasPrefix(volume + "/") }
 
     /// While the window is open: hear of cards that are put in or taken out (`DiskImageUpdate.start` says why on the queue).
     private func watchVolumes() {
@@ -495,7 +537,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                     DispatchQueue.main.async {
                         guard let self, self.isOpen else { return }
                         if let volume {
-                            self.forgetListings(at: volume)
+                            self.forgetListings(on: volume)
+                            self.anyway = self.anyway.filter { !Self.isOn(volume, $0) }
                             if name == NSWorkspace.didMountNotification, self.outcome?.counts[volume] != nil { self.outcome?.isPast = true }
                         }
                         self.look()
@@ -509,17 +552,20 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// before; one that comes while the folder is looked up waits for it.
     func add(_ path: String) {
         if isStarting { stop() }
+        planning?.raise()  // it may read a card for seconds, which the folder would wait for; `replan` goes on with it
         let url = Self.url(path)
         queue.async { [weak self] in
             let source = ImportSource(folder: url)
             DispatchQueue.main.async {
-                guard let self, let source, !self.isImporting else { return }
+                guard let self, !self.isImporting else { return }
+                guard let source else { return self.replan() }
+                let row = Row(source: source, isAdded: true, isTicked: true)
                 if let index = self.rows.firstIndex(where: { $0.source.root.path == source.root.path }) {
                     self.rows[index].isTicked = true
                 } else {
-                    self.rows.append(Row(source: source, isAdded: true, isTicked: true))
+                    self.rows.append(row)
                 }
-                self.forgetComparisons()
+                self.forgetComparisons(under: [row])
                 self.outcome = nil
                 self.replan()
                 if self.isOpen { self.draw() } else { self.redraw() }
@@ -614,8 +660,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// List what is ticked and work out what the window as it is would copy, on the queue, then list what is not ticked; a newer
-    /// request ends the one before. Always listed anew: photos come into a folder, and change on a card, while the window is
-    /// open, and nobody may be told that everything is there because it once was. (30 ms for 10,000 files on the SSD.)
+    /// request ends the one before. What was imported before is known at once by name, size and time; that it is the same photo takes
+    /// reading 64 KB of each, seconds for a card of thousands: that comes last, and first when Import waits for it. Always listed anew:
+    /// photos come into a folder, and change on a card, while the window is open, and nobody may be told that everything is there
+    /// because it once was. (30 ms for 10,000 files on the SSD.)
     private func replan() {
         guard isOpen || isStarting, !isImporting else { return }
         planning?.raise()
@@ -626,6 +674,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
         guard hasLooked else { return }  // `found` goes on
         let flag = Flag(), destinations = destinations, folder = folder, hooks = hooks, starts = isStarting
+        let anyway = starts ? anyway : []
         let ticked = zip(rows, named).filter { $0.0.isTicked && place != nil }.map(\.1)
         let others = zip(rows, named).filter { !$0.0.isTicked || place == nil }.map(\.1)
         planning = flag
@@ -646,18 +695,23 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                 return files.map { (source, $0) }
             }
             let found = ticked.compactMap(list)
-            if let place, !flag.isUp {
-                let request = ImportPlan.Request(sources: found.map(\.0), destinations: destinations, folder: place)
+            /// True when a card is to be read to be sure.
+            func plan(reads: Bool) -> Bool {
+                guard let place, !flag.isUp else { return false }
+                let sources = found.map(\.0), comeAnyway = sources.indices.filter { anyway.contains(sources[$0].root.path) }
+                let request = ImportPlan.Request(sources: sources, destinations: destinations, folder: place, anyway: Set(comeAnyway))
                 let made = Result {
-                    try ImportPlan.make(request, files: found.map(\.1), compared: &compared.pairs, mounts: hooks.mounts,
-                                        disk: hooks.destination, isStopped: { flag.isUp })
+                    try ImportPlan.make(request, files: found.map(\.1), compared: &compared.pairs, record: hooks.record, reads: reads,
+                                        mounts: hooks.mounts, disk: hooks.destination, isStopped: { flag.isUp })
                 }
-                let offer = made.map { $0.map { Offer($0, folder: folder) } }
+                let offer = made.map { $0.map { Offer($0, folder: folder) } }, plan = try? made.get()
                 // (Only an import needs the files. Waits for it, as the end of the import does.)
-                let plan = starts ? try? made.get() : nil
-                DispatchQueue.main.sync { self?.planned(offer, plan, flag) }
+                DispatchQueue.main.sync { self?.planned(offer, starts ? plan : nil, flag) }
+                return plan?.isUnread == true
             }
+            let isUnread = plan(reads: starts)
             for source in others { _ = list(source) }
+            if isUnread { _ = plan(reads: true) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, planning === flag, isComparing else { return }
@@ -679,8 +733,14 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             sameDisk = nil
             cannotImport("\(error)")
         case .success(let made):
+            let begins = isStarting && plan != nil && made?.canStart == true
+            // What Import Anyway would copy is never shown as what Import would, whether it cannot begin or was taken back.
+            if made?.isAnyway == true, !begins, isOpen {
+                isStarting = false
+                return replan()
+            }
             (offer, problem, sameDisk) = (made, nil, made?.isOneDisk == true ? destinations : nil)
-            if isStarting, let plan, made?.canStart == true { return begin(plan) }
+            if begins, let plan { return begin(plan) }
             isStarting = false
         }
         redraw()
@@ -725,12 +785,15 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     private func isForPlaces(_ offer: Offer) -> Bool { offer.destinations == destinations && offer.folder == folder }
 
-    /// The window may show something that the last import was not about: other places, other cards or files, or more to copy than that
-    /// import left. One that did not begin, as a disk was away, can begin now.
+    /// The window may show something that the last import was not about: other places, other cards or files, or more that is not there
+    /// than that import left, to copy or from before. Of one that did not begin, as a disk was away, nothing is true any more once the
+    /// places can be looked into; only that there is no room for the files is said instead (`reason`).
     private func age() {
         guard let outcome, !outcome.isPast else { return }
         let report = outcome.report
-        func isNews(_ offer: Offer) -> Bool { report.refused == nil ? offer.files > report.left : offer.canStart }
+        func isNews(_ offer: Offer) -> Bool {
+            report.refused == nil ? offer.lacking > report.left + report.before : offer.files == 0 || offer.canStart
+        }
         self.outcome?.isPast = outcome.destinations != destinations || areOthers(than: outcome.counts)
             || !isLooking && !isOfferOld && offer.map(isNews) ?? false
     }
@@ -744,8 +807,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         guard let outcome else { return offeredText }
         guard outcome.isPast else {
             // With why Import is off, when there is something to import: the disk of a place may have gone since, or be full.
-            guard let reason else { return outcome.first }
-            return outcome.report.refused == nil ? outcome.first + " " + reason : reason
+            guard let more = reason ?? again(outcome.report) else { return outcome.first }
+            return outcome.report.refused == nil ? outcome.first + " " + more : more
         }
         let now = offeredText
         return now == " " ? outcome.past : now + "\n" + outcome.past
@@ -756,7 +819,15 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         guard rows.contains(where: { row in
             if row.isTicked, case .listed(let listing) = row.state { listing.files > 0 } else { false }
         }) else { return nil }
-        return problem ?? (offer.map { $0.files > 0 && !$0.canStart } == true && !isLooking && !isOfferOld ? offerText : nil)
+        return problem ?? (isLooking || isOfferOld ? nil : offer?.noSpace)
+    }
+
+    /// After an import, what Import Anyway does about the files of before that To did not get, or why it is not there.
+    private func again(_ report: ImportReport) -> String? {
+        guard let offer, offer.before > 0, !isBusy, !isLooking, !isOfferOld else { return nil }
+        let them = offer.before != report.before ? ImportReport.files(offer.before) : offer.before == 1 ? "it" : "them"
+        guard offer.hasSpaceForBefore else { return "There is not enough space to copy \(them) there." }
+        return report.before > 0 ? "\(ImportReport.anyway) copies \(them) there." : nil  // (else the report names it)
     }
 
     /// What Import would do, or why it is off.
@@ -767,15 +838,20 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     private var offerText: String {
         guard let offer, !isLooking, !isOfferOld else { return " " }
+        // Never that they are there, nor that they are anywhere: somebody may format the card because of it.
+        var before = ""
+        if offer.before > 0 {
+            let them = offer.before == 1 ? "it" : "them"
+            before = ImportReport.before(offer.before, offer.places[0].folder, offer.beforeFolder)
+                + (offer.hasSpaceForBefore ? ": \(ImportReport.anyway) copies \(them)" : ". There is not enough space to copy \(them)")
+                + (offer.files > 0 ? " there too." : " there.")
+        }
         guard offer.files > 0 else {
+            guard before.isEmpty else { return before }
             guard offer.counts.values.contains(where: { $0.files > 0 }) else { return " " }
             return unlisted.isEmpty ? "Everything is there already." : "Everything that could be read is there already."
         }
-        let full = offer.spaces.filter { !$0.isEnough }
-        guard full.isEmpty else {
-            return full.map { "Not enough space on \($0.volume): \(Self.size($0.needed)) to copy, \(Self.size(max(0, $0.free))) free." }
-                .joined(separator: " ")
-        }
+        if let noSpace = offer.noSpace { return noSpace + (before.isEmpty ? "" : " " + before) }
         let free = offer.spaces.enumerated().map { "\(Self.size($1.free))\($0 == 0 ? " free" : "") on \($1.volume)" }.joined(separator: ", ")
         // Where they go, when one of two places has some of them already.
         let lacking = offer.places.filter { $0.needs > 0 }
@@ -783,7 +859,11 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         let each = only.isEmpty && lacking.contains { $0.needs < offer.files }
             ? ": " + lacking.map { "\($0.needs.formatted()) to \($0.name)" }.joined(separator: ", ") : ""
         return "\(ImportReport.files(offer.files)) to copy\(only), \(Self.size(offer.bytes))\(each). \(free)."
+            + (before.isEmpty ? "" : " " + before)
     }
+
+    /// Import Anyway has something to copy that Import would leave out, and room for it.
+    private var canStartAnyway: Bool { !isBusy && !isLooking && !isOfferOld && offer.map { $0.before > 0 && $0.hasSpaceForBefore } == true }
 
     private static func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 
@@ -820,13 +900,16 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         return true
     }
 
-    /// `2,310 files, 96.4 GB · 1,204 new`, or why there is nothing.
+    /// `2,310 files, 96.4 GB · 1,204 new · 84 imported before, not found`, or why there is nothing.
     private func text(of row: Row) -> String {
         guard case .listed(let listing) = row.state else { return row.isLooking ? "Looking…" : "" }
         var parts = [listing.files == 0 ? "No photos" : "\(ImportReport.files(listing.files)), \(Self.size(listing.bytes))"]
         if listing.files > 0, row.isTicked, let offer, isForPlaces(offer), let count = offer.counts[row.source.root.path],
            !Self.isOld(count, listing) {
-            parts.append(count.new == 0 ? "nothing new" : count.new == count.files ? "all new" : "\(count.new.formatted()) new")
+            if count.new > 0 || count.before == 0 {
+                parts.append(count.new == 0 ? "nothing new" : count.new == count.files ? "all new" : "\(count.new.formatted()) new")
+            }
+            if count.before > 0 { parts.append("\(count.before.formatted()) imported before, not found") }
         }
         if !listing.unread.isEmpty { parts.append("\(listing.unread.count.formatted()) cannot be read") }  // files and folders
         return parts.joined(separator: " · ")
@@ -850,7 +933,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                 let box = NSButton(checkboxWithTitle: "", target: target, action: #selector(ControlAction.fire(_:)))
                 objc_setAssociatedObject(box, &Self.targetKey, target, .OBJC_ASSOCIATION_RETAIN)
                 box.lineBreakMode = .byTruncatingMiddle
-                box.widthAnchor.constraint(lessThanOrEqualToConstant: 480).isActive = true
+                box.widthAnchor.constraint(lessThanOrEqualToConstant: 508).isActive = true
                 box.toolTip = path
                 let note = SettingsForm.noteLabel("")
                 note.isHidden = true
@@ -943,7 +1026,21 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         // Stop has no key: a stray one stops nothing.
         _ = Self.set(importButton, \.keyEquivalent, isBusy ? "" : "\r")
         _ = Self.set(importButton, \.isEnabled, isBusy ? !isStopping : offer?.canStart == true && !isLooking)
+        if canStartAnyway || anywayButton != nil {
+            let button = anywayButton ?? makeAnyway()
+            _ = Self.set(button, \.isHidden, !canStartAnyway)
+            _ = Self.set(button, \.toolTip, offer.map { "Also copies the files that were imported into \($0.places[0].folder) before" })
+        }
         return isNew
+    }
+
+    private func makeAnyway() -> NSButton {
+        let button = form.button(ImportReport.anyway) { [weak self] in
+            if let self { startImport(anyway: Set(rows.filter(\.isTicked).map(\.source.root.path))) }
+        }
+        buttons.insertArrangedSubview(button, at: 0)
+        (anywayButton, hasNewViews) = (button, true)
+        return button
     }
 
     /// Where the first photo goes.
@@ -979,18 +1076,19 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: Importing
 
-    private func startImport() {
+    /// `anyway`: of which cards and folders what To had before comes too, this once.
+    private func startImport(anyway: Set<String> = []) {
         guard !isBusy else { return }
         // What was typed last counts: the end of the editing says it.
         window?.makeFirstResponder(nil)
         outcome = nil
-        isStarting = true
+        (self.anyway, isStarting) = (anyway, true)
         replan()
         draw()
     }
 
     private func begin(_ plan: ImportPlan) {
-        let copier = ImportCopier(plan)
+        let copier = ImportCopier(plan, record: hooks.record)
         hooks.willCopy(copier)
         self.copier = copier
         isStarting = false
@@ -1044,7 +1142,11 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
 
     /// What the viewer says at the end when the window is closed.
     static func toast(_ report: ImportReport, key: String?) -> String {
-        if report.isAllWell { return "\(ImportReport.files(report.copied)) imported\(report.destination) and checked" }
+        if report.isAllWell {
+            return "\(ImportReport.files(report.copied)) imported\(report.destination) and checked" + (report.before == 0 ? ""
+                : "; \(report.before.formatted()) imported before \(report.before == 1 ? "was" : "were") not found in "
+                    + (report.beforeFolder ?? ImportReport.anyFolder))
+        }
         if let refused = report.refused { return "Import: " + refused }
         let missing = report.missing
         let more = key.map { " (\($0) shows \(missing == 1 ? "it" : missing > 1 ? "them" : "more"))" } ?? ""
@@ -1095,19 +1197,21 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         guard isBusy, !isStopping else { return true }
         let all = copier?.plan.items.count ?? 0, left = all - (copier?.progress.files ?? 0)
         guard left > 0 || isStarting else { return true }
-        guard hooks.askQuit(Self.question(left: left, of: all)) == .stop else { return false }
+        guard hooks.askQuit(Self.question(left: left, of: all, isAnyway: copier?.needsAnyway ?? !anyway.isEmpty)) == .stop
+        else { return false }
         if isBusy { stop() }  // (it may have ended while the question was up)
         return true
     }
 
-    /// `all` 0: Import was just pressed, and nothing is known yet.
-    static func question(left: Int, of all: Int) -> InstallAlert<QuitChoice> {
-        InstallAlert(message: "Photos are still being imported.",
-                     information: all == 0 ? "No file is copied yet. The next import brings them all."
-                         : "\(left.formatted()) of \(ImportReport.files(all)) \(left == 1 ? "is" : "are") not copied yet. "
-                             + "The next import goes on where this one stopped.",
-                     buttons: [.init(title: "Keep Importing", choice: .keep), .init(title: "Stop and Quit", choice: .stop)],
-                     escape: .keep)
+    /// `all` 0: Import was just pressed, and nothing is known yet. `isAnyway`: Import alone would not bring all that is left.
+    static func question(left: Int, of all: Int, isAnyway: Bool = false) -> InstallAlert<QuitChoice> {
+        let next = isAnyway ? ImportReport.anyway : "The next import"
+        return InstallAlert(message: "Photos are still being imported.",
+                            information: all == 0 ? "No file is copied yet. \(next) brings them all."
+                                : "\(left.formatted()) of \(ImportReport.files(all)) \(left == 1 ? "is" : "are") not copied yet. "
+                                    + "\(next) goes on where this one stopped.",
+                            buttons: [.init(title: "Keep Importing", choice: .keep), .init(title: "Stop and Quit", choice: .stop)],
+                            escape: .keep)
     }
 }
 

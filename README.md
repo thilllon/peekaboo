@@ -99,7 +99,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   side and steps through them alone, and ⌥⌘A brings back the selections let go by mistake, one after the other. The rows are
   painted on other threads before they scroll into view, 100,000 photos scroll like 100, and closed it costs nothing.
 - Import from cards (⇧⌘I): copies what is new on every card that is in, all at once, into a folder by day, by card or with a name
-  of yours, and to a second disk in the same go; it never overwrites, renames or deletes anything. Every file is read once from
+  of yours, and to a second disk in the same go; it never overwrites, renames or deletes anything. What you trashed since does
+  not come back from a card that was not emptied, unless you ask for it. Every file is read once from
   the card, read back from each disk and compared before it gets its name, and what could not be copied is listed by name. Look
   through the first photos and mark them while the rest is copied.
 - A metadata window (⌘I): every EXIF, IPTC and XMP field of the photo on screen (a RAW's XMP sidecar too) and a map for

@@ -6,6 +6,8 @@ import IOKit
 public struct ImportDisk: Equatable, Sendable {
     /// Its name, as Finder shows it.
     public var name: String
+    /// Its volume's own number, which it got when it was formatted; nil when it has none (some servers).
+    public var volume: String?
     /// The same for volumes that share their free space: those of one APFS container.
     public var pool: String
     /// What an import can take there, in blocks of `block` bytes.
@@ -16,8 +18,10 @@ public struct ImportDisk: Equatable, Sendable {
     /// whose file may be on any disk.
     public var drives: Set<UInt64>
 
-    public init(name: String, pool: String, free: Int64, block: Int64 = 4096, isReadOnly: Bool = false, drives: Set<UInt64> = []) {
+    public init(name: String, pool: String, free: Int64, block: Int64 = 4096, isReadOnly: Bool = false, drives: Set<UInt64> = [],
+                volume: String? = nil) {
         (self.name, self.pool, self.free, self.block, self.isReadOnly, self.drives) = (name, pool, free, block, isReadOnly, drives)
+        self.volume = volume
     }
 
     /// Of the folder at `folder`. nil when there is none, or when the disk that its path names is not connected: the folder where
@@ -32,6 +36,7 @@ public struct ImportDisk: Equatable, Sendable {
         guard !String(cString: resolved).hasPrefix(mounts) || text(volume.f_mntonname).hasPrefix(mounts) else { return nil }
         let values = try? folder.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeAvailableCapacityForImportantUsageKey])
         name = values?.volumeLocalizedName ?? folder.lastPathComponent
+        self.volume = ResumePositions.uuid(ofVolumeAt: folder.path)
         let device = text(volume.f_mntfromname).split(separator: "/").last.map(String.init) ?? ""  // disk3s5
         let container = device.hasPrefix("disk") ? device.dropFirst(4).prefix(while: \.isNumber) : ""
         pool = text(volume.f_fstypename) == "apfs" && !container.isEmpty ? "disk\(container)" : "\(st.st_dev)"

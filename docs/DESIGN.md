@@ -1002,6 +1002,30 @@ viewers score 21–26 dB and alias 10–25× more.
   the end of the first that has everything; when none has, of the one with the most photos. Pressed again
   (`ViewerWindowController.open(imported:)`), it leaves a viewer that is on a photo of theirs and browses them, or a tree that
   lists them, as it is; folders that came since join them, around the photo on screen.
+  What was imported before is in a file of its own (`ImportRecord`), as the folders cannot tell it: 16 bytes for each
+  copy, only ever appended to. 8 are of a hash of the destination and of the file's name, size and time on the card, 8
+  of one of its content: no name and no path is in it, and what is damaged in it matches nothing. The destination counts
+  by its volume's UUID, its inode and when it was made (all times without whole quarters of an hour, by which those of a
+  FAT disk move with the time zone). A record of the photos alone would copy nothing to a disk that replaces a broken
+  one; so what was in one To says nothing of another one, nor of a folder in it or around it, and one that is renamed is
+  still itself. The plan asks it only for a file that To lacks (0.5 µs each, and 0.3 ms to read 100,000 entries, 5 ms
+  for a million: so it never shrinks, and is read again for every plan). An entry that fits leaves nothing out until the
+  content is compared. The first 64 KB of a RAW, a JPEG and a HEIF hold the time to a fraction of a second, the camera's
+  serial number or the thumbnail (looked up in the corpus's files of five makers); those of a TIFF are nearly the same
+  in every one, and a video or a sound may begin like another, so of all others it is the first, the middle and the last
+  64 KB. That takes 6 s for 5,000 photos of a card that gives 90 MB/s: so the window shows the plan that the names,
+  sizes and times give (`isUnread`, 60 ms after it opened), and then the one that has read, which is the only one that
+  is ever copied. What was read, or could not be, is kept until that card goes; a folder that is added or another card
+  interrupts the reading, which then goes on. The copier takes the same bytes from what it hashes anyway. It hands an
+  entry over once the destination's folders are flushed and `F_FULLFSYNC` has returned without an error, at the end and
+  at a file's end when a minute has passed (`keepsAfter`): a crash may cost entries, and then what was culled comes once
+  more, but no entry is of a photo that the disk did not keep. A file that To had is not in the plan, or only for the
+  second place, and is counted (`before`) apart from what is there; nothing that the window says is made from the two
+  together. The other folders of To are not listed (they can hold any number of photos), so all that is said of such a
+  file is that it is not found where it would go, and where that is (`beforeFolder`). Import Anyway asks for them by
+  card (`Request.anyway`); its plan is never shown as what Import does, and what of it is left says which button goes on
+  (`needsAnyway`). A later version's file is left alone, half an entry at the end is cut off by the next writer, and
+  writers take turns (`flock`).
   Renaming (#125, `file.rename`, `batch.*:file.rename`) is another such job: the names are made off the main thread
   (`RenameTemplate.renames`: the capture metadata from the sweep's `CaptureIndex`, else `CaptureMetadata.read` for a
   file it has not reached), checked before any is made (`FileOperations.renameConflict`, by the name stem, which the

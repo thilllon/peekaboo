@@ -8,6 +8,8 @@ class ImportTestCase: XCTestCase {
     private(set) var to: URL!
     /// The disk of a folder of the test: the real one, unless `addBackup` made two up.
     var disk: (URL) -> ImportDisk? = { ImportDisk(folder: $0) }
+    /// What was imported before: a file of the test, when one gives it.
+    var record: ImportRecord?
     /// Noon of 26 December 2026 here.
     let noon = DateComponents(calendar: .current, year: 2026, month: 12, day: 26, hour: 12).date!.timeIntervalSince1970
 
@@ -62,17 +64,21 @@ class ImportTestCase: XCTestCase {
         try XCTUnwrap(ImportSource(folder: root.appendingPathComponent(name, isDirectory: true)))
     }
 
-    func plan(_ names: [String], folder: String = "{date}", onto destinations: [URL]? = nil) throws -> ImportPlan {
+    /// `anyway`: those of `names` that Import Anyway was pressed for.
+    func plan(_ names: [String], folder: String = "{date}", onto destinations: [URL]? = nil, anyway: [String] = [],
+              reads: Bool = true) throws -> ImportPlan {
         var compared: [ImportPlan.Pair: Bool] = [:]
-        return try plan(names, folder: folder, onto: destinations, compared: &compared)
+        return try plan(names, folder: folder, onto: destinations, anyway: anyway, reads: reads, compared: &compared)
     }
 
-    func plan(_ names: [String], folder: String = "{date}", onto destinations: [URL]? = nil,
+    func plan(_ names: [String], folder: String = "{date}", onto destinations: [URL]? = nil, anyway: [String] = [], reads: Bool = true,
               compared: inout [ImportPlan.Pair: Bool]) throws -> ImportPlan {
         let sources = try names.map(source)
         let files = try sources.map { try XCTUnwrap($0.list()).files }
-        let request = ImportPlan.Request(sources: sources, destinations: destinations ?? [to], folder: try ImportFolder(folder))
-        let plan = try ImportPlan.make(request, files: files, compared: &compared, mounts: root.path + "/", disk: disk)
+        let request = ImportPlan.Request(sources: sources, destinations: destinations ?? [to], folder: try ImportFolder(folder),
+                                         anyway: Set(names.indices.filter { anyway.contains(names[$0]) }))
+        let plan = try ImportPlan.make(request, files: files, compared: &compared, record: record, reads: reads,
+                                       mounts: root.path + "/", disk: disk)
         return try XCTUnwrap(plan)
     }
 
@@ -94,7 +100,7 @@ class ImportTestCase: XCTestCase {
 
     @discardableResult
     func copy(_ plan: ImportPlan, pieceSize: Int = 64 << 10, _ prepare: (ImportCopier) -> Void = { _ in }) -> ImportReport {
-        let copier = ImportCopier(plan, pieceSize: pieceSize)
+        let copier = ImportCopier(plan, record: record, pieceSize: pieceSize)
         copier.wentWithItsDisk = { _ in true }  // a folder that a test moves is a disk that is taken out
         prepare(copier)
         var report = copier.run()
