@@ -432,7 +432,7 @@ viewers score 21–26 dB and alias 10–25× more.
   and format (the first frames, every frame of a live resize, a switch of dynamic range, after a trim) take theirs on
   the main thread as before, and a take for the old size is never waited for.
   A viewer that the grid covers, or that is minimized, is drawn like one in view: on an M4 Pro's 120 Hz panel the window
-  server gave its drawables back as usual, and the main thread never stood still for more than 18 ms (1,000 steps at
+  server gave its drawables back as usual, and the main thread never stood still for 19 ms or more (1,000 steps at
   30 a second and 1,200 at 120 a second, and after 25 s covered). So nothing is done for it; `--selftest --grid` tells
   (`steps.covered.stood_still`) should a later macOS change that.
 
