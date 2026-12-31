@@ -1402,9 +1402,9 @@ viewers score 21–26 dB and alias 10–25× more.
     in that turn with the pictures there are, whatever their size. To scale them smoothly would be most of its cost, so that turn
     takes the nearest pixel (0.4 instead of 3.8 M instructions for one from 160 to 200 pt; Core Graphics takes 2 for the nearest
     pixel), and the next one paints these rows again on other threads. It takes 2.5 to 4.5 ms in a window of 1728×1080 pt at 2×, 4.3 to 6.2 ms
-    in one of 2560×1440 pt (102 M instructions there at first, 25 now). A row is painted by one thread: all surfaces are new in that
-    turn, and several threads that write to one for the first time wait for each other in the kernel (parts of rows, two a core, took
-    up to twice as long). Those of the size before are let go on another thread, which was up to 1 ms of it. The loader keeps
+    in one of 2560×1440 pt (102 M instructions there at first, 25 now). A row is painted by one thread: parts of rows, two a
+    core, made the turn on the larger window 1.6 to 2.4 times as long (all surfaces are new in it, and threads that write to one for
+    the first time seem to wait for each other in the kernel). Those of the size before are let go on another thread, which was up to 1 ms of it. The loader keeps
     a picture while it has nine tenths of the pixels of its new place and less than twice as many a side, so nothing is read twice
     on the way there and back, nor a file again for a larger box once it had nothing large enough: that is decoded. One that is too
     small goes on to a better one at once, never back to the preview in the file. Rows and
