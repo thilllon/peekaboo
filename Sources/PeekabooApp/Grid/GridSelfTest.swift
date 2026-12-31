@@ -3,8 +3,8 @@ import PeekabooCore
 import QuartzCore
 
 /// `--selftest <folder> --grid` (#115): the thumbnail grid on a real screen. It opens after the listing, is scrolled at every
-/// refresh of its screen, its cells get other sizes, photos are gone through from it with the viewer covered by it and beside it,
-/// and the viewer is brought forward from behind it.
+/// refresh of its screen, photos are gone through from it with the viewer covered by it and beside it, the viewer is brought
+/// forward from behind it, and its cells get other sizes: last, so that the parts before are as they were in earlier versions.
 ///
 /// The app sees its own part alone: when its main thread was done with a frame, not whether the window server showed it in time
 /// (Instruments' Animation Hitches do), nor what a photo that was uncovered looked like for a refresh (a camera does). A page
@@ -199,7 +199,7 @@ final class GridSelfTest {
     }
 
     private func scroll(_ steps: [CGFloat]) {
-        guard let step = steps.first, let grid else { return resize() }
+        guard let step = steps.first, let grid else { return self.steps(.behind) }
         scrollsLeft = Array(steps.dropFirst())
         (scrolled, surfaceBytes, frame) = ([], 0, nil)
         self.step = step
@@ -285,14 +285,7 @@ final class GridSelfTest {
     private var resizing: (began: UInt64, turnMs: Double?)?
 
     private func resize() {
-        guard let size = sizesLeft.first else {
-            let first = GridWindowController.firstSide
-            for _ in GridWindowController.sides {
-                guard let side = grid?.tiles.layout.cell.height, side != first else { break }
-                viewer.run([side < first ? .zoomIn : .zoomOut])
-            }
-            return steps(.behind)
-        }
+        guard let size = sizesLeft.first else { return end() }
         after(rest) {
             let count = $0.sizesLeft.count
             $0.resizing = (Trace.now(), nil)
@@ -392,7 +385,7 @@ final class GridSelfTest {
 
     private func backEnded() {
         results["back"] = Self.summary(of: ways)
-        end()
+        resize()
     }
 
     static func summary(of ways: [Return]) -> [String: Any] {
