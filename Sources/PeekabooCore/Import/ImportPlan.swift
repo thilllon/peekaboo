@@ -125,7 +125,7 @@ public struct ImportPlan: Sendable {
     /// Whether two destinations lie on one drive, also as two volumes of it; nil when nothing tells, and for one.
     public let isOneDisk: Bool?
     /// What To had before (`ImportRecord`), lacks now and does not get again: it was trashed, moved, renamed or edited there since, or
-    /// `folder` was another one. Nothing says whether it is anywhere else. A file on two cards is one.
+    /// `folder` was another one. Nothing says whether it is anywhere else. A file on two cards is one for each folder it would go to.
     public let before: Int
     /// The only folder where those were looked for, the one they would go to: `Pictures/2026-12-26`; nil: there are several.
     public let beforeFolder: String?
@@ -371,9 +371,11 @@ public struct ImportPlan: Sendable {
         private let record: ImportRecord?, reads: Bool
         /// What the record says; read once a file is lacking.
         private var known: ImportRecord.Known?
-        /// What To had before and lacks now, by source. What of it does not come again: each file once, the folders they would go to, and
+        /// A file for a folder: the photo of two cards goes to two when `folder` has the card's name in it.
+        struct Gone: Hashable { let file: ImportRecord.Entry, folder: String }
+        /// What To had before and lacks now, by source. What of it does not come again: each file once for a folder, those folders, and
         /// the files with the destinations that they are kept from.
-        private(set) var before: [Int: Int] = [:], gone: Set<ImportRecord.Entry> = [], goneFolders: Set<String> = [], left: [Item] = []
+        private(set) var before: [Int: Int] = [:], gone: Set<Gone> = [], goneFolders: Set<String> = [], left: [Item] = []
         private(set) var isUnread = false
         var vague: Set<Int64> = []
         var items: [Item] = []
@@ -459,13 +461,13 @@ public struct ImportPlan: Sendable {
             guard let record, let id = ids[d] else { return nil }
             let known = known ?? record.read(), key = ImportRecord.key(file, in: id)
             self.known = known
-            guard known.has(key) else { return nil }
+            guard let entry = known.entry(key) else { return nil }
             switch record.content(of: file, reads: reads && !isAnyway) {
-            case .content(let content): return known.has(key, content) ? .init(file: key, content: content) : nil
+            case .content(let content): return known.entry(key, content)
             case .cannotBeRead: return nil  // it is copied, or named by the copier
             case .notYet:
                 if !isAnyway { isUnread = true }
-                return .init(file: key, content: 0)
+                return entry  // that of the same photo on another card, which may be read
             }
         }
 
@@ -502,7 +504,7 @@ public struct ImportPlan: Sendable {
                 guard !isAnyway else { continue }
                 let isLeft = lacks.indices.map { d in d == 0 || isLacking(file, d) && hadBefore(file.file, d) != nil }
                 for d in lacks.indices where isLeft[d] { lacks[d].removeAll { $0.extKey == file.extKey } }
-                if self.gone.insert(entry).inserted {
+                if gone.insert(Gone(file: entry, folder: key)).inserted {
                     if left.last?.folder != folder { goneFolders.insert(folder) }
                     left.append(Item(source: source, file: file.file, folder: folder, name: file.file.name, needs: isLeft, wasBefore: true))
                 }

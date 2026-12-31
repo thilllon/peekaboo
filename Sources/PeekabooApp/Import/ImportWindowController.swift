@@ -514,11 +514,15 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// What is shown of them may be another card's now. To be followed by a `look`, as the listing under way ends here.
-    private func forgetListings(at path: String? = nil) {
+    /// What is shown of them, or of those on `volume`, may be another card's now. To be followed by a `look`, as the listing under way
+    /// ends here.
+    private func forgetListings(on volume: String? = nil) {
         planning?.raise()
-        for index in rows.indices where path == nil || rows[index].source.root.path == path { rows[index].state = .looking }
+        for index in rows.indices where volume.map({ Self.isOn($0, rows[index].source.root.path) }) != false { rows[index].state = .looking }
     }
+
+    /// The card or folder at `path` is the volume at `volume`, or lies on it.
+    private static func isOn(_ volume: String, _ path: String) -> Bool { path == volume || path.hasPrefix(volume + "/") }
 
     /// While the window is open: hear of cards that are put in or taken out (`DiskImageUpdate.start` says why on the queue).
     private func watchVolumes() {
@@ -533,8 +537,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                     DispatchQueue.main.async {
                         guard let self, self.isOpen else { return }
                         if let volume {
-                            self.forgetListings(at: volume)
-                            self.anyway = self.anyway.filter { $0 != volume && !$0.hasPrefix(volume + "/") }
+                            self.forgetListings(on: volume)
+                            self.anyway = self.anyway.filter { !Self.isOn(volume, $0) }
                             if name == NSWorkspace.didMountNotification, self.outcome?.counts[volume] != nil { self.outcome?.isPast = true }
                         }
                         self.look()

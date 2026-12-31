@@ -1804,6 +1804,28 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertTrue(spin(30) { reads.withLock { $0 } == ["IMG_0001.JPG", "IMG_0002.JPG", "IMG_0001.JPG"] }, "\(reads.withLock { $0 })")
     }
 
+    /// A folder that was added is on a drive. Once that went, another one of its name may come, with other photos at the same paths.
+    func testAnAddedFolderOnADriveThatComesBack() throws {
+        mac.record = ImportRecord(root.appendingPathComponent("imported"))
+        let drive = try mac.setDisk("SSD", free: 1_000_000_000), photos = drive.appendingPathComponent("Card 1")
+        for n in 1...3 { try mac.write(2_000, to: photos.appendingPathComponent("IMG_000\(n).JPG"), Double(n)) }
+        let controller = try open(status: " "), reads = OSAllocatedUnfairLock(initialState: 0)
+        controller.add(photos.path)
+        ready(controller)
+        finish(controller)
+        for n in 1...2 { try FileManager.default.removeItem(at: to.appendingPathComponent("2026-12-26/IMG_000\(n).JPG")) }
+        mac.record?.willRead = { _ in reads.withLock { $0 += 1 } }
+        becomeKey(controller)
+        XCTAssertTrue(spin(30) { reads.withLock { $0 } == 2 && self.rows(controller) == ["[x] Card 1   3 files, 6 KB · 2 imported before, not found"] },
+                      "\(rows(controller))")
+        mac.pull(drive)
+        try mac.write(2_000, to: photos.appendingPathComponent("IMG_0001.JPG"), 1)  // another photo by all that the list tells
+        mac.plug(drive)
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] Card 1   3 files, 6 KB · 1 new · 1 imported before, not found"] },
+                      "\(rows(controller))")
+        XCTAssertEqual(reads.withLock { $0 }, 4)
+    }
+
     /// What was imported before is said before the card is read for it, which can take seconds; what turns out to be another photo is
     /// new then, and Import does not begin with less.
     func testTheFirstAnswerDoesNotWaitForTheCard() throws {

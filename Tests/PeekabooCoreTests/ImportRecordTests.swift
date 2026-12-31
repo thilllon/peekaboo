@@ -186,6 +186,32 @@ final class ImportRecordTests: ImportTestCase {
         XCTAssertEqual(plan.counts.map(\.before), [1, 1])
         XCTAssertEqual(plan.before, 1)
         XCTAssertEqual(names(plan), [])
+        // Also while one of the cards is read and the other is not yet, whichever comes first.
+        for card in ["CARD", "SECOND"] {
+            record?.forget { $0.path.contains("/\(card)/") }
+            let plan = try self.plan(["CARD", "SECOND"], reads: false)
+            XCTAssertTrue(plan.isUnread, card)
+            XCTAssertEqual(plan.before, 1, card)
+            XCTAssertTrue(plan.hasSpaceForBefore, card)
+            XCTAssertEqual(try self.plan(["CARD", "SECOND"]).before, 1, card)
+        }
+    }
+
+    /// With the card's name in Folder such a photo goes to two folders, and Import Anyway copies it to both.
+    func testAPhotoForTwoFoldersIsCountedForEach() throws {
+        try shoot(1)
+        try FileManager.default.copyItem(at: root.appendingPathComponent("CARD"), to: root.appendingPathComponent("SECOND"))
+        let cards = ["CARD", "SECOND"]
+        XCTAssertEqual(copy(try plan(cards, folder: "{card}")).copied, 2)
+        for card in cards { try trash(card) }
+        for (free, isEnough) in [(150_000, false), (1_000_000, true)] {
+            disk = { _ in ImportDisk(name: "Disk", pool: "disk", free: Int64(free), volume: "disk of Pictures") }
+            let plan = try plan(cards, folder: "{card}")
+            XCTAssertEqual(plan.before, 2)
+            XCTAssertNil(plan.beforeFolder, "two folders were looked into")
+            XCTAssertEqual(plan.hasSpaceForBefore, isEnough)
+        }
+        XCTAssertEqual(names(try plan(cards, folder: "{card}", anyway: cards)), cards.map { $0 + "/IMG_0001.CR3" })
     }
 
     /// The times of a FAT card move with the Mac's time zone, by whole quarters of an hour.
@@ -330,6 +356,19 @@ final class ImportRecordTests: ImportTestCase {
         let report = copy(plan)
         XCTAssertEqual(report.failures, ["CARD/DCIM/100CANON/IMG_0001.CR3: Permission denied"])
         XCTAssertEqual(report.before, 1)
+    }
+
+    /// Not when it is not there at all: its card or its drive went meanwhile, and what is on it is known once that is back.
+    func testACardThatGoesWhileItIsReadIsReadAgain() throws {
+        try shoot(2)
+        copy(try plan(["CARD"]))
+        try trash(day)
+        let whole = root.appendingPathComponent("CARD"), away = root.appendingPathComponent("away")
+        record?.willRead = { _ in try? FileManager.default.moveItem(at: whole, to: away) }
+        XCTAssertEqual(try plan(["CARD"]).before, 0)
+        record?.willRead = nil
+        try FileManager.default.moveItem(at: away, to: whole)
+        XCTAssertEqual(try plan(["CARD"]).before, 2)
     }
 
     // MARK: The second place
@@ -581,8 +620,9 @@ final class ImportRecordTests: ImportTestCase {
         XCTAssertEqual(try Data(contentsOf: url).prefix(data.count), data)
         XCTAssertEqual(entries, 403)
         let known = record!.read()
-        XCTAssertTrue(numbers.allSatisfy { known.has($0.file, $0.content) && known.has($0.file) && !known.has($0.file, $0.content + 1) })
-        XCTAssertFalse(known.has(401))
+        XCTAssertTrue(numbers.allSatisfy { known.entry($0.file, $0.content) == $0 && known.entry($0.file) == $0 })
+        XCTAssertFalse(numbers.contains { known.entry($0.file, $0.content + 1) != nil })
+        XCTAssertNil(known.entry(401))
         XCTAssertEqual(try plan(["CARD"]).items.count, 0)
         // Deleted, it knows nothing, and begins again.
         try trash(day)
@@ -640,7 +680,7 @@ final class ImportRecordTests: ImportTestCase {
         signal(SIGXFSZ, previous)
         XCTAssertEqual(try Data(contentsOf: url), whole)
         record?.add([.init(file: 4, content: 4)])
-        XCTAssertEqual(record?.read().has(4, 4), true)
+        XCTAssertNotNil(record?.read().entry(4, 4))
     }
 
     func testARecordThatCannotBeUsedStopsNoImport() throws {
@@ -705,6 +745,8 @@ final class ImportRecordTests: ImportTestCase {
     private func live(through steps: Int, from seed: UInt64) throws {
         /// A file as a card has it.
         struct Shot: Hashable { let name: String, content: Data, time: Double }
+        /// A shot for the folder of an import that it goes to: with the card's name in it, one shot of two cards goes to two.
+        struct Copy: Hashable { let shot: Shot, folder: String }
         var chance = Chance(state: seed), cards: [String: [String: Shot]] = ["A": [:], "B": [:]]
         let places = try ["One", "Two", "Three"].map(folder(named:)), fm = FileManager.default
         /// What each place got since the record was last damaged, and what it ever got.
@@ -717,12 +759,12 @@ final class ImportRecordTests: ImportTestCase {
             cards[card]![shot.name] = shot
             try write("\(card)/DCIM/100CANON/\(shot.name)", shot.content, at: shot.time)
         }
-        /// `place` has `shot` by its name, or that with a number, in the folder of the import.
-        func has(_ place: URL, _ shot: Shot) -> Bool {
+        /// `place` has `shot` by its name, or that with a number, in the folder `folder`.
+        func has(_ place: URL, _ shot: Shot, _ folder: String) -> Bool {
             let split = shot.name.split(separator: "."), stem = String(split[0]), ext = String(split[1])
             return files(in: place).contains { url in
                 let name = url.lastPathComponent
-                return url.deletingLastPathComponent().lastPathComponent == "Shoot" && name.hasSuffix("." + ext)
+                return url.deletingLastPathComponent().lastPathComponent == folder && name.hasSuffix("." + ext)
                     && (name == shot.name || name.hasPrefix(stem + " ")) && (try? Data(contentsOf: url)) == shot.content
             }
         }
@@ -784,28 +826,34 @@ final class ImportRecordTests: ImportTestCase {
                 let count = Int.random(in: 0..<6, using: &chance) == 0 ? Int.random(in: 1...2, using: &chance) : 0
                 let anyway = Array(from.shuffled(using: &chance).prefix(count))
                 let end = Int.random(in: 0..<12, using: &chance)
-                log.append("import \(from) onto \(onto.map(\.lastPathComponent))" + (anyway.isEmpty ? "" : " anyway \(anyway)"))
+                let template = Int.random(in: 0..<4, using: &chance) == 0 ? "{card}" : "Shoot"
+                func folder(of card: String) -> String { template == "Shoot" ? template : card }
+                log.append("import \(from) into \(template) onto \(onto.map(\.lastPathComponent))" + (anyway.isEmpty ? "" : " anyway \(anyway)"))
                 record?.forget()
                 // (The window has read the cards for its offer, as a rule, before Import Anyway is pressed.)
-                if !anyway.isEmpty { _ = try self.plan(from, folder: "Shoot", onto: onto) }
-                let plan = try plan(from, folder: "Shoot", onto: onto, anyway: anyway), story = "seed \(seed): \(log)"
+                if !anyway.isEmpty { _ = try self.plan(from, folder: template, onto: onto) }
+                let plan = try plan(from, folder: template, onto: onto, anyway: anyway), story = "seed \(seed): \(log)"
                 func shot(_ item: ImportPlan.Item) -> Shot {
                     cards[from[item.source]]![item.file.name]!
                 }
-                var left: Set<Shot> = [], lacking: Set<Shot> = []
+                var left: Set<Copy> = [], lacking: Set<Copy> = []
                 for (n, name) in from.enumerated() {
-                    for shot in cards[name]!.values where onto.contains(where: { !has($0, shot) }) { lacking.insert(shot) }
-                    for shot in cards[name]!.values where !has(to, shot) {
-                        let isAnyway = anyway.contains { cards[$0]![shot.name] == shot }
-                        let items = plan.items.filter { $0.file.name == shot.name && cards[from[$0.source]]![$0.file.name] == shot }
+                    let folder = folder(of: name)
+                    for shot in cards[name]!.values where onto.contains(where: { !has($0, shot, folder) }) {
+                        lacking.insert(Copy(shot: shot, folder: folder))
+                    }
+                    for shot in cards[name]!.values where !has(to, shot, folder) {
+                        let isAnyway = anyway.contains { cards[$0]![shot.name] == shot && (template == "Shoot" || $0 == name) }
+                        let items = plan.items.filter { $0.folder == folder && $0.file.name == shot.name
+                            && cards[from[$0.source]]![$0.file.name] == shot }
                         if items.contains(where: { $0.needs[0] }) {
                             XCTAssertTrue(isAnyway || known[to]?.contains(shot) != true, "\(shot.name) of \(name) comes back. \(story)")
                             continue
                         }
-                        left.insert(shot)
+                        left.insert(Copy(shot: shot, folder: folder))
                         XCTAssertTrue(!isAnyway && had[to]?.contains(shot) == true, "\(shot.name) of \(name) is left out. \(story)")
                         XCTAssertGreaterThan(plan.counts[n].before, 0, "\(shot.name) of \(name) is said to be there. \(story)")
-                        for (d, second) in onto.enumerated().dropFirst() where !has(second, shot) && !items.contains(where: { $0.needs[d] }) {
+                        for (d, second) in onto.enumerated().dropFirst() where !has(second, shot, folder) && !items.contains(where: { $0.needs[d] }) {
                             XCTAssertTrue(had[second]?.contains(shot) == true, "\(shot.name) of \(name) is kept from the second place. \(story)")
                         }
                     }
@@ -813,7 +861,7 @@ final class ImportRecordTests: ImportTestCase {
                 XCTAssertEqual(plan.before, left.count, story)
                 XCTAssertEqual(plan.lacking, lacking.count, story)
                 for item in plan.items {
-                    for (d, place) in onto.enumerated() where item.needs[d] { XCTAssertFalse(has(place, shot(item)), story) }
+                    for (d, place) in onto.enumerated() where item.needs[d] { XCTAssertFalse(has(place, shot(item), item.folder), story) }
                 }
                 let copied = OSAllocatedUnfairLock(initialState: 0)
                 var made: ImportCopier!
@@ -825,21 +873,27 @@ final class ImportRecordTests: ImportTestCase {
                     }
                     if end == 11 { copier.writes = { copy, _ in copy.path.hasPrefix(to.path + "/") ? ENOSPC : 0 } }
                 }
+                var got: Set<Shot> = []
                 for item in plan.items {
-                    for (d, place) in onto.enumerated() where item.needs[d] && has(place, shot(item)) {
+                    if item.needs[0], has(to, shot(item), item.folder) { got.insert(shot(item)) }
+                    for (d, place) in onto.enumerated() where item.needs[d] && has(place, shot(item), item.folder) {
                         known[place, default: []].insert(shot(item))
                         had[place, default: []].insert(shot(item))
                     }
                 }
                 XCTAssertEqual(report.before, left.count, story)
-                if left.isEmpty != !report.text.contains("not found in \(to.lastPathComponent)/Shoot, the only folder looked into") {
+                let folders = Set(left.map(\.folder)), one = folders.first.map { "\(to.lastPathComponent)/\($0), the only folder" }
+                if left.isEmpty == report.text.contains("not found")
+                    || !report.text.contains(folders.count > 1 ? "the folders they would go to, the only ones" : one ?? "") && !left.isEmpty {
                     XCTFail(report.text + story)
                 }
                 // What is left, as the plan of the next import counts it, and whether Import brings all of that.
                 record?.forget()
-                let next = try self.plan(from, folder: "Shoot", onto: onto)
+                let next = try self.plan(from, folder: template, onto: onto)
                 XCTAssertEqual(report.left + report.before, next.lacking, story)
-                XCTAssertEqual(made.needsAnyway, next.before > left.count, story)
+                // (But for a shot that To got for the folder of one card and not for that of the other: it had it before, then.)
+                let isHalf = plan.items.contains { $0.needs[0] && got.contains(shot($0)) && !has(to, shot($0), $0.folder) }
+                if !isHalf { XCTAssertEqual(made.needsAnyway, next.before > left.count, story) }
             }
         }
     }

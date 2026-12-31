@@ -96,19 +96,22 @@ public final class ImportRecord: @unchecked Sendable {
     /// What is known of the content of a file on a card.
     enum Reading: Equatable { case content(UInt64), cannotBeRead, notYet }
 
-    /// What the card gives of `file`, read once, also when it cannot be read: a bad file can take seconds. `notYet` only without `reads`.
+    /// What the card gives of `file`, read once, also when it cannot be read: a bad file can take seconds. But a file that is not there at
+    /// all went with its card or its drive, which can come back. `notYet` only without `reads`.
     func content(of file: ImageFile, reads: Bool) -> Reading {
         func reading(_ content: UInt64?) -> Reading { content.map(Reading.content) ?? .cannotBeRead }
         if let known = contents[file.url], known.isOf(file) { return reading(known.content) }
         guard reads else { return .notYet }
-        let content = read(file)
+        let path = FileOperations.Item(file.url, name: file.name).path, content = read(file, at: path)
+        var st = stat()
+        guard content != nil || lstat(path, &st) == 0 else { return .cannotBeRead }
         contents[file.url] = Content(size: file.byteSize, time: file.modified, id: file.fileID, content: content)
         return reading(content)
     }
 
-    private func read(_ file: ImageFile) -> UInt64? {
+    private func read(_ file: ImageFile, at path: String) -> UInt64? {
         willRead?(file.url)
-        let descriptor = open(FileOperations.Item(file.url, name: file.name).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
         defer { close(descriptor) }
         _ = fcntl(descriptor, F_NOCACHE, 1)  // (The page cache stays the viewer's.)
@@ -154,15 +157,15 @@ public final class ImportRecord: @unchecked Sendable {
             }
         }
 
-        /// A file of `key` is known, with `content` (nil: whatever it held).
-        func has(_ key: UInt64, _ content: UInt64? = nil) -> Bool {
+        /// The file of `key` with `content` (nil: the first of `key`, whatever it held), when it is known.
+        func entry(_ key: UInt64, _ content: UInt64? = nil) -> Entry? {
             var slot = Int(truncatingIfNeeded: key) & (slots.count - 1)
             while slots[slot] != 0 {
                 let entry = entries[Int(slots[slot]) - 1]
-                if entry.file == key, content == nil || entry.content == content { return true }
+                if entry.file == key, content == nil || entry.content == content { return entry }
                 slot = (slot + 1) & (slots.count - 1)
             }
-            return false
+            return nil
         }
     }
 
