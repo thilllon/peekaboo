@@ -7,13 +7,13 @@ import XCTest
 /// A headless viewer with the thumbnail grid in front (#115), five photos a row and three rows in view, and a mouse for it.
 class GridMouseCase: ViewerTestCase {
     /// `count` small photos, the viewer on `current`, sharp, their tags read, and the grid.
-    func openFolder(_ count: Int, at current: Int = 0, toml: String? = nil, pick: (Int) -> Bool = { _ in false },
-                    line: UInt = #line) throws -> (ViewerWindowController, GridWindowController) {
+    func openFolder(_ count: Int, at current: Int = 0, toml: String? = nil, uiState: ViewerUIState = .inMemory(),
+                    pick: (Int) -> Bool = { _ in false }, line: UInt = #line) throws -> (ViewerWindowController, GridWindowController) {
         let urls = writeSequence(count, width: 120, height: 80)
         let picks = urls.indices.filter(pick).map { urls[$0] }
         for url in picks { try FileOperations.write(FileOperations.flag("pick", in: FileOperations.tags(of: url)), to: url) }
         guard picks.allSatisfy(FileOperations.isPicked) else { throw XCTSkip("volume does not store Finder tags") }
-        let viewer = try makeViewer(toml: toml)
+        let viewer = try makeViewer(toml: toml, uiState: uiState)
         openAndWait(viewer, [urls[current]], line: line)
         waitForPhoto(viewer, line: line)
         XCTAssertTrue(spin(10) { (self.property(viewer, "picks") as PickSet?)?.isReading == false }, line: line)

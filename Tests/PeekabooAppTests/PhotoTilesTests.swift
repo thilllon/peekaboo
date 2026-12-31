@@ -5,22 +5,24 @@ import XCTest
 @testable import PeekabooApp
 @testable import PeekabooCore
 
-/// `PhotoTiles` on a bare layer: five photos of 160 points in a row at 1x, three rows of them in view. The pictures are the
-/// recorder's, held back unless a test lets them come.
+/// `PhotoTiles` on a bare layer: five photos of 160 points in a row at 1x, three rows of them in view, unless a test takes another
+/// size. The pictures are the recorder's, held back unless a test lets them come.
 private final class Page {
-    static let side: CGFloat = 160
+    var side: CGFloat
     let recorder = ThumbnailRecorder()
     let tiles: PhotoTiles
     var files: [ImageFile]
     var marks: [String: CullMarks] = [:]
     var scale: CGFloat = 1
-    /// How often a photo was asked what it is called.
-    var described = 0
+    /// How often a photo was asked what it is called, and what bursts there are.
+    var described = 0, burstsAsked = 0
+    var bursts: Bursts?
     private(set) var rect = CGRect(x: 0, y: 0, width: 800, height: 480)
 
-    init(_ count: Int, pictures: Bool = false) {
+    init(_ count: Int, side: CGFloat = 160, pictures: Bool = false, cacheBytes: Int = 32 << 20) {
+        self.side = side
         files = Self.files(count)
-        tiles = PhotoTiles(loader: ThumbnailLoader(maker: recorder.maker, cacheBytes: 32 << 20))
+        tiles = PhotoTiles(loader: ThumbnailLoader(maker: recorder.maker, cacheBytes: cacheBytes))
         if !pictures { recorder.hold() }
         tiles.files = { [unowned self] in self.files }
         tiles.describe = { [unowned self] in
@@ -28,6 +30,10 @@ private final class Page {
             return ($0.name, $0.name.hasSuffix("7.jpg") ? .raw : .none)
         }
         tiles.marks = { [unowned self] in self.marks[$0.name] ?? CullMarks() }
+        tiles.bursts = { [unowned self] in
+            self.burstsAsked += 1
+            return self.bursts
+        }
         set(isNewSet: true)
     }
 
@@ -42,7 +48,7 @@ private final class Page {
 
     /// The layout of `files` as they are now, shown where the page is.
     func set(isNewSet: Bool) {
-        tiles.set(layout: .grid(count: files.count, side: Self.side, width: rect.width), style: .grid(side: Self.side),
+        tiles.set(layout: .grid(count: files.count, side: side, width: rect.width), style: .grid(side: side),
                   scale: scale, isNewSet: isNewSet)
         tiles.show(rect, heading: 1)
     }
@@ -63,17 +69,23 @@ private final class Page {
     func layer(_ row: Int) -> CALayer? { layers.first { $0.frame == tiles.layout.frame(ofTile: row) } }
     func surface(_ row: Int) -> IOSurface? { layer(row)?.contents as? IOSurface }
 
-    /// Whether the row's layer shows, pixel for pixel, the photos that belong there with their marks and pictures of now.
-    func isRight(_ row: Int) -> Bool {
+    /// Whether the row's layer shows, pixel for pixel, the photos that belong there with their marks and pictures of now, and in
+    /// their bursts the `numbers`, by position (nil: those of `bursts`).
+    func isRight(_ row: Int, numbers: [Int: String]? = nil) -> Bool {
         let photos = tiles.layout.photos(on: row)
         guard photos.upperBound <= files.count, let shown = surface(row),
-              let wanted = TilePainter.surface(width: Int(800 * scale), height: Int(Self.side * scale)),
+              let wanted = TilePainter.surface(width: Int(tiles.layout.frame(ofTile: row).width * scale), height: Int(side * scale)),
               shown.width == wanted.width, shown.height == wanted.height else { return false }
-        let cells = files[photos].map { file in
-            TileCell(name: file.name, picture: tiles.loader.picture(of: file),
-                     badge: file.name.hasSuffix("7.jpg") ? .raw : .none, marks: marks[file.name] ?? CullMarks())
+        let cells = photos.map { i in
+            let file = files[i]
+            var burst = bursts.flatMap { TileCell.Burst(i, in: $0) }
+            if let numbers {
+                burst = numbers[i].map { $0.split(separator: "/").compactMap { Int($0) } }.map { TileCell.Burst(number: $0[0], count: $0[1]) }
+            }
+            return TileCell(name: file.name, picture: tiles.loader.picture(of: file),
+                            badge: file.name.hasSuffix("7.jpg") ? .raw : .none, marks: marks[file.name] ?? CullMarks(), burst: burst)
         }
-        TilePainter(style: .grid(side: Self.side), scale: scale).paint(cells, into: wanted)
+        TilePainter(style: .grid(side: side), scale: scale).paint(cells, into: wanted)
         shown.lock(options: .readOnly, seed: nil)
         wanted.lock(options: .readOnly, seed: nil)
         defer {
@@ -98,7 +110,7 @@ final class PhotoTilesTests: XCTestCase {
     private func settle(_ page: Page, line: UInt = #line) {
         let rows = (0..<page.tiles.layout.tiles).filter { page.layer($0) != nil }
         XCTAssertEqual(rows.count, page.layers.count, "a layer where no row is", line: line)
-        XCTAssertTrue(spin(20) { rows.allSatisfy { page.surface($0) != nil } && rows.allSatisfy(page.isRight) },
+        XCTAssertTrue(spin(20) { rows.allSatisfy { page.surface($0) != nil } && rows.allSatisfy { page.isRight($0) } },
                       "rows \(rows.filter { !page.isRight($0) }) are not right", line: line)
     }
 
@@ -156,7 +168,7 @@ final class PhotoTilesTests: XCTestCase {
             page.scroll(to: CGFloat(jump * 7 % 30) * 3200)
             page.tiles.marksChanged()
             XCTAssertEqual(page.layers.count, 3)
-            XCTAssertTrue(page.rowsInView.allSatisfy(page.isRight))
+            XCTAssertTrue(page.rowsInView.allSatisfy { page.isRight($0) })
         }
         XCTAssertEqual(page.tiles.stats.painted - before.painted, 90)
         XCTAssertEqual(page.tiles.stats.paintedInTurn - before.paintedInTurn, 90)
@@ -181,8 +193,60 @@ final class PhotoTilesTests: XCTestCase {
         XCTAssertEqual(page.tiles.stats.painted - before.painted, 7)
     }
 
-    /// Hundreds of frames of every length, back and forth, with photos that go and come and marks that change meanwhile:
-    /// in the turn of each, every row in view shows its own photos.
+    /// In every size as many rows wait below as a fast scroll goes in two frames: more small ones, and one of the largest. The
+    /// surfaces are bounded with them.
+    func testTheRowsThatWaitInEverySize() {
+        for (side, inView, below) in [(96, 5, 4), (128, 4, 3), (160, 3, 2), (200, 3, 2), (256, 2, 2), (320, 2, 1), (400, 2, 1),
+                                      (512, 1, 1)] as [(CGFloat, Int, Int)] {
+            let page = Page(3000, side: side)
+            XCTAssertEqual(page.layers.count, inView + below, "\(side)")
+            settle(page)
+            var most = 0
+            for half in 1...24 {
+                page.scroll(to: CGFloat(half) * side / 2)
+                if half > 2 { XCTAssertEqual(page.layers.count, page.rowsInView.count + below + 1, "\(side), half \(half)") }
+                most = max(most, page.rowsInView.count)
+                settle(page)
+            }
+            let row = Int(page.tiles.layout.frame(ofTile: 0).width * side) * 4
+            XCTAssertLessThanOrEqual(page.tiles.surfaceBytes / row, max(3 * most, most + 2 * (below + 1)), "\(side)")
+        }
+    }
+
+    /// Large pictures are asked for as far ahead as there is room for them, and one row at least.
+    func testPicturesAreAskedForAsFarAsThereIsRoom() {
+        // A row of five at 1x: 148 by 128 pixels each, 0.38 MB together.
+        for (megabytes, ranges) in [(32, [50..<65, 65..<80, 35..<50]), (3, [50..<65, 65..<75, 40..<50]), (1, [50..<65, 65..<70, 45..<50])] {
+            let page = Page(300, cacheBytes: megabytes << 20)
+            page.scroll(to: 1600)
+            XCTAssertEqual(page.tiles.loader.wanted().ranges, ranges, "\(megabytes) MB")
+        }
+    }
+
+    /// Another size of the cells, with as many of them in a row as before and with more or fewer: in that turn every row in view
+    /// shows its own photos, with the pictures there are.
+    func testAnotherSizeIsThereInItsTurn() {
+        let page = Page(300, pictures: true)
+        XCTAssertTrue(spin(20) { page.tiles.loader.pendingCount == 0 })
+        settle(page)
+        page.recorder.hold()
+        for side in [150, 200, 512, 96, 130, 160] as [CGFloat] {
+            page.side = side
+            page.set(isNewSet: false)
+            XCTAssertEqual(page.layers.count { page.tiles.layout.tiles(in: page.rect).map(page.tiles.layout.frame(ofTile:)).contains($0.frame) },
+                           page.rowsInView.count, "\(side)")
+            // (With as many in a row the row before is there, drawn larger or smaller, until it is painted.)
+            if side != 150, side != 160 { XCTAssertTrue(page.rowsInView.allSatisfy { page.isRight($0) }, "\(side)") }
+            XCTAssertTrue(page.rowsInView.allSatisfy { page.surface($0) != nil }, "\(side)")
+            settle(page)
+        }
+        page.recorder.release()
+        XCTAssertTrue(spin(20) { page.tiles.loader.pendingCount == 0 })
+        settle(page)
+    }
+
+    /// Hundreds of frames of every length, back and forth, with photos that go and come, cells that grow and shrink and marks that
+    /// change meanwhile: in the turn of each, every row in view shows its own photos.
     func testNoRowInViewIsEverBlankOrAnothers() {
         let page = Page(3000)
         var seed: UInt64 = 7
@@ -192,13 +256,16 @@ final class PhotoTilesTests: XCTestCase {
         }
         for frame in 0..<400 {
             let steps = [10, 80, 250, 700, 40_000], step = steps[random(steps.count)] * (random(3) == 0 ? -1 : 1)
-            switch random(12) {
+            switch random(16) {
             case 0:
                 page.files.remove(at: random(page.files.count))
                 page.set(isNewSet: true)
             case 1:
                 page.files.insert(Page.files(1, prefix: "n\(frame)-")[0], at: random(page.files.count))
                 page.set(isNewSet: true)
+            case 2, 3:
+                page.side = [96, 128, 160, 200, 320, 512][random(6)]
+                page.set(isNewSet: false)
             default: break
             }
             let bottom = page.tiles.layout.size.height - page.rect.height
@@ -230,6 +297,50 @@ final class PhotoTilesTests: XCTestCase {
         XCTAssertEqual(painted(page) { page.scroll(to: 0) }.all, 0)
         XCTAssertEqual(painted(page) { page.set(isNewSet: false) }.all, 0)
         XCTAssertEqual(painted(page) { page.set(isNewSet: true) }.all, 0, "the same photos again")
+    }
+
+    /// The number of a photo in its burst: not that of one alone. Bursts that come paint the rows whose numbers they change and no
+    /// others, asked for once an update and not by a page that stands. While there are none, as they are being made again, each
+    /// photo keeps its number, in another set too, wherever it is there.
+    func testTheNumbersInABurst() {
+        let page = Page(25)
+        settle(page)
+        XCTAssertGreaterThan(page.burstsAsked, 0)
+        page.bursts = Bursts(starts: [0, 1, 2, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24], fileCount: 25)
+        page.burstsAsked = 0
+        XCTAssertEqual(painted(page) { page.tiles.marksChanged() }.all, 2, "the rows with photos 2 to 4, and 10 and 11")
+        XCTAssertEqual(page.burstsAsked, 1)
+        let numbers = [2: "1/3", 3: "2/3", 4: "3/3", 10: "1/2", 11: "2/2"]
+        for row in 0..<5 { XCTAssertTrue(page.isRight(row, numbers: numbers), "\(row)") }
+        page.scroll(to: 10)
+        XCTAssertEqual(page.burstsAsked, 1, "a page that scrolls within a row asks for nothing")
+
+        page.bursts = nil
+        page.tiles.marksChanged()
+        spinMainQueue()
+        for row in 0..<5 { XCTAssertTrue(page.isRight(row, numbers: numbers), "\(row)") }
+        page.files.remove(at: 3)
+        page.files.remove(at: 0)
+        page.set(isNewSet: true)
+        for row in page.rowsInView { XCTAssertTrue(page.isRight(row, numbers: [1: "1/3", 2: "3/3", 8: "1/2", 9: "2/2"]), "\(row)") }
+        page.bursts = Bursts(starts: [0, 1] + Array(3...8) + Array(10..<23), fileCount: 23)
+        let cost = painted(page) { page.tiles.marksChanged() }
+        XCTAssertEqual(cost.all, 1, "one of three went: two are left, and the other burst is as it was")
+        // Made for another set than the tiles show: nothing is read beyond its end.
+        page.bursts = Bursts(starts: [0], fileCount: 3)
+        page.tiles.marksChanged()
+        spinMainQueue()
+        for row in 0..<4 { XCTAssertTrue(page.isRight(row, numbers: [0: "1/3", 1: "2/3", 2: "3/3"]), "\(row)") }
+    }
+
+    /// What an update asked for is done and painted.
+    private func spinMainQueue() {
+        let ended = Locked(false)
+        DispatchQueue.main.async { ended.mutate { $0 = true } }
+        XCTAssertTrue(spin(20) { ended.value })
+        let painted = Locked(false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { painted.mutate { $0 = true } }
+        XCTAssertTrue(spin(20) { painted.value })
     }
 
     /// A picture that lands paints the row its photo is on, and no other.

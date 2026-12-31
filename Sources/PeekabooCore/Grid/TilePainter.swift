@@ -51,6 +51,14 @@ public struct TileCell: Equatable, Sendable {
             self.number = number
             self.count = count
         }
+
+        /// Of the photo at `position` of the set `bursts` were made for; nil for one in no burst, or alone in its own.
+        public init?(_ position: Int, in bursts: Bursts) {
+            guard position < bursts.fileCount else { return nil }
+            let place = bursts.number(of: position)
+            guard place.count > 1 else { return nil }
+            self.init(number: place.number, count: place.count)
+        }
     }
 
     public var name: String

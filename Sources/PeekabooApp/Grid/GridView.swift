@@ -28,6 +28,8 @@ final class GridPage: NSView, NSDraggingSource {
     var beginDragOut: ((_ items: [NSDraggingItem], _ event: NSEvent) -> Void)?
     /// The photo with the border, when VoiceOver asks.
     var photoInWords: (() -> PhotoInWords)?
+    /// Two fingers were moved apart by so much of the distance they had (negative: together), with the pointer there in the window.
+    var onPinch: ((CGFloat, NSEvent.Phase, CGPoint) -> Void)?
     /// The photo the first of two clicks showed. The second one is for it too, wherever it is by then: showing it may have
     /// scrolled the page by a part of a row.
     private var clicked: ImageFile?
@@ -118,6 +120,13 @@ final class GridPage: NSView, NSDraggingSource {
         guard let held else { return }
         (self.held, pulled) = (nil, nil)
         if !finishRectangle(), !held.isDrag, press == .plain, held.since > keySince { onClick?() }
+    }
+
+    override func magnify(with event: NSEvent) { onPinch?(event.magnification, event.phase, event.locationInWindow) }
+
+    /// The cells have another size with the mouse pressed: a rectangle still to be drawn begins where that was in the window.
+    func cellsMoved() {
+        if let held, !held.isDrag { self.held?.start = convert(held.at, from: nil) }
     }
 
     /// The rectangle from where the mouse was pressed to where it is.

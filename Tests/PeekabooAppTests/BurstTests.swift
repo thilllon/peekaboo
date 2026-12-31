@@ -207,6 +207,91 @@ final class BurstTests: ViewerTestCase {
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "shot06.jpg")
     }
 
+    /// The thumbnail grid numbers the photos of each burst (#115). The bursts are made for it once it shows and as long as it does:
+    /// again after another gap, a filter and a photo that comes, and not while it is out of sight or closed. The next burst's photos
+    /// are not decoded ahead for it, as they are for the burst keys.
+    func testTheGridNumbersThePhotosOfABurst() throws {
+        let viewer = try makeViewer(), urls = writePhotos()
+        try FileOperations().setTags(FileOperations.flag("pick", in: FileOperations.tags(of: urls[0])), of: urls[0])
+        try FileOperations().setTags(FileOperations.flag("pick", in: FileOperations.tags(of: urls[1])), of: urls[1])
+        guard FileOperations.isPicked(urls[0]) else { throw XCTSkip("volume does not store Finder tags") }
+        open(viewer, at: 0, urls: urls)
+        spin(0.7)  // (a batch of the sweep may be on its way)
+        XCTAssertNil(viewer.burstsForTests, "made for nobody")
+        viewer.run([.grid])
+        let grid = try XCTUnwrap(viewer.grid), ask = grid.tiles.bursts
+        /// The bursts the tiles were painted with last.
+        var shown: Bursts?
+        grid.tiles.bursts = {
+            shown = ask()
+            return shown
+        }
+        func assertShown(_ starts: [Int], of count: Int, _ message: String, line: UInt = #line) {
+            XCTAssertTrue(spin(20) { shown?.starts == starts && shown?.fileCount == count },
+                          "\(message): \(String(describing: shown?.starts))", line: line)
+            XCTAssertNil(viewer.pipeline.prefetchHints, message, line: line)
+        }
+        assertShown([0, 3, 5, 6], of: 9, "opened")
+        let store: ConfigStore = try XCTUnwrap(property(viewer, "configStore"))
+        func write(gap: Double) throws {
+            try Data("[cull]\nburst_gap = \(gap)\n".utf8).write(to: store.url)
+            store.load()
+            viewer.apply(store.config)
+        }
+        try write(gap: 9)
+        assertShown([0, 5, 6], of: 9, "a wider gap")
+        try write(gap: 2)
+        assertShown([0, 3, 5, 6], of: 9, "the gap as it was")
+        viewer.run([.picksOnly])
+        assertShown([0], of: 2, "the two picks")
+        viewer.run([.picksOnly])
+        assertShown([0, 3, 5, 6], of: 9, "all again")
+        let ninth = try Data(contentsOf: urls[8])
+        try ninth.write(to: folder.appendingPathComponent("shot09.jpg"))
+        viewer.rescanFolder()
+        assertShown([0, 3, 5, 6], of: 10, "one more in the last burst")
+
+        // Out of sight, then in sight again, then closed.
+        grid.window?.orderOut(nil)
+        grid.windowDidChangeOcclusionState(Notification(name: NSWindow.didChangeOcclusionStateNotification))
+        XCTAssertTrue(grid.isCovered)
+        shown = nil
+        try write(gap: 9)
+        Self.drainBursts()
+        spin(0.1)
+        XCTAssertEqual(viewer.burstsForTests?.starts, [0, 3, 5, 6], "made for nobody")
+        XCTAssertNil(shown)
+        grid.bringForward()
+        assertShown([0, 5, 6], of: 10, "in sight again")
+        grid.close()
+        try write(gap: 2)
+        Self.drainBursts()
+        spin(0.1)
+        XCTAssertEqual(viewer.burstsForTests?.starts, [0, 5, 6], "made for a grid that is closed")
+        // The burst keys do as ever.
+        perform(viewer, .nextBurst, expect: 3)
+        XCTAssertNotNil(viewer.pipeline.prefetchHints)
+    }
+
+    /// The numbers come with the sweep: until it has read a photo it has none. Those of photos without a time are never painted.
+    func testTheGridsNumbersComeWithTheCaptureTimes() throws {
+        let viewer = try makeViewer(), urls = writePhotos()
+        holdSweep(viewer, true)
+        openAndWait(viewer, [urls[1]])
+        viewer.run([.grid])
+        let grid = try XCTUnwrap(viewer.grid)
+        XCTAssertTrue(spin(20) { viewer.burstsForTests?.count == 9 && grid.tiles.loader.pendingCount == 0 })
+        spin(0.1)
+        let painted = grid.tiles.stats.painted
+        spin(0.1)
+        XCTAssertEqual(grid.tiles.stats.painted, painted)
+        holdSweep(viewer, false)
+        XCTAssertTrue(spin(20) { viewer.burstsForTests?.starts == [0, 3, 5, 6] })
+        XCTAssertTrue(spin(20) { grid.tiles.stats.painted > painted }, "the numbers are not painted")
+    }
+
+    private static func drainBursts() { ViewerWindowController.burstQueue.sync {} }
+
     /// The metadata sweep off (as before it reaches a folder's photos): nothing is read, every photo is in no burst yet.
     private func holdSweep(_ viewer: ViewerWindowController, _ hold: Bool) {
         var config = viewer.pipeline.config

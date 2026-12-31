@@ -5,6 +5,27 @@ import XCTest
 @testable import PeekabooCore
 @testable import PeekabooRender
 
+extension ViewerTestCase {
+    /// The tiles in view show the photos of the browsing set that belong there, the border is on the photo on screen, and
+    /// every one of them has something to show.
+    func assertInStep(_ viewer: ViewerWindowController, _ message: String = "", line: UInt = #line) {
+        guard let grid = viewer.grid else { return XCTFail("no grid", line: line) }
+        let tiles = grid.tiles, files = viewer.pipeline.files, layout = tiles.layout
+        guard layout.count == files.count else {
+            return XCTFail("the tiles have \(layout.count) photos of \(files.count) \(message)", line: line)
+        }
+        XCTAssertEqual(tiles.cursor, files.isEmpty ? nil : viewer.pipeline.index, message, line: line)
+        let rows = layout.tiles(in: grid.scroll.contentView.bounds)
+        let expected = rows.flatMap { layout.photos(on: $0) }.map { files[$0].url.path }
+        XCTAssertEqual(tiles.photosInView.map(\.file.url.path), expected, message, line: line)
+        for row in rows {
+            let frame = layout.frame(ofTile: row)
+            let shown = tiles.layer.sublayers?.contains { !$0.isHidden && $0.frame == frame && $0.contents != nil }
+            XCTAssertEqual(shown, true, "row \(row) is blank \(message)", line: line)
+        }
+    }
+}
+
 /// The window of the thumbnail grid (`view.grid`, #115) on a headless viewer: when there is one, what the keys and clicks do
 /// in it, and that it follows the viewer's photo, set and marks and keeps its place on screen. Five photos a row and three
 /// rows in view, unless a test says otherwise.
@@ -74,25 +95,6 @@ final class GridWindowTests: ViewerTestCase {
             let codes = ["d": kVK_ANSI_D, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L, "h": kVK_ANSI_H, "p": kVK_ANSI_P,
                          "3": kVK_ANSI_3]
             return viewer.handleKey(keyDown(viewer, keyCode: codes[letter]!, characters: letter))
-        }
-    }
-
-    /// The tiles in view show the photos of the browsing set that belong there, the border is on the photo on screen, and
-    /// every one of them has something to show.
-    private func assertInStep(_ viewer: ViewerWindowController, _ message: String = "", line: UInt = #line) {
-        guard let grid = viewer.grid else { return XCTFail("no grid", line: line) }
-        let tiles = grid.tiles, files = viewer.pipeline.files, layout = tiles.layout
-        guard layout.count == files.count else {
-            return XCTFail("the tiles have \(layout.count) photos of \(files.count) \(message)", line: line)
-        }
-        XCTAssertEqual(tiles.cursor, files.isEmpty ? nil : viewer.pipeline.index, message, line: line)
-        let rows = layout.tiles(in: grid.scroll.contentView.bounds)
-        let expected = rows.flatMap { layout.photos(on: $0) }.map { files[$0].url.path }
-        XCTAssertEqual(tiles.photosInView.map(\.file.url.path), expected, message, line: line)
-        for row in rows {
-            let frame = layout.frame(ofTile: row)
-            let shown = tiles.layer.sublayers?.contains { !$0.isHidden && $0.frame == frame && $0.contents != nil }
-            XCTAssertEqual(shown, true, "row \(row) is blank \(message)", line: line)
         }
     }
 

@@ -367,7 +367,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// let go and the prefetch reaches across the burst's ends, where `nav.next_burst` goes.
     private(set) var burstView = false
     /// The bursts of `pipeline.files` as of its `revision`, the folder opened (`open`) and the gap they were made with;
-    /// nil until a burst key or the burst view first asks for them (`burstsWanted`). Made off the main thread.
+    /// nil until a burst key, the burst view or the thumbnail grid first asks for them (`followsBursts`). Made off the main thread.
     private var madeBursts: (bursts: Bursts, revision: Int, open: Int, gap: Double)?
     /// A burst key or the burst view asked for bursts: from then on they are made again, off the main thread, as the set
     /// and the capture times the metadata sweep reads change, and the next and previous burst's first photos are
@@ -379,6 +379,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
     }
     private var makingBursts = false
+    /// The thumbnail grid asked for bursts: they are begun in the next turn.
+    private var gridAsksForBursts = false
     /// The set or the capture times changed while bursts were being made: make them again once they land.
     private var burstsOutdated = false
     /// Counts the bursts that landed and differ from those before, or are the first for another set (the neighbours'
@@ -694,7 +696,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         pipeline.onCaptureMetadata = { [weak self] in
             guard let self else { return }
             self.takeCapturedRatings()
-            if self.burstsWanted { self.makeBursts() }
+            self.makeBursts()
             if self.sortsByCapture { self.orderByCapture(again: FolderScanner.captures != nil) }
         }
         // In compare mode a pan key moves each pane by its own share (the panes follow the selected one).
@@ -778,9 +780,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             autoAdvance = config.autoAdvance
         }
         if lastAppliedBurstGap != config.burstGap {
-            // Bursts made before were made with the gap before: made again (only if asked for already).
+            // Bursts made before were made with the gap before: made again (only while somebody follows them).
             lastAppliedBurstGap = config.burstGap
-            if burstsWanted { makeBursts() }
+            makeBursts()
         }
         if lastAppliedRatingStorage != config.ratingStorage {
             // Picks follow the tag storage: turned off, they are forgotten; turned on, the folder's tags are read.
@@ -6707,7 +6709,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             (self?.displayName(of: file) ?? file.name, file.pairedRAW != nil ? .rawAndJPEG : file.isRAW ? .raw : .none)
         }
         tiles.marks = { [weak self] file in self?.picks.marks(of: file) ?? CullMarks() }
-        let grid = GridWindowController(tiles: tiles, beside: window, textSize: hud.style, presentation: presentation)
+        tiles.bursts = { [weak self] in self?.burstsForGrid() }
+        let grid = GridWindowController(tiles: tiles, beside: window, textSize: hud.style, side: uiState.gridCellSide(),
+                                        presentation: presentation)
+        grid.onSide = { [weak self] in self?.uiState.setGridCellSide($0) }
         grid.position = { [weak self] file in self?.pipeline.index(of: file.url, name: file.name) }
         tiles.isSelected = { [weak self] in self?.pipeline.selection.contains($0) ?? false }
         grid.page.onPress = { [weak self] in self?.gridPressed(at: $0, $1) }
@@ -6786,6 +6791,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 stepInGrid(action, chord: chord, isRepeat: isRepeat)
             }
         case .grid: bringViewerForward()
+        case .zoomIn, .zoomOut: grid?.zoom(larger: action == .zoomIn)
+        case .zoomFit:
+            if grid?.showWholeSet() == false {
+                hud.showToast("\(Self.photos(pipeline.files.count)) do not all fit in the window, even at the smallest size", seconds: 2.5)
+            }
         case .escape:
             if grid?.page.endPull() == true { return }
             if grid?.page.endRectangle() == true { return cancelRectangle() }
@@ -8890,7 +8900,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// which other photos may keep out of the prefetch window. A few binary searches, at every plan of the pipeline. None while
     /// the photos selected are compared (#115): those of the next bursts are among the next of them.
     private func burstHints(at i: Int) -> [Int] {
-        guard pipeline.subset == nil, let made = madeBursts, made.revision == pipeline.filesRevision, made.open == openGeneration,
+        guard burstsWanted, pipeline.subset == nil, let made = madeBursts, made.revision == pipeline.filesRevision, made.open == openGeneration,
               made.bursts.fileCount == pipeline.files.count else { return [] }
         let keys = [made.bursts.start(after: i), made.bursts.start(before: i)].compactMap { $0 }
         guard burstView, made.bursts.isInterleaved else { return keys }
@@ -8903,6 +8913,23 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         return near + keys.filter { !near.contains($0) }
     }
+
+    /// The bursts whose numbers the tiles of the thumbnail grid show (#115), asked for as these are painted; nil while there are
+    /// none: then they are made, begun in a turn of its own.
+    private func burstsForGrid() -> Bursts? {
+        if let bursts = burstsAsMade { return bursts }
+        if !makingBursts, !gridAsksForBursts {
+            gridAsksForBursts = true
+            DispatchQueue.main.async { [weak self] in
+                self?.gridAsksForBursts = false
+                self?.makeBursts()
+            }
+        }
+        return nil
+    }
+
+    /// Somebody follows the bursts: they are made again as the set, the capture times or the gap change.
+    private var followsBursts: Bool { burstsWanted || gridOpen && grid?.isCovered == false }
 
     /// The bursts made last, whatever set they were made for (tests).
     var burstsForTests: Bursts? { madeBursts?.bursts }
@@ -8917,10 +8944,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// Make the bursts of the browsing set off the main thread, with the capture times known now (one at a time: asked
-    /// again meanwhile, they are made again once these land). The main thread takes the set, the index and the result.
+    /// again meanwhile, they are made again once these land). The main thread takes the set, the index and the result. While nobody
+    /// follows them those there are count for no set any more instead: a grid that shows again asks for new ones.
     private func makeBursts() {
-        guard burstsWanted else { return }
         if makingBursts { burstsOutdated = true; return }
+        guard followsBursts else {
+            guard madeBursts != nil else { return }
+            madeBursts?.revision = -1
+            if gridOpen { grid?.tiles.marksChanged() }
+            return
+        }
         makingBursts = true
         burstsOutdated = false
         let files = pipeline.files, index = pipeline.captureIndex, gap = configStore.config.burstGap
@@ -8942,6 +8975,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard open == openGeneration else { pendingBurstStep = nil; return makeBursts() }
         // The prefetch hints follow bursts that differ, or that are for another set (none were given meanwhile).
         let hintsMoved = changed || madeBursts.map { $0.revision != revision || $0.open != open } ?? true
+        // (The number of a photo alone is none.)
+        let renumbers = (changed || burstsAsMade == nil)
+            && (bursts.count < bursts.fileCount || madeBursts.map { $0.bursts.count < $0.bursts.fileCount } == true)
         madeBursts = (bursts, revision, open, gap)
         Trace.log(String(format: "bursts: %d in %d photos (gap %.2f s), %.2f ms off the main thread%@", bursts.count,
                          bursts.fileCount, gap, ms, changed ? "" : ", as before"))
@@ -8962,7 +8998,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
             seePhoto()
         }
-        if hintsMoved { pipeline.prefetchHintsChanged() }
+        if renumbers, gridOpen { grid?.tiles.marksChanged() }
+        if hintsMoved, burstsWanted { pipeline.prefetchHintsChanged() }
         if hintsMoved {
             // For another set the HUD and the neighbours' lines said `Burst …` meanwhile, its bursts the same or not (a
             // rename, #125).
