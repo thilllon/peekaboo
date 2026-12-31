@@ -434,17 +434,19 @@ final class PhotoTiles {
 
     // MARK: At rest
 
-    /// A second after the last scroll the surfaces of the rows gone by are let go, and later those that pictures which
-    /// landed since were painted into.
-    private func scheduleTrim(after seconds: Double = 1) {
+    /// How many seconds after the last scroll the page rests. Internal for tests.
+    var restsAfter = 1.0
+
+    /// Then the surfaces of the rows gone by are let go, and later those that pictures which landed since were painted into.
+    private func scheduleTrim(after seconds: Double? = nil) {
         guard !trimScheduled, !rests || pool.free > 1 else { return }
         trimScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (seconds ?? restsAfter)) { [weak self] in
             guard let self else { return }
             self.trimScheduled = false
             guard self.painter != nil else { return }
-            let since = Trace.ms(since: self.movedAt) / 1000
-            if since < 1 { self.scheduleTrim(after: 1.01 - since) } else { self.trim() }
+            let left = self.restsAfter - Trace.ms(since: self.movedAt) / 1000
+            if left > 0 { self.scheduleTrim(after: left + 0.01) } else { self.trim() }
         }
     }
 

@@ -6,7 +6,8 @@ import XCTest
 @testable import PeekabooCore
 
 /// `PhotoTiles` on a bare layer: five photos of 160 points in a row at 1x, three rows of them in view, unless a test takes another
-/// size. The pictures are the recorder's, held back unless a test lets them come.
+/// size. The pictures are the recorder's, held back unless a test lets them come. The page never rests unless a test says when: on a
+/// slow core a second may pass within a look, and the rows it is about would go.
 private final class Page {
     var side: CGFloat
     let recorder = ThumbnailRecorder()
@@ -19,10 +20,11 @@ private final class Page {
     var bursts: Bursts?
     private(set) var rect = CGRect(x: 0, y: 0, width: 800, height: 480)
 
-    init(_ count: Int, side: CGFloat = 160, pictures: Bool = false, cacheBytes: Int = 32 << 20) {
+    init(_ count: Int, side: CGFloat = 160, pictures: Bool = false, cacheBytes: Int = 32 << 20, restsAfter: Double = 3600) {
         self.side = side
         files = Self.files(count)
         tiles = PhotoTiles(loader: ThumbnailLoader(maker: recorder.maker, cacheBytes: cacheBytes))
+        tiles.restsAfter = restsAfter
         if !pictures { recorder.hold() }
         tiles.files = { [unowned self] in self.files }
         tiles.describe = { [unowned self] in
@@ -476,7 +478,7 @@ final class PhotoTilesTests: XCTestCase {
         let before = page.tiles.stats.painted
         page.tiles.marksChanged()
         page.tiles.marksChanged()
-        page.scroll(to: 1600)
+        page.scroll(to: 320)  // (two rows of three: after a longer way those out of view would come again a moment later)
         XCTAssertFalse(spin(0.05) { page.tiles.stats.painted > before })
         page.scroll(to: 0)
         XCTAssertEqual(painted(page) { page.tiles.isPaused = false }.all, 1)
@@ -488,7 +490,7 @@ final class PhotoTilesTests: XCTestCase {
     /// take: three, and the one in view, which never waits for one. At rest there is one row more than in view on each side,
     /// and a surface to paint a mark into.
     func testSurfacesAreUsedAgain() {
-        let page = Page(100_000), row = 800 * 160 * 4
+        let page = Page(100_000, restsAfter: 1), row = 800 * 160 * 4
         var most = 0, jumpedTo = 0
         for jump in 0..<500 {
             jumpedTo = jump * 7919 % 19_990 * 160
