@@ -1160,7 +1160,7 @@ final class CommandTests: ViewerTestCase {
                 viewer.open([folder])
                 if noun == "photo" { XCTAssertEqual(run(viewer, "view.filter:rating:4"), .text("Filter: ★4+ · 1")) }
                 var title: String?
-                actions.pickDestination = { [unowned self] menu in
+                actions.pickDestination = { [unowned self, unowned viewer] menu in
                     title = menu.title
                     viewer.open([other])
                     let picks: () -> PickSet? = { self.property(viewer, "picks") }
@@ -1622,7 +1622,7 @@ final class CommandTests: ViewerTestCase {
         XCTAssertTrue(spin(5) { window.attachedSheet == nil })
         // The question another command asks (the alert's stand-in runs the modal loop as an alert does).
         var meanwhile: [CommandAnswer?] = []
-        viewer.confirm = { [unowned self] _, _, _ in
+        viewer.confirm = { [unowned self, unowned viewer] _, _, _ in
             let panel = HiddenPanel()
             let first = self.send(viewer, "file.trash"), second = self.send(viewer, "nav.next")
             let deadline = Date(timeIntervalSinceNow: 5)

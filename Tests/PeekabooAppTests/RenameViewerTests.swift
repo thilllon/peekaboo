@@ -613,7 +613,7 @@ final class RenameViewerTests: ViewerTestCase {
         writeImage(folder.appendingPathComponent("B.JPG"), width: 600, height: 400, gray: 0.6)
         XCTAssertTrue(spin(20) { self.names(viewer) == ["A.JPG", "B.JPG"] })
         viewer.perform(.next)
-        viewer.answerRename = { [unowned self] _ in
+        viewer.answerRename = { [unowned self, unowned viewer] _ in
             try? Data("RAW".utf8).write(to: folder.appendingPathComponent("B.CR3"))
             XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.companions == ["B.CR3"] }, "the RAW is not listed")
             return "W"
@@ -1447,7 +1447,7 @@ final class RenameViewerTests: ViewerTestCase {
         for stem in ["A", "B"] { try write(stem, 0.4, in: folder) }
         openAndWait(viewer, [folder.appendingPathComponent("A.JPG")])
         var asked = 0
-        viewer.confirm = { _, _, _ in
+        viewer.confirm = { [unowned viewer] _, _, _ in
             asked += 1
             XCTAssertTrue(self.spin(20) { self.names(viewer) == ["B.JPG", "W.JPG"] }, "no listing while it asks")
             self.spin(0.1)
@@ -1579,10 +1579,10 @@ final class RenameViewerTests: ViewerTestCase {
         viewer.perform(.undo)  // nothing: makes the file actions
         let actions: FileActions = try XCTUnwrap(property(viewer, "$__lazy_storage_$_fileActions"))
         /// What happens while the question is up: a rename that had begun ends and is listed, and the name is used again.
-        func meanwhile(_ hold: RenameHold, _ name: String, _ new: String) {
+        let meanwhile: (RenameHold, String, String) -> Void = { [unowned self, unowned viewer] hold, name, new in
             hold.release()
             XCTAssertTrue(spin(20) { !viewer.isRunningFileOperation && viewer.pipeline.currentFile?.name == new })
-            XCTAssertNoThrow(try Data("another".utf8).write(to: folder.appendingPathComponent(name)))
+            XCTAssertNotNil(try? Data("another".utf8).write(to: folder.appendingPathComponent(name)))
         }
         var hold = RenameHold(before: "A.JPG")
         viewer.confirm = { _, _, _ in meanwhile(hold, "A.JPG", "V.JPG"); return true }
@@ -2210,7 +2210,7 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertFalse(viewer.isRunningFileOperation)
         XCTAssertEqual(listing(), ["a:b .jpg", "c.jpg"])
 
-        viewer.answerRename = { [unowned self] _ in
+        viewer.answerRename = { [unowned self, unowned viewer] _ in
             try? FileManager.default.moveItem(at: odd, to: folder.appendingPathComponent("z.jpg"))
             XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.name == "z.jpg" })
             return "W"
@@ -2220,7 +2220,7 @@ final class RenameViewerTests: ViewerTestCase {
         XCTAssertEqual(listing(), ["W.jpg", "c.jpg"])
         XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.name == "W.jpg" })
 
-        viewer.answerRename = { [unowned self] _ in
+        viewer.answerRename = { [unowned self, unowned viewer] _ in
             try? FileManager.default.removeItem(at: folder.appendingPathComponent("W.jpg"))
             XCTAssertTrue(spin(20) { viewer.pipeline.currentFile?.name == "c.jpg" })
             return "V"
@@ -2239,7 +2239,7 @@ final class RenameViewerTests: ViewerTestCase {
         try pick([urls[0]])
         openAndWait(viewer, [urls[0]])
         waitForTags(viewer)
-        viewer.answerRename = { _ in
+        viewer.answerRename = { [unowned viewer] _ in
             viewer.perform(.flag("none"))
             return "W{index}"
         }

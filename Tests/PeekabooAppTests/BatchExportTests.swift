@@ -248,7 +248,7 @@ final class BatchExportTests: ViewerTestCase {
         let ask = Action.batch(.picks, .export("size=150 to=ask"))
         viewer.perform(ask)
         XCTAssertFalse(viewer.isRunningFileOperation)
-        actions.pickDestination = { menu in
+        actions.pickDestination = { [unowned viewer] menu in
             self.openAndWait(viewer, [other[0]])
             return menu.items.first { $0.title.hasPrefix("web ") }?.tag
         }
