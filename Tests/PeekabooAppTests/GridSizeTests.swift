@@ -185,6 +185,127 @@ final class GridSizeTests: GridMouseCase {
         XCTAssertTrue(viewer.gridInFront)
     }
 
+    /// A window made lower leaves the border out of view: the first photo there stays then, and no longer the border.
+    func testABorderThatIsOutOfViewByNowDoesNotStay() throws {
+        let (viewer, grid) = try openFolder(300, at: 130)
+        grid.window?.setContentSize(NSSize(width: 880, height: 1121))
+        scroll(grid, to: 160 * 20)
+        XCTAssertTrue(isWhole(grid, 100) && grid.shows(130))
+        viewer.run([.zoomIn, .zoomOut])
+        XCTAssertEqual(y(grid), 160 * 20)
+        grid.window?.setContentSize(NSSize(width: 880, height: 481))
+        XCTAssertEqual(y(grid), 160 * 20)
+        XCTAssertFalse(grid.shows(130))
+        viewer.run([.zoomIn])
+        XCTAssertTrue(isWhole(grid, 100), "\(middle(grid, of: 100))")
+        XCTAssertFalse(grid.shows(130), "the page jumped to the border")
+        assertInStep(viewer)
+    }
+
+    /// The border comes into view with the whole set: it stays then, and no longer the photo that was the first in view before.
+    func testABorderThatIsInViewByNowStays() throws {
+        let (viewer, grid) = try openFolder(200, at: 1, pick: { $0 % 5 < 2 })
+        scroll(grid, to: 160 * 20)
+        viewer.run([.picksOnly])
+        XCTAssertEqual(viewer.pipeline.files.count, 80)
+        XCTAssertFalse(grid.shows(viewer.pipeline.index))
+        grid.window?.setContentSize(NSSize(width: 1300, height: 901))
+        viewer.run([.zoomFit])
+        XCTAssertEqual(grid.tiles.photosInView.count, 80)
+        grid.window?.setContentSize(NSSize(width: 880, height: 481))
+        viewer.run([.zoomIn, .zoomIn, .zoomIn])
+        XCTAssertEqual(side(grid), 200)
+        XCTAssertTrue(isWhole(grid, viewer.pipeline.index), "the border is out of view: \(middle(grid, of: viewer.pipeline.index))")
+        assertInStep(viewer)
+    }
+
+    /// The page ends at its last row in every size, in windows as high as no number of rows: in and out again at the end it is as it
+    /// was. The strip that keeps the last row clear of the number of photos selected is there in the size it came with alone.
+    func testThePageEndsAtItsLastRow() throws {
+        let (viewer, grid) = try openFolder(300, at: 299)
+        let clip = grid.scroll.contentView
+        func assertEnds(_ message: String, line: UInt = #line) {
+            XCTAssertEqual(grid.page.frame.height, max(clip.bounds.height, grid.tiles.layout.size.height), message, line: line)
+            XCTAssertLessThanOrEqual(clip.bounds.maxY, grid.page.frame.height, message, line: line)
+            assertInStep(viewer, message, line: line)
+        }
+        for height in [521, 673] as [CGFloat] {
+            scroll(grid, to: 0)
+            grid.window?.setContentSize(NSSize(width: 895, height: height))
+            while side(grid) > 96 { viewer.run([.zoomOut]) }
+            viewer.run([.last])
+            scroll(grid, to: grid.page.frame.height - clip.bounds.height)
+            let start = y(grid)
+            assertEnds("\(height)")
+            for larger in [true, true, true, false, false, false] {
+                viewer.run([larger ? .zoomIn : .zoomOut])
+                assertEnds("\(height) at \(side(grid))")
+            }
+            XCTAssertEqual(side(grid), 96)
+            XCTAssertEqual(y(grid), start, "\(height)")
+
+            viewer.run([.selectAll])
+            scroll(grid, to: grid.page.frame.height - clip.bounds.height)
+            scroll(grid, to: grid.page.frame.height - clip.bounds.height)
+            viewer.run([.selectNone])
+            let below = y(grid)
+            XCTAssertGreaterThan(below, start, "nothing jumps")
+            viewer.run([.zoomIn])
+            assertEnds("\(height), nothing selected any more")
+            viewer.run([.zoomOut])
+            XCTAssertEqual(y(grid), below, "\(height)")
+        }
+    }
+
+    // MARK: Scroll bars
+
+    /// Scroll bars that take room (a mouse is attached, or they always show), in every window that has the rows in view without one
+    /// and not beside one, or the other way round: the rows are laid out once, and there is one only if there is something to scroll.
+    func testScrollBarsThatTakeRoom() throws {
+        for (count, width, heights) in [(1, 320, 296...324), (2, 400, 760...804), (1, 500, 476...504)] as [(Int, CGFloat, ClosedRange<Int>)] {
+            let (viewer, grid) = try openFolder(count)
+            grid.scroll.scrollerStyle = .legacy
+            for _ in 0..<5 { viewer.run([.zoomIn]) }
+            var shown = 0
+            grid.onShow = { shown += 1 }
+            for height in heights {
+                shown = 0
+                grid.window?.setContentSize(NSSize(width: width, height: CGFloat(height)))
+                let room = grid.scroll.bounds.height, layout = grid.tiles.layout, message = "\(count) in \(width) by \(height)"
+                XCTAssertLessThanOrEqual(shown, 3, message)
+                XCTAssertEqual(layout.cell.height, width - 17, message)
+                let scrolls = layout.size.height > room
+                XCTAssertEqual(grid.scroll.contentView.bounds.width, scrolls ? width - 17 : width, message)
+                XCTAssertEqual(layout.size.width, grid.scroll.contentView.bounds.width, message)
+                assertInStep(viewer, message)
+            }
+            viewer.window?.close()
+        }
+        // The rows are where they were in a page as wide as that, and every size has them all in the width there is.
+        let (viewer, grid) = try openFolder(200, at: 100)
+        grid.scroll.scrollerStyle = .legacy
+        for action in [Action.zoomIn, .zoomIn, .zoomOut, .zoomOut, .zoomOut, .zoomFit, .zoomIn] {
+            viewer.run([action])
+            XCTAssertEqual(grid.page.frame.width, 863, action.id)
+            XCTAssertEqual(grid.tiles.layout.perTile, Int(863 / side(grid)), action.id)
+            assertInStep(viewer, action.id)
+        }
+    }
+
+    /// The whole set is in view if it is without the scroll bar there was.
+    func testTheWholeSetWhereThereWasAScrollBar() throws {
+        let (viewer, grid) = try openFolder(45, at: 44)
+        grid.scroll.scrollerStyle = .legacy
+        viewer.run([.zoomIn])
+        XCTAssertEqual(grid.scroll.contentView.bounds.width, 863)
+        viewer.run([.zoomFit])
+        XCTAssertEqual(side(grid), 96)
+        XCTAssertEqual(grid.tiles.photosInView.count, 45)
+        XCTAssertEqual(grid.scroll.contentView.bounds.width, 880)
+        XCTAssertFalse(toast(viewer).contains("fit"), toast(viewer))
+        assertInStep(viewer)
+    }
+
     // MARK: Pictures
 
     /// In the turn of the new size every photo in view shows the picture it had, under its own name, in a row that is painted;

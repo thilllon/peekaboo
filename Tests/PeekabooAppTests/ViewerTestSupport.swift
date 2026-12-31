@@ -46,11 +46,21 @@ class ViewerTestCase: XCTestCase {
     private var focusEvents: [String] = []
     private var focusObservers: [NSObjectProtocol] = []
 
+    /// Scroll bars lie over what scrolls, whatever this Mac's settings and mice are: with a mouse AppKit gives them room of their
+    /// own some moments after the first window came. (An argument of this process, which no file keeps. A test of the others sets
+    /// `scrollerStyle`.)
+    private static let scrollBars: Void = {
+        var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        arguments["AppleShowScrollBars"] = "WhenScrolling"
+        UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+    }()
+
     override func setUpWithError() throws {
         try super.setUpWithError()
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
         // Windows need a window-server session (none for a runner started as a daemon).
         guard CGSessionCopyCurrentDictionary() != nil else { throw XCTSkip("no window-server session") }
+        Self.scrollBars
         _ = NSApplication.shared
         // No Dock icon, no menu bar, and `NSApp.activate()` does nothing: the user's focus stays where it is.
         NSApp.setActivationPolicy(.prohibited)

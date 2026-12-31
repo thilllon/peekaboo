@@ -41,8 +41,11 @@ struct FileTags: Equatable {
     var summary: String { parts.joined(separator: " ") }
 
     /// Its parts, which VoiceOver says one by one.
-    var parts: [String] {
-        guard !names.isEmpty || labelNumber != 0 else { return [] }
+    var parts: [String] { flags + (label.map { [$0] } ?? []) }
+
+    /// The stars and the flag.
+    var flags: [String] {
+        guard !names.isEmpty else { return [] }
         var parts: [String] = []
         // Stars are a tag made of 1–5 copies of one symbol (★ by default, configurable).
         if let stars = names.first(where: { name in
@@ -52,13 +55,15 @@ struct FileTags: Equatable {
         if names.contains("Pick") { parts.append("⚑ Pick") }
         // ✗ is a glyph of the HUD's font: ✕ comes from another font, which costs every HUD update ~0.09 ms.
         if names.contains("Reject") { parts.append("✗ Reject") }
-        let labels = Self.labelNames
-        if labelNumber > 0, labelNumber < labels.count {
-            parts.append("● \(labels[labelNumber])")
-        } else if let color = names.first(where: { labels.dropFirst().contains($0) }) {
-            parts.append("● \(color)")
-        }
         return parts
+    }
+
+    /// The colour that Finder takes for the file's, of those it has.
+    var label: String? {
+        guard !names.isEmpty || labelNumber != 0 else { return nil }
+        let labels = Self.labelNames
+        if labelNumber > 0, labelNumber < labels.count { return "● \(labels[labelNumber])" }
+        return names.first { labels.dropFirst().contains($0) }.map { "● \($0)" }
     }
 
     /// Localized Finder label names (index = label number); read once.
@@ -71,7 +76,7 @@ extension FileTags {
         if marks.rating > 0 { names.append(String(repeating: star, count: marks.rating)) }
         if marks.pick { names.append("Pick") }
         if marks.reject { names.append("Reject") }
-        labelNumber = (1...7).first { marks.labels.contains(ColorLabels(number: $0)) } ?? 0
+        labelNumber = marks.labels.numbers.first ?? 0
     }
 }
 
@@ -2597,7 +2602,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if place.count > 1 { parts.append("\(place.number) of \(place.count) in its burst") }
         }
         // (Its own tags are read only of a photo that was on screen, or next to it.)
-        parts += (tags[file.url] ?? FileTags(picks.marks(of: file), star: config.starCharacter)).parts.map { inWords($0) }
+        let marks = picks.marks(of: file), own = tags[file.url] ?? FileTags(marks, star: config.starCharacter)
+        parts += own.flags.map { inWords($0) }
+        // Of several colours all, as its cell shows them, and not Finder's alone.
+        let colors = marks.labels.numbers.compactMap { FileTags.labelNames.indices.contains($0) ? FileTags.labelNames[$0] : nil }
+        if colors.count > 1, let last = colors.last {
+            parts.append("labels \(colors.dropLast().joined(separator: ", ")) and \(last)")
+        } else if let label = own.label {
+            parts.append(inWords(label))
+        }
         if config.ratingXMP, let stars = fileRatingText(of: file) { parts.append(inWords(stars)) }
         if file.pairedRAW != nil { parts.append("RAW and JPEG") }
         if let reason = failureReason(for: file) ?? FileActions.gone(file) { parts.append("cannot be opened: \(reason)") }
@@ -4241,13 +4254,24 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
         }
         guard let file = pipeline.currentFile else { return nil }
-        let at = point ?? grid.tiles.layout.frame(of: pipeline.index).origin
+        let at = point ?? grid.tiles.layout.frame(of: photoForMenu).origin
         return contextMenu(MenuTarget(photos: isSelected ? selectedPhotos() : [file], areSelected: isSelected,
                                       point: grid.host.convert(at, from: grid.page), inGrid: true))
     }
 
+    /// The photo that the menu a key asks for is beside: the one with the border, or if others are selected the nearest of them, as
+    /// it is about these.
+    private var photoForMenu: Int {
+        let border = pipeline.index, selection = pipeline.selection
+        guard !selection.isEmpty, !selection.contains(border) else { return border }
+        var nearest: Int?
+        selection.forEach { photo in if nearest.map({ abs(photo - border) < abs($0 - border) }) ?? true { nearest = photo } }
+        return nearest ?? border
+    }
+
     /// The file actions, and a rating, a label and a flag (checked as they are on one photo), each enabled if it would work now.
-    /// Made at the click: nothing of it exists before. It says how many photos it is about, or which one while others are selected.
+    /// Made at the click: nothing of it exists before. In the grid it says at its top what it is about while photos are selected:
+    /// how many of them, or which other one.
     private func contextMenu(_ target: MenuTarget) -> NSMenu {
         let one = target.photos.count == 1 ? target.photos[0] : nil
         let name = one.map(displayName(of:)) ?? "\(Self.photos(target.photos.count)) selected"
@@ -4261,9 +4285,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         var items = [item(.openWithChooser), item(.reveal), item(.share), item(.print), NSMenuItem.separator(),
                      item(.copyImage), item(.copyPath), item(.copyName), .separator(),
                      item(.move("ask"), "Move to…"), item(.copy("ask"), "Copy to…"), item(.export(nil)), .separator()]
-        if one == nil {
-            items.insert(.sectionHeader(title: name), at: 0)
-        } else if target.inGrid, !target.areSelected, !pipeline.selection.isEmpty {
+        if target.areSelected {
+            items.insert(.sectionHeader(title: "\(Self.photos(target.photos.count)) selected"), at: 0)
+        } else if target.inGrid, !pipeline.selection.isEmpty {
             items.insert(.sectionHeader(title: "Only \(name)"), at: 0)
         }
         if config.ratingStorage == .finderTags {
@@ -4292,12 +4316,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Whether `action`, of a context menu, would do something, as far as is known before it is tried.
     private func works(_ action: Action, on target: MenuTarget) -> Bool {
-        if target.areSelected { return whyNotNow(action, nil) == nil && whyNotNow(action, target.photos) == nil }
-        guard let file = target.photos.first, waitsForCompanions(action) == nil else { return false }
         switch action {
-        case .copyImage, .print, .export: if failureReason(for: file) != nil { return false }  // there is no picture
+        // There is no picture of any of them. (Copy Image copies the file itself then.)
+        case .print, .export: if target.photos.allSatisfy({ failureReason(for: $0) != nil }) { return false }
         default: break
         }
+        if target.areSelected { return whyNotNow(action, nil) == nil && whyNotNow(action, target.photos) == nil }
+        guard let file = target.photos.first, waitsForCompanions(action) == nil else { return false }
         guard let actions = fileActionsMade else { return true }  // nothing was done to a file yet
         guard actions.refusal(of: action, file) == nil else { return false }
         switch action {
@@ -6809,6 +6834,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                                         presentation: presentation)
         grid.onSide = { [weak self] in self?.uiState.setGridCellSide($0) }
         grid.position = { [weak self] file in self?.pipeline.index(of: file.url, name: file.name) }
+        grid.photoForMenu = { [weak self] in self?.pipeline.files.isEmpty == false ? self?.photoForMenu : nil }
         tiles.isSelected = { [weak self] in self?.pipeline.selection.contains($0) ?? false }
         grid.page.onPress = { [weak self] in self?.gridPressed(at: $0, $1) }
         grid.page.onClick = { [weak self] in
@@ -8983,8 +9009,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// The bursts of the browsing set as it is now; nil while they are being made (asked for the first time, or the set,
     /// the folder or the gap changed since), which this starts once asked for. A few comparisons.
     private var currentBursts: Bursts? {
+        burstsWanted = true  // (the thumbnail grid may have made them, with nothing prefetched for a key)
         if let bursts = burstsAsMade { return bursts }
-        burstsWanted = true
         makeBursts()
         return nil
     }
@@ -9078,9 +9104,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         guard open == openGeneration else { pendingBurstStep = nil; return makeBursts() }
         // The prefetch hints follow bursts that differ, or that are for another set (none were given meanwhile).
         let hintsMoved = changed || madeBursts.map { $0.revision != revision || $0.open != open } ?? true
-        // (The number of a photo alone is none.)
+        // (The number of a photo alone is none. The tiles may show those of a set two before: these have never seen the last one's.)
         let renumbers = (changed || burstsAsMade == nil)
-            && (bursts.count < bursts.fileCount || madeBursts.map { $0.bursts.count < $0.bursts.fileCount } == true)
+            && (bursts.count < bursts.fileCount || grid?.tiles.showsBursts == true)
         madeBursts = (bursts, revision, open, gap)
         Trace.log(String(format: "bursts: %d in %d photos (gap %.2f s), %.2f ms off the main thread%@", bursts.count,
                          bursts.fileCount, gap, ms, changed ? "" : ", as before"))

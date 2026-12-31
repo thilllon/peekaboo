@@ -20,8 +20,18 @@ final class GridVoiceOverTests: GridMouseCase {
         grid.scroll.reflectScrolledClipView(grid.scroll.contentView)
     }
 
-    private func turnOn(_ viewer: ViewerWindowController) {
+    private var focuses: Int { events.count { $0 == .focusMoved } }
+
+    @discardableResult
+    private func turnOn(_ viewer: ViewerWindowController) throws -> VoiceOver {
         viewer.setVoiceOver(true) { [weak self] in self?.events.append($0) }
+        return try XCTUnwrap(property(viewer, "voiceOver"))
+    }
+
+    /// Until `event` is told, and long enough for anything that would come after it.
+    private func wait(for event: @escaping (VoiceOver.Event) -> Bool, line: UInt = #line) {
+        XCTAssertTrue(spin(20) { self.events.contains(where: event) }, "it was not told", line: line)
+        spin(0.5)
     }
 
     /// The elements are the photos in view, in their order, each where its cell is on screen.
@@ -124,6 +134,42 @@ final class GridVoiceOverTests: GridMouseCase {
         XCTAssertEqual(viewer.pipeline.currentFile?.name, "img08.jpg")
     }
 
+    /// The grid is closed: its page keeps no element, nor the photo of one.
+    func testTheElementsGoWithTheGrid() throws {
+        let (viewer, grid) = try openFolder(60)
+        XCTAssertEqual(photos(grid).count, 15)
+        grid.close()
+        XCTAssertEqual((property(grid.page, "elements") as [GridElement]?)?.count, 0)
+        viewer.run([.grid])
+        assertInPlace(grid, "opened again")
+    }
+
+    /// A photo with several Finder colours has them all in its words, as in its cell, before it was ever on screen and after that:
+    /// Finder itself counts one of them.
+    func testSeveralColours() throws {
+        let urls = writeSequence(6, width: 120, height: 80), names = FileTags.labelNames
+        for (photo, numbers) in [(2, [6, 1]), (3, [6, 1, 2]), (4, [2])] {
+            let colors = Dictionary(uniqueKeysWithValues: numbers.map { (names[$0], $0) })
+            try FileOperations.write(.init(names: numbers.map { names[$0] }, label: numbers[numbers.count - 1], colors: colors),
+                                     to: urls[photo])
+        }
+        guard FileOperations.tags(of: urls[4]).names == [names[2]] else { throw XCTSkip("volume does not store Finder tags") }
+        let viewer = try makeViewer()
+        openAndWait(viewer, [urls[0]])
+        waitForPhoto(viewer)
+        XCTAssertTrue(spin(10) { (self.property(viewer, "picks") as PickSet?)?.isReading == false })
+        let grid = try openGrid(viewer), all = photos(grid)
+        let words = [2: "3 of 6, labels \(names[6]) and \(names[1])", 3: "4 of 6, labels \(names[6]), \(names[2]) and \(names[1])",
+                     4: "5 of 6, label \(names[2])", 5: "6 of 6"]
+        for (photo, words) in words { XCTAssertEqual(value(all[photo]), words, "never on screen") }
+        for (photo, words) in words.sorted(by: { $0.key < $1.key }) {
+            viewer.run([.jump(photo - viewer.pipeline.index)])
+            waitForPhoto(viewer)
+            XCTAssertTrue(spin(20) { (self.property(viewer, "tags") as [URL: FileTags]?)?[urls[photo]] != nil })
+            XCTAssertEqual(value(all[photo]), words, "on screen")
+        }
+    }
+
     /// Its context menu is the photo's, at its cell, however flat the picture is.
     func testTheContextMenu() throws {
         let (viewer, grid) = try openFolder(12)
@@ -157,39 +203,56 @@ final class GridVoiceOverTests: GridMouseCase {
     // MARK: What is said
 
     /// A step is said once it rests, by the photo's words; a mark on those selected and their number by what the toast says; and a
-    /// page that others came into view on is told once it stands, with nothing said.
+    /// page that others came into view on is told once it stands, with nothing said. VoiceOver's cursor is taken to the photo that a
+    /// step ended on, before its words.
     func testWhatIsSaidAtAPause() throws {
         let (viewer, grid) = try openFolder(200)
-        turnOn(viewer)
+        let voiceOver = try turnOn(viewer), quietTime = voiceOver.quietTime
         defer { viewer.setVoiceOver(false) }
         arrow(viewer, .down)
         arrow(viewer, .right)
-        XCTAssertTrue(spin(20) { !self.said.isEmpty })
-        XCTAssertEqual(said, ["img06.jpg, 7 of 200"])
-        spin(0.5)
-        XCTAssertEqual(layouts, 0, "the same photos are in view")
+        wait { $0 != .focusMoved }
+        XCTAssertEqual(events, [.focusMoved, .announcement("img06.jpg, 7 of 200")], "the same photos are in view")
 
+        // (A busy Mac may take long for a step of a scroll.)
+        voiceOver.quietTime = 5
         events = []
         for y in stride(from: 40, through: 1200, by: 40) {
             scroll(grid, to: CGFloat(y))
             spin(0.01)
         }
-        XCTAssertTrue(spin(20) { self.layouts > 0 })
-        spin(0.5)
+        XCTAssertEqual(events, [], "told while it scrolls")
+        wait { $0 == .layoutChanged }
         XCTAssertEqual(events, [.layoutChanged])
+        voiceOver.quietTime = quietTime
+        events = []
         viewer.run([.zoomIn])
-        XCTAssertTrue(spin(20) { self.layouts == 2 }, "cells of another size")
+        wait { $0 == .layoutChanged }
+        XCTAssertEqual(events, [.layoutChanged], "cells of another size")
 
+        events = []
         viewer.run([.zoomOut])
         scroll(grid, to: 0)
-        XCTAssertTrue(spin(20) { self.layouts >= 3 })
-        spin(0.5)
+        wait { $0 == .layoutChanged }
+        XCTAssertEqual(layouts, 1)
+        XCTAssertEqual(focuses, 0, "the border did not move")
         events = []
         click(grid, 2)
         click(grid, 4, .command)
         XCTAssertTrue(spin(20) { self.said.contains { $0.contains("2 selected") } }, "\(said)")
+        XCTAssertEqual(events.first, .focusMoved)
         viewer.run([.rate(3)])
         XCTAssertTrue(spin(20) { self.said.contains { $0.contains("3 stars on 2 photos") } }, "\(said)")
+        // In the viewer there is one photo, and no focus to move.
+        events = []
+        viewer.run([.grid])
+        viewer.run([.next])
+        wait { if case .announcement = $0 { return true } else { return false } }
+        XCTAssertEqual(focuses, 0)
+        viewer.run([.next])
+        viewer.run([.grid])
+        wait { $0 == .focusMoved }
+        XCTAssertEqual(focuses, 1)
     }
 
     /// Nothing of it is made for nobody: no element, and no word of a photo, by the steps, a scroll, a mark and another size.

@@ -273,6 +273,53 @@ final class BurstTests: ViewerTestCase {
         XCTAssertNotNil(viewer.pipeline.prefetchHints)
     }
 
+    /// The grid has made the bursts by the time a burst key first asks for them: from that key on the first photos of the next and
+    /// previous burst are decoded ahead, as they are without a grid.
+    func testABurstKeyAfterTheGridDecodesTheNextBurstsAhead() throws {
+        for closes in [false, true] {
+            let viewer = try makeViewer()
+            open(viewer, at: 0, urls: writePhotos())
+            viewer.run([.grid])
+            XCTAssertTrue(spin(20) { viewer.burstsForTests?.starts == [0, 3, 5, 6] })
+            drainMainQueue()
+            if closes { viewer.grid?.close() }
+            XCTAssertNil(viewer.pipeline.prefetchHints, "nobody asked for the next burst")
+            viewer.perform(.nextBurst)
+            XCTAssertEqual(viewer.pipeline.index, 3, "they are made already")
+            XCTAssertEqual(viewer.pipeline.prefetchHints?(3), [5, 0], closes ? "closed" : "open")
+            viewer.window?.close()
+        }
+    }
+
+    /// Another filter before the bursts for the last one are made: what is painted then are the numbers of the set before both. Once
+    /// the bursts are there no photo has one that is not its own.
+    func testNumbersOfASetTwoBeforeDoNotStay() throws {
+        let viewer = try makeViewer(), urls = writePhotos()
+        for (photo, flag) in [(3, "reject"), (5, "reject"), (0, "pick"), (4, "pick"), (6, "pick")] {
+            try FileOperations.write(FileOperations.flag(flag, in: FileOperations.tags(of: urls[photo])), to: urls[photo])
+        }
+        guard FileOperations.isPicked(urls[0]) else { throw XCTSkip("volume does not store Finder tags") }
+        open(viewer, at: 0, urls: urls)
+        viewer.run([.grid])
+        let tiles = try XCTUnwrap(viewer.grid).tiles
+        XCTAssertTrue(spin(20) { tiles.showsBursts })
+        let gate = DispatchSemaphore(value: 0)
+        Self.burstQueueWaits(for: gate)
+        viewer.run([.filter("rejects")])
+        XCTAssertTrue(spin(20) { viewer.pipeline.files.map(\.name) == ["shot00.jpg", "shot03.jpg", "shot05.jpg"] })
+        XCTAssertTrue(tiles.showsBursts, "they keep the numbers they had")
+        viewer.run([.filter("picks")])
+        XCTAssertTrue(spin(20) { viewer.pipeline.files.map(\.name) == ["shot00.jpg", "shot04.jpg", "shot06.jpg"] })
+        drainMainQueue()
+        XCTAssertTrue(tiles.showsBursts)
+        gate.signal()
+        XCTAssertTrue(spin(20) { viewer.burstsForTests?.starts == [0, 1, 2] && !tiles.showsBursts }, "each of them is alone")
+    }
+
+    private static func burstQueueWaits(for gate: DispatchSemaphore) {
+        ViewerWindowController.burstQueue.async { _ = gate.wait(timeout: .now() + 60) }
+    }
+
     /// The numbers come with the sweep: until it has read a photo it has none. Those of photos without a time are never painted.
     func testTheGridsNumbersComeWithTheCaptureTimes() throws {
         let viewer = try makeViewer(), urls = writePhotos()

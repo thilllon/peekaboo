@@ -124,13 +124,15 @@ final class GridMenuTests: GridMouseCase {
         XCTAssertEqual(asked, ["Move 3 photos to the Trash?"])
         XCTAssertEqual(viewer.pipeline.files.map(\.url), [0, 1, 3, 4, 6, 8, 9, 10, 11].map { urls[$0] })
 
-        // One alone is told by its name, and its marks are checked.
+        // Of one alone its marks are checked, and it says still that it is about what is selected, not about the border.
         select(grid, [3])
         click(grid, 0, .command)
         click(grid, 3, .command)
         assertSelected(viewer, [0], cursor: 3)
         let one = try self.menu(grid, on: 0)
-        XCTAssertEqual(titles(one).first, "Open With…")
+        XCTAssertEqual(titles(one).first, "1 photo selected")
+        XCTAssertEqual(one.items.first?.isSectionHeader, true)
+        XCTAssertEqual(one.title, "img00.jpg")
         XCTAssertEqual(one.items.first { $0.title == "Flag" }?.submenu?.items.map(\.state), [.off, .off, .on])
         try choose("Reject", in: one, of: "Flag")
         done(viewer)
@@ -179,8 +181,8 @@ final class GridMenuTests: GridMouseCase {
         XCTAssertNotNil(menu(grid, at: middle(grid, 8)))
     }
 
-    /// The key that asks for a menu (macOS 15) is a key of the grid: it means the photos selected, else the one with the border,
-    /// which comes into view for the menu to be beside it.
+    /// The key that asks for a menu (macOS 15) is a key of the grid: it means the photos selected, else the one with the border.
+    /// The menu is beside a photo that it is about, which comes into view: the border's, or the selected one nearest to that.
     func testTheMenuAKeyAsksFor() throws {
         let (viewer, grid) = try openFolder(60)
         XCTAssertTrue(grid.window?.firstResponder === grid.page)
@@ -193,8 +195,25 @@ final class GridMenuTests: GridMouseCase {
         click(grid, 5, .command)
         assertSelected(viewer, [2], cursor: 5)
         XCTAssertEqual(grid.page.onMenu?(nil)?.title, "img02.jpg")
+        XCTAssertEqual(grid.page.onMenu?(nil).map(titles)?.first, "1 photo selected")
+        XCTAssertEqual(grid.page.onMenuKey?(), grid.tiles.layout.frame(of: 2))
         click(grid, 6, .command)
         XCTAssertEqual(grid.page.onMenu?(nil)?.title, "2 photos selected")
+        XCTAssertEqual(grid.page.onMenuKey?(), grid.tiles.layout.frame(of: 6))
+        for photo in [40, 55, 55] {
+            grid.scroll.contentView.scroll(to: CGPoint(x: 0, y: grid.tiles.layout.frame(of: photo).minY))
+            click(grid, photo, .command)
+        }
+        assertSelected(viewer, [2, 6, 40], cursor: 55)
+        grid.scroll.contentView.scroll(to: .zero)
+        XCTAssertEqual(grid.page.onMenuKey?(), grid.tiles.layout.frame(of: 40))
+        XCTAssertTrue(grid.shows(40))
+        XCTAssertFalse(grid.shows(55))
+        var shared: [CGPoint] = []
+        viewer.showSharePicker = { _, area, _ in shared.append(area.origin) }
+        try choose("Share…", in: try XCTUnwrap(grid.page.onMenu?(nil)))
+        XCTAssertTrue(spin(20) { !shared.isEmpty })
+        XCTAssertEqual(shared, [grid.host.convert(grid.tiles.layout.frame(of: 40).origin, from: grid.page)])
         if #available(macOS 15, *) {
             XCTAssertTrue(grid.page.selectionAnchorRect.isNull, "nothing asked")
         }
@@ -230,7 +249,7 @@ final class GridMenuTests: GridMouseCase {
     }
 
     /// While a batch runs, what would have to wait for it cannot be chosen, on the photos selected as on one of them: the others
-    /// can. Nor can what needs a picture of a photo that cannot be opened.
+    /// can. Nor can what needs a picture of photos none of which can be opened; Copy Image copies the file then.
     func testWhatWorksCanBeChosen() throws {
         let (viewer, grid) = try openFolder(12)
         select(grid, [2, 5, 7])
@@ -263,7 +282,15 @@ final class GridMenuTests: GridMouseCase {
         XCTAssertTrue(spin(30) { self.hud(viewer).messageText?.hasPrefix("Cannot open") == true })
         let place = try XCTUnwrap(viewer.pipeline.files.firstIndex { $0.name == "broken.jpg" })
         let menu = enabled(try menu(grid, on: place))
-        XCTAssertEqual(Set(menu.filter { !$0.value }.keys), ["Copy Image", "Print…", "Export…"])
+        XCTAssertEqual(Set(menu.filter { !$0.value }.keys), ["Print…", "Export…"])
+        // Selected it is no other, and with one that can be opened there is something to print.
+        click(grid, place + 1)
+        click(grid, place, .command)
+        click(grid, place + 1, .command)
+        XCTAssertEqual(selected(viewer), [place])
+        XCTAssertEqual(Set(enabled(try self.menu(grid, on: place)).filter { !$0.value }.keys), ["Print…", "Export…"])
+        click(grid, place + 1, .command)
+        XCTAssertEqual(Set(enabled(try self.menu(grid, on: place)).values), [true])
     }
 
     /// Share… shows its picker at the click, for one photo and for those selected, whatever the page was scrolled to. A menu of the

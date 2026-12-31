@@ -276,6 +276,9 @@ final class GridPage: NSView, NSDraggingSource {
         return elements
     }
 
+    /// The grid closes: none is kept, nor its photo. (One that VoiceOver still has says nothing.)
+    func forgetElements() { elements = [] }
+
     override func accessibilityVisibleChildren() -> [Any]? { accessibilityChildren() }
     override func accessibilitySelectedChildren() -> [Any]? {
         _ = accessibilityChildren()
