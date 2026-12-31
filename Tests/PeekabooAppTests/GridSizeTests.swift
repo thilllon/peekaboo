@@ -99,11 +99,12 @@ final class GridSizeTests: GridMouseCase {
     }
 
     /// The photo with the border keeps its place as well as it can, whole in every size; however often the size changes, back
-    /// at the first one the page is where it was: in the middle, at both ends, on half a point, and with the row cut off.
+    /// at the first one the page is where it was: in the middle, at both ends, on half a point (where that is a pixel), and with the
+    /// row cut off.
     func testThePhotoWithTheBorderStaysInEverySize() throws {
         let (viewer, grid) = try openFolder(200)
-        let last = grid.tiles.layout.size.height - 480
-        for (photo, top) in [(0, 0), (4, 0), (12, 0), (100, 3120), (103, 3000.5), (100, 3260), (102, 2800), (199, last), (190, last),
+        let last = grid.tiles.layout.size.height - 480, half = grid.window?.backingScaleFactor == 1 ? 0 : 0.5
+        for (photo, top) in [(0, 0), (4, 0), (12, 0), (100, 3120), (103, 3000 + half), (100, 3260), (102, 2800), (199, last), (190, last),
                              (180, last - 77)] as [(Int, CGFloat)] {
             viewer.run([.jump(photo - viewer.pipeline.index)])
             scroll(grid, to: top)
