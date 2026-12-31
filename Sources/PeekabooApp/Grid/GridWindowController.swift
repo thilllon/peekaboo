@@ -47,6 +47,8 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
     /// It became the window with the keys, and is that no more.
     var onFront: (() -> Void)?, onKeysGone: (() -> Void)?
     var onClose: (() -> Void)?
+    /// Other cells are in view, or may be.
+    var onShow: (() -> Void)?
     /// A size was chosen, one of `sides`: the next grid begins with it.
     var onSide: ((CGFloat) -> Void)?
 
@@ -94,6 +96,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         if presentation == .headless {
             observers.append(window.keepOffScreen())
             page.beginDragOut = { _, _ in }
+            page.popUpMenu = { _, _, _ in }
         }
     }
 
@@ -123,6 +126,22 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
             host.layer?.addSublayer(box)
         }
         page.onPinch = { [weak self] in self?.pinch(by: $0, phase: $1, at: $2) }
+        page.onMenuKey = { [weak self] in
+            guard let self, let photo = self.tiles.cursor else { return .null }
+            self.reveal(photo)
+            return self.tiles.layout.frame(of: photo)
+        }
+        window.initialFirstResponder = page
+        page.photosInView = { [weak self] in self?.tiles.photosInView.map(\.file) ?? [] }
+        page.photoWithBorder = { [weak self] in
+            guard let self, self.isUpToDate, let cursor = self.tiles.cursor else { return nil }
+            return self.tiles.files()[cursor]
+        }
+        page.photoAt = { [weak self] in self?.tiles.photo(at: $0) }
+        page.cell = { [weak self] photo in
+            guard let self, self.isUpToDate, let index = self.position(photo) else { return nil }
+            return (self.tiles.layout.frame(of: index), self.tiles.isSelected(index))
+        }
         window.contentView = host
         host.onResize = { [weak self] in self?.layOutBoxes() }
         host.onNewScale = { [weak self] in
@@ -374,6 +393,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         isLayingOut = false
         stay?.y = clip.bounds.minY
         tiles.show(clip.bounds, heading: heading(to: y))
+        onShow?()
         // Rows more than fit bring a scroller, and fewer take it away.
         if clip.bounds.width != view.width { return layOut(around: pointer) }
         if scrollPending, let cursor { reveal(cursor) }
@@ -398,6 +418,13 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         page.setFrameSize(NSSize(width: page.frame.width, height: height))
         scroll.reflectScrolledClipView(scroll.contentView)
     }
+
+    /// The cells are those of the viewer's set of now: not for the moment until they are laid out for a new one.
+    private var isUpToDate: Bool { shownRevision == latest.revision }
+
+    /// The cells in view: others are other elements for VoiceOver.
+    struct Cells: Equatable { var rows: Range<Int>, layout: TileLayout, revision: Int? }
+    var cells: Cells { Cells(rows: tiles.layout.tiles(in: scroll.contentView.bounds), layout: tiles.layout, revision: shownRevision) }
 
     /// Whether any of the photo is in view.
     func shows(_ photo: Int) -> Bool { tiles.layout.frame(of: photo).intersects(scroll.contentView.bounds) }
@@ -428,6 +455,7 @@ final class GridWindowController: NSWindowController, NSWindowDelegate {
         let view = scroll.contentView.bounds
         tiles.show(view, heading: heading(to: view.minY))
         makeRoom()
+        onShow?()
     }
 
     /// The whole rows in view.

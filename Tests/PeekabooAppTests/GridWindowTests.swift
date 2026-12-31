@@ -945,20 +945,6 @@ final class GridWindowTests: ViewerTestCase {
         XCTAssertLessThan(costs[1], 5 * costs[0])
     }
 
-    /// VoiceOver reads the photo with the border in the grid, and hears each step.
-    func testVoiceOverHearsThePhotoWithTheBorder() throws {
-        let (viewer, grid) = try openFolder(12, pick: { $0 == 5 })
-        var said: [String] = []
-        viewer.setVoiceOver(true) { if case .announcement(let text) = $0 { said.append(text) } }
-        defer { viewer.setVoiceOver(false) }
-        press(viewer, .down)
-        XCTAssertTrue(grid.page.isAccessibilityElement())
-        XCTAssertEqual(grid.page.accessibilityRole(), .image)
-        XCTAssertEqual(grid.page.accessibilityLabel(), "img05.jpg")
-        XCTAssertTrue(spin(20) { grid.page.accessibilityValue() as? String == "6 of 12, Pick" })
-        XCTAssertTrue(spin(20) { said.contains { $0.contains("img05.jpg") } }, "\(said)")
-    }
-
     // MARK: What it costs
 
     /// Rule #1: with the grid open behind the viewer a change of image costs the main thread what it costs without it. In

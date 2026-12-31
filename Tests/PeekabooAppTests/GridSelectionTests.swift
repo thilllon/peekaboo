@@ -943,13 +943,14 @@ final class GridSelectionTests: GridMouseCase {
         let (viewer, grid) = try openFolder(15)
         var said: [String] = []
         viewer.setVoiceOver(true) { if case .announcement(let text) = $0 { said.append(text) } }
+        func focused() -> String? { (grid.page.accessibilityFocusedUIElement as? GridElement)?.accessibilityValue() as? String }
         click(grid, 3, .shift)
         XCTAssertTrue(spin(10) { said.contains { $0.hasPrefix("4 selected") } }, "\(said)")
-        XCTAssertEqual(grid.page.accessibilityValue() as? String, "selected, 4 of 15")
+        XCTAssertEqual(focused(), "selected, 4 of 15")
         said = []
         click(grid, 5)
         XCTAssertTrue(spin(10) { said.contains { $0.hasPrefix("Nothing selected") } }, "\(said)")
-        XCTAssertEqual(grid.page.accessibilityValue() as? String, "6 of 15")
+        XCTAssertEqual(focused(), "6 of 15")
         viewer.run([.selectAll])
         XCTAssertTrue(spin(10) { said.contains { $0.hasPrefix("15 selected") } }, "\(said)")
         said = []

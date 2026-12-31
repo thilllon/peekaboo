@@ -1448,7 +1448,7 @@ final class FileActions {
 
     /// Why `action` does nothing with `file` now, after a rename (#125) or while it is being copied (#244); nil when it goes
     /// ahead.
-    private func refusal(of action: Action, _ file: ImageFile) -> FileActionResult? {
+    func refusal(of action: Action, _ file: ImageFile) -> FileActionResult? {
         switch action {
         case .undo, .redo, .configFile, .reloadConfig, .makeDefault: return nil  // not about the photo
         case .copy: return renamedSinceListed(file)

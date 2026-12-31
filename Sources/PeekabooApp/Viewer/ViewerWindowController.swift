@@ -65,6 +65,16 @@ struct FileTags: Equatable {
     static let labelNames = NSWorkspace.shared.fileLabels
 }
 
+extension FileTags {
+    /// The tags that `marks`, read of a whole folder at once, come from.
+    init(_ marks: CullMarks, star: String) {
+        if marks.rating > 0 { names.append(String(repeating: star, count: marks.rating)) }
+        if marks.pick { names.append("Pick") }
+        if marks.reject { names.append("Reject") }
+        labelNumber = (1...7).first { marks.labels.contains(ColorLabels(number: $0)) } ?? 0
+    }
+}
+
 /// One viewer window: owns the renderer, the pipeline and the browsing state, turns key
 /// presses, gestures and menu items into actions, and draws the HUD above the image.
 final class ViewerWindowController: NSWindowController, NSWindowDelegate, ViewerViewDelegate {
@@ -531,7 +541,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     // Image list
     /// Window state kept across launches (whether the image list is open): the app's defaults, in memory for tests.
-    private let uiState: ViewerUIState
+    var uiState: ViewerUIState
     private var imageListOpen: Bool
     /// Built the first time the list opens, never at launch (`syncImageList`).
     private var imageList: ImageListPanel?
@@ -2520,10 +2530,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 guard let self, !self.isClosed else { return nil }
                 return .init(photo: self.pipeline.currentFile?.url, message: self.hud.messageText,
                              panes: self.compare?.count ?? 0, help: self.hud.isHelpVisible, awaits: self.awaitedWords,
-                             step: self.steps)
+                             step: self.steps, cells: self.gridInFront ? self.grid?.cells : nil)
             },
             photo: { [weak self] in self.map { $0.viewer($0.viewerView, photoIn: nil).sentence } ?? "" },
-            sinceStep: { [pipeline] in pipeline.navigation.msSinceNav(now: Trace.now()) },
+            sinceStep: { [weak self, pipeline] in
+                min(pipeline.navigation.msSinceNav(now: Trace.now()), self?.grid?.tiles.msSinceMoved ?? .infinity)
+            },
             post: post ?? { [weak self] event in
                 guard let self else { return }
                 VoiceOver.post(event, of: self.gridInFront ? self.grid?.page ?? self.viewerView : self.viewerView)
@@ -2566,10 +2578,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if pane == nil, let message = hud.messageText { photo.name = inWords(message) }
             return photo
         }
+        photo.name = displayName(of: pipeline.files[index])
+        photo.state = stateInWords(of: index, inGrid: gridInFront)
+        return photo
+    }
+
+    /// What there is to say of photo `index` of the set, in the grid or in the viewer.
+    private func stateInWords(of index: Int, inGrid: Bool) -> String {
         let file = pipeline.files[index]
-        photo.name = displayName(of: file)
         var parts = [positionInWords(of: file, at: index)]
-        if gridInFront {
+        if inGrid {
             if pipeline.selection.contains(index) { parts.insert("selected", at: 0) }
         } else if let compared = placeCompared(of: index) {
             parts.insert("\(Self.grouped(compared.number)) of \(Self.grouped(compared.count)) selected", at: 0)
@@ -2578,12 +2596,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             let place = bursts.number(of: index)
             if place.count > 1 { parts.append("\(place.number) of \(place.count) in its burst") }
         }
-        parts += (tags[file.url]?.parts ?? []).map { inWords($0) }
+        // (Its own tags are read only of a photo that was on screen, or next to it.)
+        parts += (tags[file.url] ?? FileTags(picks.marks(of: file), star: config.starCharacter)).parts.map { inWords($0) }
         if config.ratingXMP, let stars = fileRatingText(of: file) { parts.append(inWords(stars)) }
         if file.pairedRAW != nil { parts.append("RAW and JPEG") }
         if let reason = failureReason(for: file) ?? FileActions.gone(file) { parts.append("cannot be opened: \(reason)") }
-        photo.state = parts.joined(separator: ", ")
-        return photo
+        return parts.joined(separator: ", ")
     }
 
     /// `5,000`
@@ -3526,16 +3544,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             kept = nil
             photos = .selected
         }
-        guard !listingPending, kept == nil || marksKnown else {
-            refuse(kept == nil ? stillReading
-                   : "Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment")
-            return
-        }
-        guard listsPresentNames() else { return }
-        if let busy = action.handsOut ? fileActions.busyRename : fileActions.busyBatch {
-            refuse(busy)
-            return
-        }
+        if let still = whyNotNow(action, kept) { return refuse(still) }
         let files = kept.map(browsing) ?? selectedPhotos()
         guard !files.isEmpty else {
             refuse(scope == .picks ? "No picks: P picks the photo on screen" : "No photo matches \(filterName)")
@@ -3543,14 +3552,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         }
         let context = FileActionContext(file: file, index: pipeline.index, count: pipeline.files.count, window: frontWindow)
         let which = kept == .picks ? "flagged Pick" : kept == nil ? "selected in the grid" : "that \(filterName) keeps"
-        switch action {
-        case .move, .trash, .rename:
-            if let still = stillHeld(files) { return refuse(still) }  // before it asks
-        case .rate, .label, .flag, .export:
-            // As a mark on one of them is (`waitsForCompanions`): then none of them is marked, or exported.
-            if let still = fileActions.stillParts(files) ?? (awaitsListing(files) ? stillReading : nil) { return refuse(still) }
-        default: break
-        }
+        if let still = whyNotNow(action, files) { return refuse(still) }  // before it asks
         /// A key of the grid, perhaps after ⌘A: nothing takes back thousands of files handed to an app.
         func opens(in app: String) -> Bool {
             kept != nil || files.count <= Self.opensUnasked
@@ -3575,8 +3577,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if let name = fileActions.appName(app), !opens(in: name) { return refuse(nil) }
             handle(fileActions.openWith(app, files, photos: photos))
         case .share:
+            let point = menuPoint
             fileActions.handOut(files) { [weak self] _, urls in
-                self?.presentSharePicker(urls, at: nil)
+                self?.presentSharePicker(urls, at: point)
                 return FileActionResult(toast: urls.count == files.count ? nil : "Sharing \(photos.counted(urls.count, of: files.count))")
             }
         case .reveal, .copyImage, .copyPath, .copyName, .openWithChooser:
@@ -3634,6 +3637,25 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             }
         default:
             refuse("\(KeyLabels.title(action)): not available on many photos")
+        }
+    }
+
+    /// Why `action` cannot be done now to many photos: those that `kept` keeps, or that are selected (nil).
+    private func whyNotNow(_ action: Action, _ kept: BrowseFilter?) -> String? {
+        guard !listingPending, kept == nil || marksKnown else {
+            return kept == nil ? stillReading : "Still reading the \(spansFolders ? "folders'" : "folder's") tags: try again in a moment"
+        }
+        return oldNames ?? (action.handsOut ? fileActions.busyRename : fileActions.busyBatch)
+    }
+
+    /// Why `action` cannot be done now to one of `files`, so that it is done to none of them.
+    private func whyNotNow(_ action: Action, _ files: @autoclosure () -> [ImageFile]) -> String? {
+        switch action {
+        case .move, .trash, .rename: return stillHeld(files())
+        // As a mark on one of them is (`waitsForCompanions`).
+        case .rate, .label, .flag, .export, .copy:
+            return fileActions.stillParts(files()) ?? (awaitsListing(files()) ? stillReading : nil)
+        default: return nil
         }
     }
 
@@ -4117,13 +4139,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         NSSharingServicePicker(items: urls).show(relativeTo: rect, of: view, preferredEdge: .minY)
     }
 
-    /// `file.share`: the photo on screen (in compare mode, the selected pane's) to the share picker, at `point` of the
-    /// view (the context menu's click), else under the pointer, else at the top of the view.
-    private func share(at point: CGPoint?) {
-        guard let url = handOut() else { return }
-        presentSharePicker([url], at: point)
-    }
-
     /// The photo on screen for another app, by the name it has now (#125). Nil when it is no longer there, and said in a toast.
     private func handOut() -> URL? {
         guard let file = pipeline.currentFile else { return nil }
@@ -4165,6 +4180,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return false
     }
 
+    /// The share picker in the window in front: at `point` of its view (a context menu's click), else under the pointer, else at
+    /// the top of the view.
     private func presentSharePicker(_ urls: [URL], at point: CGPoint?) {
         let view: NSView = gridInFront ? grid?.host ?? viewerView : viewerView, bounds = view.bounds
         let pointer = view.window.map { view.convert($0.mouseLocationOutsideOfEventStream, from: nil) }
@@ -4183,28 +4200,76 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         return point.y < window.frame.height - window.contentLayoutRect.height
     }
 
-    /// The context menu: the file actions on the photo under the pointer (in compare mode, its pane is selected first),
-    /// its rating, label and flag (checked as they are), made at the click: nothing of it exists before.
+    /// What a context menu is about, as it was at the click: that is what its items are done to, or nothing.
+    private struct MenuTarget {
+        /// The photo on screen, or those selected in the grid.
+        let photos: [ImageFile], areSelected: Bool
+        /// Where it was opened: of the grid's `host`, or of the viewer's view.
+        let point: CGPoint, inGrid: Bool
+    }
+
+    /// An item of a context menu: what it does, and to what.
+    private final class MenuAction: ActionBox {
+        let target: MenuTarget
+        init(_ action: Action, _ target: MenuTarget) {
+            self.target = target
+            super.init(action)
+        }
+    }
+
+    /// The viewer's context menu, for the photo under the pointer (in compare mode, its pane is selected first).
     func viewer(_ view: ViewerView, menuAt point: CGPoint) -> NSMenu? {
         // The title-bar strip is the window's, as for the drag out: no menu, and no pane selected.
         if inTitleBarStrip(point) { return nil }
         if compare != nil { viewer(view, mouseDownAt: point) }
         guard let file = pipeline.currentFile else { return nil }
-        contextMenuPoint = point
-        let keymap = config.keymap
-        let selector = #selector(performContextMenuAction(_:))
+        return contextMenu(MenuTarget(photos: [file], areSelected: false, point: point, inGrid: false))
+    }
+
+    /// The grid's: on a photo that is selected for all that are, and the border stays where it is. Another photo gets the border,
+    /// as at any click, and is what the menu is about: photos selected before stay so, as a menu may be closed again. None on the
+    /// ground. `point` of the page; nil: a key asks, which means the photos selected, else the one with the border.
+    private func gridMenu(at point: CGPoint?) -> NSMenu? {
+        guard let grid, !grid.page.isDrawing else { return nil }
+        var isSelected = !pipeline.selection.isEmpty
+        if let point {
+            guard let photo = grid.tiles.photo(at: point), let place = pipeline.index(of: photo.url, name: photo.name) else { return nil }
+            isSelected = pipeline.selection.contains(place)
+            if !isSelected {
+                select(photo)
+                chosen = photo
+            }
+        }
+        guard let file = pipeline.currentFile else { return nil }
+        let at = point ?? grid.tiles.layout.frame(of: pipeline.index).origin
+        return contextMenu(MenuTarget(photos: isSelected ? selectedPhotos() : [file], areSelected: isSelected,
+                                      point: grid.host.convert(at, from: grid.page), inGrid: true))
+    }
+
+    /// The file actions, and a rating, a label and a flag (checked as they are on one photo), each enabled if it would work now.
+    /// Made at the click: nothing of it exists before. It says how many photos it is about, or which one while others are selected.
+    private func contextMenu(_ target: MenuTarget) -> NSMenu {
+        let one = target.photos.count == 1 ? target.photos[0] : nil
+        let name = one.map(displayName(of:)) ?? "\(Self.photos(target.photos.count)) selected"
         func item(_ action: Action, _ title: String? = nil, on: Bool = false) -> NSMenuItem {
-            let item = MainMenu.item(action, title, keymap: keymap, target: self, selector: selector)
+            let item = MainMenu.item(action, title, keymap: config.keymap, target: self, selector: #selector(performMenuAction))
+            item.representedObject = MenuAction(action, target)
+            if !action.marks { item.isEnabled = works(action, on: target) }  // (else that of its submenu)
             if on { item.state = .on }
             return item
         }
         var items = [item(.openWithChooser), item(.reveal), item(.share), item(.print), NSMenuItem.separator(),
                      item(.copyImage), item(.copyPath), item(.copyName), .separator(),
                      item(.move("ask"), "Move to…"), item(.copy("ask"), "Copy to…"), item(.export(nil)), .separator()]
+        if one == nil {
+            items.insert(.sectionHeader(title: name), at: 0)
+        } else if target.inGrid, !target.areSelected, !pipeline.selection.isEmpty {
+            items.insert(.sectionHeader(title: "Only \(name)"), at: 0)
+        }
         if config.ratingStorage == .finderTags {
             // Known once the folder's tag read or the photo's own has landed (the HUD shows the latter's at once).
-            let marks: CullMarks? = picksKnown || tags[file.url] != nil ? picks.marks(of: file) : nil
-            items += [
+            let marks = one.flatMap { picksKnown || tags[$0.url] != nil ? picks.marks(of: $0) : nil }
+            let submenus = [
                 MainMenu.submenu("Rating", (0...5).map { item(.rate($0), on: $0 > 0 && marks?.stars == $0) }),
                 MainMenu.submenu("Label", Action.labels.map { color in
                     item(.label(color), on: ColorLabels(color: color).map { marks?.labels.contains($0) == true } ?? false)
@@ -4213,25 +4278,55 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                     item(.flag("pick"), on: marks?.pick == true), item(.flag("reject"), on: marks?.reject == true),
                     item(.flag("none"), on: marks.map { !$0.pick && !$0.reject } ?? false),
                 ]),
-                .separator(),
             ]
+            let works = works(.flag("none"), on: target)
+            for submenu in submenus { submenu.isEnabled = works }
+            items += submenus + [.separator()]
         }
         items.append(item(.trash))
-        let menu = NSMenu(title: file.name)
+        let menu = NSMenu(title: name)
         menu.autoenablesItems = false
         for item in items { menu.addItem(item) }
         return menu
     }
 
-    /// Where the context menu was opened, for its Share… item's picker; nil once an item ran.
-    private var contextMenuPoint: CGPoint?
+    /// Whether `action`, of a context menu, would do something, as far as is known before it is tried.
+    private func works(_ action: Action, on target: MenuTarget) -> Bool {
+        if target.areSelected { return whyNotNow(action, nil) == nil && whyNotNow(action, target.photos) == nil }
+        guard let file = target.photos.first, waitsForCompanions(action) == nil else { return false }
+        switch action {
+        case .copyImage, .print, .export: if failureReason(for: file) != nil { return false }  // there is no picture
+        default: break
+        }
+        guard let actions = fileActionsMade else { return true }  // nothing was done to a file yet
+        guard actions.refusal(of: action, file) == nil else { return false }
+        switch action {
+        case .print: return actions.busyBatch == nil
+        case .export: return actions.stillParts([file]) == nil && actions.busyRename == nil
+        default: return true
+        }
+    }
 
-    @objc private func performContextMenuAction(_ sender: NSMenuItem) {
-        guard let action = (sender.representedObject as? ActionBox)?.action else { return }
-        let point = contextMenuPoint
-        contextMenuPoint = nil
-        if gridInFront { bringViewerForward() }  // it is the viewer's menu, opened behind the grid
-        if action == .share { share(at: point) } else { perform(action) }
+    /// The click of the context menu whose item runs, for the picker of its Share….
+    private var menuPoint: CGPoint?
+
+    /// Not on another photo that came on screen while the menu was open, nor on others selected since. The window it was opened in
+    /// comes forward: the questions and the toasts are there.
+    @objc private func performMenuAction(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? MenuAction else { return }
+        let target = item.target
+        if !target.inGrid, gridInFront { bringViewerForward() }
+        if target.inGrid, gridOpen, !gridInFront { openGrid() }
+        if target.areSelected {
+            guard isSelected(target.photos.map(\.url)) else { return refuse("Nothing done: other photos are selected now") }
+        } else {
+            guard let shown = pipeline.currentFile, let file = target.photos.first, Self.isSame(shown, file) else {
+                return refuse("Nothing done: another photo is on screen now")
+            }
+        }
+        menuPoint = target.point
+        defer { menuPoint = nil }
+        perform(target.areSelected ? .batch(.selected, item.action) : item.action)
     }
 
     /// Asks before every reject goes to the Trash (`message`, `information`, the button that goes on): true goes on. An
@@ -4808,7 +4903,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         case .print:
             if let busy = fileActions.busyBatch { return refuse(busy) }
             if let file = pipeline.currentFile, handOut() != nil { printPhotos([file]) }
-        case .share: share(at: nil)
+        case .share: if let url = handOut() { presentSharePicker([url], at: menuPoint) }
         case .sharePicks: sharePicks()
         case .bursts: toggleBurstView()
         case .slideshow: if slideshow != nil { stopSlideshow() } else { startSlideshow() }
@@ -6723,6 +6818,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             self.chosen = chosen  // the photo clicked
         }
         grid.page.onPull = { [weak self] in self?.dragOut($0, pull: $1) }
+        grid.page.onMenu = { [weak self] in self?.gridMenu(at: $0) }
         grid.page.onRectangle = { [weak self] in self?.select(in: $0, begins: $1) }
         grid.page.onRectangleEnd = { [weak self] in self?.rectangleEnded() }
         grid.page.onDoubleClick = { [weak self] file in
@@ -6731,9 +6827,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if self.putBackPressed() { _ = self.grid?.toast.takeAway() }
             self.bringViewerForward()
         }
-        grid.page.photoInWords = { [weak self] in
-            self.map { $0.viewer($0.viewerView, photoIn: nil) } ?? PhotoInWords(name: "")
+        grid.page.inWords = { [weak self] file in
+            guard let self, let index = self.pipeline.index(of: file.url, name: file.name) else { return nil }
+            return PhotoInWords(name: self.displayName(of: file), state: self.stateInWords(of: index, inGrid: true))
         }
+        grid.page.messageInWords = { [weak self] in
+            guard let self, self.pipeline.files.isEmpty else { return nil }
+            return self.hud.messageText.map { self.inWords($0) }
+        }
+        grid.page.onChoose = { [weak self] in self?.select($0) }
+        grid.onShow = { [weak self] in self?.voiceOver?.sceneMayHaveChanged() }
         grid.host.onPointer = { [weak self] chord in self.map { $0.viewer($0.viewerView, pointer: chord) } ?? false }
         grid.onFront = { [weak self] in
             self?.gridInFront = true
