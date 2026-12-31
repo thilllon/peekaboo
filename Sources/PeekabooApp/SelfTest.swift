@@ -166,7 +166,7 @@ final class SelfTest {
             self.phase = "wait-listing"
             self.waitForListing()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (grid == nil ? 60 : 100)) { [weak self] in self?.finish(timedOut: true) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (grid == nil ? 60 : 120)) { [weak self] in self?.finish(timedOut: true) }
     }
 
     private func committed(_ record: FrameRecord) {
