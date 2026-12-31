@@ -233,7 +233,9 @@ final class SelfTestTests: ViewerTestCase {
         XCTAssertEqual(resized.mapValues(\.count), ["larger": 2, "smaller": 2, "whole": 1])
         for (name, times) in resized {
             for time in times.map(numbers) {
-                XCTAssertGreaterThan(time["main_ms"] ?? 0, 0, name)
+                XCTAssertGreaterThan(time["main_cpu_ms"] ?? 0, 0, name)
+                XCTAssertGreaterThanOrEqual(time["main_ms"] ?? 0, (time["main_cpu_ms"] ?? 0) - 0.01, name)
+                XCTAssertNotNil(time["e_start"], name)
                 XCTAssertGreaterThanOrEqual(time["sharp_ms"] ?? 0, time["main_ms"] ?? 0, name)
             }
         }

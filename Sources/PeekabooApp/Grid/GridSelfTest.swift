@@ -105,7 +105,7 @@ final class GridSelfTest {
             if let page = grid?.tiles.picturesInView, page.photos > 0, page.missing == 0 { pageIsWhole(after: Trace.ms(since: started)) }
         }
         if let grid, let size = resizing {
-            if size.turnMs == nil { resizing?.turnMs = Trace.ms(since: size.began) }
+            if size.turn == nil { resizing?.turn = (Trace.ms(since: size.began), Double(CPUClusters.threadNanos() &- size.cpu) / 1e6) }
             if grid.tiles.loader.pendingCount == 0 { resized(sharpAfter: Trace.ms(since: size.began)) }
         }
         if let started = returning {
@@ -281,14 +281,15 @@ final class GridSelfTest {
     /// From 160 points to 200 and back, twice; then every photo of the folder in view, as far as they fit.
     private var sizesLeft: [(name: String, action: Action)]
         = [("larger", .zoomIn), ("smaller", .zoomOut), ("larger", .zoomIn), ("smaller", .zoomOut), ("whole", .zoomFit)]
-    /// The size the cells just got: when, and how long until the main thread waited again.
-    private var resizing: (began: UInt64, turnMs: Double?)?
+    /// The size the cells just got: when, on which core, and how long until the main thread waited again (`turn`), and how much of
+    /// that it worked.
+    private var resizing: (began: UInt64, cpu: UInt64, isOnEfficiencyCore: Bool, turn: (ms: Double, cpuMs: Double)?)?
 
     private func resize() {
         guard let size = sizesLeft.first else { return end() }
         after(rest) {
             let count = $0.sizesLeft.count
-            $0.resizing = (Trace.now(), nil)
+            $0.resizing = (Trace.now(), CPUClusters.threadNanos(), CPUClusters.isEfficiency(CPUClusters.current()), nil)
             $0.viewer.run([size.action])
             $0.after($0.pagePatience) { if $0.resizing != nil, $0.sizesLeft.count == count { $0.resized(sharpAfter: nil) } }
         }
@@ -296,10 +297,14 @@ final class GridSelfTest {
 
     /// Every picture wanted for the size is there (nil: not in `pagePatience`).
     private func resized(sharpAfter ms: Double?) {
-        let turnMs = resizing?.turnMs ?? 0, name = sizesLeft.removeFirst().name
+        guard let size = resizing else { return }
+        let name = sizesLeft.removeFirst().name
         resizing = nil
         var sizes = results["sizes"] as? [String: [[String: Any]]] ?? [:]
-        sizes[name, default: []].append(["main_ms": SelfTest.number(turnMs), "sharp_ms": ms.map { SelfTest.number($0) } ?? NSNull()])
+        sizes[name, default: []].append([
+            "main_ms": SelfTest.number(size.turn?.ms ?? 0), "main_cpu_ms": SelfTest.number(size.turn?.cpuMs ?? 0),
+            "e_start": size.isOnEfficiencyCore, "sharp_ms": ms.map { SelfTest.number($0) } ?? NSNull(),
+        ])
         results["sizes"] = sizes
         resize()
     }
