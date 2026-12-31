@@ -1967,8 +1967,8 @@ another card is put in or the window is closed.
   checked`: each of its files was read back, has its name in every place, and those disks were told to keep them. One with a file
   that could not be copied or read stays until the end, where the window names that file.
 - A row is about the card that was in when it was made, never about the next one of the same name. One that you take out without the
-  button while photos are copied says `taken out`, with how many were copied and checked if that was all of it. It goes when another card is put in, and that one is
-  looked at when the import ends, as every card that comes in meanwhile.
+  button while photos are copied says `taken out`, with how many were copied and checked if that was all of it. It goes when
+  another card is put in, and that one is looked at when the import ends, as every card that comes in meanwhile.
 - Whatever else Peekaboo reads on the card ends first. The viewer leaves its photos, keeps those of other folders that it
   shows with them, and is back where it was when the card stays; ratings that are still to be written into sidecars there are
   written first. A copy, a move, an export or a print that is still going on keeps the card in (`EOS_DIGITAL could not be ejected:

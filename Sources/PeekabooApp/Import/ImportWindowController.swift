@@ -17,7 +17,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         var disk: (URL) -> DiskDescription? = { _ in nil }
         /// Where volumes are mounted.
         var mounts = "/Volumes/"
-        /// The disk of a folder that photos are to go to; nil when the folder or its disk is not there. Asked on any thread but the main one.
+        /// The disk of a folder that photos are to go to; nil when the folder or its disk is not there. Asked on any thread but the main
+        /// one.
         var destination: (URL) -> ImportDisk? = { _ in nil }
         /// What was imported before; nil: nothing is known of it, and nothing kept.
         var record: ImportRecord?
@@ -676,7 +677,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         }
         var now = cards.map { card in
             // (macOS was asked what is in before it ejected this one: the row says still that it may be taken out.)
-            if let out = before.first(where: { $0.isOut && $0.source == card.source && $0.mount?.media.isDisjoint(with: card.mount?.media ?? []) == false }) {
+            let media = card.mount?.media ?? []
+            if let out = before.first(where: { $0.isOut && $0.source == card.source && $0.mount?.media.isDisjoint(with: media) == false }) {
                 return out
             }
             // (Where a card was that could be taken out, another one is in.)

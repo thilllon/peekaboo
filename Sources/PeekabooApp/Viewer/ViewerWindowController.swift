@@ -878,7 +878,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// folder and file among them (`openSet`).
     func open(_ urls: [URL]) { open(urls, front: true, at: nil) }
 
-    /// `front`: bring the window to the front. `photo`: show what was left before (`Left`), on this photo; `asSet`: also one URL alone is a set's.
+    /// `front`: bring the window to the front. `photo`: show what was left before (`Left`), on this photo; `asSet`: also one URL alone is a
+    /// set's.
     private func open(_ urls: [URL], front: Bool, at photo: ImageFile?, asSet: Bool = false) {
         guard let first = urls.first else { return }
         // Before anything is looked up in the set, which a shuffled slideshow holds in another order (#123).
