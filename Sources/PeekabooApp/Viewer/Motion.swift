@@ -133,9 +133,7 @@ final class MotionDriver: NSObject {
         setActive(true)
         if link == nil, let view {
             let link = view.displayLink(target: self, selector: #selector(tick(_:)))
-            if let fps = view.window?.screen?.maximumFramesPerSecond, fps > 0 {
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(fps, 60)), maximum: Float(fps), preferred: Float(fps))
-            }
+            link.follow(view.window?.screen)
             link.add(to: .main, forMode: .common)
             self.link = link
         }
@@ -143,10 +141,7 @@ final class MotionDriver: NSObject {
         lastTimestamp = 0
     }
 
-    func screenChanged() {
-        guard let link, let fps = view?.window?.screen?.maximumFramesPerSecond, fps > 0 else { return }
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(fps, 60)), maximum: Float(fps), preferred: Float(fps))
-    }
+    func screenChanged() { link?.follow(view?.window?.screen) }
 
     @objc private func tick(_ link: CADisplayLink) {
         let now = link.targetTimestamp
@@ -197,5 +192,15 @@ final class MotionDriver: NSObject {
     func invalidate() {
         link?.invalidate()
         link = nil
+    }
+}
+
+extension CADisplayLink {
+    /// Called at every refresh of `screen`, at its fastest. Returns its refreshes a second (nil: no screen, nothing changes).
+    @discardableResult
+    func follow(_ screen: NSScreen?) -> Int? {
+        guard let fps = screen?.maximumFramesPerSecond, fps > 0 else { return nil }
+        preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(fps, 60)), maximum: Float(fps), preferred: Float(fps))
+        return fps
     }
 }

@@ -88,7 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         if let flag = arguments.firstIndex(of: "--selftest") {
             let path = arguments.indices.contains(flag + 1) ? arguments[flag + 1] : FileManager.default.currentDirectoryPath
-            let test = SelfTest(folder: URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true), viewer: viewer)
+            let test = SelfTest(folder: URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true), viewer: viewer,
+                                grid: arguments.contains("--grid") ? GridSelfTest(viewer: viewer) : nil)
             selfTest = test
             openedSomething = true
             activate()

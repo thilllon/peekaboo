@@ -105,6 +105,8 @@ enum CPUClusters {
 ///     navigation cost the main thread in every turn, not only inside `perform`. The gate (#147),
 ///     `gate_main_thread_ms`, is the `perform` median of the steps that started on an efficiency
 ///     core, read only when at least half of them did: a loaded Mac runs them on performance cores.
+///
+/// With `--grid`, (b) is the thumbnail grid instead (`GridSelfTest`), under `grid`.
 final class SelfTest {
     private struct Step {
         let start: UInt64
@@ -129,6 +131,7 @@ final class SelfTest {
 
     private let folder: URL
     private unowned let viewer: ViewerWindowController
+    private let grid: GridSelfTest?
     private var firstCommitWall: Double?
     private var firstPresent: (wall: Double, tier: Tier?)?
     private var droppedFrames = 0
@@ -146,9 +149,10 @@ final class SelfTest {
     /// Called with the results instead of printing them and exiting (tests).
     var onFinish: (([String: Any]) -> Void)?
 
-    init(folder: URL, viewer: ViewerWindowController) {
+    init(folder: URL, viewer: ViewerWindowController, grid: GridSelfTest? = nil) {
         self.folder = folder
         self.viewer = viewer
+        self.grid = grid
     }
 
     func start() {
@@ -162,7 +166,7 @@ final class SelfTest {
             self.phase = "wait-listing"
             self.waitForListing()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.finish(timedOut: true) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (grid == nil ? 60 : 100)) { [weak self] in self?.finish(timedOut: true) }
     }
 
     private func committed(_ record: FrameRecord) {
@@ -201,10 +205,11 @@ final class SelfTest {
             steps[i].presented = at
             steps[i].tier = record.tier
         }
+        grid?.presented(file, at: at)
     }
 
     private func waitForListing() {
-        if viewer.pipeline.files.count > 1 {
+        if grid == nil ? viewer.pipeline.files.count > 1 : !viewer.listingPending {
             // Let the prefetcher react to the open, as a user would take a moment before the first key.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.runNavigation() }
         } else {
@@ -217,11 +222,15 @@ final class SelfTest {
         // After every other observer of the turn (Core Animation's commit is at 2,000,000), before the run loop waits.
         let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, Int.max) {
             [weak self] _, _ in
-            guard let self, let i = self.steps.indices.last, self.steps[i].turnCPUMs == nil else { return }
-            self.steps[i].turnCPUMs = Double(CPUClusters.threadNanos() &- self.steps[i].threadStart) / 1e6
+            guard let self else { return }
+            if let i = self.steps.indices.last, self.steps[i].turnCPUMs == nil {
+                self.steps[i].turnCPUMs = Double(CPUClusters.threadNanos() &- self.steps[i].threadStart) / 1e6
+            }
+            self.grid?.turnEnded()
         }
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         turnObserver = observer
+        if let grid { return run(grid) }
         phase = "nav_3hz"
         run(count: stepCounts.slow, interval: 1.0 / 3, isRepeat: false) { [weak self] in
             guard let self else { return }
@@ -236,7 +245,20 @@ final class SelfTest {
         }
     }
 
-    private func run(count: Int, interval: Double, isRepeat: Bool, then: @escaping () -> Void) {
+    private func run(_ grid: GridSelfTest) {
+        phase = "grid"
+        grid.takeSteps = { [weak self] step, done in
+            guard let self else { return }
+            self.steps.removeAll()
+            self.run(count: self.stepCounts.slow, interval: 1.0 / 3, isRepeat: false, step: step) { [weak self] in
+                self.map { done($0.summarize()) }
+            }
+        }
+        grid.run { [weak self] in self?.finish(timedOut: false) }
+    }
+
+    /// `step`: how the photo after the one on screen is gone to (nil: by its action).
+    private func run(count: Int, interval: Double, isRepeat: Bool, step: (() -> Void)? = nil, then: @escaping () -> Void) {
         var done = 0
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
@@ -253,7 +275,7 @@ final class SelfTest {
             let cpuStart = CPUClusters.current()
             let threadStart = CPUClusters.threadNanos()
             let start = Trace.now()
-            self.viewer.perform(.next, isRepeat: repeats)
+            if let step { step() } else { self.viewer.perform(.next, isRepeat: repeats) }
             let mainThread = Trace.ms(since: start)
             let cpuEnd = CPUClusters.current()
             let performCPU = Double(CPUClusters.threadNanos() &- threadStart) / 1e6
@@ -280,12 +302,7 @@ final class SelfTest {
     }
 
     private func summarize() -> [String: Any] {
-        func percentile(_ values: [Double], _ p: Double) -> Any {
-            guard !values.isEmpty else { return NSNull() }
-            let sorted = values.sorted()
-            let rank = Int((p * Double(sorted.count - 1)).rounded())
-            return SelfTest.number(sorted[rank])
-        }
+        let percentile = SelfTest.percentile
         let latencies = steps.compactMap { s in s.presented.map { Double($0 &- s.start) / 1e6 } }
         let commits = steps.compactMap { s in s.committed.map { Double($0 &- s.start) / 1e6 } }
         let immediate = steps.filter(\.immediate)
@@ -306,6 +323,7 @@ final class SelfTest {
             ? percentile(onEfficiency.map(\.mainThreadMs), 0.5) : NSNull()
         return [
             "steps": steps.count,
+            "committed": commits.count,
             "presented": latencies.count,
             "stale": steps.count - immediate.count,
             "never_shown": steps.filter { $0.presented == nil }.count,
@@ -339,6 +357,13 @@ final class SelfTest {
         ]
     }
 
+    static func percentile(_ values: [Double], _ p: Double) -> Any {
+        guard !values.isEmpty else { return NSNull() }
+        let sorted = values.sorted()
+        let rank = Int((p * Double(sorted.count - 1)).rounded())
+        return SelfTest.number(sorted[rank])
+    }
+
     /// Fixed-precision JSON number (JSONSerialization prints Doubles with binary noise).
     static func number(_ value: Double, digits: Int = 2) -> NSDecimalNumber {
         NSDecimalNumber(string: String(format: "%.\(digits)f", value))
@@ -361,6 +386,8 @@ final class SelfTest {
         phase = "done"
         if let turnObserver { CFRunLoopRemoveObserver(CFRunLoopGetMain(), turnObserver, .commonModes) }
         turnObserver = nil
+        grid?.stop()
+        if let grid { results["grid"] = grid.results }
         let stats = viewer.pipeline.stats
         results["selftest"] = "peekaboo"
         results["timed_out"] = timedOut

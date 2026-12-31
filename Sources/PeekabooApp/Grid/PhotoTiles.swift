@@ -190,6 +190,16 @@ final class PhotoTiles {
         }
     }
 
+    /// The photos in view, and those of them that show, or will once their row is painted, neither a picture nor that they have
+    /// none (the self-test).
+    var picturesInView: (photos: Int, missing: Int) {
+        layout.tiles(in: rect).reduce((0, 0)) { sum, index in
+            let photos = layout.photos(on: index).count, tile = tiles[index]
+            let shown = tile?.surface == nil ? 0 : tile?.cells.count { $0.picture != nil || $0.isUnreadable } ?? 0
+            return (sum.0 + photos, sum.1 + photos - shown)
+        }
+    }
+
     /// Closed: no surface and no picture is kept, and no layer shows one.
     func close() {
         for index in Array(tiles.keys) { remove(index) }

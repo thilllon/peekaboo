@@ -253,7 +253,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     // Browsing
     private var browseSource = BrowseSource.none
     private var openGeneration = 0
-    private var listingPending = false
+    private(set) var listingPending = false
     /// The folders of the set (by item; the folder browsed alone, and the first images of a set: 0) whose photos may lack their
     /// RAW or a sidecar (#217, `awaitsCompanions`) until the folder is listed again, which is asked for: the open's listing may
     /// have read it before the app changed files there, or halfway (`landed`), a photo came into the set without one
@@ -4278,7 +4278,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             if compare.render(tag: tag) { renderDeferredPanes() }
         } else {
             viewerView.metalLayer.nextTag = tag
+            let drawn = mainRenderer.frames
             mainRenderer.render()
+            if mainRenderer.frames == drawn { return }  // (there was no drawable for it)
         }
         let record = FrameRecord(file: renderer.image == nil ? nil : shownFile, tier: shownTier, committed: Trace.now())
         frames[tag] = record
