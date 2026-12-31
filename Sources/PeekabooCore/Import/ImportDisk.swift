@@ -52,25 +52,44 @@ public struct ImportDisk: Equatable, Sendable {
 
     /// What the disk `device` lies on: two volumes, partitions or APFS containers of one drive share it.
     private static func drives(of device: String) -> Set<UInt64> {
-        let media = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, device))
-        guard media != 0 else { return [] }
-        defer { IOObjectRelease(media) }
-        var above: io_iterator_t = 0
-        let options = IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
-        guard IORegistryEntryCreateIterator(media, kIOServicePlane, options, &above) == KERN_SUCCESS else { return [] }
-        defer { IOObjectRelease(above) }
-        var drives: Set<UInt64> = []
-        while case let entry = IOIteratorNext(above), entry != 0 {
-            defer { IOObjectRelease(entry) }
-            guard IOObjectConformsTo(entry, "IOBlockStorageDevice") != 0 else { continue }
-            let kind = IORegistryEntryCreateCFProperty(entry, "Protocol Characteristics" as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() as? [String: Any]
-            var id: UInt64 = 0
+        var drives: Set<UInt64> = [], isKnown = true
+        under(device) { entry, id in
+            guard IOObjectConformsTo(entry, "IOBlockStorageDevice") != 0 else { return }
+            let kind = property(entry, "Protocol Characteristics") as? [String: Any]
             // (A disk image is a drive too, a virtual one.)
-            guard kind?["Physical Interconnect"] as? String != "Virtual Interface",
-                  IORegistryEntryGetRegistryEntryID(entry, &id) == KERN_SUCCESS else { return [] }
+            if kind?["Physical Interconnect"] as? String == "Virtual Interface" { isKnown = false }
             drives.insert(id)
         }
-        return drives
+        return isKnown ? drives : []
+    }
+
+    /// The whole media that `device` lies on (`DiskDescription.media`): the card in a reader, which is one drive for all its cards.
+    static func media(of device: String) -> Set<UInt64> {
+        var media: Set<UInt64> = []
+        under(device) { entry, id in
+            if IOObjectConformsTo(entry, "IOMedia") != 0, property(entry, "Whole") as? Bool == true { media.insert(id) }
+        }
+        return media
+    }
+
+    private static func property(_ entry: io_registry_entry_t, _ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+
+    /// Calls `body` with the disk `device` and all that it lies on, each with its number in the I/O registry.
+    private static func under(_ device: String, _ body: (io_registry_entry_t, UInt64) -> Void) {
+        let own = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, device))
+        guard own != 0 else { return }
+        var above: io_iterator_t = 0
+        let options = IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+        let isKnown = IORegistryEntryCreateIterator(own, kIOServicePlane, options, &above) == KERN_SUCCESS
+        defer { if isKnown { IOObjectRelease(above) } }
+        var entry = own
+        while entry != 0 {
+            var id: UInt64 = 0
+            if IORegistryEntryGetRegistryEntryID(entry, &id) == KERN_SUCCESS { body(entry, id) }
+            IOObjectRelease(entry)
+            entry = isKnown ? IOIteratorNext(above) : 0
+        }
     }
 }

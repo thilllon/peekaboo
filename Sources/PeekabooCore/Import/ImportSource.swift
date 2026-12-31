@@ -80,6 +80,19 @@ public struct ImportSource: Equatable, Sendable {
         }
     }
 
+    /// The volumes that go when this card is ejected, its own first: macOS ejects a medium with all that is on it. None when it is no
+    /// card or not there any more, when macOS cannot eject it, when nothing tells what else is on it, and when it is a fixed disk
+    /// with other volumes: a drive that somebody works on, not a card in a reader that calls it one. Nothing on them is read; `disk`
+    /// as in `cards`.
+    public func ejected(among volumes: [AppInstall.Volume], disk: (URL) -> DiskDescription?) -> [URL] {
+        guard isCard, volumes.contains(where: { $0.url == root }), let own = disk(root), own.isEjectable, !own.media.isEmpty,
+              isThere else { return [] }
+        let others = volumes.filter {
+            $0.url != root && $0.isLocal && $0.url.path != "/" && disk($0.url).map { !$0.media.isDisjoint(with: own.media) } == true
+        }
+        return own.isRemovable || others.isEmpty ? [root] + others.map(\.url) : []
+    }
+
     /// The device of the folder at `path`, or why there is none. A link to one is none.
     private static func look(_ path: String) -> (device: dev_t?, error: Int32) {
         var st = stat()

@@ -69,6 +69,9 @@ public final class ImportCopier: @unchecked Sendable {
         var gone: [Int: Int] = [:]
         /// Files that are through, copied or not, and those of them that every destination which lacked them got.
         var through = 0, whole = 0
+        /// By source: how many files the plan has of it, and how many of these are not whole.
+        var files: [Int: Int] = [:], lacking: [Int: Int] = [:]
+        var done: Set<Int> = []
         /// Of the whole ones, those that To does not get again (`Item.isGone`); and how many it got again, whatever the second place did.
         var wholeGone = 0, again = 0
         /// The folders of the plan, and by destination how many of its photos each has, copied there or there before.
@@ -133,6 +136,21 @@ public final class ImportCopier: @unchecked Sendable {
     /// To still lacks some of the files that it is to get again: only Import Anyway goes on with those.
     public var needsAnyway: Bool { state.withLock { $0.again < plan.again } }
 
+    /// The sources, by their place in the request, that may be taken out though the import goes on, and how many files of each were
+    /// copied. Every one of these was checked and has its name in each destination that lacked it, whose disk has been told to keep
+    /// it, and nothing more is read from there. A source of which the plan has no file is one of them from the start.
+    public var done: [Int: Int] {
+        state.withLock { state in Dictionary(uniqueKeysWithValues: state.done.map { ($0, state.files[$0] ?? 0) }) }
+    }
+
+    /// A file of `source` is through, and closed. After the last one, when all of them are whole and other sources are not through, the
+    /// disks are told to keep what they got: else that waits for the end.
+    private func isThrough(with source: Int) {
+        let isDue = state.withLock { $0.lacking[source] == 0 && !$0.done.contains(source) && $0.through < plan.items.count }
+        guard isDue, destinations.allSatisfy({ $0.keepsAll() }) else { return }
+        state.withLock { _ = $0.done.insert(source) }
+    }
+
     /// The folders with photos that Peekaboo shows, in the order of the plan: those of the `place`th destination so far, or of the
     /// first one that still takes files (once none does, of the one with the most photos). No look at the disk: one may have gone
     /// since.
@@ -157,7 +175,12 @@ public final class ImportCopier: @unchecked Sendable {
         }
         var seen: Set<String> = []
         let folders = plan.items.map(\.folder).filter { seen.insert($0).inserted }
-        state.withLock { ($0.report.total, $0.report.left, $0.folders) = (plan.items.count, plan.lacking - plan.before, folders) }
+        let files = Dictionary(plan.items.lazy.map { ($0.source, 1) }, uniquingKeysWith: +)
+        state.withLock {
+            ($0.report.total, $0.report.left, $0.folders) = (plan.items.count, plan.lacking - plan.before, folders)
+            ($0.files, $0.lacking) = (files, files)
+            $0.done = Set(plan.request.sources.indices).subtracting(files.keys)
+        }
         for (n, destination) in destinations.enumerated() {
             guard let refused = destination.begin() else { continue }
             destinations[...n].forEach { _ = $0.end() }
@@ -359,6 +382,9 @@ public final class ImportCopier: @unchecked Sendable {
             if !named.isEmpty { record?.add(named) }
             return (isEmpty, error)
         }
+
+        /// Has the disk keep what it got, and says whether it does, for certain.
+        func keepsAll() -> Bool { keep().error == 0 && isThere }
 
         /// `file` has its name; it is for the record, at the latest `limit` ms from now.
         func got(_ file: ImageFile, _ content: UInt64, keepsAfter limit: Double) {
@@ -580,6 +606,7 @@ public final class ImportCopier: @unchecked Sendable {
             while let piece = timed(\.waiting, { filled.take() }) {
                 autoreleasepool { take(piece) }
                 if piece.file >= 0 { close(piece.file) }
+                if piece.isLast { timed(\.flushing) { copier.isThrough(with: item(piece.item).source) } }
                 free.put(piece)
             }
             dropCopies()
@@ -730,7 +757,10 @@ public final class ImportCopier: @unchecked Sendable {
             let isWhole = placed == item.needs.count { $0 }
             copier.state.withLock { [problems, placed] state in
                 state.through += 1
-                if isWhole { state.whole += 1 }
+                if isWhole {
+                    state.whole += 1
+                    state.lacking[item.source, default: 0] -= 1
+                }
                 if isWhole, item.isGone { state.wholeGone += 1 }
                 for n in item.needs.indices where isPhoto && !item.needs[n] && !(n == 0 && item.isGone) {
                     state.photos[n][item.folder, default: 0] += 1

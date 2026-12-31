@@ -760,6 +760,89 @@ final class ImportCopierTests: ImportTestCase {
         XCTAssertEqual(one.failures.count, 2, "the second folder's reads begin when the first is through: \(one.failures)")
     }
 
+    /// A card may be taken out while another one is still read once every file of the plan is copied from it wherever it was missing,
+    /// is closed, and every disk has been told to keep what it got. Not before, and not when one file is missing somewhere.
+    func testACardIsDoneOnceAllOfItIsKept() throws {
+        try shoot(2)
+        try shoot(1, on: "OTHER", first: 5)
+        let backup = try addBackup()
+        /// What of `CARD` was done when its last file was through, when the disks were told to keep what they have, and before `OTHER`
+        /// was read; and how it ended.
+        func done(folder: String, _ prepare: (ImportCopier) -> Void = { _ in }) throws -> (seen: [String], end: Int?, report: ImportReport) {
+            let seen = OSAllocatedUnfairLock(initialState: [String]()), through = DispatchSemaphore(value: 0)
+            var made: ImportCopier?
+            let report = copy(try plan(["CARD", "OTHER"], folder: folder, onto: [to, backup])) { copier in
+                made = copier
+                XCTAssertEqual(copier.done, [:])
+                @Sendable func note(_ what: String, _ copier: ImportCopier) {
+                    let isDone = copier.done[0] != nil
+                    seen.withLock { $0.append(what + (isDone ? " done" : "")) }
+                }
+                copier.lane = { $0.name == "CARD" ? 0 : 1 }
+                prepare(copier)
+                let flushes = copier.flushes, reads = copier.reads
+                copier.flushes = { [unowned copier] file in
+                    if file.lastPathComponent == "lock" { note(file.path.contains("/Backup/") ? "Backup" : "To", copier) }
+                    return flushes?(file) ?? 0
+                }
+                // (The other card's lane begins once this one's worker is over: it is told by the last thing that it does.)
+                copier.reads = { source in
+                    guard source.path.contains("/OTHER/") else { return reads?(source) ?? 0 }
+                    through.wait()
+                    through.signal()
+                    return 0
+                }
+                copier.afterFile = { [unowned copier] source in
+                    guard source.lastPathComponent == "IMG_0002.CR3" else { return }
+                    note("last file", copier)
+                    // `CARD` is done, or is known not to be, once its worker is over.
+                    DispatchQueue.global().async {
+                        while copier.progress.bytesPerSecond > 0 { usleep(1_000) }  // (only of lanes that work)
+                        note("then", copier)
+                        through.signal()
+                    }
+                }
+            }
+            return (seen.withLock { $0 }, made?.done[0], report)
+        }
+        let whole = try done(folder: "a")
+        XCTAssertEqual(whole.seen.prefix(4), ["last file", "To", "Backup", "then done"])
+        XCTAssertEqual(whole.end, 2)
+        XCTAssertEqual(whole.report.text, "3 files copied to 2 disks and checked in 1 s.")
+        // One place did not get one of them, one file could not be read, or a disk may not have kept them.
+        let lacking = try done(folder: "b") {
+            $0.writes = { copy, source in copy.path.contains("/Backup/") && source.lastPathComponent == "IMG_0001.CR3" ? EIO : 0 }
+        }
+        let unread = try done(folder: "c") { $0.reads = { $0.lastPathComponent == "IMG_0001.CR3" ? EIO : 0 } }
+        for (n, one) in [lacking, unread].enumerated() {
+            XCTAssertEqual(one.seen.prefix(2), ["last file", "then"], "\(n)")
+            XCTAssertNil(one.end, "\(n)")
+            XCTAssertEqual(one.report.missing, 1, "\(n)")
+        }
+        let unkept = try done(folder: "d") { $0.flushes = { $0.lastPathComponent == "lock" && $0.path.contains("/Backup/") ? EIO : 0 } }
+        XCTAssertEqual(unkept.seen.prefix(4), ["last file", "To", "Backup", "then"])
+        XCTAssertNil(unkept.end)
+    }
+
+    /// Of a card that has nothing to copy nothing is read, so it is done from the start; the last one is not said to be done, as the
+    /// end of the import is what has the disks keep it.
+    func testACardWithNothingToCopyIsDone() throws {
+        try shoot(1)
+        try copy(plan(["CARD"]))
+        try shoot(1, on: "OTHER", first: 5)
+        let made = OSAllocatedUnfairLock<ImportCopier?>(initialState: nil), seen = OSAllocatedUnfairLock(initialState: [[Int: Int]]())
+        copy(try plan(["CARD", "OTHER"])) { copier in
+            made.withLock { $0 = copier }
+            copier.reads = { [unowned copier] _ in
+                let done = copier.done
+                seen.withLock { $0.append(done) }
+                return 0
+            }
+        }
+        XCTAssertEqual(seen.withLock { $0.first }, [0: 0])
+        XCTAssertEqual(made.withLock { $0?.done }, [0: 0])
+    }
+
     /// Threads that wait for each other.
     private final class Rendezvous: @unchecked Sendable {
         private let condition = NSCondition()
