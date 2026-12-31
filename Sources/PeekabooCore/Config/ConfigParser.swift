@@ -443,11 +443,13 @@ extension Action {
     /// ` (did you mean "nav.next"?)` for near misses of parameterless ids.
     public static func suggestion(for id: String) -> String {
         let name = id.split(separator: ":").first.map(String.init) ?? id
-        if batchScope(of: name) != nil {
+        if let scope = batchScope(of: name) {
             let action = String(id.dropFirst(name.count + 1))
             if action.hasPrefix("file.rename:") || action.hasPrefix("file.export:") { return suggestion(for: action) }
             return " (a batch runs file.trash, file.move:<target>, file.copy:<target>, file.open_with:<app>, file.rename, "
-                + "file.export, file.print, meta.rate:<n>, meta.label:<colour>, meta.flag:<flag> or exec:<command>)"
+                + "file.export, file.print, meta.rate:<n>, meta.label:<colour>, meta.flag:<flag> or exec:<command>"
+                + (scope == .selected ? "; on those selected also file.share, file.reveal, file.copy_image, file.copy_path, "
+                    + "file.copy_name and file.open_with_chooser)" : ")")
         }
         if name == "file.rename", let colon = id.firstIndex(of: ":") {
             do {

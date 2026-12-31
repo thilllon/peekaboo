@@ -248,8 +248,10 @@ never show one (`InstallAlertTests` builds each alert without running it). To tr
   main.swift (which tests never run) starts an installation, a headless app delegate never ejects, and tests of that
   flow fake the `Installation`, `DiskImageUpdate` and `DiskImageEjector` hooks, answering the install questions
   themselves. They never look for cards: `AppDelegate.importHooks` asks nothing headless, and a test
-  of an import (`ImportMac`) makes its cards and disks from folders. They never print, nor show the print panel: `FileActions.runPrint` stops a test's process, and
-  `PrintTests.savePDF` alone runs a print, to a file in the test's folder.
+  of an import (`ImportMac`) makes its cards and disks from folders. They never copy to the user's pasteboard: a headless viewer
+  has one of its own (`FileActions.pasteboard`), and the user's stops a test's process. They never begin a drag
+  (`beginDragOut`), nor show files in Finder (`revealFiles`). They never print, nor show the print panel:
+  `FileActions.runPrint` stops a test's process, and `PrintTests.savePDF` alone runs a print, to a file in the test's folder.
 - Prefer Apple frameworks (ImageIO, Metal, Accelerate) and static C libraries over new
   dependencies.
 - config.toml lists every setting and the whole default keymap, generated from the code (`ConfigFile.settings`,

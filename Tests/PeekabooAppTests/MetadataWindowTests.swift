@@ -72,7 +72,7 @@ final class MetadataWindowTests: ViewerTestCase {
         XCTAssertTrue(window.shownSections.allSatisfy(\.expanded), "expanded unless collapsed before")
         XCTAssertEqual(window.report?.sections.first { $0.title == "EXIF" }?.fields.first { $0.name == "Lens Model" }?.value,
                        "Lens photo01.jpg")
-        // A right-click on a field offers to copy it (the pasteboard is not touched here).
+        // A right-click on a field offers to copy it, to the pasteboard that the viewer copies to: here one of its own.
         let list = window.listView
         let lens = try XCTUnwrap(window.rows.firstIndex { row in
             if case .field(let i, let j) = row { return window.report?.sections[i].fields[j].name == "Lens Model" }
@@ -85,6 +85,11 @@ final class MetadataWindowTests: ViewerTestCase {
                                                      eventNumber: 0, clickCount: 1, pressure: 1)!)
         XCTAssertEqual(menu?.items.map { $0.representedObject as? String },
                        ["Lens photo01.jpg", "Lens Model: Lens photo01.jpg"])
+        menu?.performActionForItem(at: 1)
+        let actions: FileActions = try XCTUnwrap(property(viewer, "$__lazy_storage_$_fileActions"))
+        XCTAssertEqual(actions.pasteboard().string(forType: .string), "Lens Model: Lens photo01.jpg")
+        XCTAssertNotEqual(actions.pasteboard().name, .general)
+        actions.pasteboard().releaseGlobally()
 
         viewer.perform(.metadata)
         XCTAssertFalse(window.isOpen)

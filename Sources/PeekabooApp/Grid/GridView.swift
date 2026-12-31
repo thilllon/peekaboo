@@ -6,8 +6,9 @@ import PeekabooCore
 ///
 /// The mouse picks photos on it. A press shows the photo under it at once. What it does to photos selected before waits until it
 /// is known what it is: a click lets them go, a drag from the ground draws a rectangle around others, and a drag from a photo
-/// does nothing: whoever pulls at one of 300 selected photos keeps them.
-final class GridPage: NSView {
+/// takes it out to another app, or all those selected if it is one of them, and lets none go. (Here nothing else is dragged: in
+/// the viewer a drag moves the photo or the window, and ⌥ makes it this one.)
+final class GridPage: NSView, NSDraggingSource {
     /// What is held down while the mouse is pressed: ⌘ adds photos to those selected or takes them out, Shift adds all up to one.
     enum Press { case plain, command, shift }
 
@@ -19,6 +20,12 @@ final class GridPage: NSView {
     /// The rectangle drawn since, in points of the page. Only with ⌘ or Shift does it begin on a photo.
     var onRectangle: ((_ rectangle: CGRect, _ begins: Bool) -> Void)?
     var onRectangleEnd: (() -> Void)?
+    /// The photo is pulled out of the page, with nothing held down: `dragOut` of this pull is to follow, once it is known what comes
+    /// along.
+    var onPull: ((ImageFile, _ pull: Int) -> Void)?
+    /// Replaces the drag session of photos dragged out (nil: `beginDraggingSession`): a headless grid never begins one, and tests
+    /// see what it would drag.
+    var beginDragOut: ((_ items: [NSDraggingItem], _ event: NSEvent) -> Void)?
     /// The photo with the border, when VoiceOver asks.
     var photoInWords: (() -> PhotoInWords)?
     /// The photo the first of two clicks showed. The second one is for it too, wherever it is by then: showing it may have
@@ -26,11 +33,18 @@ final class GridPage: NSView {
     private var clicked: ImageFile?
     /// What the last press was.
     private(set) var press = Press.plain
+    /// Of the presses in a row, how many came up to the last one with ⌘ or Shift: these are no part of a double click, so that the
+    /// photos picked that way can be pulled out at once.
+    private var pressesBefore = 0
     /// Since the mouse was pressed: where (on the page, and in the window, which a page that scrolls under it does not move),
     /// whether it was dragged from there, and when that was (`NSEvent.timestamp`).
     private var held: (start: CGPoint, at: CGPoint, isDrag: Bool, since: TimeInterval)?
     /// A rectangle is being drawn.
     private(set) var isDrawing = false
+    /// The newest event of a pull whose drag has not begun, and how many there were: the number of the last one.
+    private var pulled: NSEvent?, pulls = 0
+    /// Photos are being dragged out.
+    private var isDraggingOut = false
     private var rectangle: CALayer?
     /// While the pointer is above or below what is in view the page scrolls on, whether it rests or moves: by the newest event.
     private var scrolling: Timer?, newest: NSEvent?
@@ -59,12 +73,14 @@ final class GridPage: NSView {
 
     override func mouseDown(with event: NSEvent) {
         finishRectangle()  // the mouse was let go where nobody saw it (a question came up)
-        held = nil
+        (held, pulled, isDraggingOut) = (nil, nil, false)
         let flags = event.modifierFlags
         if flags.contains(.control) { return }  // it asks for a menu
         press = flags.contains(.shift) ? .shift : flags.contains(.command) ? .command : .plain
-        if press == .plain, event.clickCount > 1 {
-            if event.clickCount == 2, let clicked { onDoubleClick?(clicked) }
+        if press != .plain { pressesBefore = event.clickCount } else if event.clickCount <= pressesBefore { pressesBefore = 0 }
+        let clicks = event.clickCount - pressesBefore
+        if clicks > 1 {
+            if clicks == 2, let clicked { onDoubleClick?(clicked) }
             return
         }
         let point = convert(event.locationInWindow, from: nil)
@@ -78,8 +94,16 @@ final class GridPage: NSView {
         if !start.isDrag {
             guard hypot(at.x - start.at.x, at.y - start.at.y) >= 4 else { return }  // a hand is never quite still
             held?.isDrag = true
+            if press == .plain, let clicked {
+                pulled = event
+                pulls += 1
+                onPull?(clicked, pulls)
+            }
         }
-        guard press != .plain || clicked == nil else { return }
+        guard press != .plain || clicked == nil else {
+            if pulled != nil { pulled = event }
+            return
+        }
         draw(to: event)
         guard isDrawing, !visibleRect.contains(convert(at, from: nil)) else { return stopScrolling() }
         newest = event
@@ -92,7 +116,7 @@ final class GridPage: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard let held else { return }
-        self.held = nil
+        (self.held, pulled) = (nil, nil)
         if !finishRectangle(), !held.isDrag, press == .plain, held.since > keySince { onClick?() }
     }
 
@@ -136,6 +160,51 @@ final class GridPage: NSView {
         rectangle?.isHidden = true
         stopScrolling()
         return true
+    }
+
+    /// Drags the files at `urls` out, from where the mouse is by now, with `picture` (a `DragPile`) under it. False when it was let
+    /// go first: another photo may have been pulled since, whose files these are not.
+    func dragOut(_ urls: [URL], _ picture: CGImage?, pull: Int) -> Bool {
+        guard pull == pulls, let event = pulled else { return false }
+        (held, pulled) = (nil, nil)  // the drag takes the events of the mouse from here
+        let at = convert(event.locationInWindow, from: nil), size = DragPile.size
+        let frame = NSRect(x: at.x - size.width / 2, y: at.y - size.height / 2, width: size.width, height: size.height)
+        var image = picture.map { NSImage(cgImage: $0, size: size) }
+        let items = FilePromise.writers(for: urls).map { file in
+            let item = NSDraggingItem(pasteboardWriter: file)
+            item.setDraggingFrame(frame, contents: image)
+            image = nil  // one picture for all
+            return item
+        }
+        if let beginDragOut {
+            beginDragOut(items, event)
+        } else {
+            isDraggingOut = true
+            FilePromise.keep(urls, on: beginDraggingSession(with: items, event: event, source: self).draggingPasteboard)
+        }
+        return true
+    }
+
+    /// Escape, or the end of what could be dragged: no drag begins any more. False when there is none, nor one under way, which
+    /// ends itself at Escape.
+    @discardableResult
+    func endPull() -> Bool {
+        defer { pulled = nil }
+        return pulled != nil || isDraggingOut
+    }
+
+    /// Other apps get copies, whatever key is held: none can move or delete the photos, or make links to them. Peekaboo's own
+    /// windows get nothing.
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        Self.operations(context)
+    }
+
+    static func operations(_ context: NSDraggingContext) -> NSDragOperation { context == .outsideApplication ? .copy : [] }
+
+    func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        isDraggingOut = false
     }
 
     private func stopScrolling() {

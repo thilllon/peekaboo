@@ -920,11 +920,16 @@ final class FileActions {
     /// Run `action` for a command: what it leaves to end later is `work`, which is returned.
     @discardableResult
     func follow(_ work: Work = Work(), _ action: () -> Void) -> Work {
+        goOn(work, action)
+        return work
+    }
+
+    /// `action` is a later part of what began while `followed` was `work`.
+    private func goOn(_ work: Work?, _ action: () -> Void) {
         let outer = followed  // another command's, whose question is open
         followed = work
         action()
         followed = outer
-        return work
     }
 
     /// Whether `perform` implements `action` (the viewer handles everything else).
@@ -1360,7 +1365,7 @@ final class FileActions {
         case .move(let target): return transfer(target, copy: false, context: context)
         case .copy(let target): return transfer(target, copy: true, context: context)
         case .reveal:
-            NSWorkspace.shared.activateFileViewerSelecting([place])
+            revealFiles([place])
             return FileActionResult(toast: "Shown in Finder")
         case .copyPath:
             copyString(place.deletingLastPathComponent().path + "/" + FileOperations.letters(of: place))
@@ -1371,7 +1376,7 @@ final class FileActions {
         case .copyImage:
             copyImage(place)
             return FileActionResult(toast: "Copied image")
-        case .openWith(let app): return openWith(app, [url])
+        case .openWith(let app): return openWith(app, [context.file])
         case .openWithChooser: return chooseApp(for: place, in: context.window)
         case .exec(let template): return exec(template, on: place, context: context)
         case .configFile: return openConfigFile()
@@ -2145,6 +2150,9 @@ final class FileActions {
 
         func counted(_ count: Int) -> String { "\(count) \(count == 1 ? one : many)" }
 
+        /// `3 photos`, `2 of 3 photos`.
+        func counted(_ count: Int, of total: Int) -> String { (count == total ? "" : "\(count) of ") + counted(total) }
+
         /// Throws for one of `files` that is not to be touched any more: asked when its turn comes.
         func check(_ files: [ImageFile], _ versions: OwnVersions) -> (Int) throws -> Void {
             { if asListed { try FileOperations.requireAsListed(files[$0], versions) } }
@@ -2687,10 +2695,15 @@ final class FileActions {
 
     // MARK: Pasteboard
 
-    /// Tests copy to one of their own: the user's stays as it is.
-    var pasteboard: () -> NSPasteboard = { .general }
+    /// Where everything the viewer copies goes. A headless viewer has one of its own, and in a test's process this one stops it:
+    /// no test writes over the user's.
+    var pasteboard: () -> NSPasteboard = {
+        precondition(NSApp.activationPolicy() != .prohibited, "a test must not copy to the user's pasteboard")
+        return .general
+    }
 
-    private func copyString(_ string: String) {
+    func copyString(_ string: String) {
+        copies += 1
         let pasteboard = pasteboard()
         pasteboard.clearContents()
         pasteboard.setString(string, forType: .string)
@@ -2698,13 +2711,14 @@ final class FileActions {
 
     /// The file URL plus lazily encoded image data: ⌘C is O(1); pixels are produced only if an app pastes them.
     private func copyImage(_ url: URL) {
+        copies += 1
         let provider = ImageDataProvider(url: url)
         let item = NSPasteboardItem()
         item.setString(url.absoluteString, forType: .fileURL)
         var types: [NSPasteboard.PasteboardType] = [.png, .tiff]
         if let original = provider.originalType, original != .png, original != .tiff { types.insert(original, at: 0) }
         item.setDataProvider(provider, forTypes: types)
-        let pasteboard = NSPasteboard.general
+        let pasteboard = pasteboard()
         pasteboard.clearContents()
         pasteboard.writeObjects([item])
         imageProvider = provider
@@ -2731,15 +2745,19 @@ final class FileActions {
         return nil
     }
 
-    /// `file.open_with:<app>` on the files listed at `urls`: one request, so that the app gets every file at once (a batch,
-    /// #124).
-    func openWith(_ spec: String, _ urls: [URL], photos: Noun? = nil) -> FileActionResult {
+    /// `file.open_with:<app>` on `files`: one request, so that the app gets every file at once (a batch, #124). Of those selected
+    /// in the grid the ones that are another file by now stay out (`handOut`).
+    func openWith(_ spec: String, _ files: [ImageFile], photos: Noun? = nil) -> FileActionResult {
         guard let app = appURL(for: spec) else {
             return .failed(config().apps[spec] == nil
                 ? "No app “\(spec)”: set it under [apps] in config.toml"
                 : "App not found: \(config().apps[spec]!)")
         }
-        return open(urls.map(Self.current), with: app, photos: photos)
+        guard let photos, photos.asListed else {
+            return open(files.map { Self.current($0.url) }, with: app, photos?.counted(files.count))
+        }
+        open(files, with: app)
+        return FileActionResult()
     }
 
     /// The app that `file.open_with:<spec>` opens, as macOS names it; nil: there is none.
@@ -2756,7 +2774,8 @@ final class FileActions {
         }
     }
 
-    private func open(_ urls: [URL], with app: URL, photos: Noun? = nil) -> FileActionResult {
+    /// `photos`: how many there are, in words, if there may be several.
+    private func open(_ urls: [URL], with app: URL, _ photos: String? = nil) -> FileActionResult {
         let name = Self.name(of: app)
         let owner = WeakFileActions(self)
         let work = followed
@@ -2767,17 +2786,29 @@ final class FileActions {
                 work?.ends()
             }
         }
-        return FileActionResult(toast: photos.map { "Opening \($0.counted(urls.count)) in \(name)" } ?? "Opening in \(name)")
+        return FileActionResult(toast: "Opening " + (photos.map { $0 + " " } ?? "") + "in \(name)")
+    }
+
+    /// Those selected in the grid.
+    private func open(_ files: [ImageFile], with app: URL) {
+        let total = files.count
+        handOut(files) { $0.open($1, with: app, total == 1 ? nil : Noun.selected.counted($1.count, of: total)) }
     }
 
     /// "Open With" menu of the apps that can open the file at `url`, plus "Other…".
     private func chooseApp(for url: URL, in window: NSWindow?) -> FileActionResult {
-        let apps = NSWorkspace.shared.urlsForApplications(toOpen: url).filter { $0 != Bundle.main.bundleURL }
+        guard let app = pickApp(NSWorkspace.shared.urlsForApplications(toOpen: url).filter { $0 != Bundle.main.bundleURL }, window)
+        else { return .dismissed }
+        return open([url], with: app)
+    }
+
+    /// The app that the user picks of `apps`, or another one ("Other…"); nil: none. Tests stand in for it: they show no menu.
+    var pickApp: (_ apps: [URL], _ window: NSWindow?) -> URL? = { apps, window in
         let picker = MenuPicker()
         let menu = NSMenu(title: "Open With")
         menu.autoenablesItems = false
         for (n, app) in apps.prefix(30).enumerated() {
-            let title = Self.name(of: app)
+            let title = FileActions.name(of: app)
             let item = menu.addItem(withTitle: title, action: #selector(MenuPicker.pick(_:)), keyEquivalent: "")
             let icon = NSWorkspace.shared.icon(forFile: app.path)
             icon.size = NSSize(width: 16, height: 16)
@@ -2790,14 +2821,168 @@ final class FileActions {
         other.target = picker
         other.tag = -1
         let chosen = window?.contentView.map { picker.run(menu, in: $0) } ?? -1
-        guard let tag = chosen else { return .dismissed }
-        if tag >= 0 { return open([url], with: apps[tag]) }
+        guard let tag = chosen else { return nil }
+        if tag >= 0 { return apps[tag] }
         let panel = NSOpenPanel()
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.application]
         panel.prompt = "Open"
-        guard panel.runModal() == .OK, let app = panel.url else { return .dismissed }
-        return open([url], with: app)
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    // MARK: Handing out the photos selected in the grid (#115)
+
+    /// What is given to other apps is looked at here first: a drive may take its time, and one that does not answer holds up nothing
+    /// else.
+    private let handOuts = DispatchQueue(label: "peekaboo.hand-out", qos: .userInitiated, attributes: .concurrent)
+    /// So many times something was copied, or is to be: the last one counts.
+    private var copies = 0
+
+    /// Shows files in Finder, which opens a window for each folder. Tests stand in for it, and it stops the process of one that
+    /// does not: they never do.
+    var revealFiles: ([URL]) -> Void = { urls in
+        precondition(NSApp.activationPolicy() != .prohibited, "a test must not show files in Finder")
+        let show = { NSWorkspace.shared.activateFileViewerSelecting(urls) }
+        // (How long Finder takes to be told of thousands is not the window's to wait for.)
+        if urls.count == 1 { show() } else { DispatchQueue.global(qos: .userInitiated).async(execute: show) }
+    }
+
+    /// `give` gets, in their order, what `make` makes of each of `files` (the photos selected in the grid as they were listed) that
+    /// is still that file: one that is gone, or that is another one by now, goes to no other app. The toast names it after what
+    /// `give` says, and the folder is listed again. When none is left `give` is not asked; when it dismisses them nothing is said.
+    /// Main thread; `make` is called on another.
+    func handOut<T>(_ files: [ImageFile], as make: @escaping (URL) throws -> T,
+                    to give: @escaping (FileActions, [T]) -> FileActionResult) {
+        let owner = WeakFileActions(self), work = followed
+        work?.begins()
+        handOuts.async { [versions] in
+            var made: [T] = [], left: [String] = []
+            made.reserveCapacity(files.count)
+            for file in files {
+                autoreleasepool {
+                    do {
+                        try FileOperations.requireAsListed(file, versions, isHandedOut: true)
+                        made.append(try make(file.url))
+                    } catch {
+                        left.append("\(error)")
+                    }
+                }
+            }
+            let why = Self.first(of: left)
+            Self.fromRunLoop {
+                defer { work?.ends() }
+                guard let actions = owner.value else { return }
+                var result = FileActionResult(toast: why, ending: .incomplete)
+                if !made.isEmpty { actions.goOn(work) { result = give(actions, made) } }
+                if result.ending == .dismissed { return }
+                if let why {
+                    if result.ending == .done { result.toast = (result.toast.map { $0 + " · " } ?? "") + "\(left.count) failed: \(why)" }
+                    (result.toastSeconds, result.ending) = (6, .incomplete)
+                }
+                actions.report(result, work)
+            }
+        }
+    }
+
+    func handOut(_ files: [ImageFile], to give: @escaping (FileActions, [URL]) -> FileActionResult) {
+        handOut(files, as: { $0 }, to: give)
+    }
+
+    /// `act` on the main thread, from the run loop and not in a block of the main queue: a menu, a panel or an alert that it shows
+    /// would hold up that queue, with the pictures that land and the files promised to the pasteboard, until it is answered (as in
+    /// `InstallAlert.show`). One that is open is answered first.
+    private static func fromRunLoop(_ act: @escaping () -> Void) {
+        RunLoop.main.perform(inModes: [.default], block: act)
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
+    /// `action` (`Action.handsOut`, but for the share picker, which the viewer shows) on `files`, the photos selected in the grid.
+    /// One gives what `run` gives of the photo on screen. `opens`: whether so many are to open in the app of that name.
+    func handOut(_ action: Action, _ files: [ImageFile], in window: NSWindow?, opens: @escaping (String) -> Bool) {
+        let total = files.count
+        switch action {
+        case .reveal:
+            handOut(files) { actions, urls in
+                actions.revealFiles(urls)
+                return FileActionResult(toast: total == 1 ? "Shown in Finder"
+                                        : Noun.selected.counted(urls.count, of: total) + " shown in Finder")
+            }
+        case .copyImage:
+            // Pixels of one alone. Of several, the files: Finder pastes them all, Mail attaches them, a text gets their paths.
+            copy(files, Noun(one: "image", many: "photos"), as: { $0 }) { actions, urls in
+                if urls.count == 1 { return actions.copyImage(urls[0]) }
+                let pasteboard = actions.pasteboard()
+                pasteboard.clearContents()
+                pasteboard.writeObjects(FilePromise.writers(for: urls))
+                FilePromise.keep(urls, on: pasteboard)
+            }
+        case .copyPath:
+            copyLines(files, Noun(one: "path", many: "paths")) {
+                $0.deletingLastPathComponent().path + "/" + FileOperations.letters(of: $0)
+            }
+        case .copyName: copyLines(files, Noun(one: "name", many: "names"), FileOperations.letters)
+        case .openWithChooser:
+            let owner = WeakFileActions(self), work = followed
+            work?.begins()
+            handOuts.async {
+                let apps = Self.apps(for: files)
+                Self.fromRunLoop {
+                    defer { work?.ends() }
+                    guard let actions = owner.value else { return }
+                    actions.goOn(work) {
+                        guard let app = actions.pickApp(apps, window), opens(Self.name(of: app)) else {
+                            work?.notes(.dismissed)
+                            return
+                        }
+                        actions.open(files, with: app)
+                    }
+                }
+            }
+        default: break
+        }
+    }
+
+    /// The apps that open every one of `files`, in the order of those for the first: asked for each kind of them, as thousands of
+    /// files would take seconds. For one alone they are the file's, as from the viewer: it may have an app of its own. Off the main
+    /// thread.
+    private static func apps(for files: [ImageFile]) -> [URL] {
+        var kinds: Set<String> = [], apps = files.count == 1 ? NSWorkspace.shared.urlsForApplications(toOpen: files[0].url) : nil
+        for file in files where files.count > 1 && kinds.insert(file.url.pathExtension.lowercased()).inserted {
+            let these = NSWorkspace.shared.urlsForApplications(toOpen: UTType(filenameExtension: file.url.pathExtension) ?? .image)
+            apps = apps.map { $0.filter(Set(these).contains) } ?? these
+        }
+        return (apps ?? []).filter { $0 != Bundle.main.bundleURL }
+    }
+
+    /// Copies what `make` makes of `files`. What was copied since, by a later key or by another app, stays.
+    private func copy<T>(_ files: [ImageFile], _ noun: Noun, as make: @escaping (URL) throws -> T,
+                         _ write: @escaping (FileActions, [T]) -> Void) {
+        copies += 1
+        let copy = copies, seen = pasteboard().changeCount
+        handOut(files, as: make) { actions, made in
+            guard copy == actions.copies else {
+                // The window shows what came of the later one; a command is told.
+                actions.followed?.notes(.failed("Something else was copied first: nothing copied", .incomplete))
+                return .dismissed
+            }
+            guard seen == actions.pasteboard().changeCount else {
+                return .failed("Another app copied something first: nothing copied", .incomplete)
+            }
+            write(actions, made)
+            return FileActionResult(toast: "Copied " + (files.count == 1 ? noun.one : noun.counted(made.count, of: files.count)))
+        }
+    }
+
+    /// One a line: with several, one that has a line break in itself is left out.
+    private func copyLines(_ files: [ImageFile], _ noun: Noun, _ make: @escaping (URL) -> String) {
+        let isOne = files.count == 1
+        copy(files, noun, as: { url in
+            let text = make(url)
+            guard isOne || !text.contains(where: \.isNewline) else {
+                throw FileOperations.Failure("the \(noun.one) of \(url.lastPathComponent) has a line break".replacing("\n", with: " "))
+            }
+            return text
+        }) { $0.copyString($1.joined(separator: "\n")) }
     }
 
     // MARK: exec

@@ -142,6 +142,12 @@ final class ActionTests: XCTestCase {
             XCTAssertEqual(Action(id: id)?.moves, id.hasPrefix("nav."), id)
         }
         XCTAssertEqual(Action(id: "batch.selected:file.move:keep"), .batch(.selected, .move("keep")))
+        // What gives files to other apps is for those selected, not for the picks or the filter's photos.
+        for action in [Action.share, .reveal, .copyImage, .copyPath, .copyName, .openWithChooser] {
+            XCTAssertEqual(Action(id: "batch.selected:\(action.id)"), .batch(.selected, action))
+            XCTAssertNil(Action(id: "batch.picks:\(action.id)"))
+            XCTAssertNil(Action(id: "batch.filtered:\(action.id)"))
+        }
         XCTAssertEqual(Action.batch(.selected, .move("keep")).target, "keep")
         for bad in ["select", "select.", "select.all:1", "select.photos", "batch.selected", "batch.selected:", "batch.selected:select.all",
                     "batch.selected:file.delete", "batch.selected:batch.selected:file.trash", "batch.:file.trash", "batch:file.trash"] {
