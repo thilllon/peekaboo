@@ -24,6 +24,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private(set) var importer: ImportWindowController?
     /// What the import asks of the system: nothing headless (tests set some).
     lazy var importHooks: ImportWindowController.Hooks = presentation == .interactive ? .live : .init()
+    /// `[import] open_on_card`: there only while that is on (internal for tests).
+    private(set) var cardWatch: CardWatch?
+    /// What it asks of the system, for the app that the user runs; nil: no card opens anything (tests set some).
+    lazy var cardHooks: CardWatch.Hooks? = presentation == .interactive && selfTest == nil && getenv("PEEKABOO_ACTIONS") == nil ? .live : nil
+    /// Launch was a second ago.
+    private var isSettled = false
     /// First launch: macOS asks for Desktop, Documents and Downloads then (built a second after launch; tests set it).
     lazy var folderAccess = FolderAccessRequest()
     /// This launch installs Peekaboo into Applications instead of opening a window: it was started from a disk image or
@@ -82,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self?.viewer?.apply(config)
             self?.rebuildMenu(config.keymap)
             self?.updates?.updater.apply(config.updates)
+            self?.followCards()
         }
         configStore.onError = { [weak self] message in self?.viewer?.toast(message) }
         configStore.startWatching()
@@ -154,8 +161,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 self?.ejectDiskImages()
                 self?.upgradeConfigFile()
                 self?.followVoiceOver()
+                self?.isSettled = true
+                self?.followCards()
             }
         }
+    }
+
+    /// From a second after launch, and whenever config.toml changes: hear of the cards that are put in, or not any more.
+    private func followCards() {
+        guard isSettled, configStore.config.importOpenOnCard != (cardWatch != nil) else { return }
+        guard cardWatch == nil else { return cardWatch = nil }
+        guard let cardHooks else { return }
+        let started = Trace.now(), watch = CardWatch(mac: importHooks, hooks: cardHooks, leaving: importer?.leaving ?? []) { [weak self] in
+            self?.cameIn($0) ?? true
+        }
+        cardWatch = watch
+        watch.start()
+        Trace.log(String(format: "cards: followed in %.3f ms on the main thread", Trace.ms(since: started)))
+    }
+
+    /// The app is in front, or hidden (tests say).
+    var isActive: () -> Bool = { NSApp.isActive }
+    var isHidden: () -> Bool = { NSApp.isHidden }
+    /// Something of the viewer can be seen, on this Space, so that a toast there tells somebody something.
+    var isViewerSeen: (NSWindow) -> Bool = { $0.isVisible && $0.isOnActiveSpace && $0.occlusionState.contains(.visible) }
+
+    /// Cards of these names were put in: open the import window, or say so in the viewer where that would be in the way. An open
+    /// window shows them itself, also in the Dock. False: not now.
+    private func cameIn(_ names: [String]) -> Bool {
+        guard cardWatch != nil, !quitWaits, !isHidden(), importer?.isOpen != true else { return true }
+        let isSeen = viewer?.window.map(isViewerSeen) ?? false
+        guard let opens = viewer?.letsImportOpen(isActive: isActive(), isSeen: isSeen) else { return false }
+        // (An import of a closed window goes on: that one is not brought back, unless nothing else can say it.)
+        if opens, importer?.isBusy != true || !isSeen { showImport(byItself: true) } else {
+            let key = KeyLabels.menuChord(for: .importPhotos, in: configStore.config.keymap).map(KeyLabels.label) ?? "File › Import…"
+            let cards = names.map { "“\($0)”" }.formatted(.list(type: .and).locale(.init(identifier: "en")))
+            viewer?.toast("\(cards) \(names.count == 1 ? "is" : "are") in: \(key) opens the import window", seconds: 6)
+        }
+        return true
     }
 
     /// A second after launch, on the config store's queue: an untouched starter file of an earlier version becomes the
@@ -409,14 +452,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Trace.log(String(format: "settings window %@ in %.2f ms", built ? "built" : "shown", Trace.ms(since: started)))
     }
 
-    /// `app.import`: the import window (#131), built on first use (internal for tests).
-    func showImport() {
+    /// `app.import`: the import window (#131), built on first use (internal for tests). `byItself`: a card was put in.
+    func showImport(byItself: Bool = false) {
         let started = Trace.now()
         let built = importer == nil
         let controller = importer ?? ImportWindowController(store: configStore, app: importsApp, hooks: importHooks,
                                                             presentation: presentation)
         importer = controller
-        controller.show()
+        controller.show(byItself: byItself)
         controller.window?.displayIfNeeded()
         Trace.log(String(format: "import window %@ in %.2f ms", built ? "built" : "shown", Trace.ms(since: started)))
     }
@@ -425,7 +468,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         .init(open: { [weak self] in self?.open($0, imported: true) }, toast: { [weak self] in self?.viewer?.toast($0, seconds: 6) },
               openConfigFile: { [weak self] in self?.viewer?.perform(.configFile) },
               isQuiet: { [weak self] in self?.viewer?.isQuiet ?? true }, work: { [weak self] in self?.viewer?.fileWork },
-              ended: { [weak self] in self?.diskImageUpdate?.fileOperationsEnded() })
+              ended: { [weak self] in self?.diskImageUpdate?.fileOperationsEnded() },
+              letGo: { [weak self] in self?.letGo(of: $0, $1) }, ejected: { [weak self] volumes, end in
+                  self?.viewer?.ejected(volumes, end)
+                  self?.cardWatch?.ejected(volumes)
+              })
+    }
+
+    /// The viewer, then the watch, which may still list a card that came a moment ago.
+    private func letGo(of volumes: [URL], _ done: @escaping (_ use: String?) -> Void) {
+        guard let viewer else { return done(nil) }
+        viewer.letGo(of: volumes) { [weak self] use in
+            guard use == nil, let watch = self?.cardWatch else { return done(use) }
+            watch.letGo(of: volumes) { done(nil) }
+        }
     }
 
     // MARK: Open panel

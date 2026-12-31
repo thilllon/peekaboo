@@ -93,6 +93,19 @@ final class ImportSourceTests: ImportTestCase {
         XCTAssertNil(ImportSource(folder: root.appendingPathComponent("Old/more")), "a link is no source")
     }
 
+    /// The newest photo or clip tells a card that was put in again from one with new photos: what else is on a card does not.
+    func testTheNewestIsAPhotoOrAClip() throws {
+        func newest() throws -> String? { try XCTUnwrap(source("CARD").list()).newest?.name }
+        try write("CARD/DCIM/100CANON/IMG_0001.XMP", at: noon + 9)
+        try write("CARD/DCIM/100CANON/IMG_0001.THM", at: noon + 9)
+        XCTAssertNil(try newest())
+        try write("CARD/DCIM/100CANON/IMG_0002.CR3", at: noon + 2)
+        try write("CARD/DCIM/100CANON/IMG_0001.JPG", at: noon + 1)
+        XCTAssertEqual(try newest(), "IMG_0002.CR3")
+        try write("CARD/PRIVATE/M4ROOT/CLIP/C0001.MP4", at: noon + 3)
+        XCTAssertEqual(try newest(), "C0001.MP4")
+    }
+
     /// The volumes of a test, each a folder with a `DCIM` unless it is said to have none.
     private func volume(_ name: String, isLocal: Bool = true, owner: uid_t = 501, hasPhotos: Bool = true) throws -> AppInstall.Volume {
         let url = root.appendingPathComponent("Volumes/" + name, isDirectory: true)
@@ -115,6 +128,39 @@ final class ImportSourceTests: ImportTestCase {
         XCTAssertEqual(cards.map(\.name), ["EOS_DIGITAL", "EOS_DIGITAL 1", "LUMIX", "Formatted"])
         XCTAssertEqual(cards.map(\.label), ["EOS_DIGITAL", "EOS_DIGITAL", "LUMIX", "Formatted"], "{card} is the volume's own name")
         XCTAssertTrue(cards.allSatisfy(\.isCard))
+    }
+
+    /// What goes with a card that is ejected: what else is on it, and never a card that lies in the other slot of its reader.
+    func testAllVolumesOfACardGoWithIt() throws {
+        func disk(_ media: Set<UInt64>, isRemovable: Bool = true, isEjectable: Bool = true) -> DiskDescription {
+            DiskDescription(isRemovable: isRemovable, fileSystem: "exfat", volumeName: "", isEjectable: isEjectable, media: media)
+        }
+        let disks = ["CARD": disk([1]), "Other slot": disk([2]), "First": disk([3]), "Second": disk([3]), "System": disk([3]),
+                     "Reader": disk([4], isRemovable: false), "Drive": disk([5], isRemovable: false),
+                     "Drive 2": disk([5, 6], isRemovable: false), "Built in": disk([7], isRemovable: false, isEjectable: false),
+                     "Unknown": disk([]), "Unknown 2": disk([])]
+        var volumes = try disks.keys.sorted().map { try volume($0, hasPhotos: $0 != "System") }
+        volumes.append(try volume("Share", isLocal: false))
+        let cards = ImportSource.cards(in: volumes, under: volumesPath, user: 501) { disks[$0.lastPathComponent] }
+        func ejected(_ name: String, isAdded: Bool = false) throws -> [String] {
+            let source = try isAdded ? folder("Volumes/" + name) : XCTUnwrap(cards.first { $0.name == name }, name)
+            return source.ejected(among: volumes) { url in
+                XCTAssertNotEqual(url.lastPathComponent, "Share")
+                return disks[url.lastPathComponent]
+            }.map(\.lastPathComponent)
+        }
+        XCTAssertEqual(try ejected("CARD"), ["CARD"])
+        XCTAssertEqual(try ejected("First"), ["First", "Second", "System"])
+        XCTAssertEqual(try ejected("Second"), ["Second", "First", "System"], "its own is the first")
+        XCTAssertEqual(try ejected("Reader"), ["Reader"], "a card, though its reader calls it a fixed disk")
+        XCTAssertEqual(try ejected("Drive"), [], "somebody's drive, with other volumes")
+        XCTAssertEqual(try ejected("Built in"), [])
+        XCTAssertEqual(try ejected("Unknown"), [], "nothing says what else would go")
+        XCTAssertEqual(try ejected("CARD", isAdded: true), [], "a folder that was added")
+        volumes.removeAll { $0.url.lastPathComponent == "CARD" }
+        XCTAssertEqual(try ejected("CARD"), [], "not mounted any more, though the folder is there")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("Volumes/First"))
+        XCTAssertEqual(try ejected("First"), [], "gone")
     }
 
     func testDiskImagesSharesAndOtherAccountsVolumesAreNeverRead() throws {
@@ -202,6 +248,10 @@ final class ImportSourceTests: ImportTestCase {
         XCTAssertFalse(disk.isDiskImage)
         XCTAssertFalse(disk.isRemovable)
         XCTAssertEqual(disk.fileSystem, "apfs")
+        XCTAssertFalse(disk.media.isEmpty)
+        XCTAssertEqual(disk.media, DiskDescription(URL(fileURLWithPath: "/System/Volumes/Data"))?.media, "two volumes of one disk")
         XCTAssertNil(DiskDescription(root), "a folder is no volume")
+        XCTAssertTrue(ImportDisk.isIn(disk.media))
+        XCTAssertFalse(ImportDisk.isIn([1]))
     }
 }

@@ -105,6 +105,7 @@ final class ConfigFileTests: XCTestCase {
         changed.importTo = "/Volumes/Shoots/2026"
         changed.importFolder = ""
         changed.importBackup = "/Volumes/Backup/2026"
+        changed.importOpenOnCard = true
         changed.vimKeys = true
         let read = try AppConfig(toml: ConfigFile.text(settings: changed))
         var expected = changed
@@ -1623,9 +1624,9 @@ final class ConfigFileTests: XCTestCase {
     /// the generation before has the key and the defaults at once and gets them once, the table at the end of the file and the
     /// key at the end of `[keys]`, with the vim layer on or off. A line of the file's own on the key is kept.
     func testAFileOfTheGenerationBeforeGetsTheImport() throws {
-        // (The second place came later: the test below.)
+        // (The others came later: the tests below.)
         let settings = ConfigFile.settings.filter { $0.table == "import" }
-        XCTAssertEqual(settings.map(\.key), ["to", "folder", "backup"])
+        XCTAssertEqual(settings.map(\.key), ["to", "folder", "backup", "open_on_card"])
         let generation = settings[0].generation
         XCTAssertEqual(settings[1].generation, generation)
         XCTAssertEqual(Keymap.defaultBindings.filter { $0.actions == [.importPhotos] }.map(\.generation), [generation])
@@ -1684,6 +1685,25 @@ final class ConfigFileTests: XCTestCase {
         for wrong in ["\"Backup\"", "\"./Backup\"", "true"] {
             XCTAssertThrowsError(try AppConfig(toml: "[import]\nbackup = \(wrong)\n"), wrong)
         }
+    }
+
+    /// The generation of `[import] open_on_card` (#131): a full file of the generation before has it off and gets the line once, at the
+    /// end of `[import]`; one that has it on already keeps it so.
+    func testAFileOfTheGenerationBeforeGetsOpenOnCard() throws {
+        let setting = try XCTUnwrap(ConfigFile.settings.first { $0.path == ["import", "open_on_card"] }), generation = setting.generation
+        XCTAssertEqual(generation, 36)
+        let before = ConfigFile.text(.current, generation: generation - 1)
+        XCTAssertFalse(before.contains("open_on_card"))
+        XCTAssertFalse(try AppConfig(toml: before).importOpenOnCard)
+        let (upgraded, upgrade) = try XCTUnwrap(ConfigStore.upgraded(before))
+        XCTAssertEqual(upgrade, .appended(from: generation - 1, to: ConfigFile.generation))
+        XCTAssertTrue(upgraded.contains("\n" + ConfigFile.commented("open_on_card = false", setting.comment) + "\n"), upgraded)
+        XCTAssertEqual(try AppConfig(toml: upgraded), try AppConfig(toml: before))
+        XCTAssertNil(ConfigStore.upgraded(upgraded), "once")
+        let own = before.replacingOccurrences(of: "\n[import]\n", with: "\n[import]\nopen_on_card = true\n")
+        XCTAssertNotEqual(own, before)
+        XCTAssertTrue(try AppConfig(toml: try XCTUnwrap(ConfigStore.upgraded(own)).0).importOpenOnCard)
+        XCTAssertThrowsError(try AppConfig(toml: "[import]\nopen_on_card = \"yes\"\n"))
     }
 
     // MARK: Upgrading the files of earlier versions

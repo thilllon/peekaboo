@@ -102,7 +102,8 @@ Everything below was measured on a MacBook Pro M4 Pro (see [docs/research.md](do
   of yours, and to a second disk in the same go; it never overwrites, renames or deletes anything. What you trashed since does
   not come back from a card that was not emptied, unless you ask for it. Every file is read once from
   the card, read back from each disk and compared before it gets its name, and what could not be copied is listed by name. Look
-  through the first photos and mark them while the rest is copied.
+  through the first photos and mark them while the rest is copied, and eject each card from its row once all of it is checked. If
+  you like, the window opens when a card is put in.
 - A metadata window (⌘I): every EXIF, IPTC and XMP field of the photo on screen (a RAW's XMP sidecar too) and a map for
   its GPS position, in sections that stay collapsed as you left them; it follows the photo once you stop browsing, read
   in the background.

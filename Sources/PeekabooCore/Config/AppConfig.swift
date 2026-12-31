@@ -103,6 +103,8 @@ public struct AppConfig: Sendable, Equatable {
     public var importFolder = "{date}"
     /// `import.backup`: a second folder that every photo is copied to; empty: none.
     public var importBackup = ""
+    /// `import.open_on_card`: the import window opens by itself when a card is put in while Peekaboo runs.
+    public var importOpenOnCard = false
     /// `decode.hdr`: decode gain-map photos and PQ / HLG images to HDR (10–15× the SDR cost). `PEEKABOO_HDR=1` turns it
     /// on whatever this says.
     public var decodeHDR = false

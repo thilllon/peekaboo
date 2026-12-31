@@ -760,6 +760,180 @@ final class ImportCopierTests: ImportTestCase {
         XCTAssertEqual(one.failures.count, 2, "the second folder's reads begin when the first is through: \(one.failures)")
     }
 
+    /// A card may be taken out while another one is still read once every file of the plan is copied from it wherever it was missing,
+    /// is closed, and every disk has been told to keep what it got. Not before, and not when one file is missing somewhere.
+    func testACardIsDoneOnceAllOfItIsKept() throws {
+        try shoot(2)
+        try shoot(1, on: "OTHER", first: 5)
+        let backup = try addBackup()
+        /// What of `CARD` was done when its last file was through, when the disks were told to keep what they have, and before `OTHER`
+        /// was read; and how it ended.
+        func done(folder: String, _ prepare: (ImportCopier) -> Void = { _ in }) throws -> (seen: [String], end: Int?, report: ImportReport) {
+            let seen = OSAllocatedUnfairLock(initialState: [String]()), through = DispatchSemaphore(value: 0)
+            var made: ImportCopier?
+            let report = copy(try plan(["CARD", "OTHER"], folder: folder, onto: [to, backup])) { copier in
+                made = copier
+                XCTAssertEqual(copier.done, [:])
+                @Sendable func note(_ what: String, _ copier: ImportCopier) {
+                    let isDone = copier.done[0] != nil
+                    seen.withLock { $0.append(what + (isDone ? " done" : "")) }
+                }
+                copier.lane = { $0.name == "CARD" ? 0 : 1 }
+                prepare(copier)
+                let flushes = copier.flushes, reads = copier.reads
+                copier.flushes = { [unowned copier] file in
+                    if file.lastPathComponent == "lock" { note(file.path.contains("/Backup/") ? "Backup" : "To", copier) }
+                    return flushes?(file) ?? 0
+                }
+                // (The other card's lane begins once this one's worker is over: it is told by the last thing that it does.)
+                copier.reads = { source in
+                    guard source.path.contains("/OTHER/") else { return reads?(source) ?? 0 }
+                    through.wait()
+                    through.signal()
+                    return 0
+                }
+                copier.afterFile = { [unowned copier] source in
+                    guard source.lastPathComponent == "IMG_0002.CR3" else { return }
+                    note("last file", copier)
+                    // `CARD` is done, or is known not to be, once its worker is over.
+                    DispatchQueue.global().async {
+                        while copier.progress.bytesPerSecond > 0 { usleep(1_000) }  // (only of lanes that work)
+                        note("then", copier)
+                        through.signal()
+                    }
+                }
+            }
+            return (seen.withLock { $0 }, made?.done[0], report)
+        }
+        let whole = try done(folder: "a")
+        XCTAssertEqual(whole.seen.prefix(4), ["last file", "To", "Backup", "then done"])
+        XCTAssertEqual(whole.end, 2)
+        XCTAssertEqual(whole.report.text, "3 files copied to 2 disks and checked in 1 s.")
+        // One place did not get one of them, one file could not be read, or a disk may not have kept them.
+        let lacking = try done(folder: "b") {
+            $0.writes = { copy, source in copy.path.contains("/Backup/") && source.lastPathComponent == "IMG_0001.CR3" ? EIO : 0 }
+        }
+        let unread = try done(folder: "c") { $0.reads = { $0.lastPathComponent == "IMG_0001.CR3" ? EIO : 0 } }
+        for (n, one) in [lacking, unread].enumerated() {
+            XCTAssertEqual(one.seen.prefix(2), ["last file", "then"], "\(n)")
+            XCTAssertNil(one.end, "\(n)")
+            XCTAssertEqual(one.report.missing, 1, "\(n)")
+        }
+        let unkept = try done(folder: "d") { $0.flushes = { $0.lastPathComponent == "lock" && $0.path.contains("/Backup/") ? EIO : 0 } }
+        XCTAssertEqual(unkept.seen.prefix(4), ["last file", "To", "Backup", "then"])
+        XCTAssertNil(unkept.end)
+    }
+
+    /// The import ends while the last file of a card is read, and the file before it was copied: that card is not done.
+    func testACardWhoseLastFileIsLeftOutIsNotDone() throws {
+        try shoot(3)
+        try shoot(1, on: "OTHER", first: 5)
+        /// What is done after an import that `end` ends while the last file of `CARD` is read, and `OTHER` waits or is written.
+        func done(folder: String, writesOther: Bool, _ end: @escaping (ImportCopier) -> Void) throws -> ([Int: Int]?, ImportReport) {
+            let before = DispatchSemaphore(value: 0), last = DispatchSemaphore(value: 0)
+            var made: ImportCopier?
+            // (Each file in one piece, its last one.)
+            let report = copy(try plan(["CARD", "OTHER"], folder: folder), pieceSize: 1 << 20) { copier in
+                made = copier
+                copier.lane = { $0.name == "CARD" ? 0 : 1 }
+                copier.afterFile = { if $0.lastPathComponent == "IMG_0002.CR3" { before.signal() } }
+                copier.writes = { _, source in source.path.contains("/OTHER/") ? ENOSPC : 0 }
+                copier.reads = { [unowned copier] source in
+                    if source.path.contains("/OTHER/") {
+                        last.wait()
+                        last.signal()
+                    } else if source.lastPathComponent == "IMG_0003.CR3" {
+                        before.wait()
+                        if writesOther { last.signal() }
+                        end(copier)
+                        if !writesOther { last.signal() }
+                    }
+                    return 0
+                }
+            }
+            return (made?.done, report)
+        }
+        let stopped = try done(folder: "a", writesOther: false) { $0.stop() }
+        XCTAssertEqual(stopped.0, [:])
+        XCTAssertTrue(stopped.1.isStopped)
+        XCTAssertEqual(stopped.1.copied, 2)
+        // The other card's worker finds To full.
+        let full = try done(folder: "b", writesOther: true) { copier in
+            while copier.progress.ended.isEmpty { usleep(1_000) }
+        }
+        XCTAssertEqual(full.0, [:])
+        XCTAssertEqual(full.1.copied, 2)
+    }
+
+    /// Of a card that has nothing to copy nothing is read, so it is done from the start; the last one is not said to be done, as the
+    /// end of the import is what has the disks keep it.
+    func testACardWithNothingToCopyIsDone() throws {
+        try shoot(1)
+        try copy(plan(["CARD"]))
+        try shoot(1, on: "OTHER", first: 5)
+        let made = OSAllocatedUnfairLock<ImportCopier?>(initialState: nil), seen = OSAllocatedUnfairLock(initialState: [[Int: Int]]())
+        copy(try plan(["CARD", "OTHER"])) { copier in
+            made.withLock { $0 = copier }
+            copier.reads = { [unowned copier] _ in
+                let done = copier.done
+                seen.withLock { $0.append(done) }
+                return 0
+            }
+        }
+        XCTAssertEqual(seen.withLock { $0.first }, [0: 0])
+        XCTAssertEqual(made.withLock { $0?.done }, [0: 0])
+    }
+
+    /// The second slot of a camera has the photos of the first: they are planned for one of the cards. The other one may be taken out
+    /// once these are kept, and not before: until then it is the only other place that has them.
+    func testACardWaitsForTheFilesThatAnotherOneBrings() throws {
+        try shoot(2)
+        try FileManager.default.copyItem(at: root.appendingPathComponent("CARD"), to: root.appendingPathComponent("SAME"))
+        try shoot(1, on: "OTHER", first: 5)
+        /// What was done when the first file was read, and once `CARD` and `SAME` were through while `OTHER` was not yet read.
+        func done(folder: String, _ prepare: (ImportCopier) -> Void = { _ in }) throws -> (first: [Int: Int]?, then: [Int: Int]?) {
+            let seen = OSAllocatedUnfairLock(initialState: (first: [Int: Int]?.none, then: [Int: Int]?.none, files: 0))
+            let through = DispatchSemaphore(value: 0), plan = try plan(["CARD", "SAME", "OTHER"], folder: folder)
+            let count = plan.items.count { $0.source < 2 }
+            copy(plan) { copier in
+                copier.lane = { $0.name == "OTHER" ? 1 : 0 }
+                prepare(copier)
+                let reads = copier.reads
+                copier.reads = { [unowned copier] source in
+                    guard source.path.contains("/OTHER/") else {
+                        seen.withLock { [done = copier.done] in $0.first = $0.first ?? done }
+                        return reads?(source) ?? 0
+                    }
+                    through.wait()
+                    through.signal()
+                    return 0
+                }
+                copier.afterFile = { [unowned copier] source in
+                    guard !source.path.contains("/OTHER/"), seen.withLock({ $0.files += 1; return $0.files }) == count else { return }
+                    DispatchQueue.global().async {
+                        while copier.progress.bytesPerSecond > 0 { usleep(1_000) }  // (only of lanes that work)
+                        seen.withLock { [done = copier.done] in $0.then = done }
+                        through.signal()
+                    }
+                }
+            }
+            return seen.withLock { ($0.first, $0.then) }
+        }
+        let whole = try done(folder: "a")
+        XCTAssertEqual(whole.first, [:], "nothing is copied yet")
+        XCTAssertEqual(whole.then, [0: 2, 1: 0])
+        let unread = try done(folder: "b") { $0.reads = { $0.path.hasSuffix("/CARD/DCIM/100CANON/IMG_0001.CR3") ? EIO : 0 } }
+        XCTAssertEqual(unread.first, [:])
+        XCTAssertEqual(unread.then, [:], "the other card has the only one that can be read")
+        // One that has photos of its own as well waits for both.
+        try shoot(1, on: "SAME", first: 3)
+        XCTAssertEqual(try done(folder: "c").then, [0: 2, 1: 1])
+        let unwritten = try done(folder: "d") { $0.writes = { $1.path.contains("/CARD/") ? EIO : 0 } }
+        XCTAssertEqual(unwritten.then, [:])
+        let own = try done(folder: "e") { $0.writes = { $1.path.contains("/SAME/") ? EIO : 0 } }
+        XCTAssertEqual(own.then, [0: 2])
+    }
+
     /// Threads that wait for each other.
     private final class Rendezvous: @unchecked Sendable {
         private let condition = NSCondition()

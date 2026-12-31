@@ -162,6 +162,10 @@ public enum ConfigFile {
                 generation: 35) {
             .string($0.importBackup)
         },
+        // Generation 36 (#131): full files written before get it appended once, at the end of [import].
+        Setting("import", "open_on_card", "open the import window when a card is put in while Peekaboo runs", generation: 36) {
+            .bool($0.importOpenOnCard)
+        },
         Setting("decode", "hdr", "gain-map and PQ / HLG photos in HDR (10-15x the SDR decode time; PEEKABOO_HDR=1 forces it)") {
             .bool($0.decodeHDR)
         },
@@ -220,7 +224,8 @@ public enum ConfigFile {
     /// 34: the thumbnail grid's selection, `cmd+a`, `cmd+shift+a`, `cmd+opt+i` and `cmd+opt+a` (`select.all`, `select.none`,
     /// `select.invert`, `select.again`, #115).
     /// 35: the second place of an import, `[import] backup` (#131).
-    public static let generation = 35
+    /// 36: the import window that opens by itself, `[import] open_on_card` (#131).
+    public static let generation = 36
 
     /// The full file of the built-in configuration (what `app.config_file` creates, and what a Settings change starts
     /// from when there is no file).

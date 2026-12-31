@@ -382,6 +382,10 @@ final class ImportRecordTests: ImportTestCase {
         XCTAssertEqual(plan.items.map(\.needs), Array(repeating: [false, true], count: 3))
         XCTAssertEqual(plan.places.map(\.needs), [0, 3])
         XCTAssertEqual(plan.counts, [.init(files: 3, bytes: 300_000, new: 2, before: 1)])
+        // On a second card with the same photos the culled one is of before too, and not one more that the first card brings.
+        try FileManager.default.copyItem(at: root.appendingPathComponent("CARD"), to: root.appendingPathComponent("SECOND"))
+        XCTAssertEqual(try self.plan(["CARD", "SECOND"], onto: [to, backup]).counts.last,
+                       .init(files: 3, bytes: 300_000, new: 0, shared: 2, others: [0], before: 1))
         XCTAssertEqual(copy(plan).text, "3 files copied to Backup and checked in 1 s. 1 file was imported into Pictures before, but was not found "
             + "in Pictures/2026-12-26, the only folder looked into, and was not copied again.")
         assertFiles(backup, photos)

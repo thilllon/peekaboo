@@ -104,6 +104,37 @@ final class ImportPlanTests: ImportTestCase {
         XCTAssertEqual(plan.counts.map(\.new), [3, 1])
     }
 
+    /// A file that another card brings is not there yet: the plan says how many a card has of those, and of which cards.
+    func testAPlanTellsWhatComesFromAnotherCard() throws {
+        for n in 1...4 {
+            let photo = Self.random(1_000 * n)
+            for card in ["A", "B", "C"] where card != "B" || n < 3 {
+                try write("\(card)/DCIM/100CANON/IMG_000\(n).CR3", photo, at: noon + Double(n))
+            }
+        }
+        try write("B/DCIM/100CANON/IMG_0009.CR3")
+        try write("C/DCIM/100CANON/IMG_0008.CR3")
+        try FileManager.default.copyItem(at: root.appendingPathComponent("B/DCIM/100CANON/IMG_0009.CR3"),
+                                         to: root.appendingPathComponent("C/DCIM/100CANON/IMG_0009.CR3"))
+        func counts(_ names: [String], anyway: [String] = [], onto destinations: [URL]? = nil) throws -> [String] {
+            try plan(names, onto: destinations, anyway: anyway).counts.map { "\($0.new) \($0.shared) \($0.others)" }
+        }
+        XCTAssertEqual(try counts(["A"]), ["4 0 []"])
+        XCTAssertEqual(try counts(["A", "B", "C"]), ["4 0 []", "1 2 [0]", "1 5 [0, 1]"])
+        // Those of Import Anyway are planned first, wherever they stand.
+        XCTAssertEqual(try counts(["A", "B"], anyway: ["B"]), ["2 2 [1]", "3 0 []"])
+        // One that a place lacks and another card brings to the other place is counted once, as new.
+        let backup = try addBackup()
+        copy(try plan(["B"]))
+        XCTAssertEqual(try counts(["A", "B"], onto: [to, backup]), ["4 0 []", "1 2 [0]"])
+        copy(try plan(["A"]))
+        XCTAssertEqual(try counts(["A", "B"]), ["0 0 []", "0 0 []"], "there is there")
+        // The same name twice on one card is nobody else's.
+        try write("D/DCIM/100CANON/IMG_0007.CR3", Data(count: 500))
+        try write("D/DCIM/101CANON/IMG_0007.CR3", Data(count: 500))
+        XCTAssertEqual(try counts(["D"]), ["1 0 []"])
+    }
+
     func testAnEditedJPEGDoesNotBringItsRAWAgain() throws {
         try write("CARD/DCIM/100CANON/IMG_0042.CR3")
         try write("CARD/DCIM/100CANON/IMG_0042.JPG")
@@ -524,8 +555,16 @@ final class ImportPlanTests: ImportTestCase {
                 guard !some.isEmpty else { continue }
                 let plan = try plan(some, onto: [to]), stop = Int.random(in: 0...plan.items.count, using: &generator)
                 let done = OSAllocatedUnfairLock(initialState: 0)
+                // What a card may be taken out for: a photo that nowhere else has would be gone with it.
+                let shots = Set(some.flatMap { card in contents(root.appendingPathComponent(card)).compactMap { $1 } })
+                let onCards = some.map { card in Set(contents(root.appendingPathComponent(card)).compactMap { $1 }) }
                 let report = copy(plan) { copier in
-                    copier.afterFile = { _ in if done.withLock({ $0 += 1; return $0 }) == stop { copier.stop() } }
+                    copier.afterFile = { [unowned self, unowned copier] _ in
+                        let sources = copier.done.keys
+                        let there = Set(contents(to).compactMap { path, data in path.hasPrefix(".") ? nil : data }).intersection(shots)
+                        for n in sources { XCTAssertTrue(onCards[n].isSubset(of: there), "shoot \(round): \(some[n]) is not all there") }
+                        if done.withLock({ $0 += 1; return $0 }) == stop { copier.stop() }
+                    }
                 }
                 XCTAssertEqual(report.failures, [], "shoot \(round)")
                 // Somebody edits a JPEG there.

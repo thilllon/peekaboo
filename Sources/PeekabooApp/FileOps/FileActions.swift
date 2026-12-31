@@ -254,6 +254,9 @@ final class PhotosOnTheWay: Equatable, @unchecked Sendable {
         }
     }
 
+    /// One of their files is inside one of `folders`, before or after it.
+    func isAny(in folders: [URL]) -> Bool { photos().contains { ($0.files + [$0.to].compactMap { $0 }).contains { $0.isIn(folders) } } }
+
     private struct Found {
         /// Of each photo: whether its files leave.
         var leaves: [Bool] = []
@@ -744,6 +747,8 @@ final class FileActions {
         /// The folders that it has photos halfway in (`changing`), and which photos those are.
         let halfway: ChangedFolders?
         let photos: () -> PhotosOnTheWay?
+        /// The files it goes through, where `photos` and `changes` do not say.
+        let reads: () -> [URL]
         /// It changes several files, so the rescans wait for it (`isChangingFolders`), and so do the renames (`busy`).
         let holdsListings: Bool
         /// The photo whose own file it writes to (`writing`).
@@ -763,8 +768,9 @@ final class FileActions {
 
         init(_ doing: String, at place: FileOperations.Place, isAwaited: Bool = false, to folder: URL? = nil,
              holds: ((ImageFile, Bool) -> Bool)? = nil, changes: ChangedFolders? = nil, halfway: ChangedFolders? = nil,
-             photos: @escaping @autoclosure () -> PhotosOnTheWay? = nil, holdsListings: Bool, writes: URL? = nil,
-             progress: ProgressJob? = nil, marks: Bool = false, exports: Bool = false) {
+             photos: @escaping @autoclosure () -> PhotosOnTheWay? = nil, reads: @escaping @autoclosure () -> [URL] = [],
+             holdsListings: Bool, writes: URL? = nil, progress: ProgressJob? = nil, marks: Bool = false,
+             exports: Bool = false) {
             self.place = place
             self.doing = doing
             self.isAwaited = isAwaited
@@ -773,6 +779,7 @@ final class FileActions {
             self.changes = changes
             self.halfway = halfway
             self.photos = photos
+            self.reads = reads
             self.holdsListings = holdsListings
             self.writes = writes
             self.progress = progress
@@ -786,6 +793,12 @@ final class FileActions {
             if files.contains(where: { holds($0, parted) }) { return true }
             guard let halfway, let photos = photos() else { return false }
             return photos.respelled(files, in: halfway).contains { holds($0, parted) }
+        }
+
+        /// Whether it reads or writes anything on `volumes`, by the paths it has.
+        func uses(_ volumes: [URL]) -> Bool {
+            folder?.isIn(volumes) == true || changes?.paths.contains { URL(fileURLWithPath: $0, isDirectory: true).isIn(volumes) } == true
+                || reads().contains { $0.isIn(volumes) } || photos()?.isAny(in: volumes) == true
         }
 
         /// Whether one of `files` may be without its RAW or a sidecar where it is, or is being written to (`stillParts`).
@@ -831,6 +844,18 @@ final class FileActions {
         guard !inFlight.isEmpty else { return nil }
         let files = files()
         return inFlight.first { $0.parts(oneOf: files) }.map { Self.still($0.doing) }
+    }
+
+    /// What runs that reads or writes something on `volumes`, which are to be ejected (#131): `copying the picks`. A print says nothing
+    /// of its photos: any may be one of there. One flag when nothing runs.
+    func using(_ volumes: [URL]) -> String? {
+        inFlight.first { $0.uses(volumes) }?.doing ?? job.flatMap { $0.joinsUndo ? nil : $0.busy }
+    }
+
+    /// `then`, on the main thread, once the XMP sidecars that are to be written on `volumes` are: at once when there are none.
+    func afterSidecarWrites(on volumes: [URL], _ then: @escaping () -> Void) {
+        guard sidecarWrites.contains(where: { $0.file.isIn(volumes) }) else { return then() }
+        Self.sidecarQueue.async { DispatchQueue.main.async(execute: then) }
     }
 
     private static func still(_ doing: String) -> String { "Still \(doing): wait for it to finish" }
@@ -2036,7 +2061,7 @@ final class FileActions {
         let mayCopy = mayCopy(into: folder)
         let operation = begins(InFlight(job.busy, at: place, to: folder, holds: { file, parted in
             job.isCopying { $0.photo(of: file, parted: parted) } ?? (!parted && isToCopy(file.url))
-        }, halfway: changed, photos: job.copied, holdsListings: false, progress: job))
+        }, halfway: changed, photos: job.copied, reads: listing.map(\.url), holdsListings: false, progress: job))
         DispatchQueue.global(qos: .utility).async { [versions] in
             changed.lookUp()
             let chosen: [ImageFile]
@@ -3025,7 +3050,7 @@ final class FileActions {
         self.job = job
         let work = began()
         lazy var these = Set(urls)  // only an undo that goes past the batch asks
-        let operation = begins(InFlight(job.busy, at: operations.begin { these.contains($0) }, holdsListings: true,
+        let operation = begins(InFlight(job.busy, at: operations.begin { these.contains($0) }, reads: urls, holdsListings: true,
                                         progress: job))
         startToasts(job)
         let owner = WeakFileActions(self)
@@ -3284,7 +3309,8 @@ final class FileActions {
         let photos = PhotosOnTheWay { [PhotosOnTheWay.Photo(file, to: nil)] }
         let operation = begins(InFlight("exporting \(file.name) to \(folder.lastPathComponent)",
                                         at: operations.begin { $0 == file.url || file.companionURLs.contains($0) }, isAwaited: true,
-                                        to: folder, holds: { photos.photo(of: $0, parted: $1) != nil }, holdsListings: false))
+                                        to: folder, holds: { photos.photo(of: $0, parted: $1) != nil }, reads: [file.url],
+                                        holdsListings: false))
         inBackground(operation, removes: nil, into: folder, on: Self.exports, work: {
             try FileOperations.export(file.url, toFolder: folder) {
                 try Self.made(photo, fileID: fileID, by: PhotoExporter(recipe, device: RenderContext.shared.device)) {
@@ -3357,8 +3383,8 @@ final class FileActions {
         startToasts(job)
         let owner = WeakFileActions(self)
         // What is recorded while it runs (a photo flagged or trashed meanwhile) stays above its own change: it came after it.
-        let operation = begins(InFlight(job.busy, at: operations.begin(), to: folder, halfway: changed, holdsListings: false,
-                                        progress: job, exports: true))
+        let operation = begins(InFlight(job.busy, at: operations.begin(), to: folder, halfway: changed, reads: files.map(\.url),
+                                        holdsListings: false, progress: job, exports: true))
         let work = work
         work.begin()
         Self.exports.async { [versions] in

@@ -80,6 +80,19 @@ public struct ImportSource: Equatable, Sendable {
         }
     }
 
+    /// The volumes that go when this card is ejected, its own first: macOS ejects a medium with all that is on it. None when it is no
+    /// card or not there any more, when macOS cannot eject it, when nothing tells what else is on it, and when it is a fixed disk
+    /// with other volumes: a drive that somebody works on, not a card in a reader that calls it one. Nothing on them is read; `disk`
+    /// as in `cards`.
+    public func ejected(among volumes: [AppInstall.Volume], disk: (URL) -> DiskDescription?) -> [URL] {
+        guard isCard, volumes.contains(where: { $0.url == root }), let own = disk(root), own.isEjectable, !own.media.isEmpty,
+              isThere else { return [] }
+        let others = volumes.filter {
+            $0.url != root && $0.isLocal && $0.url.path != "/" && disk($0.url).map { !$0.media.isDisjoint(with: own.media) } == true
+        }
+        return own.isRemovable || others.isEmpty ? [root] + others.map(\.url) : []
+    }
+
     /// The device of the folder at `path`, or why there is none. A link to one is none.
     private static func look(_ path: String) -> (device: dev_t?, error: Int32) {
         var st = stat()
@@ -93,19 +106,25 @@ public struct ImportSource: Equatable, Sendable {
     /// `folder`, there or not, is this source's or inside it, by whatever path it is reached: a link, another letter case.
     public func holds(_ folder: URL) -> Bool { Self.isFolder(folder, in: root) }
 
-    static func isFolder(_ folder: URL, in other: URL) -> Bool {
+    /// The same of any two folders. Asks their volumes: not on the main thread.
+    public static func isFolder(_ folder: URL, in other: URL) -> Bool {
         var own = stat(), st = stat()
-        guard stat(other.path, &own) == 0 else { return false }
-        var path = folder.path
-        while stat(path, &st) != 0, path.utf8.count > 1 { path = (path as NSString).deletingLastPathComponent }
-        guard let resolved = realpath(path, nil) else { return false }
-        defer { free(resolved) }
-        path = String(cString: resolved)
+        guard stat(other.path, &own) == 0, var path = place(of: folder) else { return false }
         while true {
             if stat(path, &st) == 0, st.st_dev == own.st_dev, st.st_ino == own.st_ino { return true }
             guard path.utf8.count > 1 else { return false }
             path = (path as NSString).deletingLastPathComponent
         }
+    }
+
+    /// The path of `folder`, or of the last folder on the way to it that is there, without links and as the disk has its letters. Asks its
+    /// volume: not on the main thread.
+    public static func place(of folder: URL) -> String? {
+        var path = folder.path, st = stat()
+        while stat(path, &st) != 0, path.utf8.count > 1 { path = (path as NSString).deletingLastPathComponent }
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     // MARK: Files
@@ -124,7 +143,17 @@ public struct ImportSource: Equatable, Sendable {
             self.unread = unread
             bytes = files.reduce(0) { $0 + $1.byteSize }
         }
+
+        /// The photo or clip that was written last: no sidecar (Peekaboo itself may have written that), and no other file.
+        public var newest: ImageFile? {
+            files.filter { file in
+                FolderScanner.isSupported(name: file.name) || clips.contains((file.name as NSString).pathExtension.lowercased())
+            }.max { $0.modified < $1.modified }
+        }
     }
+
+    /// The clips of cameras.
+    private static let clips: Set = ["mov", "mp4", "m4v", "avi", "mts", "m2ts", "mxf", "crm", "braw", "r3d", "mpg", "insv", "360"]
 
     /// For tests: what the disk says of a folder, and which names `readdir` gives of it, instead of what it does.
     nonisolated(unsafe) static var identity: ((URL) -> (device: Int64, inode: UInt64))?

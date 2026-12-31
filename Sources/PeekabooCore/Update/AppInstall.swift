@@ -478,12 +478,20 @@ public struct DiskDescription: Equatable, Sendable {
     public var fileSystem: String
     /// The name the volume has itself: it is mounted under another one next to a second volume of that name.
     public var volumeName: String
+    /// macOS can eject it: its media comes out, or its drive is no part of the Mac.
+    public var isEjectable: Bool
+    /// The media it lies on, by their numbers in the I/O registry: two volumes of a card share one, and no card that comes after it
+    /// has it. Empty when nothing tells.
+    public var media: Set<UInt64>
 
-    public init(isDiskImage: Bool = false, isRemovable: Bool = false, fileSystem: String, volumeName: String) {
+    public init(isDiskImage: Bool = false, isRemovable: Bool = false, fileSystem: String, volumeName: String, isEjectable: Bool = false,
+                media: Set<UInt64> = []) {
         self.isDiskImage = isDiskImage
         self.isRemovable = isRemovable
         self.fileSystem = fileSystem
         self.volumeName = volumeName
+        self.isEjectable = isEjectable
+        self.media = media
     }
 
     /// Of the volume mounted at `volume`; nil when DiskArbitration knows none there (a network share).
@@ -492,9 +500,14 @@ public struct DiskDescription: Equatable, Sendable {
               let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, volume as CFURL),
               let description = DADiskCopyDescription(disk) as? [String: Any]
         else { return nil }
+        func says(_ key: CFString) -> Bool? { description[key as String] as? Bool }
+        let isRemovable = says(kDADiskDescriptionMediaRemovableKey) == true
         self.init(isDiskImage: description[kDADiskDescriptionDeviceModelKey as String] as? String == "Disk Image",
-                  isRemovable: description[kDADiskDescriptionMediaRemovableKey as String] as? Bool == true,
+                  isRemovable: isRemovable,
                   fileSystem: description[kDADiskDescriptionVolumeKindKey as String] as? String ?? "",
-                  volumeName: description[kDADiskDescriptionVolumeNameKey as String] as? String ?? "")
+                  volumeName: description[kDADiskDescriptionVolumeNameKey as String] as? String ?? "",
+                  isEjectable: isRemovable || says(kDADiskDescriptionMediaEjectableKey) == true
+                      || says(kDADiskDescriptionDeviceInternalKey) == false,
+                  media: (description[kDADiskDescriptionMediaBSDNameKey as String] as? String).map(ImportDisk.media) ?? [])
     }
 }

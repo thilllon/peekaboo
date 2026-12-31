@@ -557,6 +557,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     private var holdsPosition = false
     /// The toast that says where the folder resumed, for the first frame of its photo (`show`).
     private var resumeToast: (file: ImageFile, index: Int, count: Int)?
+    /// What is opened was browsed a moment ago (`Left`): the photo that showed then.
+    private var returnsTo: URL?
     /// A pause is awaited (`afterPause`): the photo on screen is remembered then, and `pausedWork` runs.
     private var pauseScheduled = false
     private var pausedWork: [() -> Void] = []
@@ -874,47 +876,27 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// Show `urls`: one file browses its folder, a folder browses its images, several URLs browse the images of every
     /// folder and file among them (`openSet`).
-    func open(_ urls: [URL]) {
+    func open(_ urls: [URL]) { open(urls, front: true, at: nil) }
+
+    /// `front`: bring the window to the front. `photo`: show what was left before (`Left`), on this photo; `asSet`: also one URL alone is a
+    /// set's.
+    private func open(_ urls: [URL], front: Bool, at photo: ImageFile?, asSet: Bool = false) {
         guard let first = urls.first else { return }
         // Before anything is looked up in the set, which a shuffled slideshow holds in another order (#123).
         stopSlideshow(toast: nil)
         rememberPosition()  // the photo browsed to, before this open takes its place (of the folder being left)
         wakeFromClosed()
-        if urls.count == 1, let index = indexInBrowsingSet(first) {
+        if urls.count == 1, !asSet, let index = indexInBrowsingSet(first) {
             openWithinBrowsingSet(index)
             return
         }
-        if urls.count == 1, openUnlistedFileOfSet(first) { return }
-        leaveCompare(present: false)  // another folder or set opens in the single view
-        rememberedFile = nil
-        resumeKey = nil
-        holdsPosition = false
-        resumeToast = nil
+        if urls.count == 1, !asSet, openUnlistedFileOfSet(first) { return }
         let opened = Trace.now()
-        openGeneration += 1
+        leaveSet(undos: "A folder was opened first: nothing done")
         let generation = openGeneration
-        endTree()  // another open stops the listing of the tree opened before, and the watchers of the set before
-        failures.removeAll()
-        unlistedFile = nil
-        takenWhileListing = []
-        restoredWhileListing = []
-        changedWhileListing = []
-        noneOutdated()
-        refusedListing = nil
-        if case .none = browseSource {} else {
-            // The names the set before listed go with it (#125): this one lists its files as they are called from now on.
-            // It is replaced below: what it holds (of a tree past its bounds, each folder left out) is not freed here.
-            Retired.release(landedRenames, browseSource)
-            landedRenames = []
-            if let dropped = dropWaitingUndos("A folder was opened first: nothing done") { hud.showToast(dropped, seconds: 3) }
-            fileActions.renamesTaken()
-        }
-        forgetPicks(replacingFiles: true)
-        forgetSelection()
-        // Another set: in name order until the sweep has read its capture times (#119).
-        setCaptureTimes(false)
         listingPending = true
-        if urls.count > 1 { return openSet(urls, generation: generation, opened: opened) }
+        returnsTo = photo?.url
+        if urls.count > 1 || asSet { return openSet(urls, generation: generation, opened: opened, front: front) }
         // First pixel first: decode the opened file before listing its folder, and submit that decode before the
         // window is ordered in and flushed (window-server work it can overlap). Decide "file or folder" from the URL
         // alone (no file-system access on the main thread). A file of a type the folder listing skips (an SVG, a
@@ -926,6 +908,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         let resume = resumeStore.map {
             ResumeQuery(positions: $0.lookup, resumes: !singleFile && config.resume, volume: volumeIdentifier)
         }
+        let position = singleFile ? nil : photo.map { ResumePosition($0, under: first.path) }
         if singleFile {
             holdsPosition = true
             browseSource = .folder(first.deletingLastPathComponent())
@@ -945,8 +928,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         openedTree = tree == nil ? nil : first
         if tree != nil { treeCancellation = ListingCancellation() }
         let cancellation = treeCancellation
-        showWindow(nil)
-        makeKeyAndOrderFront()
+        if front {
+            showWindow(nil)
+            makeKeyAndOrderFront()
+        }
         hud.setMessage(nil)
         let synchronous = presentsSynchronously
         if synchronous {
@@ -987,7 +972,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // and so does a long search for the first images of a folder that has none (`launchSearch`).
             var lister = tree
             var pending: PendingStart?
-            let listing = Self.list(urls, folder: folder, resume: resume, tree: &lister, pending: &pending,
+            let listing = Self.list(urls, folder: folder, resume: resume, at: position, tree: &lister, pending: &pending,
                                     cancellation: cancellation, launch: true)
             if let pending {
                 if let photo = pending.photo { showResumed(photo) } else { updateHUD() }
@@ -1005,7 +990,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var lister = tree
             var pending: PendingStart?
-            let listing = Self.list(urls, folder: folder, resume: resume, tree: &lister, pending: &pending,
+            let listing = Self.list(urls, folder: folder, resume: resume, at: position, tree: &lister, pending: &pending,
                                     cancellation: cancellation)
             DispatchQueue.main.async {
                 guard let self, generation == self.openGeneration else { return }
@@ -1018,6 +1003,129 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             // The subfolders, on this thread: their batches follow the first images on the main queue.
             rest(pending == nil ? listing : nil, pending, lister)
         }
+    }
+
+    /// The set browsed is left: nothing that is known of it, or still comes of it, is another's. `undos`: what is said to those that
+    /// wait for it.
+    private func leaveSet(undos: String) {
+        leaveCompare(present: false)  // another folder or set opens in the single view
+        rememberedFile = nil
+        resumeKey = nil
+        holdsPosition = false
+        resumeToast = nil
+        returnsTo = nil
+        openGeneration += 1
+        endTree()  // another open stops the listing of the tree opened before, and the watchers of the set before
+        failures.removeAll()
+        unlistedFile = nil
+        takenWhileListing = []
+        restoredWhileListing = []
+        changedWhileListing = []
+        noneOutdated()
+        refusedListing = nil
+        if case .none = browseSource {} else {
+            // The names the set before listed go with it (#125): the next one lists its files as they are called from now on.
+            // It is replaced next: what it holds (of a tree past its bounds, each folder left out) is not freed here.
+            Retired.release(landedRenames, browseSource)
+            landedRenames = []
+            if let dropped = dropWaitingUndos(undos) { hud.showToast(dropped, seconds: 3) }
+            fileActions.renamesTaken()
+        }
+        forgetPicks(replacingFiles: true)
+        forgetSelection()
+        // Another set: in name order until the sweep has read its capture times (#119).
+        setCaptureTimes(false)
+    }
+
+    // MARK: Cards (#131)
+
+    /// What the viewer has to say to a card that was put in: nothing yet, while somebody steps, a slideshow plays, a menu is open or
+    /// something is asked, also by a sheet of another window; else whether the import window may open by itself. Not in full screen,
+    /// nor over the photo in the app that is in front (`isActive`), if anything of that can be seen (`isSeen`).
+    func letsImportOpen(isActive: Bool, isSeen: Bool) -> Bool? {
+        guard isQuiet, !isSlideshowPlaying, !isAsking, !NSApp.windows.contains(where: { $0.attachedSheet != nil }),
+              RunLoop.current.currentMode.map({ $0 == .default }) ?? true else { return nil }
+        return !isSeen || !isFullscreen && !(isActive && pipeline.currentFile != nil)
+    }
+
+    /// What was browsed when a card began to be ejected, and maybe another one after it. It is browsed again, all of it that can be, when
+    /// a card stays, unless something else was opened since.
+    private struct Left {
+        /// What was opened (of one folder: the photo that showed), as a set or not, and the photo that showed.
+        let urls: [URL], isSet: Bool, photo: ImageFile?
+        /// The volumes that macOS is not done with yet, and those that went.
+        var leaving: [URL], gone: [URL] = []
+        /// The open that shows the rest of it (`openGeneration`).
+        var generation = 0
+
+        func isAway(_ url: URL) -> Bool { url.isIn(leaving) || url.isIn(gone) }
+        var rest: [URL] { urls.filter { !isAway($0) } }
+    }
+    private var left: Left?
+
+    /// `volumes`, one card's, are about to be ejected. When photos of it are browsed the viewer leaves them first, so that nothing is
+    /// decoded, listed, watched or played from there any more; what was browsed with them stays. `done`, on the main thread, once
+    /// the sidecars that are to be written there are: with what still reads or writes there (`copying the picks`), and then nothing
+    /// is left, or with nil.
+    func letGo(of volumes: [URL], _ done: @escaping (_ use: String?) -> Void) {
+        if let use = fileActions.using(volumes) { return done(use) }
+        leave(volumes)
+        fileActions.afterSidecarWrites(on: volumes) { done(nil) }
+    }
+
+    private func leave(_ volumes: [URL]) {
+        let photo = pipeline.currentFile
+        var now: Left
+        if let left, left.generation == openGeneration { now = left } else {
+            switch browseSource {
+            case .none: return
+            case .folder(let folder): now = Left(urls: [openedTree == nil ? photo?.url ?? folder : folder], isSet: false, photo: photo, leaving: [])
+            case .set(let set):
+                now = Left(urls: set.tree.map { [$0.root] } ?? set.items.map(\.url), isSet: set.tree == nil, photo: photo, leaving: [])
+            }
+        }
+        guard now.rest.contains(where: { $0.isIn(volumes) }) else { return }
+        now.leaving += volumes
+        stopSlideshow(toast: nil)
+        rememberPosition()
+        leaveSet(undos: "The card is being ejected: nothing done")
+        browseSource = .none
+        (folderWatcher, openedTree, listingPending, setRefusal) = (nil, nil, false, nil)
+        // (At once, also when there are others: they are listed first, and nothing of the card may be decoded meanwhile.)
+        if isClosed || photo.map({ now.isAway($0.url) }) ?? true {
+            showEmpty(nil, saying: "“\(volumes[0].lastPathComponent)” is being ejected")
+        }
+        now.generation = openGeneration
+        left = now
+        if !isClosed { openLeft(front: false) }
+    }
+
+    /// Browse what of `left` is on no card that went or is being ejected; false when there is nothing of it. `returned`: these volumes
+    /// stay.
+    @discardableResult
+    private func openLeft(front: Bool, returned: [URL] = []) -> Bool {
+        guard var now = left, now.generation == openGeneration, !now.rest.isEmpty else { return false }
+        // The photo that showed; the one on screen by now when that one was not on the card, or is still away.
+        let isBack = now.photo.map { $0.url.isIn(returned) || pipeline.currentFile == nil && !now.isAway($0.url) } ?? false
+        open(now.rest, front: front, at: isBack ? now.photo : pipeline.currentFile, asSet: now.isSet)
+        now.generation = openGeneration
+        left = now.leaving.isEmpty ? nil : now
+        return true
+    }
+
+    /// `volumes` were ejected, or not: then what was left for them is browsed again, on the photo it was on. The window stays where it
+    /// is; a closed one shows it when it is opened again (`reopen`).
+    func ejected(_ volumes: [URL], _ end: CardEjector.End) {
+        guard var now = left, volumes.allSatisfy(now.leaving.contains) else { return }
+        guard now.generation == openGeneration else { return left = nil }
+        now.leaving.removeAll(where: volumes.contains)
+        if case .failed = end {} else { now.gone += volumes }
+        left = now.leaving.isEmpty && now.rest.isEmpty ? nil : now
+        if case .failed = end, !isClosed, openLeft(front: false, returned: volumes) { return }
+        if !isClosed, now.leaving.isEmpty { left = nil }
+        guard case .none = browseSource else { return }
+        hud.setMessage(now.leaving.first.map { "“\($0.lastPathComponent)” is being ejected" }
+            ?? (end == .out ? "“\(volumes[0].lastPathComponent)” was ejected\nDrop images here or press ⌘O" : Self.dropHint))
     }
 
     /// What the listing thread lists before a tree's first images are applied (#120, `listPending`): the folders up to
@@ -1093,14 +1201,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `FolderScanner.browse(urls)`, and the refusal text when `folder` did not list: built here,
     /// with the listing (off the main thread but at launch) and only on failure, because naming a volume's switch
     /// asks the volume for its type. With `resume`, the folder's key (its volume is asked here too, after the listing),
-    /// and the set starts at the photo the folder was left on if it is still there as it was (one pass over the
-    /// listing). With `tree` (a folder opened with its subfolders, #120), the folder is listed by it: a folder without
+    /// and the set starts at the photo the folder was left on (`at`, else what the store has) if it is still there as it
+    /// was (one pass over the listing). With `tree` (a folder opened with its subfolders, #120), the folder is listed by it: a folder without
     /// subfolders is one folder as before (`tree` becomes nil), else the first images are the tree's (`treeStart`), and
     /// `tree` goes on from there. A tree left on a photo of a subfolder that is still there as it was sets `pending`
     /// instead (its folders up to the photo follow: `listPending`), and the listing holds that photo alone; so does a
     /// search for the first images that outlasts its share of the launch's turn (`launch`), and the listing holds none.
     /// The search stops between two folders once `cancellation` is set (another open).
-    private static func list(_ urls: [URL], folder: URL?, resume: ResumeQuery? = nil, tree: inout FolderTree.Lister?,
+    private static func list(_ urls: [URL], folder: URL?, resume: ResumeQuery? = nil, at left: ResumePosition? = nil,
+                             tree: inout FolderTree.Lister?,
                              pending: inout PendingStart?, cancellation: ListingCancellation? = nil,
                              launch: Bool = false) -> Listing {
         var lister = tree
@@ -1121,12 +1230,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return (result, folder.map { unreadableToast(error, folder: $0) }, nil, .none, nil)
         case .success(var browsed):
             var key: String?
-            var position: ResumePosition?
+            var position = left
             var lookupMs = 0.0
             if let resume, let folder {
                 let started = Trace.now()
                 key = ResumePositions.key(folder, volume: resume.volume.identity(folder))
-                if resume.resumes { position = resume.positions.position(for: key!) }
+                if resume.resumes, left == nil { position = resume.positions.position(for: key!) }
                 // The time is taken before `Trace.log` formats its own timestamp, which would count in a µs-sized step.
                 lookupMs = Trace.ms(since: started)
                 if resume.resumes, position == nil, Trace.enabled {
@@ -1141,7 +1250,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 // Left on a photo of a subfolder that is still there as it was: it decodes before the folders up to it
                 // are listed. One that is not (edited, removed, moved away) lists nothing for it: the set starts at the
                 // tree's first images.
-                if let key, let position, position.isInSubfolder, let photo = Self.photo(position, under: folder) {
+                if let position, position.isInSubfolder, let photo = Self.photo(position, under: folder) {
                     pending = PendingStart(photo: photo, root: browsed.files, places: [], key: key, position: position,
                                            lookupMs: lookupMs, since: since)
                     tree = subfolders
@@ -1161,7 +1270,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                 start = first.start
                 if first.start.continues { tree = subfolders }
             }
-            guard let key, let position else { return (.success(browsed), nil, key, .none, start) }
+            guard let position else { return (.success(browsed), nil, key, .none, start) }
             return resumed(browsed.files, start: start, key: key, position: position,
                            under: start == nil ? nil : folder?.path, lookupMs: lookupMs)
         }
@@ -1169,7 +1278,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
 
     /// The listing of `files`, a folder's (or a tree's, at `root`) with its key in the store: the set starts at the photo
     /// of `position` if it is there as it was (one pass over the files).
-    private static func resumed(_ files: [ImageFile], start: TreeStart?, key: String, position: ResumePosition,
+    private static func resumed(_ files: [ImageFile], start: TreeStart?, key: String?, position: ResumePosition,
                                 under root: String?, lookupMs: Double) -> Listing {
         let started = Trace.now()
         let index = position.index(in: files, under: root)
@@ -1212,10 +1321,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
                               through: pending.photo == nil ? nil : pending.position?.name, after: pending.places,
                               since: since, cancellation: cancellation)
         if first.start.continues { tree = lister }
-        guard let key = pending.key, let position = pending.position else {
+        guard let position = pending.position else {
             return (.success((first.files, 0, false)), nil, pending.key, .none, first.start)
         }
-        return resumed(first.files, start: first.start, key: key, position: position, under: folder.path,
+        return resumed(first.files, start: first.start, key: pending.key, position: position, under: folder.path,
                        lookupMs: pending.lookupMs)
     }
 
@@ -1465,7 +1574,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     }
 
     /// `path` is `folder` or inside it, in any letter case (as the file system compares names).
-    private static func isInside(_ path: String, _ folder: String) -> Bool {
+    static func isInside(_ path: String, _ folder: String) -> Bool {
         path.caseInsensitiveCompare(folder) == .orderedSame
             || path.range(of: folder + "/", options: [.anchored, .caseInsensitive]) != nil
     }
@@ -1568,7 +1677,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// the launch's drop hint orders the window in (`ordersIn`), never a closed one. Any other empty set's window was
     /// shown by `open` before, and it stays where the user left it: closed (a listing or a rescan that lands after the
     /// close, #154: it shows this when it comes back), minimized, behind the Settings window.
-    func showEmpty(_ folder: URL?, ordersIn: Bool = false) {
+    func showEmpty(_ folder: URL?, ordersIn: Bool = false, saying message: String? = nil) {
         leaveCompare(present: false)
         stopAnimation()
         forgetPicks(replacingFiles: true)
@@ -1588,7 +1697,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         } else if case .set(let set) = browseSource, !set.folders.isEmpty {
             hud.setMessage(setRefusal ?? Self.noImages(in: set))
         } else {
-            hud.setMessage("Drop images or a folder here\nor press ⌘O to open")
+            hud.setMessage(message ?? Self.dropHint)
         }
         afterHUD()
         if ordersIn, !isClosed { showWindow(nil) }
@@ -1596,10 +1705,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         syncImageList()
     }
 
+    private static let dropHint = "Drop images or a folder here\nor press ⌘O to open"
+
     /// Re-show the window (Dock click) as it was kept: the last image, or the message of an empty set (the drop hint, a
     /// folder without images or one Peekaboo may not read), also one listed while the window was closed.
     func reopen() {
         wakeFromClosed()
+        if openLeft(front: true) { return syncImageList() }
         showWindow(nil)
         makeKeyAndOrderFront()
         presentCurrent()   // an animation closed with the window shows its still again and plays from there
@@ -7114,7 +7226,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// lands turns after the listing.
     private func announceResume(at index: Int, of count: Int) {
         rememberedFile = pipeline.currentFile
-        guard let file = pipeline.currentFile else { return }
+        // (Nobody asks how the viewer comes back to where it was a moment ago.)
+        guard let file = pipeline.currentFile, returnsTo == nil else { return }
         resumeToast = (file, index, count)
         // Already on screen (the folder opened again on it): no new frame of it may come.
         if isShowing(file), shownTier != nil { resumeToastShown(file) }
@@ -7703,7 +7816,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// URL on the main thread: the set's shape and the image files before its first folder come from another thread
     /// (`applyUnlistedSet`), then the whole set. At launch the first image (or folder) is in this turn, as one file's or
     /// folder's is.
-    private func openSet(_ urls: [URL], generation: Int, opened: UInt64) {
+    private func openSet(_ urls: [URL], generation: Int, opened: UInt64, front: Bool) {
         Retired.release(browseSource)  // the previous set's lookups are freed off the main thread
         browseSource = .set(BrowseSet(items: []))
         folderWatcher = nil
@@ -7711,7 +7824,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
         setRescans = []
         setFilesBack = []
         setRefusal = nil
-        let first = urls.lazy.prefix { !$0.hasDirectoryPath }.first(where: FolderScanner.isSupported)
+        let first = returnsTo ?? urls.lazy.prefix { !$0.hasDirectoryPath }.first(where: FolderScanner.isSupported)
         setShown = first != nil
         urlsOpenedOnFile = first == nil ? [] : urls
         if let first {
@@ -7719,8 +7832,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             replaceFiles([Self.placeholder(for: first)], index: 0)
         }
         setListingEpoch = listingEpoch
-        showWindow(nil)
-        makeKeyAndOrderFront()
+        if front {
+            showWindow(nil)
+            makeKeyAndOrderFront()
+        }
         hud.setMessage(nil)
         let synchronous = presentsSynchronously
         if synchronous { CATransaction.flush() }
@@ -9153,6 +9268,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
             return Int(max(size.width, size.height) * screen.backingScaleFactor)
         }
         return max(sides.max() ?? 3456, 1024)
+    }
+}
+
+extension URL {
+    /// It is one of `folders`, or inside one, by its path, in any letter case: no disk is asked.
+    func isIn(_ folders: [URL]) -> Bool {
+        let path = path
+        return folders.contains { ViewerWindowController.isInside(path, $0.path) }
     }
 }
 

@@ -89,6 +89,7 @@ value it lists is the one in effect.
 | 33 | `"file.export" = "cmd+e"` and `"batch.picks:file.export" = "cmd+shift+e"`, the keys of [exporting](#export) |
 | 34 | `"select.all" = "cmd+a"`, `"select.none" = "cmd+shift+a"`, `"select.invert" = "cmd+opt+i"` and `"select.again" = "cmd+opt+a"`, the keys of the [selection in the thumbnail grid](#selecting-in-the-grid) |
 | 35 | `[import]` `backup = ""`: a second folder that the [import window](#import) copies every photo to |
+| 36 | `[import]` `open_on_card = false`: whether the [import window](#import) opens when a card is put in |
 
 A starter file of an earlier version (every setting commented out, so it changes nothing) is
 rewritten as the full file, if it is exactly as that version wrote it (a byte order mark, CRLF line
@@ -221,9 +222,10 @@ shown and can be removed, but are written in the file.
 | `[import]` `to` | `"~/Pictures"` | the folder that the [import window](#import) copies photos to: a full path, or one in your home folder (`~/…`) |
 | `[import]` `folder` | `"{date}"` | the folder it makes there, from `{date}` (`2026-12-26`), `{year}`, `{month}`, `{day}` and `{card}` (the card's name); `/` makes a folder inside a folder, `""` makes none ([names](#import)) |
 | `[import]` `backup` | `""` | a second folder, best on another disk, that every photo is copied to as well, from the same read of the card ([two disks](#import)): a full path, or one in your home folder; `""`: none. The checkbox under **To** writes it |
+| `[import]` `open_on_card` | `false` | open the [import window](#import) when a card is put in while Peekaboo runs ([when it does not](#cards-that-open-the-window)). The checkbox at the bottom of the window writes it |
 | `[keymap]` `defaults` | `true` (`false` in the file Peekaboo writes) | `false`: the file's `[keys]` and `[keys.zoomed]` are the whole keymap (and the vim layer, if on); `true`: the built-in keymap, with `[keys]` on top (see [key bindings](#key-bindings)) |
 | `[keymap]` `vim` | `false` | add the [vim layer](#vim-layer): with `defaults = false` on the keys the file leaves free, with `true` on top of the built-in keymap |
-| `[keymap]` `generation` | none (`35` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
+| `[keymap]` `generation` | none (`36` in the file Peekaboo writes) | which settings and default keys of later versions the file has; Peekaboo raises it when it appends them ([later versions](#later-versions)). Leave it as it is |
 | `[decode]` `hdr` | `false` | decode gain-map photos (iPhone HDR, Apple gain-map JPEG/HEIC) and PQ / HLG images (10-bit HDR HEIF from cameras, HDR AVIF and PNG) to HDR for EDR displays; 10–15× the decode time of the SDR picture. Off, PQ / HLG images show ImageIO's tone-mapped SDR rendition. Turning it on or off decodes the image on screen again. `opt+d` (`view.hdr`) switches the photo on screen alone ([HDR for one photo](#hdr-for-one-photo)). `PEEKABOO_HDR=1` turns it on regardless |
 | `[decode]` `fast_path` | `true` | decode through ImageIO's private IOSurface entry point (zero-copy, both hardware JPEG engines, native YCbCr for HEIF / AVIF); `false` uses the public path only, to compare or work around a decoding problem. `PEEKABOO_NO_IOSURFACE_SPI=1` turns it off regardless |
 | `[decode]` `embedded_jpeg` | `true` | a camera RAW at 100 % and beyond shows the full-size JPEG the camera embedded in it, when it has one, instead of its RAW decode (see [RAW at 100 %](#raw-at-100-)); `false`: always the RAW decode. `j` (`view.raw`) switches the photo on screen either way |
@@ -1865,15 +1867,18 @@ these. macOS's print panel opens on the window with its preview, printers, paper
 ### Import
 
 `app.import` (`cmd+shift+i`, File › Import…) opens a window of its own, with or without a photo open, that copies the photos of
-cards into a folder and checks each copy. Peekaboo looks for cards only while this window is open.
+cards into a folder and checks each copy. Peekaboo looks for cards only while this window is open, unless you have it
+[open by itself](#cards-that-open-the-window).
 
 - **From**: every card that is in, and folders you add (**Add Folder…**: a copied card, a folder of a drive; not remembered).
   A card put in meanwhile appears, one taken out goes. A card is a volume with a `DCIM` folder whose medium comes out, or that
   is formatted as cameras do (exFAT, FAT); disk images, network volumes and other accounts' disks are never looked at. Each
   says what it holds and how much of it is new (`2,310 files, 96.4 GB · 1,204 new`), how many of its files were
   [imported before](#imported-before) and are not found now (`84 imported before, not found`), and how many of its files and
-  folders cannot be read (`1 cannot be read`: a damaged card). The card that **To** or the second place is on is not ticked.
-  Two folders of one name show where they are too (`Canon/DCIM`, `Nikon/DCIM`).
+  folders cannot be read (`1 cannot be read`: a damaged card). Photos that are on two cards, as from the two slots of a camera,
+  are new on both until they are copied: the second one says `all new, also on EOS_A`. The card that **To** or the second place
+  is on is not ticked. Two folders of one name show where they are too (`Canon/DCIM`, `Nikon/DCIM`).
+- **Eject** (the button at the end of a card's row) has macOS eject it; see [below](#eject-a-card).
 - **Import** copies what is there when you press it: everything ticked is listed again then, and so it is whenever the window
   comes to the front, something is ticked or added, and at the end of an import. Pressed while a card that was just put in is
   still being looked at, it begins once that is listed, with both cards; until then **Stop**, or any change in the window,
@@ -1945,6 +1950,52 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
   folder on screen it opens the import's again.
 - 1 GB stays free on the startup disk: an import that would take it does not begin.
 - Only you import: a [command of another app](#shortcuts-applescript-and-the-command-line) cannot.
+
+#### Eject a card
+
+The button at the end of a card's row ejects it, with every volume that is on it: `Eject EOS_DIGITAL and DATA`, as its tooltip and
+VoiceOver call it. **Take the card out when the row says `can be taken out now`**, not before. Beside that it says what is known of
+its photos: `2,310 copied and checked`, `1,106 of 2,310 files not copied`, `84 imported before, not found`, `nothing new`, or that
+they were not compared. Photos that another card has too are copied from one of the two: the other one says `2,310 files not
+copied, also on EOS_A` until they are, and then `2,310 copied and checked from EOS_A`. Ejecting deletes nothing and asks
+nothing, also when photos are not copied yet, and what the window says of the last import stays. The row stays too, until
+another card is put in or the window is closed.
+
+- A folder that you added has no button, nor has a card that macOS cannot eject, or a drive with other volumes that is no card.
+- It is off while photos are copied from the card or to it (**To** or the second place is on it), and while photos that it has too
+  are copied from another card. While an import goes on with other cards, a card may go as soon as its row says `2,310 copied and
+  checked`: each of its files was read back, has its name in every place, and those disks were told to keep them. One with a file
+  that could not be copied or read stays until the end, where the window names that file.
+- A row is about the card that was in when it was made, never about the next one of the same name. One that you take out without the
+  button while photos are copied says `taken out`, with how many were copied and checked if that was all of it. It goes when
+  another card is put in, and that one is looked at when the import ends, as every card that comes in meanwhile.
+- Whatever else Peekaboo reads on the card ends first. The viewer leaves its photos, keeps those of other folders that it
+  shows with them, and is back where it was when the card stays; ratings that are still to be written into sidecars there are
+  written first. A copy, a move, an export or a print that is still going on keeps the card in (`EOS_DIGITAL could not be ejected:
+  Peekaboo is still copying the picks.`), and so does another app (`it is in use`); then press it again later. Another volume of the
+  card that was mounted just before the press keeps it in too, and the window names it: press again to eject both.
+- Nothing is imported from a card while macOS ejects it, nor onto it: the window then asks for another **To** or second place.
+- macOS may take a while to write what other apps left for the card: until it is done the row says `Ejecting…`, and after ten
+  seconds to leave the card in. Everything else goes on. With the window closed, the viewer says how it went.
+- When macOS has unmounted a card but reports an error, its row says that instead of `can be taken out now`: `EOS_DIGITAL is not
+  mounted any more, but macOS reported: …`.
+
+#### Cards that open the window
+
+**Open this window when a card is put in**, at the bottom of the window (`[import] open_on_card`, off at first), has it opened by
+the next card, also while another app is in front. Peekaboo has to be running for that. macOS may ask once whether Peekaboo may read
+removable volumes. Nothing is imported before you press **Import**, and the window takes no key and no focus: what you type goes on
+going where it went.
+
+- Only a card opens it (as **From** has them), a second after it was put in: no other disk, disk image, server or phone.
+- It stays away in full screen and while you look at a photo in Peekaboo; the viewer then says `“EOS_DIGITAL” is in: ⇧⌘I opens the
+  import window`. So it does while an import goes on whose window you closed. Where nobody would see that, as the viewer is closed,
+  in the Dock, on another Space or behind other windows, the window opens. While you step through photos, during a slideshow and
+  while Peekaboo asks something, also in its Settings, it waits for the end of that.
+- A card that was in when Peekaboo started does not open it, nor one that macOS mounts again when the Mac wakes up or its reader is
+  plugged in, unless there is a newer photo or clip on it since. Nor does any while Peekaboo is hidden, or another user is at the Mac.
+- After the Mac has slept, nothing tells a card that you take out and put in again from one that macOS mounts again: without a new
+  photo on it, it does not open the window the first time, but does so the next.
 
 #### Imported before
 
