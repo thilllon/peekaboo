@@ -95,6 +95,10 @@ public struct ImportPlan: Sendable {
         public let bytes: Int64
         /// Neither there already nor on a source before it, nor in To before.
         public let new: Int
+        /// Not there either, but on a source before it, which they are copied from: none of them is anywhere until that is done.
+        public var shared = 0
+        /// Those sources, by their place in the request.
+        public var others: [Int] = []
         /// To had them before and lacks them now, whether they are left out or not.
         public var before = 0
     }
@@ -118,6 +122,8 @@ public struct ImportPlan: Sendable {
     public let example: String?
     /// By source.
     public let counts: [Count]
+    /// By source: the items of other sources that files of its own are copies of. Those files are there once these items are.
+    let relies: [Set<Int>]
     /// By destination.
     public let places: [Place]
     /// By disk: destinations that share their space are one.
@@ -172,8 +178,10 @@ public struct ImportPlan: Sendable {
                 request: request, items: items, example: example.map { $0.0.isEmpty ? $0.1 : $0.0 + "/" + $0.1 },
                 counts: files.enumerated().map { n, list in
                     Count(files: list.count, bytes: list.reduce(0) { $0 + $1.byteSize }, new: items.count { $0.source == n && !$0.wasBefore },
+                          shared: planner.shared[n]?.files ?? 0, others: planner.shared[n]?.others.sorted() ?? [],
                           before: planner.before[n] ?? 0)
                 },
+                relies: files.indices.map { planner.relies[$0] ?? [] },
                 places: found.enumerated().map { d, found in
                     Place(name: names[d], disk: disks[d].name, folder: folders[d], needs: items.count { $0.needs[d] },
                           device: found.device, inode: found.inode, id: found.id)
@@ -343,8 +351,8 @@ public struct ImportPlan: Sendable {
 
     /// One destination folder: what is there, and what the plan adds.
     private struct Stems {
-        /// By stem, then by extension.
-        var files: [String: [String: ImageFile]] = [:]
+        /// By stem, then by extension; `item`: it is not there yet, but one of the plan's.
+        var files: [String: [String: (file: ImageFile, item: Int?)]] = [:]
         /// The numbers in use after a stem: 2 and 3 for `IMG_0042 2` and `IMG_0042 3`.
         var numbers: [String: Set<Int>] = [:]
         /// The names of what is no visible file there: folders, links, hidden files. No photo can have them either.
@@ -355,8 +363,8 @@ public struct ImportPlan: Sendable {
             files[stemKey]?[extKey] != nil || !others.isEmpty && others.contains(extKey.isEmpty ? stemKey : stemKey + "." + extKey)
         }
 
-        mutating func add(_ file: ImageFile, _ stemKey: String, _ extKey: String) {
-            files[stemKey, default: [:]][extKey] = file
+        mutating func add(_ file: ImageFile, _ stemKey: String, _ extKey: String, item: Int? = nil) {
+            files[stemKey, default: [:]][extKey] = (file, item)
             if let space = stemKey.lastIndex(of: " "), let n = Int(stemKey[stemKey.index(after: space)...]), n > 1 {
                 numbers[String(stemKey[..<space]), default: []].insert(n)
             }
@@ -377,6 +385,8 @@ public struct ImportPlan: Sendable {
         /// the files with the destinations that they are kept from.
         private(set) var before: [Int: Int] = [:], gone: Set<Gone> = [], goneFolders: Set<String> = [], left: [Item] = []
         private(set) var isUnread = false
+        /// By source: the items of others that its files are copies of, and how many files come only so, from which sources.
+        private(set) var relies: [Int: Set<Int>] = [:], shared: [Int: (files: Int, others: Set<Int>)] = [:]
         var vague: Set<Int64> = []
         var items: [Item] = []
         /// The folder and the name of the first file, new or not.
@@ -483,15 +493,23 @@ public struct ImportPlan: Sendable {
             func keyed(_ n: Int) -> String { n == 1 ? stemKey : "\(stemKey) \(n)" }
             func holds(_ d: Int, _ n: Int) -> Bool {
                 guard let others = there[d].files[keyed(n)] else { return false }
-                return shot.contains { file in others[file.extKey].map { isCopy(file.file, $0) } ?? false }
+                return shot.contains { file in others[file.extKey].map { isCopy(file.file, $0.file) } ?? false }
             }
             let used = [1] + Set(there.flatMap { $0.numbers[stemKey] ?? [] }).sorted()
             /// What the place `d` has of the photo `file` under the number `n`; the sidecar of a photo that is there stays as it is.
             func has(_ d: Int, _ n: Int, _ file: Named) -> Bool {
                 guard let other = there[d].files[keyed(n)]?[file.extKey] else { return false }
-                return isCopy(file.file, other) || file.isSidecar && holds(d, n)
+                return isCopy(file.file, other.file) || file.isSidecar && holds(d, n)
             }
-            var lacks = there.indices.map { d in shot.filter { file in !used.contains { has(d, $0, file) } } }
+            /// What of the shot is only there once another source's item is.
+            var copies: [(extKey: String, item: Int)] = []
+            var lacks = there.indices.map { d in
+                shot.filter { file in
+                    guard let n = used.first(where: { has(d, $0, file) }) else { return true }
+                    if let item = there[d].files[keyed(n)]?[file.extKey]?.item, items[item].source != source { copies.append((file.extKey, item)) }
+                    return false
+                }
+            }
             // What To had before does not come back to it by itself. The second place gets it all the same, as if it had been there from the
             // start, unless it had it before as well.
             func isLacking(_ file: Named, _ d: Int) -> Bool { lacks[d].contains { $0.extKey == file.extKey } }
@@ -510,6 +528,12 @@ public struct ImportPlan: Sendable {
                 }
             }
             let new = shot.filter { file in there.indices.contains { isLacking(file, $0) } }
+            if !copies.isEmpty {
+                relies[source, default: []].formUnion(copies.map(\.item))
+                let own = Set(new.map(\.extKey)).union(wereBefore), only = copies.filter { !own.contains($0.extKey) }
+                shared[source, default: (0, [])].files += Set(only.map(\.extKey)).count
+                shared[source]!.others.formUnion(only.map { items[$0.item].source })
+            }
             guard !new.isEmpty else { return }
             /// The number `n` fits `files` where nothing that is lacking finds its name taken, and what is there is this shot's, or its
             /// partner's from another card (the JPEG of its RAW). Also in a place that lacks less, so that a name is one photo's in both.
@@ -517,10 +541,10 @@ public struct ImportPlan: Sendable {
                 let key = keyed(n)
                 return there.indices.allSatisfy { d in
                     let others = there[d].files[key]
-                    func isAnothers(_ file: Named) -> Bool { others?[file.extKey].map { !file.isSidecar && !isCopy(file.file, $0) } ?? false }
+                    func isAnothers(_ file: Named) -> Bool { others?[file.extKey].map { !file.isSidecar && !isCopy(file.file, $0.file) } ?? false }
                     guard files.allSatisfy({ isLacking($0, d) ? !there[d].isTaken(key, $0.extKey) : !isAnothers($0) }) else { return false }
                     guard let others, !holds(d, n) else { return true }
-                    return !lacks[d].isEmpty && others.values.contains { abs($0.modified - time) <= 3 } && !shot.contains(where: isAnothers)
+                    return !lacks[d].isEmpty && others.values.contains { abs($0.file.modified - time) <= 3 } && !shot.contains(where: isAnothers)
                 }
             }
             // What one place has keeps that name in the other, where it fits: so does a RAW whose JPEG was edited there since, and comes
@@ -541,7 +565,7 @@ public struct ImportPlan: Sendable {
                 items.append(Item(source: source, file: file.file, folder: folder,
                                   name: file.name(number == 1 ? file.stem : "\(file.stem) \(number)"), needs: needs,
                                   wasBefore: wereBefore.contains(file.extKey)))
-                for d in needs.indices where needs[d] { there[d].add(file.file, keyed(number), file.extKey) }
+                for d in needs.indices where needs[d] { there[d].add(file.file, keyed(number), file.extKey, item: items.count - 1) }
             }
         }
     }

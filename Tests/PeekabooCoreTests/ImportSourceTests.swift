@@ -93,6 +93,19 @@ final class ImportSourceTests: ImportTestCase {
         XCTAssertNil(ImportSource(folder: root.appendingPathComponent("Old/more")), "a link is no source")
     }
 
+    /// The newest photo or clip tells a card that was put in again from one with new photos: what else is on a card does not.
+    func testTheNewestIsAPhotoOrAClip() throws {
+        func newest() throws -> String? { try XCTUnwrap(source("CARD").list()).newest?.name }
+        try write("CARD/DCIM/100CANON/IMG_0001.XMP", at: noon + 9)
+        try write("CARD/DCIM/100CANON/IMG_0001.THM", at: noon + 9)
+        XCTAssertNil(try newest())
+        try write("CARD/DCIM/100CANON/IMG_0002.CR3", at: noon + 2)
+        try write("CARD/DCIM/100CANON/IMG_0001.JPG", at: noon + 1)
+        XCTAssertEqual(try newest(), "IMG_0002.CR3")
+        try write("CARD/PRIVATE/M4ROOT/CLIP/C0001.MP4", at: noon + 3)
+        XCTAssertEqual(try newest(), "C0001.MP4")
+    }
+
     /// The volumes of a test, each a folder with a `DCIM` unless it is said to have none.
     private func volume(_ name: String, isLocal: Bool = true, owner: uid_t = 501, hasPhotos: Bool = true) throws -> AppInstall.Volume {
         let url = root.appendingPathComponent("Volumes/" + name, isDirectory: true)
@@ -238,5 +251,7 @@ final class ImportSourceTests: ImportTestCase {
         XCTAssertFalse(disk.media.isEmpty)
         XCTAssertEqual(disk.media, DiskDescription(URL(fileURLWithPath: "/System/Volumes/Data"))?.media, "two volumes of one disk")
         XCTAssertNil(DiskDescription(root), "a folder is no volume")
+        XCTAssertTrue(ImportDisk.isIn(disk.media))
+        XCTAssertFalse(ImportDisk.isIn([1]))
     }
 }

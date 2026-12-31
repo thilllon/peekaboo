@@ -138,7 +138,17 @@ public struct ImportSource: Equatable, Sendable {
             self.unread = unread
             bytes = files.reduce(0) { $0 + $1.byteSize }
         }
+
+        /// The photo or clip that was written last: no sidecar (Peekaboo itself may have written that), and no other file.
+        public var newest: ImageFile? {
+            files.filter { file in
+                FolderScanner.isSupported(name: file.name) || clips.contains((file.name as NSString).pathExtension.lowercased())
+            }.max { $0.modified < $1.modified }
+        }
     }
+
+    /// The clips of cameras.
+    private static let clips: Set = ["mov", "mp4", "m4v", "avi", "mts", "m2ts", "mxf", "crm", "braw", "r3d", "mpg", "insv", "360"]
 
     /// For tests: what the disk says of a folder, and which names `readdir` gives of it, instead of what it does.
     nonisolated(unsafe) static var identity: ((URL) -> (device: Int64, inode: UInt64))?

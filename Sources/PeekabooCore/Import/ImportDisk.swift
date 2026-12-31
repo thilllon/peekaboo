@@ -72,6 +72,16 @@ public struct ImportDisk: Equatable, Sendable {
         return media
     }
 
+    /// One of `media` is still in: what is pulled out is no more in the I/O registry, while a card that is only not mounted is.
+    public static func isIn(_ media: Set<UInt64>) -> Bool {
+        media.contains { id in
+            let entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(id))
+            guard entry != 0 else { return false }
+            IOObjectRelease(entry)
+            return true
+        }
+    }
+
     private static func property(_ entry: io_registry_entry_t, _ key: String) -> Any? {
         IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
     }

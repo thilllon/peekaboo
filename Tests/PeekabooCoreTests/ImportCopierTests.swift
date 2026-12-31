@@ -843,6 +843,56 @@ final class ImportCopierTests: ImportTestCase {
         XCTAssertEqual(made.withLock { $0?.done }, [0: 0])
     }
 
+    /// The second slot of a camera has the photos of the first: they are planned for one of the cards. The other one may be taken out
+    /// once these are kept, and not before: until then it is the only other place that has them.
+    func testACardWaitsForTheFilesThatAnotherOneBrings() throws {
+        try shoot(2)
+        try FileManager.default.copyItem(at: root.appendingPathComponent("CARD"), to: root.appendingPathComponent("SAME"))
+        try shoot(1, on: "OTHER", first: 5)
+        /// What was done when the first file was read, and once `CARD` and `SAME` were through while `OTHER` was not yet read.
+        func done(folder: String, _ prepare: (ImportCopier) -> Void = { _ in }) throws -> (first: [Int: Int]?, then: [Int: Int]?) {
+            let seen = OSAllocatedUnfairLock(initialState: (first: [Int: Int]?.none, then: [Int: Int]?.none, files: 0))
+            let through = DispatchSemaphore(value: 0), plan = try plan(["CARD", "SAME", "OTHER"], folder: folder)
+            let count = plan.items.count { $0.source < 2 }
+            copy(plan) { copier in
+                copier.lane = { $0.name == "OTHER" ? 1 : 0 }
+                prepare(copier)
+                let reads = copier.reads
+                copier.reads = { [unowned copier] source in
+                    guard source.path.contains("/OTHER/") else {
+                        seen.withLock { [done = copier.done] in $0.first = $0.first ?? done }
+                        return reads?(source) ?? 0
+                    }
+                    through.wait()
+                    through.signal()
+                    return 0
+                }
+                copier.afterFile = { [unowned copier] source in
+                    guard !source.path.contains("/OTHER/"), seen.withLock({ $0.files += 1; return $0.files }) == count else { return }
+                    DispatchQueue.global().async {
+                        while copier.progress.bytesPerSecond > 0 { usleep(1_000) }  // (only of lanes that work)
+                        seen.withLock { [done = copier.done] in $0.then = done }
+                        through.signal()
+                    }
+                }
+            }
+            return seen.withLock { ($0.first, $0.then) }
+        }
+        let whole = try done(folder: "a")
+        XCTAssertEqual(whole.first, [:], "nothing is copied yet")
+        XCTAssertEqual(whole.then, [0: 2, 1: 0])
+        let unread = try done(folder: "b") { $0.reads = { $0.path.hasSuffix("/CARD/DCIM/100CANON/IMG_0001.CR3") ? EIO : 0 } }
+        XCTAssertEqual(unread.first, [:])
+        XCTAssertEqual(unread.then, [:], "the other card has the only one that can be read")
+        // One that has photos of its own as well waits for both.
+        try shoot(1, on: "SAME", first: 3)
+        XCTAssertEqual(try done(folder: "c").then, [0: 2, 1: 1])
+        let unwritten = try done(folder: "d") { $0.writes = { $1.path.contains("/CARD/") ? EIO : 0 } }
+        XCTAssertEqual(unwritten.then, [:])
+        let own = try done(folder: "e") { $0.writes = { $1.path.contains("/SAME/") ? EIO : 0 } }
+        XCTAssertEqual(own.then, [0: 2])
+    }
+
     /// Threads that wait for each other.
     private final class Rendezvous: @unchecked Sendable {
         private let condition = NSCondition()

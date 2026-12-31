@@ -27,6 +27,8 @@ public final class ImportCopier: @unchecked Sendable {
     private let record: ImportRecord?
     private let pieceSize: Int
     private let isForSecond: Bool
+    /// By item: the other sources that rely on it (`ImportPlan.relies`).
+    private let reliers: [Int: [Int]]
     /// Made by `run`, before its lanes: that looks at their disks.
     private var destinations: [Destination] = []
     private let state: OSAllocatedUnfairLock<State>
@@ -55,6 +57,8 @@ public final class ImportCopier: @unchecked Sendable {
         self.record = record
         self.pieceSize = pieceSize
         isForSecond = !plan.items.isEmpty && plan.items.allSatisfy(\.isGone)
+        reliers = Dictionary(grouping: plan.relies.enumerated().flatMap { n, items in items.map { (item: $0, source: n) } }, by: \.item)
+            .mapValues { $0.map(\.source) }
         state = OSAllocatedUnfairLock(initialState: State(destinations: plan.request.destinations.count))
     }
 
@@ -69,7 +73,7 @@ public final class ImportCopier: @unchecked Sendable {
         var gone: [Int: Int] = [:]
         /// Files that are through, copied or not, and those of them that every destination which lacked them got.
         var through = 0, whole = 0
-        /// By source: how many files the plan has of it, and how many of these are not whole.
+        /// By source: how many files the plan has of it, and how many of these, and of those of others that it relies on, are not whole.
         var files: [Int: Int] = [:], lacking: [Int: Int] = [:]
         var done: Set<Int> = []
         /// Of the whole ones, those that To does not get again (`Item.isGone`); and how many it got again, whatever the second place did.
@@ -138,17 +142,23 @@ public final class ImportCopier: @unchecked Sendable {
 
     /// The sources, by their place in the request, that may be taken out though the import goes on, and how many files of each were
     /// copied. Every one of these was checked and has its name in each destination that lacked it, whose disk has been told to keep
-    /// it, and nothing more is read from there. A source of which the plan has no file is one of them from the start.
+    /// it, and nothing more is read from there. So was every file of another source that is copied for both (the two slots of a camera):
+    /// until then this one may be the only other place that has it. A source without any file of either kind is done from the start.
     public var done: [Int: Int] {
         state.withLock { state in Dictionary(uniqueKeysWithValues: state.done.map { ($0, state.files[$0] ?? 0) }) }
     }
 
-    /// A file of `source` is through, and closed. After the last one, when all of them are whole and other sources are not through, the
-    /// disks are told to keep what they got: else that waits for the end.
-    private func isThrough(with source: Int) {
-        let isDue = state.withLock { $0.lacking[source] == 0 && !$0.done.contains(source) && $0.through < plan.items.count }
-        guard isDue, destinations.allSatisfy({ $0.keepsAll() }) else { return }
-        state.withLock { _ = $0.done.insert(source) }
+    /// The item `n` is whole, and its file closed. When it was the last one that a source waited for and other sources are not
+    /// through, the disks are told to keep what they got: else that waits for the end.
+    private func isThrough(with n: Int) {
+        let due = state.withLock { state in
+            ([plan.items[n].source] + (reliers[n] ?? [])).filter { source in
+                state.lacking[source, default: 0] -= 1
+                return state.lacking[source] == 0 && state.through < plan.items.count
+            }
+        }
+        guard !due.isEmpty, destinations.allSatisfy({ $0.keepsAll() }) else { return }
+        state.withLock { $0.done.formUnion(due) }
     }
 
     /// The folders with photos that Peekaboo shows, in the order of the plan: those of the `place`th destination so far, or of the
@@ -176,10 +186,12 @@ public final class ImportCopier: @unchecked Sendable {
         var seen: Set<String> = []
         let folders = plan.items.map(\.folder).filter { seen.insert($0).inserted }
         let files = Dictionary(plan.items.lazy.map { ($0.source, 1) }, uniquingKeysWith: +)
+        let relied = plan.relies.enumerated().filter { !$1.isEmpty }.map { ($0, $1.count) }
+        let lacking = files.merging(relied, uniquingKeysWith: +)
         state.withLock {
             ($0.report.total, $0.report.left, $0.folders) = (plan.items.count, plan.lacking - plan.before, folders)
-            ($0.files, $0.lacking) = (files, files)
-            $0.done = Set(plan.request.sources.indices).subtracting(files.keys)
+            ($0.files, $0.lacking) = (files, lacking)
+            $0.done = Set(plan.request.sources.indices).subtracting(lacking.keys)
         }
         for (n, destination) in destinations.enumerated() {
             guard let refused = destination.begin() else { continue }
@@ -519,6 +531,8 @@ public final class ImportCopier: @unchecked Sendable {
         /// What the record keeps of it.
         private var sample: ImportRecord.Sample?
         private var problems: [Int: String] = [:]
+        /// It has its name in each destination that lacked it.
+        private var isWhole = false
         private var before: Int64 = 0, within: Int64 = 0
         /// By source, files that could not be read since the last one that could: a card that was pulled fails like a bad file until
         /// macOS sees that it is gone.
@@ -606,7 +620,7 @@ public final class ImportCopier: @unchecked Sendable {
             while let piece = timed(\.waiting, { filled.take() }) {
                 autoreleasepool { take(piece) }
                 if piece.file >= 0 { close(piece.file) }
-                if piece.isLast { timed(\.flushing) { copier.isThrough(with: item(piece.item).source) } }
+                if piece.isLast, isWhole { timed(\.flushing) { copier.isThrough(with: piece.item) } }
                 free.put(piece)
             }
             dropCopies()
@@ -640,7 +654,7 @@ public final class ImportCopier: @unchecked Sendable {
             within = 0
             hash = SHA256()
             sample = copier.record == nil ? nil : .init(of: item(at).file)
-            problems = [:]
+            (problems, isWhole) = ([:], false)
             let takes = copier.state.withLock { [number] state in
                 if state.lanes[number].mark == nil { state.lanes[number].mark = (Trace.now(), 0) }
                 return state.ends.map { $0 == nil }
@@ -754,13 +768,10 @@ public final class ImportCopier: @unchecked Sendable {
                     failed(n, code)
                 }
             }
-            let isWhole = placed == item.needs.count { $0 }
-            copier.state.withLock { [problems, placed] state in
+            isWhole = placed == item.needs.count { $0 }
+            copier.state.withLock { [problems, placed, isWhole] state in
                 state.through += 1
-                if isWhole {
-                    state.whole += 1
-                    state.lacking[item.source, default: 0] -= 1
-                }
+                if isWhole { state.whole += 1 }
                 if isWhole, item.isGone { state.wholeGone += 1 }
                 for n in item.needs.indices where isPhoto && !item.needs[n] && !(n == 0 && item.isGone) {
                     state.photos[n][item.folder, default: 0] += 1
