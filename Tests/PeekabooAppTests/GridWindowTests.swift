@@ -284,6 +284,22 @@ final class GridWindowTests: ViewerTestCase {
         XCTAssertFalse(viewer.canPerform(.close, plainKeyEquivalent: false, keyWindow: nil))
     }
 
+    /// Full screen from the grid is a way to look at the photo: it is entered, and never left. In the viewer the same key leaves it.
+    func testFullScreenFromTheGridIsNeverLeft() throws {
+        let (viewer, _) = try openFolder(12)
+        let window = try XCTUnwrap(viewer.window)
+        for message in ["not entered", "left"] {
+            XCTAssertTrue(viewer.gridInFront)
+            viewer.run([.fullscreen])
+            XCTAssertFalse(viewer.gridInFront)
+            XCTAssertFalse(window.styleMask.contains(.titled), message)
+            press(viewer, .grid)
+        }
+        press(viewer, .grid)
+        viewer.run([.fullscreen])
+        XCTAssertTrue(window.styleMask.contains(.titled))
+    }
+
     /// A folder that was refused is listed again when the user comes back from System Settings, to the grid as to the viewer.
     func testARefusedFolderIsListedAgain() throws {
         let urls = writeSequence(5, width: 120, height: 80), viewer = try makeViewer()
