@@ -3,6 +3,7 @@ import Foundation
 import IOSurface
 import PeekabooCore
 import QuartzCore
+import os
 
 /// Photos on a layer (#115): a layer per row of them ("tile") that shows a surface `TilePainter` painted, for the rows in
 /// view and the next ones alone, whatever the number of photos. A scrolled frame moves nothing here and paints the rows that
@@ -215,6 +216,7 @@ final class PhotoTiles {
     func close() {
         for index in Array(tiles.keys) { remove(index) }
         pool.size = (0, 0)
+        pool.letGoOfOthers()
         painter = nil
         change = []
         pictured = (0..<0, 0)
@@ -395,6 +397,7 @@ final class PhotoTiles {
             tile.surface = painting.surface
             tile.layer.contents = painting.surface
         }
+        pool.letGoOfOthers()
         scheduleTrim()
     }
 
@@ -487,6 +490,8 @@ private struct SurfacePool {
     private var surfaces: [IOSurface] = []
     /// Those a tile or a painting has.
     private var lent: Set<ObjectIdentifier> = []
+    /// Those of another size that came back since `letGoOfOthers`.
+    private var others: [IOSurface] = []
 
     /// Pixels. Those of another size are let go: the ones here now, the others when they come back.
     var size = (width: 0, height: 0) {
@@ -513,16 +518,27 @@ private struct SurfacePool {
     }
 
     mutating func give(_ surface: IOSurface) {
-        if lent.remove(ObjectIdentifier(surface)) != nil { surfaces.append(surface) }
+        if lent.remove(ObjectIdentifier(surface)) != nil { surfaces.append(surface) } else { others.append(surface) }
     }
 
     mutating func trim(to limit: Int) { letGo(max(0, surfaces.count - limit)) }
 
-    /// To give back the memory of a page takes up to a millisecond: another thread does.
+    /// Once what is shown is of the size of now.
+    mutating func letGoOfOthers() {
+        free(others)
+        others = []
+    }
+
     private mutating func letGo(_ count: Int) {
-        guard count > 0 else { return }
-        let old = Array(surfaces.prefix(count))
+        free(Array(surfaces.prefix(count)))
         surfaces.removeFirst(count)
-        DispatchQueue.global(qos: .utility).async { withExtendedLifetime(old) {} }
+    }
+
+    /// To give back the memory of a page takes up to a millisecond: another thread does, once the turn that took them off their layers
+    /// is over, and nothing here has them any more.
+    private func free(_ old: [IOSurface]) {
+        guard !old.isEmpty else { return }
+        let last = OSAllocatedUnfairLock(initialState: old)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) { last.withLock { $0 = [] } }
     }
 }

@@ -8995,7 +8995,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, Viewer
     /// `view.bursts`: the burst view on or off.
     private func toggleBurstView() {
         burstView.toggle()
-        if burstView { burstsWanted = true; _ = currentBursts }
+        if burstView { _ = currentBursts }
         if isMerged {  // a step goes to other photos than without the view (#205), and so do compare mode's panes (#239)
             reorderPanes()
             pipeline.prefetchHintsChanged()

@@ -330,7 +330,7 @@ final class ThumbnailLoader {
             if let tier = usableTier(item, sharp: true) {
                 start(item, .tier(tier, sharp: true))
             } else if box.longSide >= entry.needsDecodeFrom {
-                (entry.box, entry.next) = (box, .decode)
+                (entry.box, entry.next, entry.hasTier) = (box, .decode, false)  // (one that landed for a smaller box will not do)
             } else {
                 start(item, .file(sharp: true))
             }

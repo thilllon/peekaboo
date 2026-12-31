@@ -626,6 +626,36 @@ final class ThumbnailLoaderTests: XCTestCase {
         }
     }
 
+    /// The viewer decodes a photo that was scrolled past while it waited for its decode, and then the box grows: what the viewer has is too
+    /// small for that one, and the photo is decoded, with those after it.
+    func testATierForTheBoxBeforeHoldsUpNoDecode() throws {
+        let tier = try makeTier(.bgra8, width: 480, height: 320), idle = IdleWork(), files = files(3), others = (10..<13).map { file("o\($0).jpg", id: $0) }
+        let loader = loader(ThumbnailLoader.Maker(cheap: { _, _, box, _ in
+            box.longSide > 300 ? .needsDecode : .picture(ThumbnailRecorder.image(box.width, box.width * 2 / 3), isSharp: true)
+        }, decode: { _, box in ThumbnailRecorder.image(box.width, box.width * 2 / 3) }))
+        idle.attach(to: loader)
+        func box(_ side: Int) {
+            loader.box = PictureBox(width: side, height: side)
+            loader.refresh()
+        }
+        want(loader, files)
+        box(300)
+        XCTAssertTrue(spin(5) { loader.pendingCount == 0 })
+        box(400)
+        XCTAssertTrue(spin(5) { idle.waiting.count == 2 })
+        want(loader, others)
+        loader.tier = { file, _, _ in file == files[0] ? tier : nil }
+        loader.tierLanded(files[0])
+        XCTAssertTrue(spin(5) { idle.names == ["o10.jpg", "o11.jpg"] }, "\(idle.names)")
+        box(800)
+        want(loader, files)
+        XCTAssertTrue(spin(5) {
+            if !idle.waiting.isEmpty { idle.runOne() }
+            return loader.pendingCount == 0
+        }, "\(loader.pendingCount) pending")
+        XCTAssertEqual(files.map { loader.picture(of: $0)?.width }, [800, 800, 800])
+    }
+
     /// A box that grows and shrinks again before the decode for it began: what is there was sharp in it and is not decoded again.
     func testABoxThatGrewForAMomentDecodesNothing() {
         let recorder = ThumbnailRecorder(needsDecode: { _ in true }), idle = IdleWork()
