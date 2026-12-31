@@ -170,8 +170,8 @@ public final class TilePainter: Sendable {
     }
 
     /// Paints `cells` side by side, the first one at the left, and the ground behind and after them. On any thread; the
-    /// surface must not be on screen. `roughly`: pictures of another size than their places are drawn with hard edges, for a
-    /// third of the time. Returns whether there were any, to be painted again.
+    /// surface must not be on screen. `roughly`: pictures smaller than their places are drawn with hard edges, for a tenth of
+    /// the time. Returns whether there were any, to be painted again.
     @discardableResult
     public func paint(_ cells: [TileCell], into surface: IOSurface, roughly: Bool = false) -> Bool {
         var isRough = false
@@ -191,15 +191,15 @@ public final class TilePainter: Sendable {
             context.fill(CGRect(x: 0, y: 0, width: surface.width, height: surface.height))
             var ellipsis: CTLine?
             for (column, cell) in cells.enumerated() {
-                let isScaled = paint(cell, at: CGFloat(column) * style.cell.width * scale, in: context, roughly, &ellipsis)
-                isRough = isRough || roughly && isScaled
+                let left = CGFloat(column) * style.cell.width * scale
+                if paint(cell, at: left, in: context, roughly, &ellipsis) { isRough = true }
             }
         }
         return isRough
     }
 
     /// The cell whose left edge is at `left`. From here on: whole pixels, y up, as Core Graphics has it. Returns whether its
-    /// picture had to be scaled.
+    /// picture is a rough one.
     private func paint(_ cell: TileCell, at left: CGFloat, in context: CGContext, _ roughly: Bool,
                        _ ellipsis: inout CTLine?) -> Bool {
         let top = CGFloat(context.height), ground = cell.isSelected ? Ground.selected : .plain
@@ -214,10 +214,14 @@ public final class TilePainter: Sendable {
         let place = CGRect(x: left + (style.box.midX * scale - size.width / 2).rounded(.down),
                            y: top - (style.box.midY * scale + size.height / 2).rounded(.down),
                            width: size.width, height: size.height)
+        var isRough = false
         if let picture = cell.picture {
-            context.interpolationQuality = size == pixels || roughly ? .none : .medium
-            context.draw(picture, in: place)
-            context.interpolationQuality = .none
+            isRough = roughly && size.width > pixels.width && enlarge(picture, to: place, in: context)
+            if !isRough {
+                context.interpolationQuality = size == pixels ? .none : .medium
+                context.draw(picture, in: place)
+                context.interpolationQuality = .none
+            }
             // As if drawn at 35 %.
             if cell.marks.reject { blend(place, into: ground.level, keeping: 90, in: context) }
         } else {
@@ -238,7 +242,43 @@ public final class TilePainter: Sendable {
         paintTags(of: cell, on: place, in: context)
         let right = paintMarks(cell.marks, at: left, in: context)
         if style.showsName { paintName(cell.name, at: left, to: right, in: context, &ellipsis) }
-        return cell.picture != nil && size != pixels
+        return isRough
+    }
+
+    /// Each pixel of `place` is the nearest one of the picture: what `interpolationQuality` `.none` gives, for a sixth of the
+    /// time. False for a picture whose pixels are not as a thumbnail's: nothing is drawn.
+    private func enlarge(_ picture: CGImage, to place: CGRect, in context: CGContext) -> Bool {
+        let (width, height) = (Int(place.width), Int(place.height))
+        guard picture.bitsPerPixel == 32, picture.byteOrderInfo == .order32Little, picture.alphaInfo == .premultipliedFirst,
+              picture.colorSpace == Self.displayP3, let (columns, rows) = pixels(in: place, of: context),
+              columns.count == width, rows.count == height, let data = context.data, let copied = picture.dataProvider?.data,
+              CFDataGetLength(copied) >= (picture.height - 1) * picture.bytesPerRow + picture.width * 4,
+              let source = CFDataGetBytePtr(copied) else { return false }
+        let from = (0..<width).map { (2 * $0 + 1) * picture.width / (2 * width) }
+        var above = -1
+        for (y, row) in rows.enumerated() {
+            let to = data + row * context.bytesPerRow + columns.lowerBound * 4, line = (2 * y + 1) * picture.height / (2 * height)
+            if line == above {
+                memcpy(to, to - context.bytesPerRow, width * 4)
+                continue
+            }
+            above = line
+            let pixels = UnsafeRawPointer(source + line * picture.bytesPerRow).assumingMemoryBound(to: UInt32.self)
+            let ground = to.assumingMemoryBound(to: UInt32.self)
+            for x in 0..<width { ground[x] = Self.pixel(pixels[from[x]], over: ground[x]) }
+        }
+        return true
+    }
+
+    /// Premultiplied: two channels at a time, divided by 255 and rounded.
+    @inline(__always)
+    private static func pixel(_ pixel: UInt32, over under: UInt32) -> UInt32 {
+        let kept = 255 - (pixel >> 24)
+        guard kept > 0 else { return pixel }
+        let redBlue = (under & 0xFF_00FF) &* kept &+ 0x80_0080
+        let alphaGreen = ((under >> 8) & 0xFF_00FF) &* kept &+ 0x80_0080
+        return pixel &+ (((redBlue &+ ((redBlue >> 8) & 0xFF_00FF)) >> 8) & 0xFF_00FF)
+            &+ ((alphaGreen &+ ((alphaGreen >> 8) & 0xFF_00FF)) & 0xFF00_FF00)
     }
 
     /// The burst in the picture's upper left corner, the badge in the right one. On a picture too small for them they
@@ -329,14 +369,7 @@ public final class TilePainter: Sendable {
         mark.pixels.withUnsafeBufferPointer { pixels in
             for y in rows {
                 let row = (data + y * context.bytesPerRow).assumingMemoryBound(to: UInt32.self)
-                for x in columns {
-                    let pixel = pixels[(y - top) * mark.width + x - left], under = row[x], kept = 255 - (pixel >> 24)
-                    // Two channels at a time, divided by 255 and rounded.
-                    let redBlue = (under & 0xFF_00FF) &* kept &+ 0x80_0080
-                    let alphaGreen = ((under >> 8) & 0xFF_00FF) &* kept &+ 0x80_0080
-                    row[x] = pixel &+ (((redBlue &+ ((redBlue >> 8) & 0xFF_00FF)) >> 8) & 0xFF_00FF)
-                        &+ ((alphaGreen &+ ((alphaGreen >> 8) & 0xFF_00FF)) & 0xFF00_FF00)
-                }
+                for x in columns { row[x] = Self.pixel(pixels[(y - top) * mark.width + x - left], over: row[x]) }
             }
         }
     }

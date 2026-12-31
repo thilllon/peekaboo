@@ -77,9 +77,10 @@ final class TilePainterTests: XCTestCase {
         XCTAssertGreaterThan(Set(try paint([TileCell(name: "", picture: small)]).part(12, 60, 296, 1)).count, 4)
     }
 
-    /// Roughly painted, a scaled picture is in the same place in its own colours alone, and the painter says so; one of the
-    /// size of its place, and a cell without one, are as they always are.
-    func testAScaledPictureIsPaintedRoughlyIfAsked() throws {
+    /// Roughly painted, a picture smaller than its place is there in its own colours alone, each pixel the nearest one of its, and
+    /// the painter says so. All others are as they always are: larger ones, those of the size of their place, and what is not as a
+    /// thumbnail is.
+    func testASmallPictureIsPaintedRoughlyIfAsked() throws {
         let style = TileStyle.grid(side: 160), painter = TilePainter(style: style, scale: 2)
         func paint(_ picture: CGImage?, roughly: Bool) throws -> (pixels: Pixels, isRough: Bool) {
             let surface = try XCTUnwrap(TilePainter.surface(width: 640, height: 320))
@@ -87,20 +88,31 @@ final class TilePainterTests: XCTestCase {
                                         roughly: roughly)
             return (Pixels(surface), isRough)
         }
-        let black = Color(0, 0, 0), white = Color(255, 255, 255)
-        for (width, height) in [(6, 4), (240, 160), (450, 300)] {
-            let scaled = picture(width, height, black, topLeft: white)
-            let rough = try paint(scaled, roughly: true), smooth = try paint(scaled, roughly: false)
+        let place = CGRect(x: 332, y: 41, width: 296, height: 197)
+        for (width, height) in [(6, 4), (240, 160)] {
+            let small = noise(width, height), rough = try paint(small, roughly: true), smooth = try paint(small, roughly: false)
             XCTAssertTrue(rough.isRough, "\(width)x\(height)")
             XCTAssertFalse(smooth.isRough)
-            XCTAssertEqual(Set(rough.pixels.part(332, 41, 296, 197)).count, 2, "\(width)x\(height)")
-            XCTAssertTrue(CGRect(x: 332, y: 41, width: 296, height: 197).contains(rough.pixels.changes(from: smooth.pixels)))
+            let own = values(small)
+            XCTAssertEqual(rough.pixels.part(332, 41, 296, 197), (0..<197 * 296).map { n in
+                own[(2 * (n / 296) + 1) * height / 394 * width + (2 * (n % 296) + 1) * width / 592]
+            })
+            XCTAssertTrue(place.contains(rough.pixels.changes(from: smooth.pixels)), "\(width)x\(height)")
         }
-        for picture in [nil, noise(296, 197)] {
+        let black = Color(0, 0, 0), white = Color(255, 255, 255)
+        for picture in [nil, noise(296, 197), noise(450, 300), picture(30, 20, black, topLeft: white, space: CGColorSpace.sRGB)] {
             let rough = try paint(picture, roughly: true)
             XCTAssertFalse(rough.isRough)
             XCTAssertTrue(rough.pixels.changes(from: try paint(picture, roughly: false).pixels).isEmpty)
         }
+        // The ground shows through a picture that is transparent.
+        let clear = context(30, 20, CGColorSpace.displayP3)
+        clear.setFillColor(CGColor(colorSpace: clear.colorSpace!, components: [1, 1, 1, 0.5])!)
+        clear.fill(CGRect(x: 0, y: 0, width: 15, height: 20))
+        let through = try paint(clear.makeImage(), roughly: true)
+        XCTAssertTrue(through.isRough)
+        XCTAssertEqual(through.pixels[600, 140], ground)
+        XCTAssertEqual(through.pixels[360, 140], Color(137, 137, 137))
     }
 
     /// A picture in another colour space keeps its colours, not its numbers.
