@@ -1911,7 +1911,7 @@ cards into a folder and checks each copy. Peekaboo looks for cards only while th
 - **Names stay**, with the time a file was last changed (and made, where the disk takes it) and its Finder tags. Another photo
   of the same name becomes `IMG_0042 2`, its RAW, JPEG and sidecars alike, and so does one whose name a folder, a link or a
   hidden file has there; nothing is ever overwritten. A RAW on one card and its JPEG on another come together as a pair, and
-  two cards that hold the same photos are copied once.
+  two cards that hold the same photos are copied once (once for each card when **Folder** has `{card}`).
 - **What is there already** is skipped: a file in that folder with the same name (or the numbered one), size and time. When
   the time differs, or the size proves nothing since many files have it, the first and last 64 KB decide. The sidecar of a
   photo that is there stays as it is. Nothing is looked for in other folders. What was
