@@ -698,10 +698,10 @@ Ids are `namespace.verb`, optionally followed by `:argument`.
 | `nav.jump:±N` | jump N images, e.g. `nav.jump:+10`, `nav.jump:-10` |
 | `nav.next_folder`, `nav.prev_folder` | the first image of the next / previous folder: a [subfolder](#subfolders), or another folder opened with it; in [one timeline](#one-timeline-from-several-folders), the nearest photo of another folder |
 | `nav.next_burst`, `nav.prev_burst` | the first photo of the next / previous [burst](#bursts) |
-| `zoom.fit`, `zoom.fill` | fit the window (as `[view]` `fit` says) / fill it |
+| `zoom.fit`, `zoom.fill` | fit the window (as `[view]` `fit` says) / fill it. `zoom.fit` in the thumbnail grid: all photos in view (below) |
 | `zoom.actual` | 100 %: one image pixel per device pixel |
 | `zoom.set:<factor>` | absolute zoom, e.g. `zoom.set:2` |
-| `zoom.in`, `zoom.out` | one `zoom_step` |
+| `zoom.in`, `zoom.out` | one `zoom_step`; in the thumbnail grid: larger and smaller photos (below) |
 | `zoom.toggle` | fit ↔ 100 % at the pointer; a photo a shrink-only fit shows at 100 % already: 100 % ↔ the window |
 | `zoom.keep` | toggle keeping zoom and pan across images |
 | `zoom.hold` | 100 % around the pointer while the key is held; letting go shows the zoom and pan from before (a ⌘-click does the same while the button is down, except in the title-bar strip and in a window without an image, where a ⌘-drag moves the window). Run from a list of actions, where no key is held, it shows 100 % and, run again, goes back; another photo ends it |
@@ -746,23 +746,34 @@ embedded previews; a file with neither is decoded for its thumbnail only once th
 never while a key is held down. They are let go when the list closes.
 
 The **thumbnail grid** (`view.grid`, `shift+t`, View › Show Thumbnail Grid) shows every photo being browsed in rows of
-thumbnails, 160 points each, in a window of its own: with its name (and its folder's, as in the image list), its marks
-(Pick, Reject, stars, colour labels; a rejected photo is dimmed) and a badge for a RAW or a RAW+JPEG pair. It is another
-view of what the viewer browses, not a second place: the photo on screen has the border, and a step, a mark, a
-[filter](#filters), another order or a photo that comes or goes shows in both windows. What you look at stays where it
-is when the photos around it change: the photo with the border, or the first one in view when you scrolled away from it.
+thumbnails in a window of its own: with its name (and its folder's, as in the image list), its marks (Pick, Reject,
+stars, colour labels; a rejected photo is dimmed), a badge for a RAW or a RAW+JPEG pair and, in a [burst](#bursts) of two
+photos or more, its number (`3/7`). It is another view of what the viewer browses, not a second place: the photo on
+screen has the border, and a step, a mark, a [filter](#filters), another order or a photo that comes or goes shows in both
+windows. What you look at stays where it is when the photos around it change: the photo with the border, or the first one
+in view when you scrolled away from it.
 
 - The arrows and, with the vim layer, `h` `j` `k` `l` go the way they point, page up and page down by the rows in view.
   Every other key of `nav.next` and `nav.prev` (space, say) goes to the next or the previous photo.
+- `zoom.in` (`=`), `zoom.out` (`-`) and a pinch make the photos larger and smaller: cells of 96, 128, 160 (at first), 200, 256,
+  320, 400 and 512 points. The photo with the border stays where it is, or the first one in view when that is out of view; with a
+  pinch the one under the pointer. The size chosen last is there again the next time.
+- `zoom.fit` (`cmd+0`) shows all photos at once, as large as that allows: 40 that are left fill the window. It stays so as photos go
+  or come, with another filter and in a window of another size, until a key or a pinch chooses a size, or the grid is closed. More
+  photos than fit at 96 points (some 200 in a window of 1728 by 1080 points) have that size, a toast says so, and the page scrolls.
 - A click shows the photo in the viewer behind; a double click brings the viewer forward. So do `shift+t` and every
-  action about the picture itself: zoom, pan, full screen, the overlays, rotation and saving it, [compare](#compare)
+  action about the picture itself: the other zooms, pan, full screen, the overlays, rotation and saving it, [compare](#compare)
   (of the photos selected, if there are two or more), the slideshow.
+- A right click, a control click or the menu key opens the [context menu](#share-drag-out-and-the-context-menu).
 - Marks, moves, renames, the Trash and everything else act on the photo with the border, as in the viewer, or on the photos
   you [selected](#selecting-in-the-grid). Toasts show in the window in front.
 - `esc` lets go of the selection, then closes the grid. In the viewer it goes back to an open grid where it would close the
   window. `cmd+w` closes the window in front, and closing the viewer closes the grid.
 
-The names, marks, toasts and the number selected follow `[hud] font_size` (the names up to twice their size). The grid is
+The numbers in the bursts go by `[cull] burst_gap` and its keys, and come once the capture times are read, as those of the
+[burst view](#bursts) do; until then a photo has none, or the one it had. The names, marks, toasts and the number selected follow
+`[hud] font_size` (the names up to twice their size). With VoiceOver the page is a list of the photos in view, each read with its
+position, marks and burst and whether it is selected; pressing one puts the border there, and those selected stay so. The grid is
 built the first time you open it, never at launch, and lets go of its thumbnails when it closes.
 
 #### Selecting in the grid
@@ -786,6 +797,7 @@ and so does a drag out of the grid. It is the action's [batch](#batches), `batch
 | ⇧ and such a key | everything on the way as well. Not where `[keys]` or the built-in keymap has something else for the key with ⇧: `shift+space` goes back |
 | `select.all` (`cmd+a`), `select.none` (`cmd+shift+a`), `select.invert` (`cmd+opt+i`) | every photo browsed, none, those that were not |
 | `esc` | as before the rectangle while you draw one; else, when no batch runs, none |
+| right-click a photo that is not selected | as before: the menu is about that photo alone, which gets the border |
 | drag from a photo, which takes it [out to another app](#several-photos-at-once), or all those selected if it is one of them; double-click it, click to bring the window forward | as before |
 | a [filter](#filters), a photo moved away, trashed, or saved anew by another app | those that are still there; a toast counts the others, but for those moved or trashed, when they are ten or more |
 | an `exec:` that writes to them, a rotation saved | as before |
@@ -1800,7 +1812,12 @@ can open the file, or [every one](#several-photos-at-once) of those selected in 
 - **Context menu**: a right-click (or control-click) on the viewer, below the title bar, lists Open With…, Reveal in
   Finder, Share…, Print…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, Export…, the rating, label and flag (the
   photo's own checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
-  compare mode it is about the pane under the pointer, which it selects.
+  compare mode it is about the pane under the pointer, which it selects. What cannot be done now, as while a batch runs, is dimmed.
+- **In the thumbnail grid** the same menu is about the photo clicked, which gets the border. On one of the photos
+  [selected](#selecting-in-the-grid) it is about all of them, and says how many at its top (`12 photos selected`); on another one
+  about that one alone, and says so (`Only IMG_0042.JPG`) while the others stay selected. There is none on the ground. macOS 15's
+  menu key (`control+return`) opens it for the photos selected, else for the one with the border. If another photo has come on
+  screen, or others are selected, by the time an item is chosen, it does nothing and says so.
 
 The share picker and the menu are made when you ask for them: nothing of them is built at launch or as you browse.
 

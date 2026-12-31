@@ -1321,7 +1321,7 @@ viewers score 21–26 dB and alias 10–25× more.
   Its thumbnails are described below.
 - Thumbnails (`Thumbnail` makes one, `ThumbnailLoader` decides which and when; the image list's and the grid's, #115):
   pictures of the photo's shape, as large as their box holds (`PictureBox`; the list's is 96×96 px, twice the row height,
-  the grid's 296×256 at 2×; a small photo's is scaled up), 8-bit BGRA in Display P3, which Core Animation composites and `TilePainter`
+  the grid's 296×256 at 160 pt and 2×; a small photo's is scaled up), 8-bit BGRA in Display P3, which Core Animation composites and `TilePainter`
   copies as it is. The loader asks: the view says which photos it wants, the most wanted first (`wanted`: the rows the
   table holds, those on screen and, once the image on screen is next to their edge, the row on each side), and when that
   may have changed (`refresh`: one look per run-loop turn, however many rows moved). Each photo has up to three steps,
@@ -1391,6 +1391,27 @@ viewers score 21–26 dB and alias 10–25× more.
     screen, or the first photo in view that is still there when the border is not in view. Then, and when it opens,
     the page lands on a whole point: at one pixel a point, the middle of the window can be between two, which would blur
     every name.
+  - *Sizes.* A size change is laid out in the turn of its key, around the photo with the border, the first one in view or the one
+    under a pinch. Where that photo stood on the screen is remembered (`Stay`) until the page is scrolled or the border moves:
+    in and out again ends where it began, at the ends of the page too, where the photo cannot stand still. The rows in view are painted
+    in that turn with the pictures there are, whatever their size. To scale them smoothly is most of what that costs, so that turn
+    takes the nearest pixel (0.3 instead of 3.8 M instructions for one from 160 to 200 pt; Core Graphics takes 2 for the nearest
+    pixel), and the next one paints these rows again on other threads. The loader keeps
+    a picture while it has nine tenths of the pixels of its new place and no more than twice as many a side, so nothing is read twice
+    on the way there and back. One that is too small goes on to a better one at once, never back to the preview in the file. Rows and
+    pictures ahead go by points and by bytes, not by a number of rows: ten rows of 512 pt would be 210 MB on a large screen. The whole
+    set in view (`zoom.fit`) is a state, not a size: each new layout asks for the largest whole number of points that fits
+    (`TileLayout.side(fitting:in:)`).
+  - *Bursts.* Capture times are read of every folder anyway (the metadata sweep); what the numbers add is the walk over them (1 ms for 5,000
+    photos, on another thread), and nothing before the first row is painted. The tiles ask for the bursts as they are painted and show
+    none while there are none; when they come, only rows whose cells differ are painted. In the next set each photo has the number of the one
+    before until the new ones are there, so a filter does not make them blink. Closed or covered, the grid asks for nothing.
+  - *VoiceOver.* The page is a list whose children are the cells in view, made as VoiceOver asks for them: a photo keeps its element
+    while it stays in view, and there are none for the thousands beyond, which the keys and scrolling bring into view. What is said of a
+    photo is one function for the grid and the viewer (`stateInWords`). That others came into view is told once the page rests, and only
+    while VoiceOver runs.
+  - *Context menu.* Built at the click by one function for both windows (`contextMenu`), it holds what it is about: the photo or those
+    selected. Its items run on that or not at all, as another photo may be on screen by then (the slideshow, a script).
   - *Selection.* A bit per position (`PhotoSelection`, owned by the pipeline, which moves it with the set). The window decides
     what a gesture does to it, the page (`GridPage`) only what the gesture is, by the views' own mouse events: no loop of its
     own waits for the button, so decodes, folder events and commands go on while a rectangle is drawn. A press moves the
