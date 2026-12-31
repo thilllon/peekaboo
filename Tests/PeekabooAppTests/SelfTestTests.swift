@@ -159,7 +159,10 @@ final class SelfTestTests: ViewerTestCase {
             guard let viewer, let test = gridTest, let grid = viewer.grid, let window = viewer.window, let gridWindow = grid.window else { return }
             if test.results["first_page_ms"] == nil { inView = grid.tiles.photosInView.count }
             let side = grid.tiles.layout.cell.height
-            if sizes.last != side { sizes.append(side) }
+            if sizes.last != side {
+                sizes.append(side)
+                if sizes.count > 1 { XCTAssertNotNil(test.results["back"], "the parts before are as they were without the sizes") }
+            }
             let steps = test.results["steps"] as? [String: Any]
             let frames = (window.frame.size, gridWindow.frame.size)
             if viewer.pipeline.index != index, returns == 0, steps?["beside"] == nil {
@@ -234,9 +237,8 @@ final class SelfTestTests: ViewerTestCase {
                 XCTAssertGreaterThanOrEqual(time["sharp_ms"] ?? 0, time["main_ms"] ?? 0, name)
             }
         }
-        XCTAssertEqual(Array(sizes.prefix(5)), [160, 200, 160, 200, 160], "from the first size, though another was chosen last")
-        XCTAssertLessThan(try XCTUnwrap(sizes.dropFirst(5).first), 160, "all of them, or as many as fit")
-        XCTAssertEqual(sizes.last, 160)
+        XCTAssertEqual(Array(sizes.dropLast()), [160, 200, 160, 200, 160], "from the first size, though another was chosen last")
+        XCTAssertLessThan(try XCTUnwrap(sizes.last), 160, "all of them, or as many as fit")
         XCTAssertEqual(viewer?.uiState.gridCellSide(), 0)
         XCTAssertEqual(remembered.gridCellSide(), 320, "nor is any remembered")
 
