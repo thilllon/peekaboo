@@ -953,7 +953,7 @@ final class UndoOrderTests: ViewerTestCase {
                 try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
                 writeImage(elsewhere.appendingPathComponent("x.jpg"), width: 60, height: 40, gray: 0.4)
                 let actions: FileActions = try XCTUnwrap(property(viewer, "$__lazy_storage_$_fileActions"))
-                actions.pickDestination = { menu in
+                actions.pickDestination = { [unowned viewer] menu in
                     self.openAndWait(viewer, [elsewhere.appendingPathComponent("x.jpg")])
                     return menu.items.first { $0.title.hasPrefix("other ") }?.tag
                 }
@@ -1999,7 +1999,7 @@ final class UndoOrderTests: ViewerTestCase {
 
         let actions: FileActions = try XCTUnwrap(property(viewer, "$__lazy_storage_$_fileActions"))
         hold = holdCopy(of: "P0.JPG")
-        actions.confirmDelete = { _, _ in
+        actions.confirmDelete = { [unowned viewer] _, _ in
             viewer.perform(.copy(self.other.path))  // a command of another app
             self.reach(hold)
             return true
@@ -2103,7 +2103,7 @@ final class UndoOrderTests: ViewerTestCase {
         openAndWait(viewer, [urls[0]])
         readTags(viewer)
         var hold: Hold!
-        func copies() {
+        let copies = { [unowned self, unowned viewer] in
             hold = holdCopy(of: "P0.JPG")
             viewer.perform(.copy(out.path))  // a command of another app
             reach(hold)

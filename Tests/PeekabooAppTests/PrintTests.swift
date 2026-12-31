@@ -948,7 +948,7 @@ final class PrintTests: ViewerTestCase {
         viewer.perform(.rate(3))
         XCTAssertTrue(spin(30) { (self.property(viewer, "picks") as PickSet?)?.marks(of: viewer.pipeline.files[0]).stars == 3 })
         var printed: SheetPhoto?, listed: String?
-        viewer.answerPrint = { operation, pages in
+        viewer.answerPrint = { [unowned viewer] operation, pages in
             (printed, listed) = (pages.photos.first, viewer.pipeline.currentFile?.name)
             pages.printOperationDidRun(operation, success: false, contextInfo: nil)
         }

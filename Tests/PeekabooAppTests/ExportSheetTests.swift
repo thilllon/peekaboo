@@ -571,7 +571,7 @@ final class ExportSheetTests: ViewerTestCase {
     func testThePicksAreReadAgainAfterTheSheet() throws {
         let viewer = try makeViewer()
         _ = try openPicks(viewer)
-        viewer.answerExport = { question in
+        viewer.answerExport = { [unowned viewer] question in
             viewer.perform(.flag("pick"))
             return question.start
         }
@@ -583,7 +583,7 @@ final class ExportSheetTests: ViewerTestCase {
             viewer.perform(.flag("none"))
         }
         viewer.perform(.flag("pick"))
-        viewer.answerExport = { question in
+        viewer.answerExport = { [unowned viewer] question in
             viewer.perform(.flag("none"))
             return question.start
         }
@@ -602,15 +602,15 @@ final class ExportSheetTests: ViewerTestCase {
                 return question.start
             }
         }
-        answer { viewer.perform(.next) }
+        answer { [unowned viewer] in viewer.perform(.next) }
         viewer.perform(.export(nil))
         XCTAssertEqual(toastText(viewer), "Nothing exported: another photo is on screen now")
         viewer.perform(.filter("unflagged"))
-        answer { viewer.perform(.filter("no_rejects")) }
+        answer { [unowned viewer] in viewer.perform(.filter("no_rejects")) }
         viewer.perform(.batch(.filtered, .export(nil)))
         XCTAssertEqual(toastText(viewer), "Nothing exported: the filter was changed first")
         viewer.perform(.filter("none"))
-        answer { [unowned self] in openAndWait(viewer, [other[0]]) }
+        answer { [unowned self, unowned viewer] in openAndWait(viewer, [other[0]]) }
         viewer.perform(.batch(.picks, .export(nil)))
         XCTAssertEqual(toastText(viewer), "Nothing exported: a folder was opened first")
         done(viewer)
@@ -704,7 +704,7 @@ final class ExportSheetTests: ViewerTestCase {
     func testAPhotoRenamedBehindTheSheetIsExported() throws {
         let viewer = try makeViewer(), url = writeSequence(1, width: 300, height: 200)[0]
         openAndWait(viewer, [url])
-        viewer.answerExport = { [unowned self] question in
+        viewer.answerExport = { [unowned self, unowned viewer] question in
             try? FileManager.default.moveItem(at: url, to: folder.appendingPathComponent("b.jpg"))
             XCTAssertTrue(spin(30) { viewer.pipeline.currentFile?.name == "b.jpg" }, "it was not listed")
             return question.start

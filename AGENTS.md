@@ -246,9 +246,11 @@ never show one (`InstallAlertTests` builds each alert without running it). To tr
 - Tests never show a window or take the keyboard focus: derive window tests from `ViewerTestCase` (`.prohibited`
   activation policy; a test fails if the process activates, a window comes on screen, or the test leaves a window
   open) and build controllers with `presentation: .headless` (ordered in transparent and off every screen, never
-  key; frames still render). They never install, open, eject or quit anything either, nor show an alert: only
-  main.swift (which tests never run) starts an installation, a headless app delegate never ejects, and tests of that
-  flow fake the `Installation`, `DiskImageUpdate` and `DiskImageEjector` hooks, answering the install questions
+  key; frames still render). A closure that a test gives its viewer holds the viewer weakly or `unowned`: a viewer that
+  outlives its test goes on listing and reading under the tests after it, so the test that left it fails. They never
+  install, open, eject or quit anything either, nor show an alert: only main.swift (which tests never run) starts an
+  installation, a headless app delegate never ejects, and tests of that flow fake the `Installation`,
+  `DiskImageUpdate` and `DiskImageEjector` hooks, answering the install questions
   themselves. They never look for cards: `AppDelegate.importHooks` asks nothing headless, and a test
   of an import (`ImportMac`) makes its cards, its disks and its record of earlier imports from folders and files of its own.
   They never copy to the user's pasteboard: a headless viewer has one of its own (`FileActions.pasteboard`), and the user's

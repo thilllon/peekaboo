@@ -203,7 +203,7 @@ final class MergedFoldersTests: ViewerTestCase {
         let viewer = try makeViewer(toml: merging)
         let landed = try XCTUnwrap(viewer.pipeline.onCaptureMetadata)
         var asked = false
-        viewer.pipeline.onCaptureMetadata = {
+        viewer.pipeline.onCaptureMetadata = { [unowned viewer] in
             if viewer.pipeline.isMetadataComplete, !asked {
                 asked = true
                 viewer.rescanFolder()
@@ -1547,7 +1547,7 @@ final class MergedFoldersTests: ViewerTestCase {
         // In the turn that asks for the timeline, which is sorted off the main thread: the rename begins meanwhile.
         let landed = try XCTUnwrap(viewer.pipeline.onCaptureMetadata)
         var asked = false
-        viewer.pipeline.onCaptureMetadata = {
+        viewer.pipeline.onCaptureMetadata = { [unowned viewer] in
             landed()
             guard viewer.pipeline.isMetadataComplete, !asked else { return }
             asked = true

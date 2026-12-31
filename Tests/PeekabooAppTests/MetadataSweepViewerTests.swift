@@ -65,7 +65,7 @@ final class MetadataSweepViewerTests: ViewerTestCase {
             for i in 0..<6 { writePhoto(String(format: "p%02d.jpg", i), date: date(i)) }
             var startedAtFirstFrame: Bool?
             viewer.tracksFrames = true
-            viewer.onFrameCommitted = { record in
+            viewer.onFrameCommitted = { [unowned viewer] record in
                 guard record.file != nil, startedAtFirstFrame == nil else { return }
                 startedAtFirstFrame = viewer.pipeline.metadataThreadStarted
             }

@@ -37,7 +37,11 @@ class ViewerTestCase: XCTestCase {
     /// Scratch directory of the test; `folder` (the browsed images) lives inside it.
     private(set) var root: URL!
     private(set) var folder: URL!
-    private(set) var viewer: ViewerWindowController?
+    private(set) var viewer: ViewerWindowController? {
+        didSet { if let viewer { viewersMade.append(Made(viewer: viewer)) } }
+    }
+    private struct Made { weak var viewer: ViewerWindowController? }
+    private var viewersMade: [Made] = []
     /// Activations and windows that became key or visible during the test.
     private var focusEvents: [String] = []
     private var focusObservers: [NSObjectProtocol] = []
@@ -55,6 +59,16 @@ class ViewerTestCase: XCTestCase {
             .appendingPathComponent("peekaboo-app-tests-\(UUID().uuidString)", isDirectory: true)
         folder = root.appendingPathComponent("images", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
+    /// Fails a test whose viewer outlives it. Closed as it is, such a viewer goes on listing its folder and reading its photos,
+    /// and what the viewers of a process share (`FolderScanner.captures`) changes under the tests after it (#268).
+    override func invokeTest() {
+        autoreleasepool { super.invokeTest() }
+        let made = viewersMade
+        viewersMade = []
+        XCTAssertTrue(spin(30) { made.allSatisfy { $0.viewer == nil } },
+                      "the test keeps its viewer alive: does a closure that the viewer has hold the viewer?")
     }
 
     override func tearDown() {
