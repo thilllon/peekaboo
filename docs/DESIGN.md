@@ -1014,7 +1014,7 @@ viewers score 21–26 dB and alias 10–25× more.
   ejected, nor one that holds a destination, by whatever path. The number is the one that the row was made with (`Row.mount`), and
   it tells during an import, too, which cards are still in: at each mount and unmount, also with the window closed, `check` drops the row
   of a card with another one at its place, and says `taken out` in that of one without. The window first ends its own reading of
-  the card (listing, comparing: one file at most is waited for, on the queue), then the app lets go of it (`App.letGo`):
+  the card (listing, comparing: one file at most is waited for, and no other card: `Reads`), then the app lets go of it (`App.letGo`):
   `CardWatch` ends its listing, the viewer opens nothing, or what it browses elsewhere, says which operation still has files
   there (`FileActions.using`, by paths: no disk is asked) and waits for sidecar writes. A card in use is tried three times, a
   second apart: Spotlight or a decode may just have a file open. One that is not mounted any more after an error was pulled out:

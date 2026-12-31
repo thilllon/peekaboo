@@ -824,6 +824,47 @@ final class ImportCopierTests: ImportTestCase {
         XCTAssertNil(unkept.end)
     }
 
+    /// The import ends while the last file of a card is read, and the file before it was copied: that card is not done.
+    func testACardWhoseLastFileIsLeftOutIsNotDone() throws {
+        try shoot(3)
+        try shoot(1, on: "OTHER", first: 5)
+        /// What is done after an import that `end` ends while the last file of `CARD` is read, and `OTHER` waits or is written.
+        func done(folder: String, writesOther: Bool, _ end: @escaping (ImportCopier) -> Void) throws -> ([Int: Int]?, ImportReport) {
+            let before = DispatchSemaphore(value: 0), last = DispatchSemaphore(value: 0)
+            var made: ImportCopier?
+            // (Each file in one piece, its last one.)
+            let report = copy(try plan(["CARD", "OTHER"], folder: folder), pieceSize: 1 << 20) { copier in
+                made = copier
+                copier.lane = { $0.name == "CARD" ? 0 : 1 }
+                copier.afterFile = { if $0.lastPathComponent == "IMG_0002.CR3" { before.signal() } }
+                copier.writes = { _, source in source.path.contains("/OTHER/") ? ENOSPC : 0 }
+                copier.reads = { [unowned copier] source in
+                    if source.path.contains("/OTHER/") {
+                        last.wait()
+                        last.signal()
+                    } else if source.lastPathComponent == "IMG_0003.CR3" {
+                        before.wait()
+                        if writesOther { last.signal() }
+                        end(copier)
+                        if !writesOther { last.signal() }
+                    }
+                    return 0
+                }
+            }
+            return (made?.done, report)
+        }
+        let stopped = try done(folder: "a", writesOther: false) { $0.stop() }
+        XCTAssertEqual(stopped.0, [:])
+        XCTAssertTrue(stopped.1.isStopped)
+        XCTAssertEqual(stopped.1.copied, 2)
+        // The other card's worker finds To full.
+        let full = try done(folder: "b", writesOther: true) { copier in
+            while copier.progress.ended.isEmpty { usleep(1_000) }
+        }
+        XCTAssertEqual(full.0, [:])
+        XCTAssertEqual(full.1.copied, 2)
+    }
+
     /// Of a card that has nothing to copy nothing is read, so it is done from the start; the last one is not said to be done, as the
     /// end of the import is what has the disks keep it.
     func testACardWithNothingToCopyIsDone() throws {

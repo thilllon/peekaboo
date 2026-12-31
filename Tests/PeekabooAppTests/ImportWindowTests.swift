@@ -2659,7 +2659,7 @@ final class ImportWindowTests: ViewerTestCase {
         mac.willEject = { _ in hold.pass() }
         controller.ejectPatience = 0
         eject(0, controller)
-        XCTAssertTrue(spin(30) { hold.isReached && self.labels(controller).contains { $0.hasPrefix("macOS is not done with it yet. Leave it in") } },
+        XCTAssertTrue(spin(30) { hold.isReached && self.labels(controller).contains { $0.hasPrefix("It is not ejected yet. Leave it in") } },
                       "\(labels(controller))")
         ready(controller)
         finish(controller)
@@ -2698,6 +2698,68 @@ final class ImportWindowTests: ViewerTestCase {
         waitForRow(controller, "EOS_DIGITAL   2 imported before, not found | can be taken out now")
         XCTAssertEqual(reads.withLock { $0 }, 1)
         wait(controller, " ")
+    }
+
+    /// The window lists the cards that are not ticked while photos are copied, one after another. One that never answers holds up the
+    /// eject of no other card, but its own.
+    func testAnEjectWaitsForNoOtherCard() throws {
+        try mac.put("EOS_A", ["DCIM/A.JPG"])
+        try mac.put("EOS_B", ["DCIM/B.JPG"])
+        try mac.put("EOS_C", ["DCIM/C.JPG"])
+        let controller = try open(), copying = Hold(), listing = Hold()
+        defer {
+            ImportSource.names = nil
+            [copying, listing].forEach { $0.release() }
+        }
+        controller.boxes[2].performClick(nil)
+        XCTAssertTrue(spin(30) { controller.status.stringValue.hasPrefix("2 files to copy") }, controller.status.stringValue)
+        mac.willCopy = {
+            $0.lane = { $0.name == "EOS_A" ? 0 : 1 }
+            $0.reads = { if $0.lastPathComponent == "B.JPG" { copying.pass() }; return 0 }
+        }
+        let queue: DispatchQueue = try XCTUnwrap(property(controller, "queue"))
+        queue.sync {}  // its listing from before has to end first
+        ImportSource.names = { folder, names in
+            if folder.path.contains("/EOS_C") { listing.pass() }
+            return names
+        }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) {
+            controller.tick()
+            return copying.isReached && listing.isReached && controller.isDrawn && controller.ejectButtons[0]?.isEnabled == true
+        }, "\(rows(controller))")
+        eject(0, controller)
+        XCTAssertTrue(spin(30) { self.rows(controller)[0] == "EOS_A   1 copied and checked | can be taken out now" }, "\(rows(controller))")
+        eject(2, controller)
+        spin(0.1)
+        XCTAssertEqual(mac.ejects, ["EOS_A"], "EOS_C is read")
+        listing.release()
+        XCTAssertTrue(spin(30) { self.rows(controller)[2].hasSuffix("| can be taken out now") }, "\(rows(controller))")
+        XCTAssertEqual(mac.ejects, ["EOS_A", "EOS_C"])
+        copying.release()
+        XCTAssertTrue(spin(30) { !controller.isBusy })
+    }
+
+    /// What is in was asked before the card was ejected, and the answer comes after: its row still says that it may be taken out.
+    func testALateLookDoesNotTakeTheRowOfAnEjectedCard() throws {
+        try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"])
+        try mac.put("NIKON", ["DCIM/B.JPG"])
+        let controller = try open(), hold = Hold(), asked = OSAllocatedUnfairLock(initialState: 0)
+        defer { hold.release() }
+        mac.willDescribe = { _ in if asked.withLock({ $0 += 1; return $0 }) == 1 { hold.pass() } }  // the look, not who asks later
+        mac.center.post(name: NSWorkspace.didMountNotification, object: nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        eject(0, controller)
+        let row = "EOS_DIGITAL   1 file not copied | can be taken out now"
+        XCTAssertTrue(spin(30) { self.rows(controller)[0] == row }, "\(rows(controller))")
+        hold.release()
+        let queue: DispatchQueue = try XCTUnwrap(property(controller, "queue"))
+        for _ in 0..<3 {
+            queue.sync {}
+            drainMainQueue()
+            XCTAssertEqual(rows(controller)[0], row)
+        }
+        XCTAssertEqual(rows(controller).count, 2)
     }
 
     /// A card with photos that can be shown, the viewer and the import window, open.

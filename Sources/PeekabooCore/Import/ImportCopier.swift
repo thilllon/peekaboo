@@ -531,8 +531,6 @@ public final class ImportCopier: @unchecked Sendable {
         /// What the record keeps of it.
         private var sample: ImportRecord.Sample?
         private var problems: [Int: String] = [:]
-        /// It has its name in each destination that lacked it.
-        private var isWhole = false
         private var before: Int64 = 0, within: Int64 = 0
         /// By source, files that could not be read since the last one that could: a card that was pulled fails like a bad file until
         /// macOS sees that it is gone.
@@ -618,9 +616,9 @@ public final class ImportCopier: @unchecked Sendable {
         func run() {
             DispatchQueue(label: "peekaboo.import.read", qos: .utility).async { self.read() }
             while let piece = timed(\.waiting, { filled.take() }) {
-                autoreleasepool { take(piece) }
+                let isWhole = autoreleasepool { take(piece) }
                 if piece.file >= 0 { close(piece.file) }
-                if piece.isLast, isWhole { timed(\.flushing) { copier.isThrough(with: piece.item) } }
+                if isWhole { timed(\.flushing) { copier.isThrough(with: piece.item) } }
                 free.put(piece)
             }
             dropCopies()
@@ -631,8 +629,12 @@ public final class ImportCopier: @unchecked Sendable {
             }
         }
 
-        private func take(_ piece: Piece) {
-            guard !copier.isOver else { return dropCopies() }
+        /// True when it was the last piece of a file that has its name in each destination that lacked it now.
+        private func take(_ piece: Piece) -> Bool {
+            guard !copier.isOver else {
+                dropCopies()
+                return false
+            }
             if piece.item != at { begin(piece) }
             timed(\.hashing) {
                 hash.update(bufferPointer: piece.data)
@@ -642,9 +644,10 @@ public final class ImportCopier: @unchecked Sendable {
             within += Int64(piece.count)
             let done = before + within
             copier.state.withLock { [number] in $0.lanes[number].done = done }
-            guard piece.isLast else { return }
-            end(piece)
+            guard piece.isLast else { return false }
+            let isWhole = end(piece)
             copier.afterFile?(item(at).file.url)
+            return isWhole
         }
 
         private func begin(_ piece: Piece) {
@@ -654,7 +657,7 @@ public final class ImportCopier: @unchecked Sendable {
             within = 0
             hash = SHA256()
             sample = copier.record == nil ? nil : .init(of: item(at).file)
-            (problems, isWhole) = ([:], false)
+            problems = [:]
             let takes = copier.state.withLock { [number] state in
                 if state.lanes[number].mark == nil { state.lanes[number].mark = (Trace.now(), 0) }
                 return state.ends.map { $0 == nil }
@@ -732,14 +735,14 @@ public final class ImportCopier: @unchecked Sendable {
             }
         }
 
-        /// The file is written whole, or could not be read.
-        private func end(_ piece: Piece) {
+        /// The file is written whole, or could not be read. True when it has its name in each destination that lacked it.
+        private func end(_ piece: Piece) -> Bool {
             let item = item(at), title = source(item.source).title(of: item.file.url)
             if let error = piece.error {
                 dropCopies()
                 unread[item.source, default: []].append("\(title): \(error)")
                 if !source(item.source).isThere, let files = unread.removeValue(forKey: item.source) { lost(item.source, files.count) }
-                return
+                return false
             }
             if let files = unread.removeValue(forKey: item.source) { ended(files, of: item.source) }
             let digest = hash.finalize(), isPhoto = FolderScanner.isSupported(name: item.name), content = sample?.content
@@ -759,7 +762,9 @@ public final class ImportCopier: @unchecked Sendable {
                         state.report.notes.append("\(title): copied\(onto) without its Finder tags (\(reason(withoutAttributes)))")
                     }
                     if let content { timed(\.flushing) { copier.destinations[n].got(item.file, content, keepsAfter: copier.keepsAfter) } }
-                case .stopped: return drop(copy)
+                case .stopped:
+                    drop(copy)
+                    return false
                 case .different:
                     drop(copy)
                     problems[n] = "the copy on \(place.disk) was not the same"
@@ -768,8 +773,8 @@ public final class ImportCopier: @unchecked Sendable {
                     failed(n, code)
                 }
             }
-            isWhole = placed == item.needs.count { $0 }
-            copier.state.withLock { [problems, placed, isWhole] state in
+            let isWhole = placed == item.needs.count { $0 }
+            copier.state.withLock { [problems, placed] state in
                 state.through += 1
                 if isWhole { state.whole += 1 }
                 if isWhole, item.isGone { state.wholeGone += 1 }
@@ -786,6 +791,7 @@ public final class ImportCopier: @unchecked Sendable {
                     state.report.bytes += item.file.byteSize
                 }
             }
+            return isWhole
         }
 
         private enum Outcome {

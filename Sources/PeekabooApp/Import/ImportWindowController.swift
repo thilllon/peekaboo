@@ -12,16 +12,16 @@ import os
 final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// What the import asks of the system. As made here nothing is asked: `live` is the app's, and tests set what they need.
     struct Hooks {
-        /// The mounted volumes, and what DiskArbitration says of one. Asked on the utility queue.
+        /// The mounted volumes, and what DiskArbitration says of one. Asked on any thread but the main one.
         var volumes: () -> [AppInstall.Volume] = { [] }
         var disk: (URL) -> DiskDescription? = { _ in nil }
         /// Where volumes are mounted.
         var mounts = "/Volumes/"
-        /// The disk of a folder that photos are to go to; nil when the folder or its disk is not there. Asked on the utility queue.
+        /// The disk of a folder that photos are to go to; nil when the folder or its disk is not there. Asked on any thread but the main one.
         var destination: (URL) -> ImportDisk? = { _ in nil }
         /// What was imported before; nil: nothing is known of it, and nothing kept.
         var record: ImportRecord?
-        /// Where the mount and unmount notifications come from; asked on the utility queue.
+        /// Where the mount and unmount notifications come from; asked on any thread but the main one.
         var notifications: () -> NotificationCenter = { .default }
         /// Ask for a folder; its path, `~/…` in the home folder.
         var chooseFolder: (NSWindow?, @escaping (String) -> Void) -> Void = { _, _ in }
@@ -250,6 +250,29 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         func raise() { lock.withLock { $0 = true } }
     }
 
+    /// The cards and folders that the queue reads now, by their paths: ejecting a card waits for what reads that one, and for no other.
+    private final class Reads: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var now: Set<String> = []
+
+        /// `read` reads what is at `paths`. On the queue only: one at a time.
+        func of<T>(_ paths: [String], _ read: () throws -> T) rethrows -> T {
+            condition.withLock { now = Set(paths) }
+            defer {
+                condition.withLock {
+                    now = []
+                    condition.broadcast()
+                }
+            }
+            return try read()
+        }
+
+        /// Blocks until none of `paths` is read.
+        func wait(for paths: Set<String>) {
+            condition.withLock { while !now.isDisjoint(with: paths) { condition.wait() } }
+        }
+    }
+    private let reads = Reads()
     /// What was compared by content; on the queue only.
     private final class Compared: @unchecked Sendable { var pairs: [ImportPlan.Pair: Bool] = [:] }
 
@@ -652,6 +675,10 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             return row
         }
         var now = cards.map { card in
+            // (macOS was asked what is in before it ejected this one: the row says still that it may be taken out.)
+            if let out = before.first(where: { $0.isOut && $0.source == card.source && $0.mount?.media.isDisjoint(with: card.mount?.media ?? []) == false }) {
+                return out
+            }
             // (Where a card was that could be taken out, another one is in.)
             guard var row = before.first(where: { $0.source == card.source && !$0.isAdded && !$0.isOut }) else { return card }
             row.ejects = card.ejects
@@ -789,7 +816,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
     /// How long macOS may take to eject a card until the row says that it takes long. Internal for tests.
     var ejectPatience = 10.0
 
-    private static let slow = "macOS is not done with it yet. Leave it in until it says here that it can be taken out."
+    private static let slow = "It is not ejected yet. Leave it in until it says here that it can be taken out."
 
     /// The import that goes on, or is about to, reads nothing more from there: it never did, or it has copied all that it is to copy
     /// (`ImportCopier.done`): how many files. nil: it does.
@@ -830,15 +857,19 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         let read = isBusy ? rows.filter { copied(from: $0) == nil }.map(\.source.root) : []
         func isOnIt(_ row: Row) -> Bool { volumes.contains { Self.isOn($0.path, row.path) } }
         let ejection = Ejection(volumes, rows.filter(isOnIt))
+        /// The card, and what is on it: added folders that lead there through a link too.
+        let its = Set(rows.filter { row in isOnIt(row) || row.mount.map { volumes.contains($0.volume) } == true }.map(\.path))
         ejecting.withLock { $0.rows.formUnion(ejection.states.keys) }
         for index in rows.indices where isOnIt(rows[index]) {
             rows[index].farewell = farewell(to: rows[index])
             rows[index].stays = ""
             rows[index].state = .ejecting(ejection)
         }
-        queue.async { [ejecting, weak self] in
-            // Nothing on this queue reads the card any more. Only the card that the button was for is ejected, with what the button said, and
-            // never what photos are copied to or from, also through a link.
+        // (Not on the queue, which may be listing another card for long.)
+        DispatchQueue(label: "peekaboo.import.eject", qos: .userInitiated).async { [ejecting, reads, weak self] in
+            reads.wait(for: its)
+            // Only the card that the button was for is ejected, with what the button said, and never what photos are copied to or from, also
+            // through a link.
             let disk = hooks.describing(), isSame = disk(card.root).map { !$0.media.isDisjoint(with: media) } ?? false
             let all = isSame ? card.ejected(among: hooks.volumes(), disk: disk) : [], more = all.filter { !volumes.contains($0) }
             func has(_ folders: [URL]) -> Bool { all.contains { volume in folders.contains { ImportSource.isFolder($0, in: volume) } } }
@@ -847,6 +878,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             if reason == nil {
                 ejection.places = Set(all.compactMap(ImportSource.place))
                 ejecting.withLock { $0.volumes.formUnion(ejection.places) }
+                reads.wait(for: its)  // (a folder that leads there through a link; what is listed from now on does not)
             }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1019,7 +1051,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
         planning = flag
         isComparing = place != nil
         isSlow = false
-        queue.async { [compared, ejecting, weak self] in
+        queue.async { [compared, ejecting, reads, weak self] in
             /// `folder` leads to a card that is being ejected: the name of that. (What does so by its path is known by the rows: a card that
             /// was put in there meanwhile is another one.)
             func isLeaving(_ folder: URL) -> String? {
@@ -1029,6 +1061,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
             }
             func list(_ source: ImportSource) -> (ImportSource, [ImageFile])? {
                 let path = source.root.path
+                func isStopped() -> Bool { flag.isUp || ejecting.withLock { $0.rows.contains(path) } }
+                guard !isStopped() else { return nil }
                 if let volume = isLeaving(source.root) {
                     let state = Row.State.failed("It is on \(volume), which is being ejected")
                     DispatchQueue.main.async { self?.listed(path, state, flag) }
@@ -1037,7 +1071,7 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                 let source = source.refreshed(), state: Row.State
                 var files: [ImageFile]?
                 do {
-                    guard let listing = try source.list(isStopped: { flag.isUp || ejecting.withLock { $0.rows.contains(path) } }) else { return nil }
+                    guard let listing = try source.list(isStopped: isStopped) else { return nil }
                     files = listing.files
                     state = .listed(Listed(listing))
                 } catch {
@@ -1046,9 +1080,9 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                 DispatchQueue.main.async { self?.listed(source.root.path, state, flag) }
                 return files.map { (source, $0) }
             }
-            let found = ticked.compactMap(list)
+            let found = ticked.compactMap { source in reads.of([source.root.path]) { list(source) } }
             /// True when a card is to be read to be sure.
-            func plan(reads: Bool) -> Bool {
+            func plan(isSure: Bool) -> Bool {
                 guard let place, !flag.isUp else { return false }
                 let sources = found.map(\.0), comeAnyway = sources.indices.filter { anyway.contains(sources[$0].root.path) }
                 let request = ImportPlan.Request(sources: sources, destinations: destinations, folder: place, anyway: Set(comeAnyway))
@@ -1059,17 +1093,19 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                         throw ImportPlan.Refused(description: (name == volume ? volume : "\(name) is on \(volume), which") + " is being ejected."
                             + " Choose another folder" + (n > 0 ? ", or untick it." : "."))
                     }
-                    return try ImportPlan.make(request, files: found.map(\.1), compared: &compared.pairs, record: hooks.record, reads: reads,
-                                        mounts: hooks.mounts, disk: hooks.destination, isStopped: { flag.isUp })
+                    return try reads.of(sources.map(\.root.path)) {
+                        try ImportPlan.make(request, files: found.map(\.1), compared: &compared.pairs, record: hooks.record, reads: isSure,
+                                            mounts: hooks.mounts, disk: hooks.destination, isStopped: { flag.isUp })
+                    }
                 }
                 let offer = made.map { $0.map { Offer($0, folder: folder) } }, plan = try? made.get()
                 // (Only an import needs the files. Waits for it, as the end of the import does.)
                 DispatchQueue.main.sync { self?.planned(offer, starts ? plan : nil, flag) }
                 return plan?.isUnread == true
             }
-            let isUnread = plan(reads: starts)
-            for source in others { _ = list(source) }
-            if isUnread { _ = plan(reads: true) }
+            let isUnread = plan(isSure: starts)
+            for source in others { reads.of([source.root.path]) { _ = list(source) } }
+            if isUnread { _ = plan(isSure: true) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, planning === flag, isComparing else { return }
