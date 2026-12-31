@@ -1392,25 +1392,24 @@ viewers score 21–26 dB and alias 10–25× more.
     the page lands on a whole point: at one pixel a point, the middle of the window can be between two, which would blur
     every name.
   - *Sizes.* A size change is laid out in the turn of its key, around the photo with the border, the first one in view or the one
-    under a pinch. Where that photo stood on the screen is remembered (`Stay`) until the page is scrolled or the border moves:
-    in and out again ends where it began, at the ends of the page too, where the photo cannot stand still. A window of another size,
+    under a pinch. Where that photo stood on the screen is remembered (`Stay`) until the page is scrolled or the border moves: in
+    and out again ends where it began, at the ends of the page too, where the photo cannot stand still. A window of another size,
     another set or the whole set in view may bring the border into view or take it out: then the photo that stays is chosen anew,
     while a size alone goes on with the one it has. Scroll bars that take room (where a mouse is attached, or if they always show)
     are laid out for before AppKit puts one there: the rows have the whole width if all of them fit in the window, else the width
     beside a scroller, and no cell is wider than that. To follow AppKit's own width went round for ever in a window where a scroller
-    makes the cells small enough to do without one. The rows in view are painted
-    in that turn with the pictures there are, whatever their size. To scale them smoothly would be most of its cost, so that turn
-    takes the nearest pixel (0.4 instead of 3.8 M instructions for one from 160 to 200 pt; Core Graphics takes 2 for the nearest
-    pixel), and the next one paints these rows again on other threads. It takes 2.5 to 4.5 ms in a window of 1728×1080 pt at 2×, 4.3 to 6.2 ms
-    in one of 2560×1440 pt (102 M instructions there at first, 25 now). A row is painted by one thread: parts of rows, two a
-    core, made the turn on the larger window 1.6 to 2.4 times as long (all surfaces are new in it, and threads that write to one for
-    the first time seem to wait for each other in the kernel). Those of the size before are let go on another thread, which was up to 1 ms of it. The loader keeps
-    a picture while it has nine tenths of the pixels of its new place and less than twice as many a side, so nothing is read twice
-    on the way there and back, nor a file again for a larger box once it had nothing large enough: that is decoded. One that is too
-    small goes on to a better one at once, never back to the preview in the file. Rows and
-    pictures ahead go by points and by bytes, not by a number of rows: ten rows of 512 pt would be 210 MB on a large screen. The whole
-    set in view (`zoom.fit`) is a state, not a size: each new layout asks for the largest whole number of points that fits
-    (`TileLayout.side(fitting:in:)`).
+    makes the cells small enough to do without one. The rows in view are painted in that turn with the pictures there are, whatever
+    their size. To scale them smoothly would be most of its cost, so that turn takes the nearest pixel (0.4 instead of 3.8 M
+    instructions for one from 160 to 200 pt; Core Graphics takes 2 for the nearest pixel), and the next one paints these rows again
+    on other threads. It takes 2.5 to 4.5 ms in a window of 1728×1080 pt at 2×, 4.3 to 6.2 ms in one of 2560×1440 pt (102 M
+    instructions there at first, 25 now). A row is painted by one thread: parts of rows, two a core, made the turn on the larger
+    window 1.6 to 2.4 times as long (all surfaces are new in it, and threads that write to one for the first time seem to wait for
+    each other in the kernel). Those of the size before are let go on another thread, which was up to 1 ms of it. The loader keeps a
+    picture while it has nine tenths of the pixels of its new place and less than twice as many a side, so nothing is read twice on
+    the way there and back, nor a file again for a larger box once it had nothing large enough: that is decoded. One that is too
+    small goes on to a better one at once, never back to the preview in the file. Rows and pictures ahead go by points and by bytes,
+    not by a number of rows: ten rows of 512 pt would be 210 MB on a large screen. The whole set in view (`zoom.fit`) is a state,
+    not a size: each new layout asks for the largest whole number of points that fits (`TileLayout.side(fitting:in:)`).
   - *Bursts.* Capture times are read of every folder anyway (the metadata sweep); what the numbers add is the walk over them (1 to 2 ms for
     5,000 photos, on another thread), begun in a turn after the one that opens the grid. The tiles ask for the bursts as they are painted and show
     none while there are none; when they come, only rows whose cells differ are painted. In the next set each photo has the number of the one
