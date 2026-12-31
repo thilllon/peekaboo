@@ -70,8 +70,8 @@ private final class Page {
     func surface(_ row: Int) -> IOSurface? { layer(row)?.contents as? IOSurface }
 
     /// Whether the row's layer shows, pixel for pixel, the photos that belong there with their marks and pictures of now, and in
-    /// their bursts the `numbers`, by position (nil: those of `bursts`).
-    func isRight(_ row: Int, numbers: [Int: String]? = nil) -> Bool {
+    /// their bursts the `numbers`, by position (nil: those of `bursts`). `roughly`: as a turn paints pictures of another size.
+    func isRight(_ row: Int, numbers: [Int: String]? = nil, roughly: Bool = false) -> Bool {
         let photos = tiles.layout.photos(on: row)
         guard photos.upperBound <= files.count, let shown = surface(row),
               let wanted = TilePainter.surface(width: Int(tiles.layout.frame(ofTile: row).width * scale), height: Int(side * scale)),
@@ -85,7 +85,7 @@ private final class Page {
             return TileCell(name: file.name, picture: tiles.loader.picture(of: file),
                             badge: file.name.hasSuffix("7.jpg") ? .raw : .none, marks: marks[file.name] ?? CullMarks(), burst: burst)
         }
-        TilePainter(style: .grid(side: side), scale: scale).paint(cells, into: wanted)
+        TilePainter(style: .grid(side: side), scale: scale).paint(cells, into: wanted, roughly: roughly)
         shown.lock(options: .readOnly, seed: nil)
         wanted.lock(options: .readOnly, seed: nil)
         defer {
@@ -97,6 +97,9 @@ private final class Page {
                    shown.width * 4) == 0
         }
     }
+
+    /// Whether it does, whatever the size of its pictures.
+    func isThere(_ row: Int) -> Bool { isRight(row) || isRight(row, roughly: true) }
 }
 
 /// The rows of the thumbnail grid (#115) without a window: which of them have a layer, what is painted when, and that a layer
@@ -236,10 +239,31 @@ final class PhotoTilesTests: XCTestCase {
             XCTAssertEqual(page.layers.count { page.tiles.layout.tiles(in: page.rect).map(page.tiles.layout.frame(ofTile:)).contains($0.frame) },
                            page.rowsInView.count, "\(side)")
             // (With as many in a row the row before is there, drawn larger or smaller, until it is painted.)
-            if side != 150, side != 160 { XCTAssertTrue(page.rowsInView.allSatisfy { page.isRight($0) }, "\(side)") }
+            if side != 150, side != 160 { XCTAssertTrue(page.rowsInView.allSatisfy { page.isThere($0) }, "\(side)") }
             XCTAssertTrue(page.rowsInView.allSatisfy { page.surface($0) != nil }, "\(side)")
             settle(page)
         }
+        page.recorder.release()
+        XCTAssertTrue(spin(20) { page.tiles.loader.pendingCount == 0 })
+        settle(page)
+    }
+
+    /// The pictures of the size before are drawn roughly in that turn, and smoothly right after, on another thread and once.
+    func testAScaledPictureIsPaintedAgainSmoothly() {
+        let page = Page(300, pictures: true)
+        XCTAssertTrue(spin(20) { page.tiles.loader.pendingCount == 0 })
+        settle(page)
+        page.recorder.hold()
+        let before = page.tiles.stats
+        page.side = 200
+        page.set(isNewSet: false)
+        XCTAssertEqual(page.tiles.stats.paintedInTurn - before.paintedInTurn, 3)
+        XCTAssertTrue(page.rowsInView.allSatisfy { page.isRight($0, roughly: true) && !page.isRight($0) })
+        settle(page)
+        XCTAssertEqual(page.tiles.stats.paintedInTurn - before.paintedInTurn, 3)
+        XCTAssertEqual(page.tiles.stats.painted - before.painted, 3 + 2 + 3, "in view, below, and in view again")
+        _ = spinMainRunLoop(to: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(page.tiles.stats.painted - before.painted, 8)
         page.recorder.release()
         XCTAssertTrue(spin(20) { page.tiles.loader.pendingCount == 0 })
         settle(page)
@@ -270,7 +294,7 @@ final class PhotoTilesTests: XCTestCase {
             }
             let bottom = page.tiles.layout.size.height - page.rect.height
             page.scroll(to: min(max(0, page.rect.minY + CGFloat(step)), bottom))
-            for row in page.rowsInView where !page.isRight(row) { return XCTFail("frame \(frame): row \(row) is wrong") }
+            for row in page.rowsInView where !page.isThere(row) { return XCTFail("frame \(frame): row \(row) is wrong") }
             if random(4) == 0 { _ = spinMainRunLoop(to: Date().addingTimeInterval(0.002)) }
         }
         settle(page)

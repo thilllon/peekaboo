@@ -46,6 +46,8 @@ final class PhotoTiles {
         var surface: IOSurface?
         /// Of the painting begun last, over all tiles: an earlier one that lands is not shown.
         var painting = 0
+        /// Its pictures were scaled in a turn, with hard edges: it is painted again right after.
+        var isRough = false
 
         init(_ layer: CALayer) { self.layer = layer }
     }
@@ -150,6 +152,9 @@ final class PhotoTiles {
             self.update()
         }
     }
+
+    /// Since the page was scrolled or laid out.
+    var msSinceMoved: Double { Trace.ms(since: movedAt) }
 
     /// The photo on screen: only the border moves.
     private(set) var cursor: Int?
@@ -289,7 +294,7 @@ final class PhotoTiles {
             let asked = set ?? (files(), bursts())
             set = asked
             let cells = cells(of: index, on: tile, in: asked.files, asked.bursts, numbers, isNewSet: change.contains(.photos))
-            guard isBlank || change.contains(.painter) || cells != tile.cells else { continue }
+            guard isBlank || tile.isRough || change.contains(.painter) || cells != tile.cells else { continue }
             if change.contains(.photos), !isInView { clear(tile) }  // it may come into view before it is painted
             tile.cells = cells
             let isNow = isInView && (tile.surface == nil || change.contains(.photos))
@@ -302,6 +307,7 @@ final class PhotoTiles {
             }
             paintings += 1
             tile.painting = paintings
+            tile.isRough = false
             let painting = Painting(tile: index, number: paintings, cells: cells, surface: surface)
             if isNow { now.append(painting) } else { later.append(painting) }
         }
@@ -355,8 +361,17 @@ final class PhotoTiles {
         stats.painted += now.count + later.count
         if !now.isEmpty {
             stats.paintedInTurn += now.count
-            DispatchQueue.concurrentPerform(iterations: now.count) { painter.paint(now[$0].cells, into: now[$0].surface) }
+            var isRough = [Bool](repeating: false, count: now.count)
+            isRough.withUnsafeMutableBufferPointer { isRough in
+                DispatchQueue.concurrentPerform(iterations: now.count) {
+                    isRough[$0] = painter.paint(now[$0].cells, into: now[$0].surface, roughly: true)
+                }
+            }
             finish(now)
+            for (painting, isRough) in zip(now, isRough) where isRough {
+                tiles[painting.tile]?.isRough = true
+                landed.insert(painting.tile)
+            }
         }
         guard !later.isEmpty else { return }
         queue.async { [weak self] in

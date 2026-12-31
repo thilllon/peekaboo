@@ -170,8 +170,11 @@ public final class TilePainter: Sendable {
     }
 
     /// Paints `cells` side by side, the first one at the left, and the ground behind and after them. On any thread; the
-    /// surface must not be on screen.
-    public func paint(_ cells: [TileCell], into surface: IOSurface) {
+    /// surface must not be on screen. `roughly`: pictures of another size than their places are drawn with hard edges, for a
+    /// third of the time. Returns whether there were any, to be painted again.
+    @discardableResult
+    public func paint(_ cells: [TileCell], into surface: IOSurface, roughly: Bool = false) -> Bool {
+        var isRough = false
         // Core Text autoreleases kilobytes for some names, and a worker thread may not drain its own pool for long.
         autoreleasepool {
             surface.lock(options: [], seed: nil)
@@ -188,13 +191,17 @@ public final class TilePainter: Sendable {
             context.fill(CGRect(x: 0, y: 0, width: surface.width, height: surface.height))
             var ellipsis: CTLine?
             for (column, cell) in cells.enumerated() {
-                paint(cell, at: CGFloat(column) * style.cell.width * scale, in: context, &ellipsis)
+                let isScaled = paint(cell, at: CGFloat(column) * style.cell.width * scale, in: context, roughly, &ellipsis)
+                isRough = isRough || roughly && isScaled
             }
         }
+        return isRough
     }
 
-    /// The cell whose left edge is at `left`. From here on: whole pixels, y up, as Core Graphics has it.
-    private func paint(_ cell: TileCell, at left: CGFloat, in context: CGContext, _ ellipsis: inout CTLine?) {
+    /// The cell whose left edge is at `left`. From here on: whole pixels, y up, as Core Graphics has it. Returns whether its
+    /// picture had to be scaled.
+    private func paint(_ cell: TileCell, at left: CGFloat, in context: CGContext, _ roughly: Bool,
+                       _ ellipsis: inout CTLine?) -> Bool {
         let top = CGFloat(context.height), ground = cell.isSelected ? Ground.selected : .plain
         if cell.isSelected {
             context.setFillColor(ground.color)
@@ -208,7 +215,7 @@ public final class TilePainter: Sendable {
                            y: top - (style.box.midY * scale + size.height / 2).rounded(.down),
                            width: size.width, height: size.height)
         if let picture = cell.picture {
-            context.interpolationQuality = size == pixels ? .none : .medium
+            context.interpolationQuality = size == pixels || roughly ? .none : .medium
             context.draw(picture, in: place)
             context.interpolationQuality = .none
             // As if drawn at 35 %.
@@ -231,6 +238,7 @@ public final class TilePainter: Sendable {
         paintTags(of: cell, on: place, in: context)
         let right = paintMarks(cell.marks, at: left, in: context)
         if style.showsName { paintName(cell.name, at: left, to: right, in: context, &ellipsis) }
+        return cell.picture != nil && size != pixels
     }
 
     /// The burst in the picture's upper left corner, the badge in the right one. On a picture too small for them they

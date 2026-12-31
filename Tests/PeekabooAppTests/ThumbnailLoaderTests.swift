@@ -97,12 +97,15 @@ final class ThumbnailRecorder: @unchecked Sendable {
     var mostAtOnce: Int { lock.withLock { most } }
     func count(_ name: String) -> Int { made.filter { $0.name == name }.count }
 
+    /// Its halves are two greys: scaled, there is an edge to see.
     static func image(_ width: Int, _ height: Int) -> CGImage {
         let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: CGColorSpace(name: CGColorSpace.displayP3)!,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
         context.setFillColor(gray: 0.5, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(gray: 0.8, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width / 2, height: height))
         return context.makeImage()!
     }
 }

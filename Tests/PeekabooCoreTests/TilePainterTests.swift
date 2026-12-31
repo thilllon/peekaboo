@@ -77,6 +77,32 @@ final class TilePainterTests: XCTestCase {
         XCTAssertGreaterThan(Set(try paint([TileCell(name: "", picture: small)]).part(12, 60, 296, 1)).count, 4)
     }
 
+    /// Roughly painted, a scaled picture is in the same place in its own colours alone, and the painter says so; one of the
+    /// size of its place, and a cell without one, are as they always are.
+    func testAScaledPictureIsPaintedRoughlyIfAsked() throws {
+        let style = TileStyle.grid(side: 160), painter = TilePainter(style: style, scale: 2)
+        func paint(_ picture: CGImage?, roughly: Bool) throws -> (pixels: Pixels, isRough: Bool) {
+            let surface = try XCTUnwrap(TilePainter.surface(width: 640, height: 320))
+            let isRough = painter.paint([TileCell(name: "IMG_1.JPG"), TileCell(name: "IMG_2.JPG", picture: picture)], into: surface,
+                                        roughly: roughly)
+            return (Pixels(surface), isRough)
+        }
+        let black = Color(0, 0, 0), white = Color(255, 255, 255)
+        for (width, height) in [(6, 4), (240, 160), (450, 300)] {
+            let scaled = picture(width, height, black, topLeft: white)
+            let rough = try paint(scaled, roughly: true), smooth = try paint(scaled, roughly: false)
+            XCTAssertTrue(rough.isRough, "\(width)x\(height)")
+            XCTAssertFalse(smooth.isRough)
+            XCTAssertEqual(Set(rough.pixels.part(332, 41, 296, 197)).count, 2, "\(width)x\(height)")
+            XCTAssertTrue(CGRect(x: 332, y: 41, width: 296, height: 197).contains(rough.pixels.changes(from: smooth.pixels)))
+        }
+        for picture in [nil, noise(296, 197)] {
+            let rough = try paint(picture, roughly: true)
+            XCTAssertFalse(rough.isRough)
+            XCTAssertTrue(rough.pixels.changes(from: try paint(picture, roughly: false).pixels).isEmpty)
+        }
+    }
+
     /// A picture in another colour space keeps its colours, not its numbers.
     func testAPictureIsConvertedToDisplayP3() throws {
         let red = picture(148, 99, Color(255, 66, 69), space: CGColorSpace.sRGB)
