@@ -49,6 +49,10 @@ final class ImportMac: @unchecked Sendable {
     var willEject: (@Sendable (URL) throws -> Void)? = { _ in }
     /// The drive that a card is in, when it is not the reader that is always there.
     var readers: [String: UInt64] = [:]
+    /// A card that is not mounted any more is still in its reader.
+    var isStillIn = false
+    /// macOS tells of what is mounted and unmounted. (It may be late.)
+    var tells = true
     /// The number of the medium that a volume is on: each card that is put in is another one, whatever its name.
     private var media: [String: UInt64] = [:], cards: UInt64 = 0
     private var asks: [String] = []
@@ -92,7 +96,7 @@ final class ImportMac: @unchecked Sendable {
                 }
                 gone.forEach(pull)
             }
-        }, ejectAgainAfter: 0.01)
+        }, ejectAgainAfter: 0.01, isIn: { [self] in isStillIn && !$0.isEmpty })
     }
 
     /// What macOS says of a volume that another app reads.
@@ -121,13 +125,13 @@ final class ImportMac: @unchecked Sendable {
             cards += 1
             if partners[volume.lastPathComponent] == nil { media[volume.lastPathComponent] = cards }
         }
-        center.post(name: NSWorkspace.didMountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: volume])
+        if tells { center.post(name: NSWorkspace.didMountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: volume]) }
     }
 
     /// The folder stays, as one can on the startup disk where a disk was mounted.
     func pull(_ volume: URL) {
         lock.withLock { volumes.removeAll { $0 == volume } }
-        center.post(name: NSWorkspace.didUnmountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: volume])
+        if tells { center.post(name: NSWorkspace.didUnmountNotification, object: nil, userInfo: [NSWorkspace.volumeURLUserInfoKey: volume]) }
     }
 
     static let startupDisk = "Macintosh HD"
@@ -2134,6 +2138,336 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertTrue(controller.ejectButtons.allSatisfy { $0!.isEnabled })
     }
 
+    /// The two slots of a camera, the second one a backup of the first: the same photos on both cards.
+    private func putPair() throws {
+        let card = try mac.put("EOS_A", ["DCIM/A.JPG", "DCIM/B.JPG"]), other = mac.mounts.appendingPathComponent("EOS_B", isDirectory: true)
+        try FileManager.default.copyItem(at: card, to: other)
+        mac.plug(other)
+    }
+
+    /// The photos of a card come from another one that has them too. Nothing of them is anywhere else: of neither card is it said that
+    /// nothing is new, not before Import is pressed either.
+    func testACardWithTheSamePhotosAsAnother() throws {
+        try putPair()
+        let controller = try open()
+        XCTAssertEqual(controller.status.stringValue, "2 files to copy, 4 KB. 500 GB free on Macintosh HD.")
+        XCTAssertEqual(rows(controller), ["[x] EOS_A   2 files, 4 KB · all new", "[x] EOS_B   2 files, 4 KB · all new, also on EOS_A"])
+        eject(1, controller)
+        XCTAssertTrue(spin(30) { self.rows(controller)[1] == "EOS_B   2 files not copied, also on EOS_A | can be taken out now" },
+                      "\(rows(controller))")
+        // Some of them, with one of its own.
+        let card = mac.mounts.appendingPathComponent("EOS_B", isDirectory: true)
+        try mac.write(2_000, to: card.appendingPathComponent("DCIM/C.JPG"))
+        mac.plug(card)
+        XCTAssertTrue(spin(30) { self.rows(controller).last == "[x] EOS_B   3 files, 6 KB · all new, 2 of them also on EOS_A" }, "\(rows(controller))")
+        // From three cards, and folders.
+        try FileManager.default.copyItem(at: card.appendingPathComponent("DCIM"), to: root.appendingPathComponent("Copy"))
+        controller.add(root.appendingPathComponent("Copy").path)
+        XCTAssertTrue(spin(30) { self.rows(controller).last == "[x] Copy   3 files, 6 KB · all new, also on 2 other cards" }, "\(rows(controller))")
+        controller.boxes[0].performClick(nil)
+        XCTAssertTrue(spin(30) { self.rows(controller).last == "[x] Copy   3 files, 6 KB · all new, also on EOS_B" }, "\(rows(controller))")
+        controller.boxes[2].performClick(nil)
+        ready(controller)
+        eject(1, controller)
+        XCTAssertTrue(spin(30) { self.rows(controller)[1] == "EOS_B   3 files not copied | can be taken out now" }, "\(rows(controller))")
+        // Once they are there, nothing is new on either.
+        mac.plug(card)
+        XCTAssertTrue(spin(30) { controller.isDrawn && self.rows(controller).contains { $0.hasPrefix("[x] EOS_B") } })
+        controller.boxes[0].performClick(nil)
+        ready(controller)
+        finish(controller)
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_A   2 files, 4 KB · nothing new", "[x] EOS_B   3 files, 6 KB · nothing new",
+                                                           "[ ] Copy   3 files, 6 KB"] }, "\(rows(controller))")
+    }
+
+    /// While they are copied, the other card stays in until all of them are checked: a file that cannot be read from the first is only
+    /// there.
+    func testACardWithTheSamePhotosDuringAnImport() throws {
+        try putPair()
+        try mac.put("EOS_C", ["DCIM/C.JPG"])
+        let controller = try open(), holds = ["A.JPG": Hold(), "C.JPG": Hold()]
+        defer { holds.values.forEach { $0.release() } }
+        mac.willCopy = { $0.afterFile = { holds[$0.lastPathComponent]?.pass() } }
+        func enabled() -> [Bool] { controller.ejectButtons.map { $0!.isEnabled } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { holds["A.JPG"]!.isReached && controller.isDrawn })
+        controller.tick()
+        XCTAssertEqual(enabled(), [false, false, false])
+        XCTAssertEqual(rows(controller)[1], "[x] EOS_B   2 files, 4 KB · all new, also on EOS_A")
+        XCTAssertEqual(controller.ejectButtons.map { $0?.toolTip },
+                       ["Photos are copied from EOS_A", "The same photos are copied from EOS_A", "Photos are copied from EOS_C"])
+        holds["A.JPG"]!.release()
+        XCTAssertTrue(spin(30) { holds["C.JPG"]!.isReached })
+        controller.tick()
+        XCTAssertEqual(enabled(), [true, true, false])
+        XCTAssertEqual(rows(controller)[...1], ["[x] EOS_A   2 files, 4 KB · 2 copied and checked",
+                                                "[x] EOS_B   2 files, 4 KB · 2 copied and checked from EOS_A"])
+        eject(1, controller)
+        XCTAssertTrue(spin(30) { self.rows(controller)[1] == "EOS_B   2 copied and checked from EOS_A | can be taken out now" }, "\(rows(controller))")
+        holds["C.JPG"]!.release()
+        ended(controller)
+        // The first one has a bad file; the second one has its own too, which is there long before.
+        controller.window?.close()
+        for path in there() { try FileManager.default.removeItem(at: to.appendingPathComponent(path)) }
+        let other = mac.mounts.appendingPathComponent("EOS_B", isDirectory: true), last = Hold()
+        defer { last.release() }
+        try mac.write(2_000, to: other.appendingPathComponent("DCIM/D.JPG"))
+        mac.plug(other)
+        controller.show()
+        ready(controller)
+        mac.willCopy = {
+            $0.reads = { $0.path.hasSuffix("/EOS_A/DCIM/B.JPG") ? EIO : 0 }
+            $0.afterFile = { if $0.lastPathComponent == "C.JPG" { last.pass() } }
+        }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { last.isReached && controller.isDrawn })
+        controller.tick()
+        XCTAssertEqual(enabled(), [false, false, false], "\(rows(controller))")
+        last.release()
+        ended(controller)
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_A   2 files, 4 KB · 1 new", "[x] EOS_C   1 file, 2 KB · nothing new",
+                                                           "[x] EOS_B   3 files, 6 KB · 1 new, also on EOS_A"] }, "\(rows(controller))")
+    }
+
+    /// The first card is through while the second one is copied. It is taken out without the button, and the next one, which was never
+    /// imported and has the camera's name too, is put in: nothing of the first is said of that one, and no button is on for it, also when
+    /// the window was closed meanwhile, or macOS did not tell of it.
+    func testTheNextCardDuringAnImport() throws {
+        for (n, (closes, tells)) in [(false, true), (true, true), (true, false)].enumerated() {
+            let what = "\(n)", card = try mac.put("EOS_DIGITAL", ["DCIM/\(n)A.JPG", "DCIM/\(n)B.JPG"]), hold = Hold()
+            let nikon = try mac.put("NIKON", ["DCIM/\(n)N.JPG"])
+            defer { hold.release() }
+            let controller = try open()
+            mac.willCopy = { $0.reads = { if $0.path.contains("NIKON") { hold.pass() }; return 0 } }
+            controller.importButton.performClick(nil)
+            XCTAssertTrue(spin(30) { controller.tick(); return hold.isReached && controller.ejectButtons[0]?.isEnabled == true }, what)
+            if closes { controller.window?.close() }
+            mac.tells = tells
+            mac.pull(card)
+            if !closes {
+                XCTAssertTrue(spin(30) { self.rows(controller)[0] == "[x] EOS_DIGITAL   taken out · 2 copied and checked" }, "\(rows(controller))")
+                XCTAssertTrue(controller.ejectButtons[0]!.isHidden)
+                controller.ejectButtons[0]!.performClick(nil)
+                XCTAssertEqual(mac.ejects, [])
+            }
+            try FileManager.default.removeItem(at: card)
+            try mac.put("EOS_DIGITAL", (1...5).map { "DCIM/\(n)NEW_\($0).JPG" })
+            if closes { controller.show() }
+            XCTAssertTrue(spin(30) { controller.isDrawn && self.rows(controller) == ["[x] NIKON   1 file, 2 KB · all new"] }, "\(what) \(rows(controller))")
+            hold.release()
+            mac.tells = true
+            XCTAssertTrue(spin(30) { !controller.isBusy })
+            waitToSay(controller, "5 files to copy, 10 KB. 500 GB free on Macintosh HD.\n"
+                + "Last import, from EOS_DIGITAL, NIKON to Pictures: 3 files copied and checked in 1 s.")
+            XCTAssertEqual(rows(controller), ["[x] NIKON   1 file, 2 KB · nothing new", "[x] EOS_DIGITAL   5 files, 10 KB · all new"])
+            controller.window?.close()
+            for volume in [card, nikon] {
+                mac.pull(volume)
+                try FileManager.default.removeItem(at: volume)
+            }
+            mac.willCopy = { _ in }
+        }
+    }
+
+    /// One that is still copied is only taken out; so is one that the import is not about, and a folder on it, which is looked at again
+    /// when it is back.
+    func testACardThatIsTakenOutDuringAnImport() throws {
+        let card = try mac.put("EOS_A", ["DCIM/A.JPG"]), other = try mac.put("EOS_B", ["DCIM/B.JPG", "More/C.JPG"])
+        let controller = try open(), hold = Hold()
+        defer { hold.release() }
+        controller.add(other.appendingPathComponent("More").path)
+        XCTAssertTrue(spin(30) { self.rows(controller).last == "[x] More   1 file, 2 KB · all new" }, "\(rows(controller))")
+        controller.boxes[1].performClick(nil)
+        controller.boxes[2].performClick(nil)
+        ready(controller)
+        mac.willCopy = { $0.reads = { _ in hold.pass(); return 0 } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached && controller.isDrawn })
+        XCTAssertEqual(controller.ejectButtons.map { $0?.isEnabled }, [false, true, nil])
+        mac.pull(card)
+        mac.pull(other)
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_A   taken out", "[ ] EOS_B   taken out", "[ ] More   taken out"] }, "\(rows(controller))")
+        mac.plug(other)
+        XCTAssertTrue(spin(30) { controller.isDrawn && self.rows(controller) == ["[ ] More   taken out"] }, "\(rows(controller))")
+        hold.release()
+        ended(controller)
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_B   1 file, 2 KB · all new", "[ ] More   1 file, 2 KB"] }, "\(rows(controller))")
+    }
+
+    /// Between the look for cards and the first file nobody has said that another card is in.
+    func testAnotherCardJustBeforeTheImport() throws {
+        let card = try mac.put("EOS_A", ["DCIM/A.JPG"]), hold = Hold(), copying = Hold()
+        try mac.put("EOS_B", ["DCIM/B.JPG"])
+        defer { [hold, copying].forEach { $0.release() } }
+        let controller = try open()
+        controller.boxes[0].performClick(nil)
+        ready(controller)
+        mac.willAsk = { _ in hold.pass() }
+        mac.willCopy = { $0.reads = { _ in copying.pass(); return 0 } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        mac.tells = false
+        mac.pull(card)
+        mac.plug(card)
+        hold.release()
+        XCTAssertTrue(spin(30) { copying.isReached && controller.isDrawn && self.rows(controller) == ["[x] EOS_B   1 file, 2 KB · all new"] },
+                      "\(rows(controller))")
+    }
+
+    /// Eject is pressed while a card is still read. It is pulled, and the next one, of the same name, is put in: that one is not ejected.
+    func testTheNextCardIsNotEjected() throws {
+        let card = try mac.put("EOS_DIGITAL", ["DCIM/A.JPG"]), controller = try open(), hold = Hold()
+        defer {
+            ImportSource.names = nil
+            hold.release()
+        }
+        ImportSource.names = { _, names in
+            hold.pass()
+            return names
+        }
+        becomeKey(controller)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        eject(0, controller)
+        mac.pull(card)
+        try FileManager.default.removeItem(at: card)
+        try mac.put("EOS_DIGITAL", ["DCIM/B.JPG", "DCIM/C.JPG"])
+        ImportSource.names = nil
+        hold.release()
+        waitForRow(controller, "[x] EOS_DIGITAL   2 files, 4 KB · all new")
+        XCTAssertEqual(mac.ejects, [])
+    }
+
+    /// Import Anyway was pressed for the first card, and the second one, which has photos of before too, came in while it was still
+    /// compared: these are not copied, and its row says so, also once it is ejected.
+    func testWhatIsSaidOfACardThatCameDuringImportAnyway() throws {
+        mac.record = ImportRecord(root.appendingPathComponent("imported"))
+        let other = try mac.put("EOS_B", ["DCIM/B1.JPG", "DCIM/B2.JPG"])
+        try mac.put("EOS_A", ["DCIM/A1.JPG"])
+        let controller = try open()
+        finish(controller)
+        for name in there() where name.hasSuffix("JPG") { try FileManager.default.removeItem(at: to.appendingPathComponent(name)) }
+        mac.pull(other)
+        try mac.write(2_000, to: other.appendingPathComponent("DCIM/B3.JPG"))
+        XCTAssertTrue(spin(30) { controller.boxes.count == 1 })
+        becomeKey(controller)
+        XCTAssertTrue(spin(30) { controller.anywayButton?.isHidden == false && controller.isDrawn }, "\(rows(controller))")
+        let hold = Hold(), read = Hold()
+        defer { [hold, read].forEach { $0.release() } }
+        mac.willAsk = { _ in hold.pass() }
+        mac.willCopy = {
+            $0.lane = { $0.name == "EOS_A" ? 0 : 1 }
+            $0.reads = { if $0.path.contains("EOS_A") { read.pass() }; return 0 }
+        }
+        controller.anywayButton!.performClick(nil)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        mac.plug(other)
+        drainMainQueue()
+        hold.release()
+        let row = "[x] EOS_B   3 files, 6 KB · 1 copied and checked · 2 imported before, not found"
+        XCTAssertTrue(spin(30) { controller.tick(); return self.rows(controller).contains(row) }, "\(rows(controller))")
+        let n = try XCTUnwrap(controller.boxes.firstIndex { $0.title.hasPrefix("EOS_B") })
+        eject(n, controller)
+        XCTAssertTrue(spin(30) {
+            self.rows(controller)[n] == "EOS_B   1 copied and checked · 2 imported before, not found | can be taken out now"
+        }, "\(rows(controller))")
+        read.release()
+        ended(controller)
+        XCTAssertEqual(there().filter { $0.hasSuffix("JPG") }.count, 2)
+    }
+
+    /// While macOS ejects a card no import begins that reads it through a link, or that copies onto it: To was chosen there meanwhile.
+    func testNoImportBeginsWithACardThatIsBeingEjected() throws {
+        let card = try mac.put("EOS_A", ["DCIM/A.JPG"]), link = root.appendingPathComponent("Link")
+        try mac.put("EOS_B", ["DCIM/B.JPG"])
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: card)
+        let controller = try open(), hold = Hold()
+        defer { hold.release() }
+        controller.add(link.path + "/DCIM")
+        XCTAssertTrue(spin(30) { self.rows(controller).last == "[x] DCIM   1 file, 2 KB · all new, also on EOS_A" }, "\(rows(controller))")
+        mac.willEject = { _ in
+            hold.pass()
+            throw ImportMac.isBusy
+        }
+        eject(0, controller)
+        XCTAssertTrue(spin(30) { hold.isReached && self.labels(controller).contains("It is on EOS_A, which is being ejected") }, "\(labels(controller))")
+        wait(controller, "1 file to copy, 2 KB. 500 GB free on Macintosh HD.")
+        // To, and the second place.
+        mac.chosen = card.path
+        try button("Choose…", controller).performClick(nil)
+        wait(controller, "EOS_A is being ejected. Choose another folder.")
+        XCTAssertFalse(controller.importButton.isEnabled)
+        controller.importButton.performClick(nil)
+        mac.chosen = link.path
+        try button("Choose…", controller).performClick(nil)
+        wait(controller, "Link is on EOS_A, which is being ejected. Choose another folder.")
+        mac.chosen = to.path
+        try button("Choose…", controller).performClick(nil)
+        ready(controller)
+        mac.chosen = link.path + "/DCIM"
+        controller.backupBox.performClick(nil)
+        wait(controller, "DCIM is on EOS_A, which is being ejected. Choose another folder, or untick it.")
+        XCTAssertFalse(controller.isBusy)
+        // It stays after all: then both are what they were.
+        controller.backupBox.performClick(nil)
+        hold.release()
+        XCTAssertTrue(spin(30) { self.rows(controller) == ["[x] EOS_A   1 file, 2 KB · all new", "[x] EOS_B   1 file, 2 KB · all new",
+                                                           "[x] DCIM   1 file, 2 KB · all new, also on EOS_A"] }, "\(rows(controller))")
+        wait(controller, "2 files to copy, 4 KB. 500 GB free on Macintosh HD.")
+        finish(controller)
+        XCTAssertEqual(controller.report?.copied, 2)
+    }
+
+    /// macOS has unmounted the card and says that something went wrong all the same: the row stays, with that, and what is known of the
+    /// photos. It does not say that all is well.
+    func testACardThatIsUnmountedWithAnError() throws {
+        let card = try mac.put("EOS_A", ["DCIM/A.JPG"]), controller = try open()
+        mac.isStillIn = true
+        mac.willEject = { [mac] in
+            mac!.pull($0)
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "The disk couldn’t be ejected."])
+        }
+        let note = "EOS_A is not mounted any more, but macOS reported: The disk couldn’t be ejected."
+        eject(0, controller)
+        waitForRow(controller, "EOS_A   1 file not copied")
+        XCTAssertTrue(labels(controller).contains(note), "\(labels(controller))")
+        XCTAssertEqual(toasts, [])
+        // The window was closed meanwhile.
+        mac.plug(card)
+        ready(controller)
+        eject(0, controller)
+        controller.window?.close()
+        XCTAssertTrue(spin(30) { self.toasts == [note] }, "\(toasts)")
+    }
+
+    /// Another volume of a card is mounted while photos are copied: the button is for both then. A press before that is known says so, and
+    /// the next one ejects them.
+    func testAVolumeThatComesDuringAnImport() throws {
+        try mac.put("EOS_A", ["DCIM/A.JPG"])
+        try mac.put("EOS_B", ["DCIM/B.JPG"])
+        let controller = try open(), copying = Hold()
+        defer { copying.release() }
+        controller.boxes[0].performClick(nil)
+        ready(controller)
+        mac.willCopy = { $0.reads = { _ in copying.pass(); return 0 } }
+        controller.importButton.performClick(nil)
+        XCTAssertTrue(spin(30) { copying.isReached && controller.isDrawn })
+        mac.partners = ["DATA": "EOS_A"]
+        let data = mac.mounts.appendingPathComponent("DATA", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        mac.tells = false
+        mac.plug(data)
+        eject(0, controller)
+        XCTAssertTrue(spin(30) { self.labels(controller).contains(
+            "EOS_A could not be ejected: DATA on it was mounted meanwhile. Eject it again to eject EOS_A and DATA.") }, "\(labels(controller))")
+        XCTAssertTrue(spin(30) { controller.ejectButtons[0]?.toolTip == "Eject EOS_A and DATA" }, controller.ejectButtons[0]?.toolTip ?? "")
+        XCTAssertEqual(mac.ejects, [])
+        mac.tells = true
+        eject(0, controller)
+        XCTAssertTrue(spin(30) { self.rows(controller)[0] == "EOS_A   1 file, not compared | can be taken out now" }, "\(rows(controller))")
+        XCTAssertTrue(controller.isImporting)
+        XCTAssertEqual(mac.ejects, ["EOS_A"])
+    }
+
     /// What photos go to is not ejected: To, the second place, on whatever of the card's volumes, and also when only the disk knows it.
     func testWhatPhotosGoToIsNotEjected() throws {
         let shuttle = try mac.put("SHUTTLE", ["DCIM/A.JPG"]), data = mac.mounts.appendingPathComponent("DATA", isDirectory: true)
@@ -2195,7 +2529,8 @@ final class ImportWindowTests: ViewerTestCase {
         eject(0, controller)
         mac.willDescribe = { _ in }
         hold.release()
-        XCTAssertTrue(spin(30) { self.labels(controller).contains("EOS_DIGITAL could not be ejected: another volume of it was mounted meanwhile.") },
+        XCTAssertTrue(spin(30) { self.labels(controller).contains(
+            "EOS_DIGITAL could not be ejected: DATA on it was mounted meanwhile. Eject it again to eject EOS_DIGITAL and DATA.") },
                       "\(labels(controller))")
         XCTAssertEqual(mac.ejects, [])
         XCTAssertTrue(spin(30) { controller.ejectButtons.first??.accessibilityLabel() == "Eject EOS_DIGITAL and DATA" })
@@ -2434,6 +2769,129 @@ final class ImportWindowTests: ViewerTestCase {
         XCTAssertTrue(spin(30) { self.rows(controller)[0].contains("can be taken out now") })
         XCTAssertEqual(property(viewer, "openGeneration"), opens)
         XCTAssertNil(hudMessage(viewer))
+    }
+
+    /// The viewer left a card that stays: it is back on its photo wherever that was, whether folders are opened where they were left or not.
+    func testTheViewerIsBackWhereItWas() throws {
+        for (what, toml, isTree) in [("folder", "", false), ("tree", "", true), ("tree, no resume", "[view]\nresume = false\n", true),
+                                     ("folder, no resume", "[view]\nresume = false\n", false)] {
+            let card = root.appendingPathComponent(what + "/EOS", isDirectory: true), folder = card.appendingPathComponent("DCIM", isDirectory: true)
+            for n in 1...4 {
+                let place = isTree ? folder.appendingPathComponent(n < 3 ? "100CANON" : "101CANON") : folder
+                try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+                writeImage(place.appendingPathComponent("P\(n).JPG"), width: 90, height: 60, gray: CGFloat(n) / 5)
+            }
+            let viewer = try makeViewer(toml: toml, resumeStore: ResumeMemory().store())
+            viewer.open([folder])
+            shows(viewer, "P1.JPG", of: 4)
+            for _ in 0..<2 { viewer.perform(.next) }
+            shows(viewer, "P3.JPG", of: 4)
+            var isLeft = false
+            viewer.letGo(of: [card]) { _ in isLeft = true }
+            XCTAssertTrue(spin(30) { isLeft }, what)
+            XCTAssertEqual(viewer.pipeline.files, [], what)
+            viewer.ejected([card], .failed("it is in use"))
+            shows(viewer, "P3.JPG", of: 4)
+            spin(0.05)
+            XCTAssertNil(toastText(viewer), what)
+            viewer.close()
+        }
+    }
+
+    /// Two cards browsed as one set are ejected one after the other: whatever comes of each, in whatever order, what stays is browsed
+    /// again, on the photo that showed.
+    func testTwoCardsOfOneSetStay() throws {
+        let folders = try ["EOS_A", "EOS_B"].map { name in
+            let folder = mac.mounts.appendingPathComponent(name + "/DCIM", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for n in 1...2 { writeImage(folder.appendingPathComponent("\(name.suffix(1))\(n).JPG"), width: 90, height: 60, gray: CGFloat(n) / 5) }
+            return folder
+        }
+        let cards = folders.map { $0.deletingLastPathComponent() }, stays = CardEjector.End.failed("it is in use")
+        func leave(_ viewer: ViewerWindowController, line: UInt = #line) {
+            viewer.open(folders)
+            shows(viewer, "A1.JPG", of: 4, line: line)
+            viewer.perform(.next)
+            shows(viewer, "A2.JPG", of: 4, line: line)
+            var left = 0
+            for card in cards { viewer.letGo(of: [card]) { _ in left += 1 } }
+            XCTAssertTrue(spin(30) { left == 2 }, line: line)
+            XCTAssertEqual(viewer.pipeline.files, [], line: line)
+            XCTAssertEqual(hudMessage(viewer), "“EOS_B” is being ejected", line: line)
+        }
+        for order in [[0, 1], [1, 0]] {
+            let viewer = try makeViewer()
+            leave(viewer)
+            viewer.ejected([cards[order[0]]], stays)
+            shows(viewer, order[0] == 0 ? "A2.JPG" : "B1.JPG", of: 2)
+            viewer.ejected([cards[order[1]]], stays)
+            shows(viewer, "A2.JPG", of: 4)
+            XCTAssertEqual(viewer.pipeline.files.map(\.name), ["A1.JPG", "A2.JPG", "B1.JPG", "B2.JPG"])
+            // One goes, and the other stays.
+            leave(viewer)
+            viewer.ejected([cards[order[0]]], .out)
+            XCTAssertEqual(hudMessage(viewer), "“\(["EOS_A", "EOS_B"][order[1]])” is being ejected")
+            viewer.ejected([cards[order[1]]], stays)
+            shows(viewer, order[1] == 0 ? "A2.JPG" : "B1.JPG", of: 2)
+            viewer.close()
+        }
+    }
+
+    /// The viewer's window was closed on a photo of the card: opened again, it shows that photo when the card stays, and what is not on the
+    /// card when it went.
+    func testAClosedViewerIsBackWhereItWas() throws {
+        let (card, viewer, controller) = try openBoth(), other = root.appendingPathComponent("Other", isDirectory: true)
+        writeSequence(2, in: other, width: 90, height: 60)
+        viewer.open([card.appendingPathComponent("DCIM/IMG_0002.JPG")])
+        shows(viewer, "IMG_0002.JPG", of: 3)
+        viewer.window?.close()
+        mac.willEject = { _ in throw ImportMac.isBusy }
+        eject(0, controller)
+        XCTAssertTrue(spin(30) { self.labels(controller).contains("EOS_DIGITAL could not be ejected: it is in use.") }, "\(labels(controller))")
+        XCTAssertEqual(viewer.pipeline.files, [])
+        XCTAssertFalse(viewer.window!.isVisible)
+        viewer.reopen()
+        shows(viewer, "IMG_0002.JPG", of: 3)
+        XCTAssertTrue(viewer.window!.isVisible)
+        // Opened again while macOS is still asked, and closed for good.
+        viewer.open([card.appendingPathComponent("DCIM", isDirectory: true), other])
+        shows(viewer, "IMG_0001.JPG", of: 5)
+        viewer.window?.close()
+        let hold = Hold()
+        defer { hold.release() }
+        mac.willEject = { _ in
+            hold.pass()
+            throw ImportMac.isBusy
+        }
+        ready(controller)
+        eject(0, controller)
+        XCTAssertTrue(spin(30) { hold.isReached })
+        viewer.reopen()
+        shows(viewer, "img00.jpg", of: 2)
+        hold.release()
+        shows(viewer, "IMG_0001.JPG", of: 5)
+        viewer.window?.close()
+        mac.willEject = { _ in }
+        ready(controller)
+        eject(0, controller)
+        XCTAssertTrue(spin(30) { self.rows(controller)[0].contains("can be taken out now") }, "\(rows(controller))")
+        viewer.reopen()
+        shows(viewer, "img00.jpg", of: 2)
+    }
+
+    /// The photo on screen is on the card, and others stay: these are listed first, and nothing of the card can be shown meanwhile, as macOS
+    /// is asked already.
+    func testNothingOfTheCardIsShownWhileTheOthersAreListed() throws {
+        let (card, viewer, _) = try openBoth(), other = root.appendingPathComponent("Other", isDirectory: true)
+        writeSequence(2, in: other, width: 90, height: 60)
+        viewer.open([card.appendingPathComponent("DCIM", isDirectory: true), other])
+        shows(viewer, "IMG_0001.JPG", of: 5)
+        var isLeft = false
+        viewer.letGo(of: [card]) { _ in isLeft = true }
+        XCTAssertTrue(isLeft)
+        XCTAssertEqual(viewer.pipeline.files.filter { $0.url.isIn([card]) }, [])
+        XCTAssertNil(viewer.displayedFile)
+        shows(viewer, "img00.jpg", of: 2)
     }
 
     /// A photo is copied to the card, or from it: it is not ejected, and the row says what goes on.

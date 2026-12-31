@@ -172,7 +172,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard isSettled, configStore.config.importOpenOnCard != (cardWatch != nil) else { return }
         guard cardWatch == nil else { return cardWatch = nil }
         guard let cardHooks else { return }
-        let started = Trace.now(), watch = CardWatch(mac: importHooks, hooks: cardHooks) { [weak self] in self?.cameIn($0) ?? true }
+        let started = Trace.now(), watch = CardWatch(mac: importHooks, hooks: cardHooks, leaving: importer?.leaving ?? []) { [weak self] in
+            self?.cameIn($0) ?? true
+        }
         cardWatch = watch
         watch.start()
         Trace.log(String(format: "cards: followed in %.3f ms on the main thread", Trace.ms(since: started)))
@@ -181,14 +183,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// The app is in front, or hidden (tests say).
     var isActive: () -> Bool = { NSApp.isActive }
     var isHidden: () -> Bool = { NSApp.isHidden }
+    /// Something of the viewer can be seen, on this Space, so that a toast there tells somebody something.
+    var isViewerSeen: (NSWindow) -> Bool = { $0.isVisible && $0.isOnActiveSpace && $0.occlusionState.contains(.visible) }
 
     /// Cards of these names were put in: open the import window, or say so in the viewer where that would be in the way. An open
     /// window shows them itself, also in the Dock. False: not now.
     private func cameIn(_ names: [String]) -> Bool {
         guard cardWatch != nil, !quitWaits, !isHidden(), importer?.isOpen != true else { return true }
-        guard let opens = viewer?.letsImportOpen(isActive: isActive()) else { return false }
-        // (An import of a closed window goes on: that one is not brought back.)
-        if opens, importer?.isBusy != true { showImport(byItself: true) } else {
+        let isSeen = viewer?.window.map(isViewerSeen) ?? false
+        guard let opens = viewer?.letsImportOpen(isActive: isActive(), isSeen: isSeen) else { return false }
+        // (An import of a closed window goes on: that one is not brought back, unless nothing else can say it.)
+        if opens, importer?.isBusy != true || !isSeen { showImport(byItself: true) } else {
             let key = KeyLabels.menuChord(for: .importPhotos, in: configStore.config.keymap).map(KeyLabels.label) ?? "File › Import…"
             let cards = names.map { "“\($0)”" }.formatted(.list(type: .and).locale(.init(identifier: "en")))
             viewer?.toast("\(cards) \(names.count == 1 ? "is" : "are") in: \(key) opens the import window", seconds: 6)
@@ -464,9 +469,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
               openConfigFile: { [weak self] in self?.viewer?.perform(.configFile) },
               isQuiet: { [weak self] in self?.viewer?.isQuiet ?? true }, work: { [weak self] in self?.viewer?.fileWork },
               ended: { [weak self] in self?.diskImageUpdate?.fileOperationsEnded() },
-              letGo: { [weak self] volumes, done in
-                  if let viewer = self?.viewer { viewer.letGo(of: volumes, done) } else { done(nil) }
-              }, ejected: { [weak self] in self?.viewer?.ejected($0, $1) })
+              letGo: { [weak self] in self?.letGo(of: $0, $1) }, ejected: { [weak self] volumes, end in
+                  self?.viewer?.ejected(volumes, end)
+                  self?.cardWatch?.ejected(volumes)
+              })
+    }
+
+    /// The viewer, then the watch, which may still list a card that came a moment ago.
+    private func letGo(of volumes: [URL], _ done: @escaping (_ use: String?) -> Void) {
+        guard let viewer else { return done(nil) }
+        viewer.letGo(of: volumes) { [weak self] use in
+            guard use == nil, let watch = self?.cardWatch else { return done(use) }
+            watch.letGo(of: volumes) { done(nil) }
+        }
     }
 
     // MARK: Open panel

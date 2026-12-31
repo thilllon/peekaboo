@@ -11,6 +11,8 @@ struct CardEjector {
         case gone
         /// Why it stays, as the end of a sentence.
         case failed(String)
+        /// Nothing of it is mounted, but the card is still in, and macOS has said that something went wrong: what.
+        case unmounted(String)
         /// The same, but the volume that was asked for is not mounted any more: only this other one on the card is.
         case partly(String, URL)
     }
@@ -37,13 +39,12 @@ struct CardEjector {
                              error.map { "\($0)" } ?? "done"))
             left = mounted
             // (That takes all of the card along. Should another volume stay, it is ejected too, and nothing is said before.)
-            if left.isEmpty { return error == nil ? .out : .gone }
+            let said = error?.localizedDescription.trimmingCharacters(in: ["."])
+            if left.isEmpty { return said.map { hooks.isIn(media) ? .unmounted($0) : .gone } ?? .out }
             guard error != nil || left.contains(volume) else { continue }
             tries += 1
             var reason = "it is in use"
-            if let error, !DiskImageEjector.isBusy(error) {
-                (reason, tries) = (error.localizedDescription.trimmingCharacters(in: ["."]), 3)
-            }
+            if let error, let said, !DiskImageEjector.isBusy(error) { (reason, tries) = (said, 3) }
             if tries == 3 { return left.contains(volumes[0]) ? .failed(reason) : .partly(reason, left[0]) }
             Thread.sleep(forTimeInterval: hooks.ejectAgainAfter)
         }

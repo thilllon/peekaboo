@@ -114,6 +114,7 @@ public struct ImportPlan: Sendable {
     /// Why nothing can be imported as requested.
     public struct Refused: Error, Equatable, CustomStringConvertible {
         public let description: String
+        public init(description: String) { self.description = description }
     }
 
     public let request: Request

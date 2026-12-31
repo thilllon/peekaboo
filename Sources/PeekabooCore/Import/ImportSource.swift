@@ -109,17 +109,22 @@ public struct ImportSource: Equatable, Sendable {
     /// The same of any two folders. Asks their volumes: not on the main thread.
     public static func isFolder(_ folder: URL, in other: URL) -> Bool {
         var own = stat(), st = stat()
-        guard stat(other.path, &own) == 0 else { return false }
-        var path = folder.path
-        while stat(path, &st) != 0, path.utf8.count > 1 { path = (path as NSString).deletingLastPathComponent }
-        guard let resolved = realpath(path, nil) else { return false }
-        defer { free(resolved) }
-        path = String(cString: resolved)
+        guard stat(other.path, &own) == 0, var path = place(of: folder) else { return false }
         while true {
             if stat(path, &st) == 0, st.st_dev == own.st_dev, st.st_ino == own.st_ino { return true }
             guard path.utf8.count > 1 else { return false }
             path = (path as NSString).deletingLastPathComponent
         }
+    }
+
+    /// The path of `folder`, or of the last folder on the way to it that is there, without links and as the disk has its letters. Asks its
+    /// volume: not on the main thread.
+    public static func place(of folder: URL) -> String? {
+        var path = folder.path, st = stat()
+        while stat(path, &st) != 0, path.utf8.count > 1 { path = (path as NSString).deletingLastPathComponent }
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     // MARK: Files
