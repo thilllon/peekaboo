@@ -886,6 +886,8 @@ final class ImportWindowController: NSWindowController, NSWindowDelegate {
                 guard let self else { return }
                 if all.isEmpty { return self.ended(ejection, of: path, .gone) }
                 if let reason { return self.ended(ejection, of: path, .failed(reason)) }
+                // An added folder may lead there through a link, and may have been listed before that was known.
+                if self.rows.contains(where: { $0.isAdded && !$0.isLeaving }) { self.replan() }
                 self.app.letGo(volumes) { use in
                     if let use { return self.ended(ejection, of: path, .failed("Peekaboo is still " + use)) }
                     let ejector = CardEjector(volumes: volumes, media: media, hooks: hooks, eject: eject)

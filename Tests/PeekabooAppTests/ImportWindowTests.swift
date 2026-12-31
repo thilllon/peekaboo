@@ -2416,19 +2416,25 @@ final class ImportWindowTests: ViewerTestCase {
     }
 
     /// While macOS ejects a card no import begins that reads it through a link, or that copies onto it: To was chosen there meanwhile.
+    /// The folder that leads there was listed anew before it was known what is ejected.
     func testNoImportBeginsWithACardThatIsBeingEjected() throws {
         let card = try mac.put("EOS_A", ["DCIM/A.JPG"]), link = root.appendingPathComponent("Link")
         try mac.put("EOS_B", ["DCIM/B.JPG"])
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: card)
-        let controller = try open(), hold = Hold()
-        defer { hold.release() }
+        let controller = try open(), hold = Hold(), asked = Hold()
+        defer { [hold, asked].forEach { $0.release() } }
         controller.add(link.path + "/DCIM")
         XCTAssertTrue(spin(30) { self.rows(controller).last == "[x] DCIM   1 file, 2 KB · all new, also on EOS_A" }, "\(rows(controller))")
         mac.willEject = { _ in
             hold.pass()
             throw ImportMac.isBusy
         }
+        ready(controller)
+        mac.willDescribe = { _ in asked.pass() }
         eject(0, controller)
+        XCTAssertTrue(spin(30) { asked.isReached })
+        XCTAssertTrue(spin(30) { self.rows(controller).last == "[x] DCIM   1 file, 2 KB · all new" }, "\(rows(controller))")
+        asked.release()
         XCTAssertTrue(spin(30) { hold.isReached && self.labels(controller).contains("It is on EOS_A, which is being ejected") }, "\(labels(controller))")
         wait(controller, "1 file to copy, 2 KB. 500 GB free on Macintosh HD.")
         // To, and the second place.
