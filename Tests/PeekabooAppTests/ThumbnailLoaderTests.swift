@@ -592,6 +592,8 @@ final class ThumbnailLoaderTests: XCTestCase {
         let made = recorder.jobs.count
         XCTAssertEqual(recorder.jobs.filter { $0.box.width > 200 && !$0.sharp }.count, 0, "a first picture once there is a sharp one")
         XCTAssertEqual(counting.decodes.value, ["p001.jpg": 3])
+        XCTAssertEqual(counting.cheap.value, ["p000.jpg": 4, "p001.jpg": 2, "p002.jpg": 4, "p003.jpg": 4],
+                       "a file that has to be decoded says so once")
         for side in [250, 200, 151, 200, 330] {
             settle(side)
             XCTAssertEqual(files.map { loader.picture(of: $0)?.width }, files.map { _ in 300 }, "\(side)")
@@ -603,6 +605,25 @@ final class ThumbnailLoaderTests: XCTestCase {
         XCTAssertEqual(recorder.jobs.count, made, "read again to be smaller")
         settle(200)
         XCTAssertEqual(files.map { loader.picture(of: $0)?.width }, files.map { _ in 200 })
+    }
+
+    /// What a file has is too small for one box and large enough for another: it is read for the smaller one, though it said for the
+    /// larger one that it has to be decoded.
+    func testAFileIsReadForABoxItHasAPictureFor() {
+        let idle = IdleWork(), files = files(1), reads = Locked<[Int]>([])
+        let loader = loader(ThumbnailLoader.Maker(cheap: { _, _, box, _ in
+            reads.mutate { $0.append(box.longSide) }
+            return box.longSide > 300 ? .needsDecode : .picture(ThumbnailRecorder.image(box.width, box.width * 2 / 3), isSharp: true)
+        }, decode: { _, box in ThumbnailRecorder.image(box.width, box.width * 2 / 3) }))
+        idle.attach(to: loader)
+        want(loader, files)
+        for (side, read) in [(200, [200]), (400, [200, 400]), (280, [200, 400, 280]), (500, [200, 400, 280])] {
+            loader.box = PictureBox(width: side, height: side)
+            loader.refresh()
+            XCTAssertTrue(spin(5) { side > 300 ? idle.waiting.count == 1 : loader.pendingCount == 0 }, "\(side)")
+            XCTAssertEqual(loader.picture(of: files[0])?.width, [200: 200, 400: 200, 280: 280, 500: 280][side], "\(side)")
+            XCTAssertEqual(reads.value, read, "\(side)")
+        }
     }
 
     /// A box that grows and shrinks again before the decode for it began: what is there was sharp in it and is not decoded again.

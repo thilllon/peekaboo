@@ -121,6 +121,8 @@ final class ThumbnailLoader {
         var picture: CGImage?
         /// `picture` was made from enough pixels for its size.
         var isSharp = false
+        /// From a box this long on there is nothing large enough in the file, which is not read for a sharp picture then.
+        var needsDecodeFrom = Int.max
         /// The box that `next` is for.
         var box: PictureBox
         /// Nil: `picture` is the best there is, or there is none.
@@ -324,8 +326,14 @@ final class ThumbnailLoader {
             let made = running[item.key]
             guard made != box else { return }  // its first picture is on the way
             at.better += 1
-            guard made == nil, step(entries[item.key]) == .better else { continue }
-            start(item, usableTier(item, sharp: true).map { .tier($0, sharp: true) } ?? .file(sharp: true))
+            guard made == nil, let entry = entries[item.key], step(entry) == .better else { continue }
+            if let tier = usableTier(item, sharp: true) {
+                start(item, .tier(tier, sharp: true))
+            } else if box.longSide >= entry.needsDecodeFrom {
+                (entry.box, entry.next) = (box, .decode)
+            } else {
+                start(item, .file(sharp: true))
+            }
         }
     }
 
@@ -409,6 +417,7 @@ final class ThumbnailLoader {
             let entry = entry(item.key)
             entry.box = box
             entry.next = .decode
+            entry.needsDecodeFrom = min(entry.needsDecodeFrom, box.longSide)
             // One that landed while the job ran without it is used, one it could make nothing of is not tried again.
             entry.hasTier = !fromTier && box == self.box && usableTier(item, sharp: true) != nil
             if entry.hasTier { at.first = 0 }
