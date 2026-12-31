@@ -2755,8 +2755,10 @@ final class ImportWindowTests: ViewerTestCase {
         hold.release()
         let queue: DispatchQueue = try XCTUnwrap(property(controller, "queue"))
         for _ in 0..<3 {
-            queue.sync {}
-            drainMainQueue()
+            // (What the queue does may wait for the main thread.)
+            var isThrough = false
+            queue.async { DispatchQueue.main.async { isThrough = true } }
+            XCTAssertTrue(spin(30) { isThrough })
             XCTAssertEqual(rows(controller)[0], row)
         }
         XCTAssertEqual(rows(controller).count, 2)
