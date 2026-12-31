@@ -78,13 +78,13 @@ final class TilePainterTests: XCTestCase {
     }
 
     /// Roughly painted, a picture of another size than its place is there in its own colours alone, each pixel the nearest one of
-    /// its, and the painter says so. All others are as they always are: one of the size of its place, and one that is not as a
-    /// thumbnail is.
+    /// its, and the painter says so. All else is as it always is: a picture of the size of its place, one that is not as a thumbnail
+    /// is, and the name, with an emoji in it too.
     func testAScaledPictureIsPaintedRoughlyIfAsked() throws {
         let style = TileStyle.grid(side: 160), painter = TilePainter(style: style, scale: 2)
         func paint(_ picture: CGImage?, roughly: Bool) throws -> (pixels: Pixels, isRough: Bool) {
             let surface = try XCTUnwrap(TilePainter.surface(width: 640, height: 320))
-            let isRough = painter.paint([TileCell(name: "IMG_1.JPG"), TileCell(name: "IMG_2.JPG", picture: picture)], into: surface,
+            let isRough = painter.paint([TileCell(name: "IMG_1.JPG"), TileCell(name: "🎂 2.JPG", picture: picture)], into: surface,
                                         roughly: roughly)
             return (Pixels(surface), isRough)
         }
@@ -460,37 +460,6 @@ final class TilePainterTests: XCTestCase {
         for _ in 0..<5 {
             DispatchQueue.concurrentPerform(iterations: tiles.count) { painter.paint(tiles[$0], into: surfaces[$0]) }
             for (tile, surface) in surfaces.enumerated() { XCTAssertTrue(Pixels(surface) == alone[tile], "tile \(tile)") }
-        }
-    }
-
-    /// Many threads paint one tile, each some columns of it, beside each other in any order: it is as if one had painted it all, the
-    /// ground after the last photo too. Painted roughly, only those with a picture of another size say so.
-    func testManyThreadsPaintTheColumnsOfOneTile() throws {
-        for (side, scale) in [(96, 1), (113, 1), (113, 2), (160, 2)] as [(Int, Int)] {
-            let style = TileStyle.grid(side: CGFloat(side)), painter = TilePainter(style: style, scale: CGFloat(scale))
-            let place = style.picture(CGSize(width: 3, height: 2), in: .zero).size
-            let exact = noise(Int((place.width * CGFloat(scale)).rounded()), Int((place.height * CGFloat(scale)).rounded())), other = noise(70, 40)
-            for count in [0, 1, 7, 12] {
-                let cells = (0..<count).map { n in
-                    TileCell(name: names[n % names.count], picture: n % 4 == 3 ? nil : n % 4 == 1 ? other : exact,
-                             badge: n % 3 == 0 ? .raw : .none, marks: CullMarks(pick: n % 2 == 0, reject: n % 5 == 1, rating: n % 6),
-                             burst: .init(number: n + 1, count: 12), isSelected: n % 3 != 1)
-                }
-                for roughly in [false, true] {
-                    let whole = try XCTUnwrap(TilePainter.surface(width: 12 * side * scale, height: side * scale))
-                    XCTAssertEqual(painter.paint(cells, into: whole, roughly: roughly), roughly && count > 1)
-                    for share in [1, 5, 40] {
-                        let surface = try XCTUnwrap(TilePainter.surface(width: 12 * side * scale, height: side * scale))
-                        let parts = stride(from: 0, to: max(1, count), by: share).map { $0 ..< $0 + share }
-                        let rough = LockedValue<Set<Int>>([])
-                        DispatchQueue.concurrentPerform(iterations: parts.count) { part in
-                            if painter.paint(cells, columns: parts[part], into: surface, roughly: roughly) { rough.mutate { _ = $0.insert(part) } }
-                        }
-                        XCTAssertTrue(Pixels(surface) == Pixels(whole), "\(count) of \(side) pt by \(share) at \(scale)x")
-                        XCTAssertEqual(rough.value, !roughly ? [] : Set(parts.indices.filter { part in cells.indices.contains { $0 % 4 == 1 && parts[part].contains($0) } }))
-                    }
-                }
-            }
         }
     }
 

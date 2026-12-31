@@ -170,23 +170,17 @@ public final class TilePainter: Sendable {
     }
 
     /// Paints `cells` side by side, the first one at the left, and the ground behind and after them. On any thread; the
-    /// surface must not be on screen. `columns`: these cells alone, the last one with the ground after it: several threads can
-    /// paint one surface that way. `roughly`: pictures of another size than their places are drawn with hard edges, for a tenth
-    /// of the time. Returns whether there were any, to be painted again.
+    /// surface must not be on screen. `roughly`: pictures of another size than their places are drawn with hard edges, for a
+    /// tenth of the time. Returns whether there were any, to be painted again.
     @discardableResult
-    public func paint(_ cells: [TileCell], columns: Range<Int>? = nil, into surface: IOSurface, roughly: Bool = false) -> Bool {
-        let columns = columns?.clamped(to: cells.indices) ?? cells.indices, side = style.cell.width * scale
-        /// Whole pixels, as the cells are.
-        func left(_ column: Int) -> Int { min(Int((CGFloat(column) * side).rounded()), surface.width) }
-        let first = left(columns.lowerBound), end = columns.upperBound < cells.count ? left(columns.upperBound) : surface.width
+    public func paint(_ cells: [TileCell], into surface: IOSurface, roughly: Bool = false) -> Bool {
         var isRough = false
         // Core Text autoreleases kilobytes for some names, and a worker thread may not drain its own pool for long.
         autoreleasepool {
             surface.lock(options: [], seed: nil)
             defer { surface.unlock(options: [], seed: nil) }
-            // A context of these columns alone: Core Graphics may write what it read of the pixels beside those it changes.
-            guard end > first, let context = CGContext(
-                data: surface.baseAddress + first * 4, width: end - first, height: surface.height, bitsPerComponent: 8,
+            guard let context = CGContext(
+                data: surface.baseAddress, width: surface.width, height: surface.height, bitsPerComponent: 8,
                 bytesPerRow: surface.bytesPerRow, space: Self.displayP3,
                 bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             else { return }
@@ -195,10 +189,11 @@ public final class TilePainter: Sendable {
             context.setShouldSmoothFonts(false)
             context.interpolationQuality = .none  // (an emoji in a name is a picture too: the same whatever is painted before it)
             context.setFillColor(Ground.plain.color)
-            context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+            context.fill(CGRect(x: 0, y: 0, width: surface.width, height: surface.height))
             var ellipsis: CTLine?
-            for column in columns {
-                if paint(cells[column], at: CGFloat(column) * side - CGFloat(first), in: context, roughly, &ellipsis) { isRough = true }
+            for (column, cell) in cells.enumerated() {
+                let left = CGFloat(column) * style.cell.width * scale
+                if paint(cell, at: left, in: context, roughly, &ellipsis) { isRough = true }
             }
         }
         return isRough
@@ -271,7 +266,9 @@ public final class TilePainter: Sendable {
             above = line
             let pixels = UnsafeRawPointer(source + line * picture.bytesPerRow).assumingMemoryBound(to: UInt32.self)
             let ground = to.assumingMemoryBound(to: UInt32.self)
-            for x in 0..<width { ground[x] = Self.pixel(pixels[from[x]], over: ground[x]) }
+            from.withUnsafeBufferPointer { from in
+                for x in 0..<width { ground[x] = Self.pixel(pixels[from[x]], over: ground[x]) }
+            }
         }
         return true
     }
