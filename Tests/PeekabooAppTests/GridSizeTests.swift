@@ -158,6 +158,14 @@ final class GridSizeTests: GridMouseCase {
         viewer.run([.jump(150)])
         viewer.run([.zoomIn])
         XCTAssertTrue(isWhole(grid, 150))
+        // One of the sizes has the border in view: back again it is out of view as before.
+        viewer.run([.jump(-146)])
+        scroll(grid, to: 170)
+        XCTAssertFalse(grid.shows(4))
+        viewer.run([.zoomOut, .zoomOut])
+        XCTAssertTrue(grid.shows(4))
+        viewer.run([.zoomIn, .zoomIn])
+        XCTAssertEqual(y(grid), 170)
     }
 
     /// The window gets another size between two sizes of the cells: both come back, and so does the page.
@@ -229,20 +237,20 @@ final class GridSizeTests: GridMouseCase {
             XCTAssertLessThanOrEqual(clip.bounds.maxY, grid.page.frame.height, message, line: line)
             assertInStep(viewer, message, line: line)
         }
-        for height in [521, 673] as [CGFloat] {
+        for (height, border) in [(521, 299), (521, 280), (521, 0), (673, 299), (673, 270), (673, 0)] as [(CGFloat, Int)] {
             scroll(grid, to: 0)
             grid.window?.setContentSize(NSSize(width: 895, height: height))
             while side(grid) > 96 { viewer.run([.zoomOut]) }
-            viewer.run([.last])
+            viewer.run([.jump(border - viewer.pipeline.index)])
             scroll(grid, to: grid.page.frame.height - clip.bounds.height)
             let start = y(grid)
-            assertEnds("\(height)")
+            assertEnds("\(height), \(border)")
             for larger in [true, true, true, false, false, false] {
                 viewer.run([larger ? .zoomIn : .zoomOut])
-                assertEnds("\(height) at \(side(grid))")
+                assertEnds("\(height), \(border) at \(side(grid))")
             }
             XCTAssertEqual(side(grid), 96)
-            XCTAssertEqual(y(grid), start, "\(height)")
+            XCTAssertEqual(y(grid), start, "\(height), \(border)")
 
             viewer.run([.selectAll])
             scroll(grid, to: grid.page.frame.height - clip.bounds.height)
@@ -251,9 +259,9 @@ final class GridSizeTests: GridMouseCase {
             let below = y(grid)
             XCTAssertGreaterThan(below, start, "nothing jumps")
             viewer.run([.zoomIn])
-            assertEnds("\(height), nothing selected any more")
+            assertEnds("\(height), \(border), nothing selected any more")
             viewer.run([.zoomOut])
-            XCTAssertEqual(y(grid), below, "\(height)")
+            XCTAssertEqual(y(grid), below, "\(height), \(border)")
         }
     }
 
@@ -304,6 +312,15 @@ final class GridSizeTests: GridMouseCase {
         XCTAssertEqual(grid.scroll.contentView.bounds.width, 880)
         XCTAssertFalse(toast(viewer).contains("fit"), toast(viewer))
         assertInStep(viewer)
+        viewer.window?.close()
+        // As large as the window allows, not as the width beside a scroll bar would.
+        let (few, page) = try openFolder(10)
+        page.scroll.scrollerStyle = .legacy
+        few.run([.zoomIn, .zoomIn, .zoomIn])
+        XCTAssertEqual(page.scroll.contentView.bounds.width, 863)
+        few.run([.zoomFit])
+        XCTAssertEqual(side(page), 176, "five in a row")
+        assertInStep(few)
     }
 
     // MARK: Pictures

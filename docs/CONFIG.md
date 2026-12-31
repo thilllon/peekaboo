@@ -773,8 +773,9 @@ in view when you scrolled away from it.
 The numbers in the bursts go by `[cull] burst_gap` and its keys, and come once the capture times are read, as those of the
 [burst view](#bursts) do; until then a photo has none, or the one it had. The names, marks, toasts and the number selected follow
 `[hud] font_size` (the names up to twice their size). With VoiceOver the page is a list of the photos in view, each read with its
-position, marks and burst and whether it is selected; pressing one puts the border there, and those selected stay so. The grid is
-built the first time you open it, never at launch, and lets go of its thumbnails when it closes.
+position, marks and burst and whether it is selected; its cursor goes with the border once you pause, and pressing a photo puts the
+border there, while those selected stay so. The grid is built the first time you open it, never at launch, and lets go of its
+thumbnails when it closes.
 
 #### Selecting in the grid
 
@@ -1812,12 +1813,14 @@ can open the file, or [every one](#several-photos-at-once) of those selected in 
 - **Context menu**: a right-click (or control-click) on the viewer, below the title bar, lists Open With…, Reveal in
   Finder, Share…, Print…, Copy Image, Copy Path, Copy Name, Move to…, Copy to…, Export…, the rating, label and flag (the
   photo's own checked) and Move to Trash, with their keys; the photo's marks are checked as soon as its own tags are read. In
-  compare mode it is about the pane under the pointer, which it selects. What cannot be done now, as while a batch runs, is dimmed.
+  compare mode it is about the pane under the pointer, which it selects. What cannot be done now, as while a batch runs, is dimmed,
+  and so are Print… and Export… of a photo that cannot be opened (Copy Image copies its file).
 - **In the thumbnail grid** the same menu is about the photo clicked, which gets the border. On one of the photos
-  [selected](#selecting-in-the-grid) it is about all of them, and says how many at its top (`12 photos selected`); on another one
-  about that one alone, and says so (`Only IMG_0042.JPG`) while the others stay selected. There is none on the ground. macOS 15's
-  menu key (`control+return`) opens it for the photos selected, else for the one with the border. If another photo has come on
-  screen, or others are selected, by the time an item is chosen, it does nothing and says so.
+  [selected](#selecting-in-the-grid) it is about all of them, and says how many at its top (`12 photos selected`, or `1 photo
+  selected`); on another one about that one alone, and says so (`Only IMG_0042.JPG`) while the others stay selected. There is none
+  on the ground. macOS 15's menu key (`control+return`) opens it for the photos selected, else for the one with the border, and
+  beside it; where the border is on none of those selected, beside the nearest of them, which comes into view. If another photo has
+  come on screen, or others are selected, by the time an item is chosen, it does nothing and says so.
 
 The share picker and the menu are made when you ask for them: nothing of them is built at launch or as you browse.
 
